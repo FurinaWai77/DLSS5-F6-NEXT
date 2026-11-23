@@ -318,7 +318,6 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="hooks\D3D11On12FactoryBoundary.h" />
     <ClInclude Include="hooks\D3D11On12FactoryRoutes.h" />
     <ClInclude Include="runtime\NrPresentationOutput.h" />
-    <ClInclude Include="shaders\dlssnr\DlssNr_GenshinPresentation.inl" />
     <ClInclude Include="runtime\GuideDiagnostics.h" />
     <ClInclude Include="runtime\GuideSourceMetadata.h" />
     <ClInclude Include="runtime\GuideSourceMetadataNgx.h" />
@@ -1515,6 +1514,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="runtime\SwapchainColorSpace.h" />
     <ClInclude Include="runtime\GameIdentity.h" />
     <ClInclude Include="runtime\HookCpuTiming.h" />
+    <ClInclude Include="runtime\PipelineTiming.h" />
     <ClInclude Include="dlssnr\DlssNrStageTiming.h" />
   </ItemGroup>
   <ItemGroup>

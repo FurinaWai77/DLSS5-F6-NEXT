@@ -3,6 +3,7 @@
 #include "ZzmiMesh.h"
 #include "ZzmiBufferRanges.h"
 #include "ZzmiSkinPlayback.h"
+#include <runtime/PipelineTiming.h>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -276,7 +277,24 @@ public:
                 if (done == UINT64_MAX || done < use.target) return false;
                 observed = true;
             }
-            if (observed) ++completed;
+            if (observed)
+            {
+                ++completed;
+                ID3D12CommandQueue* timingQueue = nullptr;
+                for (const auto& use : epoch->uses)
+                    if (use.queue) { timingQueue = use.queue.Get(); break; }
+                if (timingQueue)
+                {
+                    double gpuMs = 0.0;
+                    if (epoch->skinPreparation)
+                        gpuMs += epoch->skinPreparation->ReadTimestampMs(timingQueue);
+                    for (const auto& packet : epoch->skinPackets)
+                        if (packet && packet->preparation)
+                            gpuMs += packet->preparation->ReadTimestampMs(timingQueue);
+                    if (gpuMs > 0.0)
+                        PipelineTiming::PublishStage(PipelineTiming::Stage::ModGpu, gpuMs);
+                }
+            }
             epoch->uses = {};
             epoch->skinPreparation.reset(); epoch->skinPackets.clear(); epoch->skinArguments = {}; epoch->skinMaterials = {};
             epoch->materials.clear(); epoch->meshes.clear(); return true;

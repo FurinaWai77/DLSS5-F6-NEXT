@@ -29,6 +29,7 @@
 #include <runtime/F6PresentationProbe.h>
 #endif
 #include <runtime/HookCpuTiming.h>
+#include <runtime/PipelineTiming.h>
 #include "Kcd2Hdr.h"
 
 #include <hudfix/Hudfix_Dx12.h>
@@ -1156,7 +1157,10 @@ bool DLSSG_Dx12::WaitForStarRailF5DsUIAllocator(UINT index)
         }
 
         const auto remaining = static_cast<DWORD>(deadline - now);
+        const auto waitBegin = PipelineTiming::QpcNow();
         waitResult = WaitForSingleObject(_uiFenceEvent, remaining);
+        PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::FgUiAllocatorWait,
+            PipelineTiming::QpcDeltaMs(waitBegin, PipelineTiming::QpcNow()));
         const auto completedAfterWait = _uiFence->GetCompletedValue();
         if (completedAfterWait != UINT64_MAX && completedAfterWait >= fenceValue) return true;
         if (waitResult != WAIT_OBJECT_0 || completedAfterWait == UINT64_MAX)

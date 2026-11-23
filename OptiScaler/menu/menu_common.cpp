@@ -74,6 +74,7 @@
 #include <version_check.h>
 
 #include <upscaler_time/UpscalerTime_Vk.h>
+#include <runtime/PipelineTiming.h>
 
 #include <imgui/imgui_internal.h>
 #include <imgui/ImGuiNotify.hpp>
@@ -2308,9 +2309,14 @@ void MenuCommon::UpdateFrameTimeAverages(RenderMenuContext& ctx)
         }
         frameTimesCalculated = true;
 
-        float lastFT = static_cast<float>(ctx.usesSourceStatistics ? frameTime :
-            (state.frameTimes.empty() ? 0.0f : state.frameTimes.back()));
-        float lastUT = static_cast<float>(state.upscaleTimes.empty() ? 0.0f : state.upscaleTimes.back());
+        float lastFT = 0.0f;
+        float lastUT = 0.0f;
+        {
+            std::lock_guard<std::mutex> ftLock(state.frameTimeMutex);
+            lastFT = static_cast<float>(ctx.usesSourceStatistics ? frameTime :
+                (state.frameTimes.empty() ? 0.0 : state.frameTimes.back()));
+            lastUT = static_cast<float>(state.upscaleTimes.empty() ? 0.0 : state.upscaleTimes.back());
+        }
         gFrameTimes.Push(lastFT);
         gUpscalerTimes.Push(lastUT);
 
@@ -2734,6 +2740,14 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             else
                 firstLine = StrFmt("%s | %s%s%s", api.c_str(), fpsPart.c_str(), fgText.c_str(), featurePart.c_str());
 
+            double latestFrameTimeMs = 0.0;
+            double latestUpscaleTimeMs = 0.0;
+            {
+                std::lock_guard<std::mutex> ftLock(state.frameTimeMutex);
+                if (!state.frameTimes.empty()) latestFrameTimeMs = state.frameTimes.back();
+                if (!state.upscaleTimes.empty()) latestUpscaleTimeMs = state.upscaleTimes.back();
+            }
+
             // Prepare Line 2
             if (config->FpsOverlayType.value_or_default() >= FpsOverlay_Detailed)
             {
@@ -2748,14 +2762,14 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     ImGui::Spacing();
                 }
 
-                secondLine = StrFmt("帧耗时：%7.2f ms，平均：%7.2f ms", state.frameTimes.back(), averageFrameTime);
+                secondLine = StrFmt("帧耗时：%7.2f ms，平均：%7.2f ms", latestFrameTimeMs, averageFrameTime);
             }
 
             // Prepare Line 3
             if (config->FpsOverlayType.value_or_default() >= FpsOverlay_Full)
             {
                 thirdLine =
-                    StrFmt("超分耗时：%7.2f ms，平均：%7.2f ms", state.upscaleTimes.back(), averageUpscalerFT);
+                    StrFmt("超分耗时：%7.2f ms，平均：%7.2f ms", latestUpscaleTimeMs, averageUpscalerFT);
             }
 
             ImVec2 plotSize;
@@ -2993,6 +3007,79 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     RenderOverlayGpuTiming(gpuTimings, nrDuration, timingPlot);
                 }
 #endif
+                // Non-blocking hardware-timestamp & QPC full-pipeline summary (zero CPU/GPU waits).
+                {
+                    const bool en = NextgenUi::English();
+                    const auto preGpu = PipelineTiming::ReadStage(PipelineTiming::Stage::PreGpuQueue);
+                    const auto modGpu = PipelineTiming::ReadStage(PipelineTiming::Stage::ModGpu);
+                    const auto filterGpu = PipelineTiming::ReadStage(PipelineTiming::Stage::FilterGpu);
+                    const auto srGpu = PipelineTiming::ReadStage(PipelineTiming::Stage::SrGpu);
+                    const auto nrGpu = PipelineTiming::ReadStage(PipelineTiming::Stage::NrGpu);
+                    const auto fgCpu = PipelineTiming::ReadStage(PipelineTiming::Stage::FgPresentCpu);
+
+                    if (preGpu.fresh || modGpu.fresh || filterGpu.fresh || srGpu.fresh || nrGpu.fresh || fgCpu.fresh)
+                    {
+                        std::string line = en ? "TS(ms):" : "时间戳(ms):";
+                        auto appendStage = [&](const char* label, const PipelineTiming::StageSample& s) {
+                            if (s.fresh)
+                                line += StrFmt(" %s %.2f", label, s.emaMs);
+                        };
+                        appendStage(en ? "PreGPU" : "前排队", preGpu);
+                        appendStage("MOD", modGpu);
+                        appendStage(en ? "Flt" : "滤镜", filterGpu);
+                        appendStage("SR", srGpu);
+                        appendStage("NR", nrGpu);
+                        appendStage("FG", fgCpu);
+                        MenuText::Text("%s", line.c_str());
+                        if (MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
+                        {
+                            MenuText::Text("%s", en
+                                ? "Hardware GPU timestamps (fence/DONOTFLUSH gated) + QPC FG Present. Zero added CPU blocking."
+                                : "硬件 GPU 时间戳（围栏/DONOTFLUSH 门控，零新增 CPU 阻断）+ FG Present QPC。");
+                            ImGui::EndTooltip();
+                        }
+                    }
+
+                    double worstBlockMs = 0.0;
+                    PipelineTiming::BlockSource worstSource = PipelineTiming::BlockSource::BeforeSrWait;
+                    uint64_t activeBlocks = 0;
+                    for (unsigned i = 0; i < PipelineTiming::BlockSourceCount; ++i)
+                    {
+                        const auto src = static_cast<PipelineTiming::BlockSource>(i);
+                        const auto b = PipelineTiming::ReadBlock(src);
+                        if (b.fresh && b.lastMs >= 0.25)
+                        {
+                            ++activeBlocks;
+                            if (b.lastMs > worstBlockMs)
+                            {
+                                worstBlockMs = b.lastMs;
+                                worstSource = src;
+                            }
+                        }
+                    }
+                    if (activeBlocks > 0)
+                    {
+                        const auto alertColor = worstBlockMs >= 4.0
+                            ? ImVec4(1.0f, 0.35f, 0.35f, 1.0f)
+                            : ImVec4(1.0f, 0.78f, 0.28f, 1.0f);
+                        MenuText::TextColored(alertColor, en
+                            ? "CPU Block: %s %.2fms"
+                            : "CPU 阻断: %s %.2fms",
+                            PipelineTiming::BlockSourceName(worstSource, en), worstBlockMs);
+                        if (MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
+                        {
+                            for (unsigned i = 0; i < PipelineTiming::BlockSourceCount; ++i)
+                            {
+                                const auto src = static_cast<PipelineTiming::BlockSource>(i);
+                                const auto b = PipelineTiming::ReadBlock(src);
+                                if (b.count > 0)
+                                    MenuText::Text("%s: last %.2fms | peak %.2fms | n=%llu",
+                                        PipelineTiming::BlockSourceName(src, en), b.lastMs, b.peakMs, b.count);
+                            }
+                            ImGui::EndTooltip();
+                        }
+                    }
+                }
             }
         }
 

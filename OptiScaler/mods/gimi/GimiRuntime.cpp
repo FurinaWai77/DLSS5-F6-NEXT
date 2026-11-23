@@ -12,6 +12,7 @@
 #include "GimiFormatText.h"
 #include "GimiDx11Parameters.h"
 #include "GimiDx11FrameTiming.h"
+#include <runtime/PipelineTiming.h>
 #include "GimiBufferCompute.h"
 #include "GimiShaderSource.h"
 #include "GimiShaderTools.h"
@@ -2072,14 +2073,20 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             constexpr std::array<const char*, Dx11FrameTiming::WorkCount> names{"originalDispatch", "skinning", "vertexCopy", "draw"};
             LARGE_INTEGER qpcFrequency{};
             QueryPerformanceFrequency(&qpcFrequency);
+            double totalModGpuMs = 0.0;
+            bool hasSpans = false;
             for (std::size_t work = 0; work < names.size(); ++work)
             {
                 const auto& row = result.rows[work];
                 if (!row.spans) continue;
+                hasSpans = true;
+                totalModGpuMs += row.gpuMs;
                 LOG_INFO("SRMI GPU timing: pid={} session={} meshFrame={} beginQpc={} endQpc={} qpcHz={} work={} valid={} ms={:.4f} spans={} bytes={} dropped={}",
                     GetCurrentProcessId(), generation, result.frame, result.beginQpc, result.endQpc, qpcFrequency.QuadPart,
                     names[work], result.valid, row.gpuMs, row.spans, row.bytes, row.dropped);
             }
+            if (result.valid && hasSpans)
+                PipelineTiming::PublishStage(PipelineTiming::Stage::ModGpu, totalModGpuMs);
         }
         srmiColorTraces = srmiDepthTraces = srmiFallbackTraces = 0;
         srmiTiming.Arm(device, next);

@@ -5,6 +5,7 @@
 #include <integration/HoYoShade.h>
 #include "dx11_with_dx12_sc.h"
 #include <runtime/GameIdentity.h>
+#include <runtime/PipelineTiming.h>
 #include <wrapped/wrapped_swapchain.h>
 #include <framegen/FinalOutputEndpoint.h>
 #include <framegen/StarRailMenuEvidence.h>
@@ -1881,7 +1882,10 @@ bool Dx11wDx12SC::_WaitForCopyAllocator(UINT slot, std::vector<UINT64>& fenceVal
         copyStamp.slot=slot;copyStamp.required=fenceValue;copyStamp.completed=completedValue;copyStamp.completedKnown=true;
     }
     CallerCpuTrace::Scope copyWaitCpu(CallerCpuTrace::Op::CopyAllocatorWait, this, reinterpret_cast<uint64_t>(_handle), State::Instance().frameCount, slot, fenceValue, completedValue, false, true);
+    const auto waitBegin = PipelineTiming::QpcNow();
     const auto waitResult = WaitForSingleObject(_copyFenceEvent, 5000);
+    PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::InteropCopyWait,
+        PipelineTiming::QpcDeltaMs(waitBegin, PipelineTiming::QpcNow()));
     copyWaitCpu.Finish(waitResult, true);
     if (collectCopy) {
         copyStamp.result=waitResult;copyStamp.resultKnown=true;

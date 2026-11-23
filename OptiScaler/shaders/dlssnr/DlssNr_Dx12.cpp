@@ -79,6 +79,7 @@
 #include "DlssNr_WatchedLists.h"
 #include "DlssNr_GpuTime.h"
 #include "NrGpuExecutionLifetime.h"
+#include <runtime/PipelineTiming.h>
 
 #include <atomic>
 #include <chrono>
@@ -6766,7 +6767,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 const auto latest = std::max_element(totalEvidence.begin(), totalEvidence.end(),
                     [](const auto& a, const auto& b) { return a.sequence < b.sequence; });
                 if (std::isfinite(latest->milliseconds) && latest->milliseconds >= 0.0)
+                {
                     PublishNrGpuTiming(latest->milliseconds, latest->dispatch);
+                    PipelineTiming::PublishStage(PipelineTiming::Stage::NrGpu, latest->milliseconds);
+                }
             }
             for (const auto& sample : totalEvidence)
             {

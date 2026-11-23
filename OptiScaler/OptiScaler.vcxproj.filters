@@ -55,7 +55,6 @@
     <ClInclude Include="hooks\D3D11On12FactoryRoutes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="runtime\GuideDiagnostics.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="runtime\NrPresentationOutput.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="shaders\dlssnr\DlssNr_GenshinPresentation.inl"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="runtime\GuideSourceMetadata.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="runtime\GuideSourceMetadataNgx.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="runtime\GuideCapture.h"><Filter>Header Files</Filter></ClInclude>
@@ -2006,6 +2005,7 @@
     <ClInclude Include="runtime\ComIdentity.h" />
     <ClInclude Include="runtime\GameIdentity.h" />
     <ClInclude Include="runtime\HookCpuTiming.h" />
+    <ClInclude Include="runtime\PipelineTiming.h" />
     <ClInclude Include="dlssnr\DlssNrStageTiming.h" />
   </ItemGroup>
   <ItemGroup>

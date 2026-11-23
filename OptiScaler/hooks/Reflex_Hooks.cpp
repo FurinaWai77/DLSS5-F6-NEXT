@@ -1,5 +1,6 @@
 #include "pch.h"
 #include <runtime/ReflexQueueTiming.h>
+#include <runtime/PipelineTiming.h>
 #include <runtime/ReflexReportPolicy.h>
 #include "Reflex_Hooks.h"
 #include "ReflexForwarding.h"
@@ -1096,6 +1097,7 @@ bool ReflexHooks::updateTimingData(TimingReportSnapshot& snapshot)
                 frameReport.gpuRenderStartTime, frameReport.gpuRenderEndTime))
             {
                 report.beforeGpuQueueMs = queue->beforeGpuMs;
+                PipelineTiming::PublishStage(PipelineTiming::Stage::PreGpuQueue, queue->beforeGpuMs);
                 timingData[TimingType::BeforeGpu] = TimingEntry {
                     .position = static_cast<double>(frameReport.osRenderQueueStartTime - start) / rangeUs,
                     .length = queue->beforeGpuMs * 1000.0 / rangeUs };

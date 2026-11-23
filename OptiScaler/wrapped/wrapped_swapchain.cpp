@@ -8,6 +8,7 @@
 #include <hooks/FG_Hooks.h>
 #include <hooks/Streamline_Hooks.h>
 #include <runtime/HookCpuTiming.h>
+#include <runtime/PipelineTiming.h>
 #include "wrapped_swapchain.h"
 #include "ProviderOutputQueue.h"
 #include <dlssnr/DlssNr.h>
@@ -816,6 +817,7 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
                 // filter out possibly wrong measured high values
                 if (upscalerTime < 100.0)
                 {
+                    PipelineTiming::PublishStage(PipelineTiming::Stage::SrGpu, upscalerTime);
                     State::Instance().frameTimeMutex.lock();
                     State::Instance().upscaleTimes.push_back(upscalerTime);
                     State::Instance().upscaleTimes.pop_front();

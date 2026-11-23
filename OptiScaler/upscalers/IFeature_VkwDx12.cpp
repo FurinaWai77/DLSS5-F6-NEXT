@@ -9,6 +9,7 @@
 #include <inputs/FG/Upscaler_Inputs_Dx12.h>
 #include <native/NativeDriverVk.h>
 #include <native/VkPresentBridge.h>
+#include <runtime/PipelineTiming.h>
 #include <SysUtils.h>
 
 #include <proxies/DXGI_Proxy.h>
@@ -1012,15 +1013,38 @@ bool IFeature_VkwDx12::ProcessVulkanTextures(VkCommandBuffer InCmdList, const NV
 
     // Only wait if we're more than 1 frame behind (triple buffering protection)
     uint64_t lastFrameToWaitFor = (_frameCount > 1) ? (_frameCount - 1) : 0;
-    if (Dx12Fence->GetCompletedValue() < lastFrameToWaitFor)
+    const uint64_t completedBefore = Dx12Fence ? Dx12Fence->GetCompletedValue() : UINT64_MAX;
+    if (completedBefore == UINT64_MAX)
     {
-        // Only wait for N-1 frame, not current frame
-        Dx12Fence->SetEventOnCompletion(lastFrameToWaitFor, Dx12FenceEvent);
-        WaitForSingleObject(Dx12FenceEvent, INFINITE);
+        LOG_ERROR("VkwDx12 fence device removed before allocator reset (frame {})", _frameCount);
+        return false;
+    }
+    if (completedBefore < lastFrameToWaitFor)
+    {
+        if (Dx12FenceEvent == nullptr || FAILED(Dx12Fence->SetEventOnCompletion(lastFrameToWaitFor, Dx12FenceEvent)))
+        {
+            LOG_ERROR("VkwDx12 SetEventOnCompletion failed for fence {}", lastFrameToWaitFor);
+            return false;
+        }
+        const auto waitBegin = PipelineTiming::QpcNow();
+        const DWORD waitResult = WaitForSingleObject(Dx12FenceEvent, 5000);
+        PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::VkwDx12FenceWait,
+                                       PipelineTiming::QpcDeltaMs(waitBegin, PipelineTiming::QpcNow()));
+        const uint64_t completedAfter = Dx12Fence->GetCompletedValue();
+        if (waitResult != WAIT_OBJECT_0 || completedAfter == UINT64_MAX || completedAfter < lastFrameToWaitFor)
+        {
+            LOG_ERROR("VkwDx12 fence wait incomplete: target {}, completed {}, wait {:X}", lastFrameToWaitFor,
+                      completedAfter, static_cast<UINT>(waitResult));
+            return false;
+        }
     }
 
-    Dx12CommandAllocator[frame]->Reset();
-    Dx12CommandList[frame]->Reset(Dx12CommandAllocator[frame], nullptr);
+    if (FAILED(Dx12CommandAllocator[frame]->Reset()) ||
+        FAILED(Dx12CommandList[frame]->Reset(Dx12CommandAllocator[frame], nullptr)))
+    {
+        LOG_ERROR("VkwDx12 failed to reset command allocator/list for frame slot {}", frame);
+        return false;
+    }
 
 #pragma region Extract Vulkan Resources
 
@@ -2136,7 +2160,11 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
                 if (done != nullptr)
                 {
                     if (initFence->SetEventOnCompletion(1, done) == S_OK)
-                        WaitForSingleObject(done, INFINITE);
+                    {
+                        const DWORD waited = WaitForSingleObject(done, 5000);
+                        if (waited != WAIT_OBJECT_0)
+                            LOG_WARN("Init: feature creation fence wait timed out ({:X})", static_cast<UINT>(waited));
+                    }
 
                     CloseHandle(done);
                 }

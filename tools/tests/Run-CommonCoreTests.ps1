@@ -109,6 +109,7 @@ $suites = @(
     @{ Name = 'CpuChangedByteRanges'; Source = 'OptiScaler/runtime/tests/CpuChangedByteRangesTests.cpp' },
     @{ Name = 'CpuIndexBounds'; Source = 'OptiScaler/runtime/tests/CpuIndexBoundsTests.cpp' },
     @{ Name = 'HookCpuTiming'; Source = 'OptiScaler/runtime/tests/HookCpuTimingTests.cpp'; AdditionalSource = 'OptiScaler/runtime/HookCpuTiming.cpp' },
+    @{ Name = 'PipelineTiming'; Source = 'OptiScaler/runtime/tests/PipelineTimingTests.cpp' },
     @{ Name = 'HookTimingPublication'; Source = 'OptiScaler/runtime/tests/HookTimingPublicationTests.cpp'; AdditionalSource = 'OptiScaler/runtime/HookCpuTiming.cpp' },
     @{ Name = 'Dx11SharedRead'; Source = 'OptiScaler/runtime/tests/Dx11SharedReadTests.cpp'; Libraries = 'd3d11.lib d3d12.lib dxgi.lib' },
     @{ Name = 'Dx11RasterBindings'; Source = 'OptiScaler/runtime/tests/Dx11RasterBindingsTests.cpp'; Libraries = 'd3d11.lib d3dcompiler.lib' },

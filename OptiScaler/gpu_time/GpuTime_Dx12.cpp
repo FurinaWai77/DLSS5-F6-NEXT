@@ -81,7 +81,7 @@ std::optional<double> GpuTime_Dx12::ReadGpuTime(ID3D12CommandQueue* commandQueue
 {
     std::optional<double> elapsedTimeMs = std::nullopt;
 
-    if (!_init || _queryHeap == nullptr || _readbackBuffer == nullptr)
+    if (!_init || _queryHeap == nullptr || _readbackBuffer == nullptr || commandQueue == nullptr)
         return elapsedTimeMs;
 
     // Try to read the previous frame's timestamps
@@ -90,40 +90,37 @@ std::optional<double> GpuTime_Dx12::ReadGpuTime(ID3D12CommandQueue* commandQueue
     if (!_trigger[previousFrameIndex])
         return elapsedTimeMs;
 
-    UINT64* timestampData {};
+    UINT64 gpuFrequency = 0;
+    if (FAILED(commandQueue->GetTimestampFrequency(&gpuFrequency)) || gpuFrequency == 0)
+    {
+        _trigger[previousFrameIndex] = false;
+        return elapsedTimeMs;
+    }
+
+    UINT64* timestampData = nullptr;
 
     // Tell it which timestamps we will be reading
     D3D12_RANGE readRange = { previousFrameIndex * 2 * sizeof(UINT64), (previousFrameIndex * 2 + 2) * sizeof(UINT64) };
-    _readbackBuffer->Map(0, &readRange, reinterpret_cast<void**>(&timestampData));
+    const HRESULT mapHr = _readbackBuffer->Map(0, &readRange, reinterpret_cast<void**>(&timestampData));
+    if (FAILED(mapHr) || timestampData == nullptr)
+    {
+        LOG_WARN("GpuTime_Dx12 readback Map failed: {:X}", static_cast<UINT>(mapHr));
+        _trigger[previousFrameIndex] = false;
+        return elapsedTimeMs;
+    }
 
     // CPU doesn't write anything
     D3D12_RANGE writeRange = { 0, 0 };
 
-    if (timestampData != nullptr)
-    {
-        // Get the GPU timestamp frequency (ticks per second)
-        UINT64 gpuFrequency;
-        commandQueue->GetTimestampFrequency(&gpuFrequency);
-
-        // Calculate elapsed time in milliseconds
-        UINT64 startTime = timestampData[previousFrameIndex * 2];
-        UINT64 endTime = timestampData[previousFrameIndex * 2 + 1];
-
-        if (endTime < startTime)
-        {
-            _readbackBuffer->Unmap(0, &writeRange);
-            return elapsedTimeMs;
-        }
-
-        elapsedTimeMs = (endTime - startTime) / static_cast<double>(gpuFrequency) * 1000.0;
-    }
-    else
-    {
-        LOG_WARN("timestampData is null!");
-    }
+    // Calculate elapsed time in milliseconds
+    UINT64 startTime = timestampData[previousFrameIndex * 2];
+    UINT64 endTime = timestampData[previousFrameIndex * 2 + 1];
 
     _readbackBuffer->Unmap(0, &writeRange);
     _trigger[previousFrameIndex] = false;
+
+    if (endTime >= startTime && startTime != 0)
+        elapsedTimeMs = (endTime - startTime) / static_cast<double>(gpuFrequency) * 1000.0;
 
     return elapsedTimeMs;
 }

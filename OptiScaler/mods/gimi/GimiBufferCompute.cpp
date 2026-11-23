@@ -1,4 +1,5 @@
 #include "GimiBufferCompute.h"
+#include <runtime/PipelineTiming.h>
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <charconv>
@@ -570,6 +571,7 @@ BufferStoreResult Dx11BufferCompute::ReadScalar(ID3D11DeviceContext* context, Bi
     float actual=0; std::memcpy(&actual,static_cast<const unsigned char*>(mapped.pData)+std::size_t(scalar)*4,4);
     context->Unmap(output->staging.Get(),0);
     result.microseconds=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+    PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::GimiSyncReadback, static_cast<double>(result.microseconds) / 1000.0);
     result.ready=std::isfinite(actual) && SUCCEEDED(s.device->GetDeviceRemovedReason());
     if (result.ready) value=actual;
     return result;

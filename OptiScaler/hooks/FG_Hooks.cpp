@@ -23,6 +23,7 @@
 #include <string_view>
 #include <Config.h>
 #include <runtime/HookCpuTiming.h>
+#include <runtime/PipelineTiming.h>
 #include <runtime/GameIdentity.h>
 
 #include <framegen/ffx/FSRFG_Dx12.h>
@@ -1942,6 +1943,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                 // filter out possibly wrong measured high values
                 if (upscalerTime < 100.0)
                 {
+                    PipelineTiming::PublishStage(PipelineTiming::Stage::SrGpu, upscalerTime);
                     State::Instance().frameTimeMutex.lock();
                     State::Instance().upscaleTimes.push_back(upscalerTime);
                     State::Instance().upscaleTimes.pop_front();
@@ -2413,10 +2415,13 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                 const auto recoveryPresent = starRailDlssg && state.currentFG == starRailDlssg ?
                     starRailDlssg->CaptureStarRailRecoveryPresent(This, Flags, starRailSourceFallback,
                         starRailDispatchedFrame) : DLSSG_Dx12::StarRailRecoveryPresent{};
+                const auto fgPresentBegin = PipelineTiming::QpcNow();
                 const auto apiResult = pPresentParameters == nullptr
                     ? o_FGSCPresent(This, SyncInterval, Flags)
                     : o_FGSCPresent1((IDXGISwapChain1*) This, SyncInterval, Flags, effectivePresentParameters);
                 const auto apiLastError = GetLastError();
+                PipelineTiming::PublishStage(PipelineTiming::Stage::FgPresentCpu,
+                    PipelineTiming::QpcDeltaMs(fgPresentBegin, PipelineTiming::QpcNow()));
                 sourceSdkEnd=sourcePacingTick();
                 sdkPresentReturned = true;
                 if (starRailSdkCpu) {

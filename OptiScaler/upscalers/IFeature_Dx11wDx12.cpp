@@ -16,6 +16,7 @@
 #include "NgxOptionalDx12Inputs.h"
 #include "CallerCpuTrace.h"
 #include <runtime/HookCpuTiming.h>
+#include <runtime/PipelineTiming.h>
 #include <optional>
 #include <format>
 #if defined(F6_PRESENTATION_PROBE)
@@ -475,6 +476,7 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
         const auto waitResult = HookCpuTiming::Call(HookCpuTiming::Stage::AllocatorCpuEventWait,[&]{return WaitForSingleObject(Dx12FenceEvent, 5000);},HookCpuTiming::ResultKind::Event);
         waitCpu.Stop();
         const auto waitMs = Util::MillisecondsNow() - waitStart;
+        PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::Dx11wDx12AllocatorWait, waitMs);
         const auto completedAfter = HookCpuTiming::Call(HookCpuTiming::Stage::FenceQueryApi,[&]{return Dx12Fence->GetCompletedValue();},HookCpuTiming::ResultKind::Fence);
         waitCpu.Finish(waitResult, true);
 

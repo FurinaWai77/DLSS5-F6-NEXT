@@ -19,6 +19,7 @@ template<class... Args> static void LOG_INFO(const char*, const Args&...) noexce
 #include <mods/gimi/GimiUserState.h>
 #include <mods/MiWorkLane.h>
 #include <runtime/ModuleLifetime.h>
+#include <runtime/PipelineTiming.h>
 #include <shared_mutex>
 #include <bit>
 #include <chrono>
@@ -132,6 +133,7 @@ struct Runtime
     std::atomic<UINT64> materialMisses{0};
     Status status;
     Retirement retirement;
+    std::shared_ptr<SkinScratchPool> scratchPool = std::make_shared<SkinScratchPool>();
     SkinDescriptors descriptors;
     SkinPlayback playback;
     std::atomic<bool> skinActive{false};
@@ -822,9 +824,18 @@ void STDMETHODCALLTYPE ResourceCopy(List* list, ID3D12Resource* to, ID3D12Resour
 }
 void STDMETHODCALLTYPE Barriers(List* list, UINT count, const D3D12_RESOURCE_BARRIER* values)
 {
-    barriers(list,count,values);
-    if (!values) return;
-    WithSkinRecording(list, [&](Recording& rec) {
+    barriers(list, count, values);
+    if (!values || !count) return;
+    auto& data = Data();
+    const bool skinOn = data.skinActive.load(std::memory_order_relaxed);
+    const auto captureToken = data.capture.Active();
+    if (!skinOn && !captureToken) return;
+    CpuTiming::Scope timing(data.cpu, CpuStage::Recording);
+    const auto record = Record::Get(list, RecordingId);
+    if (!record) return;
+    auto& rec = record->value;
+    if (skinOn && rec.skin)
+    {
         for (UINT index = 0; index < count; ++index)
         {
             const auto& item = values[index];
@@ -848,19 +859,24 @@ void STDMETHODCALLTYPE Barriers(List* list, UINT count, const D3D12_RESOURCE_BAR
                  !(transition.StateAfter & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)))
                 NoteSkinWrite(rec, transition.pResource);
         }
-    });
-    WithCaptureRecording(list,[&](Recording& rec) {
-        for (UINT index = 0; index < count; ++index)
+    }
+    if (captureToken && rec.captureToken == captureToken)
+    {
+        try
         {
-            const auto& barrier = values[index];
-            if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) { rec.bufferEvents.clear(); continue; }
-            if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) continue;
-            const auto resource = Source::Get(barrier.Transition.pResource,SourceId);
-            if (!resource) continue;
-            auto& entry = rec.bufferEvents[resource->value->serial];
-            entry.transition = true; entry.before = barrier.Transition.StateBefore; entry.after = barrier.Transition.StateAfter;
+            for (UINT index = 0; index < count; ++index)
+            {
+                const auto& barrier = values[index];
+                if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) { rec.bufferEvents.clear(); continue; }
+                if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) continue;
+                const auto resource = Source::Get(barrier.Transition.pResource, SourceId);
+                if (!resource) continue;
+                auto& entry = rec.bufferEvents[resource->value->serial];
+                entry.transition = true; entry.before = barrier.Transition.StateBefore; entry.after = barrier.Transition.StateAfter;
+            }
         }
-    });
+        catch (const std::bad_alloc&) { rec.bufferEvents.clear(); }
+    }
 }
 void STDMETHODCALLTYPE Vertices(List* list, UINT first, UINT count, const D3D12_VERTEX_BUFFER_VIEW* views)
 {
@@ -1325,15 +1341,14 @@ bool ObserveProducer(Runtime& data, const SkinDispatch& dispatchEvent, UINT64 li
     return true;
 }
 
-List* OpenPreparation(ID3D12Device* device, std::shared_ptr<SkinPreparation>& preparation)
+List* OpenPreparation(Runtime& data, ID3D12Device* device, std::shared_ptr<SkinPreparation>& preparation)
 {
     if (!preparation)
     {
-        preparation = std::make_shared<SkinPreparation>();
-        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&preparation->allocator))) ||
-            FAILED(createList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, preparation->allocator.Get(), nullptr,
-                              IID_PPV_ARGS(&preparation->list))))
+        preparation = data.scratchPool->AcquirePreparation(device, createList, allocReset, reset);
+        if (!preparation)
             throw std::runtime_error("Cannot record native DX12 pose");
+        preparation->BeginTimestamp();
     }
     return preparation->list.Get();
 }
@@ -1354,15 +1369,21 @@ std::shared_ptr<SkinPreparation> SnapshotPalettes(Runtime& data, const MeshPacka
                 data.ranges.FindBytes(output->device, output->address, static_cast<UINT>(output->desc.Width)).first != output)
                 continue;
         }
-        auto* list = OpenPreparation(palette->device, preparation);
-        auto snapshot = SkinBuffer(palette->device, bytes, D3D12_HEAP_TYPE_DEFAULT,
-                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        auto* list = OpenPreparation(data, palette->device, preparation);
+        auto snapshot = data.scratchPool->AcquireBuffer(palette->device, bytes);
         if (!snapshot) throw std::runtime_error("Cannot allocate native DX12 palette snapshot");
+        if (snapshot->state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        {
+            const auto toUav = CD3DX12_RESOURCE_BARRIER::Transition(
+                snapshot->resource.Get(), snapshot->state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &toUav);
+        }
         preparation->buffers.push_back(snapshot);
-        mesh.skinning->Snapshot(list, {palette->address, pose.matrixCount}, snapshot->GetGPUVirtualAddress());
-        const auto ready = CD3DX12_RESOURCE_BARRIER::Transition(snapshot.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        mesh.skinning->Snapshot(list, {palette->address, pose.matrixCount}, snapshot->resource->GetGPUVirtualAddress());
+        const auto ready = CD3DX12_RESOURCE_BARRIER::Transition(snapshot->resource.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         list->ResourceBarrier(1, &ready);
+        snapshot->state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         pose.snapshot = std::move(snapshot);
     }
     return preparation;
@@ -1411,19 +1432,25 @@ std::optional<std::vector<SkinPacket::Streams>> PreparePose(Runtime& data, const
         auto& stream = entry.streams[key];
         if (!stream)
         {
-            auto* list = OpenPreparation(source->device, preparation);
+            auto* list = OpenPreparation(data, source->device, preparation);
             auto posed = std::make_shared<SkinStream>();
             const auto bytes = mesh.buffers[key.first].vertex.SizeInBytes;
-            posed->buffer = SkinBuffer(source->device, bytes, D3D12_HEAP_TYPE_DEFAULT,
-                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            posed->buffer = data.scratchPool->AcquireBuffer(source->device, bytes);
             if (!posed->buffer) throw std::runtime_error("Cannot allocate native DX12 posed vertices");
-            posed->view = {posed->buffer->GetGPUVirtualAddress(), bytes, BodyVertexStride};
+            if (posed->buffer->state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            {
+                const auto toUav = CD3DX12_RESOURCE_BARRIER::Transition(
+                    posed->buffer->resource.Get(), posed->buffer->state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                list->ResourceBarrier(1, &toUav);
+            }
+            posed->view = {posed->buffer->resource->GetGPUVirtualAddress(), bytes, BodyVertexStride};
             preparation->buffers.push_back(entry.snapshot);
             preparation->buffers.push_back(posed->buffer);
-            mesh.RecordSkin(list, draw, {entry.snapshot->GetGPUVirtualAddress(), entry.matrixCount}, posed->view);
-            const auto ready = CD3DX12_RESOURCE_BARRIER::Transition(posed->buffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            mesh.RecordSkin(list, draw, {entry.snapshot->resource->GetGPUVirtualAddress(), entry.matrixCount}, posed->view);
+            const auto ready = CD3DX12_RESOURCE_BARRIER::Transition(posed->buffer->resource.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                                  D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
             list->ResourceBarrier(1, &ready);
+            posed->buffer->state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
             stream = std::move(posed);
         }
         return stream;
@@ -1522,7 +1549,13 @@ SkinSubmission PrepareSkinLists(ID3D12CommandQueue* queue, UINT count, ID3D12Com
             }
             if (preparation)
             {
-                if (FAILED(preparation->list->Close())) throw std::runtime_error("Cannot close native DX12 pose commands");
+                preparation->EndAndResolveTimestamp();
+                if (FAILED(preparation->list->Close()))
+                {
+                    for (auto& buf : preparation->buffers) if (buf) buf->recyclable = false;
+                    throw std::runtime_error("Cannot close native DX12 pose commands");
+                }
+                preparation->closed = true;
                 submissions.push_back(preparation->list.Get());
                 // The first packet belongs to this list's retained allocator epoch.
                 decisions[firstDraw].packet->preparation = std::move(preparation);
@@ -1530,8 +1563,18 @@ SkinSubmission PrepareSkinLists(ID3D12CommandQueue* queue, UINT count, ID3D12Com
             if (!submissions.empty() || preparation || snapshot) submissions.push_back(lists[index]);
             if (snapshot)
             {
-                if (FAILED(snapshot->list->Close()) || !data.retirement.RetainPreparation(ticket, mesh, snapshot))
+                snapshot->EndAndResolveTimestamp();
+                if (FAILED(snapshot->list->Close()))
+                {
+                    for (auto& buf : snapshot->buffers) if (buf) buf->recyclable = false;
+                    throw std::runtime_error("Cannot close native DX12 palette snapshot");
+                }
+                snapshot->closed = true;
+                if (!data.retirement.RetainPreparation(ticket, mesh, snapshot))
+                {
+                    for (auto& buf : snapshot->buffers) if (buf) buf->recyclable = false;
                     throw std::runtime_error("Cannot retain native DX12 palette snapshot");
+                }
                 submitted.snapshots += static_cast<UINT>(snapshot->buffers.size());
                 submissions.push_back(snapshot->list.Get());
             }
@@ -1872,6 +1915,7 @@ void Present(ID3D12Device* device, ID3D12CommandQueue* queue, HWND sourceWindow)
             work.Finish();
             const auto report = cpu.Advance(queue, CpuTimingRequested());
             if (!report.frame) return;
+            PipelineTiming::PublishStage(PipelineTiming::Stage::ModCpu, report.ModMilliseconds());
             LOG_INFO("ZZMI CPU source frame: pid={} queue={} frame={} scopes={} mod_ms={:.3f} record_ms={:.3f} descriptors_ms={:.3f} prepare_ms={:.3f} lock_ms={:.3f} execute_api_ms={:.3f} retire_ms={:.3f} present_ms={:.3f} overlay_ms={:.3f}",
                 GetCurrentProcessId(), static_cast<void*>(queue), report.frame, report.scopes, report.ModMilliseconds(),
                 report.At(CpuStage::Recording), report.At(CpuStage::Descriptors), report.At(CpuStage::PrepareSubmit),
@@ -1895,6 +1939,7 @@ void Present(ID3D12Device* device, ID3D12CommandQueue* queue, HWND sourceWindow)
     {
         if (data.owner && data.owner.Get() != device)
         {
+            data.scratchPool->Clear();
             data.capture.DeviceChanged();
             std::lock_guard lock(data.requestMutex);
             data.cardSample = 0; data.status.card = Status::Card::None;

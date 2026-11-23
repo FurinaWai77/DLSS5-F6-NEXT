@@ -19,6 +19,7 @@
 #include "HoYoShadeOwnedRuntime.h"
 #include "HoYoShadeReporting.h"
 #include "HoYoShadeGpuTiming.h"
+#include <runtime/PipelineTiming.h>
 #include "HoYoShadeDeviceValidation.h"
 #include "HoYoShadeAssociationDiagnostics.h"
 #include "HoYoShadeNaturalAssociation.h"
@@ -1410,6 +1411,7 @@ void RetireCompletedTransactions() noexcept
                 auto& timer = static_cast<OwnedRtvBundle&>(*completedResources).gpuTiming;
                 std::array<double, 3> ms{};
                 if (timer.Read(ms)) {
+                    PipelineTiming::PublishStage(PipelineTiming::Stage::FilterGpu, ms[0] + ms[1] + ms[2]);
                     LOG_INFO("HoYoShade BeforeSR GPU report_count={} source_stream={} source_generation={} source_frame={} "
                         "producer_value={} producer_completed_at_join={} filter_fence_value={} techniques={} depth_bound={} "
                         "depth_direct={} input_ms={:.3f} effects_ms={:.3f} copyback_ms={:.3f}",
@@ -1521,7 +1523,10 @@ std::optional<Reason> ManagedBeforeSrBatchBlocker(const ManagedBeforeSrFrame& fr
     if (batch->completionWaitAttempted) return Reason::EffectBatchPending;
 
     batch->completionWaitAttempted = true;
-    batch->completionEvent.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!batch->completionEvent)
+        batch->completionEvent.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    else
+        ResetEvent(batch->completionEvent.get());
     if (!batch->completionEvent) return Reason::FenceUnavailable;
     if (FAILED(completion.fence->SetEventOnCompletion(completion.value, batch->completionEvent.get()))) {
         batch->completionEvent.reset();
@@ -1543,6 +1548,7 @@ std::optional<Reason> ManagedBeforeSrBatchBlocker(const ManagedBeforeSrFrame& fr
 #endif
     const auto wait = WaitForSingleObject(event, WaitBudgetMs);
     const auto waitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::BeforeSrWait, waitMs);
     const auto completed = completion.fence->GetCompletedValue();
     const auto producerAfter = producer.fence ? producer.fence->GetCompletedValue() : UINT64_MAX;
     execution.lock();
