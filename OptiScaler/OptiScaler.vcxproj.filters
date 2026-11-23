@@ -2006,6 +2006,7 @@
     <ClInclude Include="runtime\GameIdentity.h" />
     <ClInclude Include="runtime\HookCpuTiming.h" />
     <ClInclude Include="runtime\PipelineTiming.h" />
+    <ClInclude Include="runtime\DeferredDestroy.h" />
     <ClInclude Include="dlssnr\DlssNrStageTiming.h" />
   </ItemGroup>
   <ItemGroup>

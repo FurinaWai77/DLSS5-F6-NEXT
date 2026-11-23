@@ -647,12 +647,29 @@ bool DLSSG_Dx12::SuppressStarRailGapForPresent()
                 const bool stillCurrent = current();
                 LOG_INFO("StarRail gap Off rejected: frame={} generation={} submitted={} result={} current={}",
                     frame, generation, submitted, static_cast<int>(result), stillCurrent);
-                if (result == sl::Result::eWarnOutOfVRAM && stillCurrent && !_starRailRecovery.active)
+                if (result == sl::Result::eWarnOutOfVRAM && stillCurrent)
                 {
-                    _starRailRecovery.active = true;
-                    _starRailRecovery.warningFrame = frame;
-                    _starRailRecovery.warningGeneration = generation;
-                    _pacingLifetime->CloseAdmission();
+                    if (!_starRailRecovery.active)
+                    {
+                        _starRailRecovery.active = true;
+                        _starRailRecovery.warningFrame = frame;
+                        _starRailRecovery.warningGeneration = generation;
+                        _pacingLifetime->CloseAdmission();
+                    }
+                    else if (setOptions && (frame != _starRailRecovery.warningFrame ||
+                                            generation != _starRailRecovery.warningGeneration))
+                    {
+                        // Repeated eWarnOutOfVRAM while retaining DLSS-G VRAM buffers:
+                        // drop eRetainResourcesWhenOff so Streamline can release VRAM and
+                        // accept eOff cleanly instead of quarantining Present (0x887A0001 freeze).
+                        const auto releaseOptions = dlssg::options::StarRailReleasePauseOptions(_lastRunningOptions);
+                        const auto releaseResult =
+                            StreamlineHooks::SubmitDlssgOptions(setOptions, viewport, releaseOptions);
+                        LOG_INFO("StarRail gap Off VRAM-release fallback: frame={} generation={} result={} current={}",
+                            frame, generation, static_cast<int>(releaseResult), current());
+                        if (releaseResult == sl::Result::eOk && current())
+                            return true;
+                    }
                 }
             }
             return result == sl::Result::eOk;

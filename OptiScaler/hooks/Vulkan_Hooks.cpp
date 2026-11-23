@@ -9,6 +9,7 @@
 #include <menu/menu_overlay_vk.h>
 #include <proxies/KernelBase_Proxy.h>
 #include <upscaler_time/UpscalerTime_Vk.h>
+#include <runtime/DeferredDestroy.h>
 
 #include <misc/FrameLimit.h>
 #include "Reflex_Hooks.h"
@@ -952,6 +953,7 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
 
     State::Instance().vulkanPresentCount.fetch_add(1, std::memory_order_relaxed);
     NoteDroppedLogLinesOnPresent();
+    DeferredDestroy::Collect();
 
     // The device this present is on: the queue's own, not the last one the game made. A game that makes more devices after
     // its swapchain (probes) leaves _device and _PD on one of those.

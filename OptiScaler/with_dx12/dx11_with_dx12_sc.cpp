@@ -6,6 +6,7 @@
 #include "dx11_with_dx12_sc.h"
 #include <runtime/GameIdentity.h>
 #include <runtime/PipelineTiming.h>
+#include <runtime/DeferredDestroy.h>
 #include <wrapped/wrapped_swapchain.h>
 #include <framegen/FinalOutputEndpoint.h>
 #include <framegen/StarRailMenuEvidence.h>
@@ -805,7 +806,10 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
     fgPresentCpu.Finish();
 
     if (SUCCEEDED(result))
+    {
         _AdvanceFakeBackBufferIndex();
+        DeferredDestroy::Collect();
+    }
     else
         LOG_ERROR("fg Present failed: {:X}", (UINT) result);
 

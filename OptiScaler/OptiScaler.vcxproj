@@ -1515,6 +1515,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="runtime\GameIdentity.h" />
     <ClInclude Include="runtime\HookCpuTiming.h" />
     <ClInclude Include="runtime\PipelineTiming.h" />
+    <ClInclude Include="runtime\DeferredDestroy.h" />
     <ClInclude Include="dlssnr\DlssNrStageTiming.h" />
   </ItemGroup>
   <ItemGroup>

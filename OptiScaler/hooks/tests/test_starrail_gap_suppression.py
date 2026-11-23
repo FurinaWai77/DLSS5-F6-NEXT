@@ -142,7 +142,9 @@ struct Calls {
     static sl::Result Off(const sl::ViewportHandle&,const sl::DLSSGOptions& options){
         auto& c=*active;++c.off;
         Check(options.mode==sl::DLSSGMode::eOff,"gap sends actual Off payload");
-        Check((uint32_t(options.flags)&uint32_t(sl::DLSSGFlags::eRetainResourcesWhenOff))!=0,"gap retains allocations");
+        const bool retains=(uint32_t(options.flags)&uint32_t(sl::DLSSGFlags::eRetainResourcesWhenOff))!=0;
+        if(c.fault==Fault::OffWarning && !retains) return sl::Result::eOk;
+        Check(retains,"gap retains allocations");
         if(c.fault==Fault::OffThrow)throw std::runtime_error("sdk-off");
         if(c.fault==Fault::OffWarning)return sl::Result::eWarnOutOfVRAM;
         if(c.fault==Fault::OwnerInOff)++c.provider.inputOwner.epoch;
@@ -200,12 +202,16 @@ void Failure(Fault fault,bool cached){
 int main() try{
     Success();
     {
+        ++scenarios;
         DLSSG_Dx12 p;
         Calls calls(p,Fault::OffWarning);
         Check(!p.SuppressStarRailGapForPresent() && !p._starRailGapOffAccepted && calls.tags==0 &&
               p._starRailRecovery.active && p._starRailRecovery.warningFrame==p._frameCount &&
               p._starRailRecovery.warningGeneration==p._inputContinuity.SourceGeneration(),
               "real warning arms deferred recovery and grants no permission to tag or present");
+        ++p._frameCount;
+        Check(p.SuppressStarRailGapForPresent() && p._starRailGapOffAccepted && calls.off==3 && calls.tags==1,
+              "repeated eWarnOutOfVRAM on next frame falls back to non-retaining Off instead of freezing Present");
     }
     for(auto fault:{Fault::OffFalse,Fault::OffThrow,Fault::TokenFalse,Fault::TokenThrow,Fault::TokenNull,
         Fault::TokenWrong,Fault::TagsFalse,Fault::TagsThrow,Fault::OffMissing,Fault::TokenMissing,

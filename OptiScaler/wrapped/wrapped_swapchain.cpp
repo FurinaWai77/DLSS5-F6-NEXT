@@ -9,6 +9,7 @@
 #include <hooks/Streamline_Hooks.h>
 #include <runtime/HookCpuTiming.h>
 #include <runtime/PipelineTiming.h>
+#include <runtime/DeferredDestroy.h>
 #include "wrapped_swapchain.h"
 #include "ProviderOutputQueue.h"
 #include <dlssnr/DlssNr.h>
@@ -826,6 +827,9 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
             }
         }
     }
+
+    if (sourcePresent)
+        DeferredDestroy::Collect();
 
     // Fallback when FGPresent is not hooked for V-sync
     if (sourcePresent && Config::Instance()->ForceVsync.has_value())

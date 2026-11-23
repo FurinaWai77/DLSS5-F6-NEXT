@@ -692,7 +692,7 @@ void ClearTransaction(State::Transaction& transaction) noexcept
     transaction.rtv = { 0 }; transaction.rtvSrgb = { 0 }; transaction.completion = {};
     transaction.producer = {};
     transaction.gpuSample = {};
-    transaction.completionEvent.reset();
+    // Keep completionEvent handle allocated on the fixed transaction slot to avoid per-frame CreateEventW/CloseHandle churn.
     transaction.completionWaitAttempted = false;
     transaction.rtvOwner.reset();
     transaction.inputOwner.reset();

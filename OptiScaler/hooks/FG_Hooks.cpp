@@ -24,6 +24,7 @@
 #include <Config.h>
 #include <runtime/HookCpuTiming.h>
 #include <runtime/PipelineTiming.h>
+#include <runtime/DeferredDestroy.h>
 #include <runtime/GameIdentity.h>
 
 #include <framegen/ffx/FSRFG_Dx12.h>
@@ -1952,6 +1953,9 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
             }
         }
     }
+
+    if (willPresent)
+        DeferredDestroy::Collect();
 
     // State transitions acquire FG Mutex -> continuity. Never call EvaluateState
     // from the adapter nested under the Present execution/owner2 guards below.

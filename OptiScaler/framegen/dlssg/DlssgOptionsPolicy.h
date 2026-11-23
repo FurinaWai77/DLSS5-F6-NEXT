@@ -80,6 +80,15 @@ inline sl::DLSSGOptions StarRailRetainedPauseOptions(sl::DLSSGOptions options)
     return options;
 }
 
+inline sl::DLSSGOptions StarRailReleasePauseOptions(sl::DLSSGOptions options)
+{
+    options.mode = sl::DLSSGMode::eOff;
+    options.numFramesToGenerate = sl::DLSSGOptions{}.numFramesToGenerate;
+    options.dynamicTargetFrameRate = 0.0f;
+    options.flags &= ~sl::DLSSGFlags::eRetainResourcesWhenOff;
+    return options;
+}
+
 inline sl::ReflexOptions ProviderReflexOptions(bool boost)
 {
     sl::ReflexOptions options {};
