@@ -153,5 +153,17 @@ int main(){try{
     cadence.Observe(FrameTrace::Api::D3D12,2,1250000000);
     check(!cadence.Read(1250000000).known);
     cadence.Reset();check(!cadence.Read(1300000000).known);
+    // Warm the stream longer than the old two-second publication interval,
+    // then drop from 100 fps to 20 fps without changing its source identity.
+    uint64_t tick=1000000000;
+    for(unsigned i=0;i<300;++i,tick+=10000000)
+        cadence.Observe(FrameTrace::Api::D3D11,1,tick);
+    tick+=40000000;
+    for(unsigned i=0;i<9;++i,tick+=50000000)
+    {
+        cadence.Observe(FrameTrace::Api::D3D11,1,tick);
+        check(cadence.Read(tick).known&&cadence.Read(tick).lastNs==tick);
+    }
+    check(cadence.Read(tick).hz==20);
     std::printf("GuideDiagnostics: %u checks passed\n",checks);return 0;
 }catch(const std::exception& e){std::fprintf(stderr,"GuideDiagnostics: %s\n",e.what());return 1;}}

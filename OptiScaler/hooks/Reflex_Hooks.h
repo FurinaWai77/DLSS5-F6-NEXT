@@ -26,17 +26,20 @@ enum TimingType : uint32_t
 class ReflexHooks
 {
     inline static bool _inited = false;
-    inline static uint32_t _minimumIntervalUs = 0; // Last accepted override, not the attempted value.
+    inline static std::atomic<uint32_t> _minimumIntervalUs = 0; // Last accepted override, not the attempted value.
     inline static std::atomic<bool> _fpsLimitRetry = false;
     inline static NV_SET_SLEEP_MODE_PARAMS _lastSleepParams {};
     inline static IUnknown* _lastSleepDev = nullptr;
-    // Optical F5Low's own Sleep device: only the timing graph reads it (never update()'s fps cap hand-over)
+    // Timing observations do not authorize a cap or replace its SetSleepMode device.
     inline static IUnknown* _ownSleepDev = nullptr;
-    inline static uint8_t _FgNumFramesToGenerate = 0;
-    inline static uint64_t _lastAsyncMarkerFrameId = 0;
-    inline static uint64_t _updatesWithoutMarker = 0;
+    inline static IUnknown* _observedSleepDev = nullptr;
+    inline static std::mutex _sleepObservationMutex;
+    inline static std::mutex _updateMutex;
+    inline static std::atomic<uint8_t> _FgNumFramesToGenerate = 0;
+    inline static std::atomic<uint64_t> _lastAsyncMarkerFrameId = 0;
+    inline static std::atomic<uint64_t> _updatesWithoutMarker = 0;
 
-    inline static uint64_t _lastMarkerFrame = 0;
+    inline static std::atomic<uint64_t> _lastMarkerFrame = 0;
 
     inline static NV_VULKAN_SET_SLEEP_MODE_PARAMS _lastVkSleepParams {};
     inline static HANDLE _lastVkSleepDev = nullptr;
@@ -73,8 +76,10 @@ class ReflexHooks
     static NvAPI_Status readD3DLatency(IUnknown*, NV_LATENCY_RESULT_PARAMS*, ReportRoute* = nullptr);
     static NvAPI_Status readVulkanLatency(HANDLE, NV_VULKAN_LATENCY_RESULT_PARAMS*, ReportRoute* = nullptr);
     inline static std::atomic<bool> _gameCalledSetSleepMode = false;
-    // SetSleepMode and the stored device: the game's call and ours never interleave, and a released device is dropped
+    // Keep mode parameters bound to their device. Sleep observations use a
+    // separate short lock so driver Sleep callbacks never wait on cap setters.
     inline static std::recursive_mutex _sleepModeMutex;
+    static void noteSleepDevice(IUnknown* device, bool ownCall);
 
     // D3D
     inline static decltype(&NvAPI_D3D_SetSleepMode) o_NvAPI_D3D_SetSleepMode = nullptr;

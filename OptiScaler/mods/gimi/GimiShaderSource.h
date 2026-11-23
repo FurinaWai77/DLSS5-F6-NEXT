@@ -37,7 +37,8 @@ struct ShaderSourceResult
     std::shared_ptr<const ShaderSource> source;
     ShaderSourceStatus status = ShaderSourceStatus::Unknown;
 };
-// Caller supplies the reflection obtained from these exact creation bytes.
+// Caller proves static executable linkage and supplies reflection from these
+// exact creation bytes.
 // The original identity is never replaced by a transformed-byte identity.
 ShaderSourceResult CaptureShaderSource(ShaderIdentity, ShaderModel, const void*, std::size_t,
     ID3D11ShaderReflection&, const D3D11_SHADER_DESC&, std::size_t availableBytes) noexcept;
@@ -71,6 +72,14 @@ struct PixelTarget6Signature
     bool valid = false;
 };
 bool MatchesOriginalShaderSignature(const ShaderSource&, ID3D11ShaderReflection&) noexcept;
+struct PixelInputUse
+{
+    UINT registerIndex = 0;
+    BYTE mask = 0;
+    bool position = false;
+};
+bool PreparePixelCoverageSignature(const ShaderSource&, const ShaderSource*, const std::vector<PixelInputUse>&, ShaderSignature&) noexcept;
+bool MatchesShaderSignature(ShaderModel, const ShaderSignature&, ID3D11ShaderReflection&) noexcept;
 bool PreparePixelTarget6Signature(const ShaderSource&, PixelTarget6Signature&) noexcept;
 // Invoke on the final assembled bytes' actual D3DReflect result, BEFORE
 // CreatePixelShader/publication. Reflection alone never certifies instruction

@@ -23,19 +23,23 @@ enum class InstallRequirement
     Optional
 };
 
-inline LONG BeginDetourTransaction() noexcept
+inline LONG BeginDetourTransaction(LONG* abortResult = nullptr) noexcept
 {
+    if (abortResult) *abortResult = ERROR_IO_PENDING;
     const auto result = DetourTransactionBegin();
     // Detours acquires transaction ownership before making trampoline pages writable.
     // ERROR_INVALID_OPERATION alone rejects Begin without acquiring ownership.
     if (result != NO_ERROR && result != ERROR_INVALID_OPERATION)
-        DetourTransactionAbort();
+    {
+        const auto cleanup = DetourTransactionAbort();
+        if (abortResult) *abortResult = cleanup;
+    }
     return result;
 }
 
-inline LONG Begin(InstallRequirement = InstallRequirement::Mandatory) noexcept
+inline LONG Begin(InstallRequirement = InstallRequirement::Mandatory, LONG* abortResult = nullptr) noexcept
 {
-    return BeginDetourTransaction();
+    return BeginDetourTransaction(abortResult);
 }
 
 inline LONG Abort() noexcept
@@ -157,6 +161,10 @@ template <class Function> inline Function& Original(Slot& slot) noexcept
 
 class Batch final
 {
+  public:
+    enum class Phase { Begin, UpdateThread, Validate, Attach, Commit, Complete };
+
+  private:
     std::unique_lock<std::recursive_mutex> publication_{PublicationMutex};
     struct Item
     {
@@ -166,6 +174,8 @@ class Batch final
     std::array<Item, 32> items_ {};
     unsigned count_ = 0;
     LONG error_ = NO_ERROR;
+    LONG abortResult_ = ERROR_IO_PENDING;
+    Phase phase_ = Phase::Begin;
     bool begun_ = false, finished_ = false;
 
     void Restore() noexcept
@@ -184,17 +194,20 @@ class Batch final
 
     void AbortBatch() noexcept
     {
-        DetourTransactionAbort();
+        abortResult_ = DetourTransactionAbort();
         Restore();
     }
 
   public:
     explicit Batch(InstallRequirement requirement = InstallRequirement::Mandatory) noexcept
     {
-        error_ = Begin(requirement);
+        error_ = Begin(requirement, &abortResult_);
         begun_ = error_ == NO_ERROR;
         if (begun_)
+        {
+            phase_ = Phase::UpdateThread;
             error_ = DetourUpdateThread(GetCurrentThread());
+        }
     }
 
     ~Batch()
@@ -206,9 +219,29 @@ class Batch final
     Batch(const Batch&) = delete;
     Batch& operator=(const Batch&) = delete;
 
+    LONG Error() const noexcept { return error_; }
+    LONG AbortResult() const noexcept { return abortResult_; }
+    Phase FailurePhase() const noexcept { return phase_; }
+    const char* PhaseName() const noexcept
+    {
+        switch (phase_)
+        {
+        case Phase::Begin: return "begin";
+        case Phase::UpdateThread: return "update-thread";
+        case Phase::Validate: return "validate";
+        case Phase::Attach: return "attach";
+        case Phase::Commit: return "commit";
+        default: return "complete";
+        }
+    }
+
     LONG Fail(LONG error) noexcept
     {
-        if (error_ == NO_ERROR) error_ = error;
+        if (error_ == NO_ERROR && error != NO_ERROR)
+        {
+            phase_ = Phase::Validate;
+            error_ = error;
+        }
         return error_;
     }
 
@@ -218,6 +251,7 @@ class Batch final
     {
         if (error_ != NO_ERROR)
             return error_;
+        phase_ = Phase::Validate;
         if (!executed || !entry || !hook || count_ == items_.size())
             return error_ = ERROR_INVALID_PARAMETER;
         if (slot.live)
@@ -240,6 +274,7 @@ class Batch final
 
         PDETOUR_TRAMPOLINE trampoline = nullptr;
         PVOID target = nullptr, detour = nullptr;
+        phase_ = Phase::Attach;
         error_ = DetourAttachEx(executed, hook, &trampoline, &target, &detour);
 
         auto& p = slot.detachReceipt;
@@ -271,6 +306,7 @@ class Batch final
             AbortBatch();
             return error_;
         }
+        phase_ = Phase::Commit;
         error_ = DetourTransactionCommit();
         if (error_ == NO_ERROR)
         {
@@ -285,6 +321,7 @@ class Batch final
                 s.live = true;
                 s.detachReady = s.detachReady && detail::FinalizeOwnPatch(s.detachReceipt);
             }
+            phase_ = Phase::Complete;
         }
         else
         {

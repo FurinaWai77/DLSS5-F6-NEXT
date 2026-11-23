@@ -19,10 +19,11 @@ output.mkdir(parents=True,exist_ok=True)
     body('template<size_t Index> static HRESULT hkVisibleCreateVertexShader('),encoding='utf-8')
 runtime=(root/'OptiScaler/mods/gimi/GimiRuntime.cpp').read_text(encoding='utf-8-sig')
 (output/'source_registry.inc').write_text('\n'.join(body(sig,runtime) for sig in (
-    'bool SelectPresentSource(', 'NativePresentSourcePtr AcquirePresentSource(', 'void ForgetPresentSource(')),encoding='utf-8')
+    'bool SelectPresentSource(', 'NativePresentSourcePtr AcquirePresentSource(', 'void RefreshPresentSourceSize(',
+    'void ForgetPresentSource(')),encoding='utf-8')
 depth=(root/'OptiScaler/resource_tracking/GenericDepth_Dx11.cpp').read_text(encoding='utf-8-sig')
 (output/'source_register.inc').write_text(body('IDXGISwapChain* NativeChain(',depth)+'\n'+
-    body('bool RegisterModPresentSource(',depth),encoding='utf-8')
+    body('bool RegisterModPresentSource(',depth)+'\n'+body('void ModPresentSourceResized(',depth),encoding='utf-8')
 fixture=Path(__file__).with_name('present_source.cpp')
 batch=output/'compile.cmd'
 batch.write_text(f'@echo off\ncall "D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64\n'

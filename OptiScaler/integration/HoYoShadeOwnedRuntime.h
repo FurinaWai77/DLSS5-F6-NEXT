@@ -134,7 +134,7 @@ struct Binding
     uint64_t owner = 0;      // Stable F5 stream owner, not an arbitrary SDK pointer.
     uint64_t generation = 0; // Strictly increasing on device/queue/size/config reset.
     ID3D12Device* device = nullptr;
-    ID3D12CommandQueue* queue = nullptr; // Exact DIRECT queue, not an adapter alias.
+    ID3D12CommandQueue* queue = nullptr; // Exact DIRECT queue on which the core will execute.
     IDXGIFactory2* factory = nullptr;    // Existing F5 DXGI factory.
     uint32_t width = 0, height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -143,6 +143,7 @@ struct Binding
     // not released with per-submit payloads. Quarantined entries keep it.
     std::shared_ptr<void> configLifetime;
     bool exclusiveRuntime = false; // managed main INI: drain/destroy old runtime before creating another
+    bool headless = false; // private D3D12 runtime: never register a window or present to DXGI
     // Exactly one native backend per binding. D3D11 uses the actual immediate
     // context; it never aliases these pointers as a D3D12 queue/device.
     ID3D11Device* device11 = nullptr;
@@ -275,6 +276,7 @@ public:
     reshade::api::command_queue* Queue() const noexcept;
     reshade::api::command_list* List() const noexcept;
     ID3D12GraphicsCommandList* NativeList() const noexcept;
+    Microsoft::WRL::ComPtr<ID3D12Resource> PrivateBackBuffer() const noexcept;
     uint64_t Generation() const noexcept;
     EntryReceipt Receipt() const noexcept;
 

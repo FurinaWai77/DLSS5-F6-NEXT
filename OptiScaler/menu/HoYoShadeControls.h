@@ -1,13 +1,20 @@
 ﻿#pragma once
+#include "HoYoShadeLocalization.h"
 #include "UiLocalization.h"
 #include <integration/HoYoShade.h>
+#include <integration/HoYoShadeEditor.h>
 #include <dlssnr/DlssNrFeature_Dx12.h>
 #include <ui_mask/DrawUiMask.h>
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <type_traits>
 
 // Explicit controls publish live requests; real render owners apply them.
-// Saving remains a separate explicit action. No UI SDK/GPU/preset operations.
 namespace HoYoShadeControls
 {
+namespace L10n = HoYoShade::Localization;
+
 inline const char* StageLabel(unsigned stage, bool english)
 {
     switch (stage)
@@ -33,8 +40,11 @@ inline const char* ReasonLabel(HoYoShade::Reason reason, bool english)
     case Reason::UnsupportedApi: return english ? "This rendering path is unavailable" : "此渲染路径暂不可用";
     case Reason::AmbiguousRuntime:
     case Reason::NaturalUnavailable: return english ? "Effect source could not be identified" : "无法确定滤镜来源";
-    case Reason::UnsupportedFormat:
-    case Reason::ColorSpaceUnknown: return english ? "Current colour format is unavailable" : "当前色彩格式暂不可用";
+    case Reason::UnsupportedFormat: return english ? "Unsupported input format" : "不支持此输入格式";
+    case Reason::ColorSpaceUnknown: return english ? "Input colour encoding could not be verified" : "输入颜色编码未经确认";
+    case Reason::RequiredDepthUnavailable: return english ? "No usable depth for this frame" : "本帧没有可用的深度";
+    case Reason::EffectOrderInvalid: return english ? "Effect dependency or order is invalid" : "滤镜依赖或顺序不正确";
+    case Reason::EffectInputsPending: return english ? "Preparing MXAO inputs" : "正在预热 MXAO 输入";
     case Reason::OtherStage: return english ? "A different placement is selected" : "当前选择了其他位置";
     case Reason::DuplicateFrame: return english ? "This source frame was already processed" : "此来源帧已处理";
     case Reason::ExecutionUnverified: return english ? "Stage execution has not been verified" : "尚未验证此阶段的执行";
@@ -91,18 +101,284 @@ inline void RenderMaskStatus(bool english)
 
 enum class BeforeSrPath { Unavailable, Dx11Native, Dx11wDx12 };
 
+inline bool EditUniform(const HoYoShade::Editor::Uniform& uniform, const L10n::Text* localized,
+                        HoYoShade::Editor::Value& value)
+{
+    const char* label = L10n::Label(localized, uniform.label.empty() ? uniform.name.c_str() : uniform.label.c_str());
+    const auto key = std::string(label) + "###value";
+    return std::visit([&](auto& values) {
+        using T = typename std::decay_t<decltype(values)>::value_type;
+        if constexpr (std::is_same_v<T, uint8_t>) {
+            bool changed = false;
+            for (size_t i = 0; i < values.size(); ++i) {
+                ImGui::PushID(static_cast<int>(i));
+                const auto title = values.size() == 1 ? key : std::string(label) + " [" + std::to_string(i) + "]###value";
+                bool flag = values[i] != 0;
+                if (ImGui::Checkbox(title.c_str(), &flag)) { values[i] = flag; changed = true; }
+                ImGui::PopID();
+            }
+            return changed;
+        } else {
+            if constexpr (!std::is_same_v<T, float>) {
+                if (values.size() == 1 && !uniform.choices.empty() && (uniform.widget == "combo" || uniform.widget == "radio" || uniform.widget == "list")) {
+                    const size_t current = static_cast<size_t>(values[0]);
+                    const auto labelFor = [&](size_t i) {
+                        const auto& choice = uniform.choices[i];
+                        return L10n::Label(localized ? L10n::Find(L10n::Choices, choice) : nullptr, choice.c_str());
+                    };
+                    bool changed = false;
+                    if (ImGui::BeginCombo(key.c_str(), current < uniform.choices.size() ? labelFor(current) : "?")) {
+                        for (size_t i = 0; i < uniform.choices.size(); ++i) {
+                            ImGui::PushID(static_cast<int>(i));
+                            const auto option = std::string(labelFor(i)) + "###option";
+                            if (ImGui::Selectable(option.c_str(), i == current)) {
+                                values[0] = static_cast<T>(i); changed = true;
+                            }
+                            ImGui::PopID();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    return changed;
+                }
+            }
+            if constexpr (std::is_same_v<T, float>) {
+                if (uniform.widget == "color" && values.size() == 3) return ImGui::ColorEdit3(key.c_str(), values.data());
+                if (uniform.widget == "color" && values.size() == 4) return ImGui::ColorEdit4(key.c_str(), values.data());
+            }
+            constexpr auto type = std::is_same_v<T, float> ? ImGuiDataType_Float :
+                std::is_same_v<T, int32_t> ? ImGuiDataType_S32 : ImGuiDataType_U32;
+            const auto limit = [](double v) { return static_cast<T>(std::clamp(v,
+                double((std::numeric_limits<T>::lowest)()), double((std::numeric_limits<T>::max)()))); };
+            const T low = limit(uniform.min.value_or(0)), high = limit(uniform.max.value_or(0));
+            const bool bounded = uniform.min && uniform.max && low < high;
+            // ImGui's slider arithmetic requires 32-bit bounds within half of the type's range.
+            const bool slider = bounded && (uniform.widget == "slider" || uniform.widget == "drag") &&
+                low >= (std::numeric_limits<T>::lowest)() / T(2) && high <= (std::numeric_limits<T>::max)() / T(2);
+            const float step = static_cast<float>(uniform.step.value_or(std::is_same_v<T, float> ? 0.01 : 1.0));
+            bool changed = false;
+            const size_t width = (std::min)(size_t(uniform.rows), size_t(4));
+            for (size_t i = 0; i < values.size(); i += width) {
+                ImGui::PushID(static_cast<int>(i));
+                const auto title = values.size() <= width ? key : std::string(label) + " [" + std::to_string(i) + "]###value";
+                const int n = static_cast<int>((std::min)(width, values.size() - i));
+                const auto ptr = values.data() + i;
+                if (slider)
+                    changed |= ImGui::SliderScalarN(title.c_str(), type, ptr, n, &low, &high, nullptr);
+                else if (uniform.widget == "drag")
+                    changed |= ImGui::DragScalarN(title.c_str(), type, ptr, n, step > 0 ? step : 1.0f,
+                        bounded ? &low : nullptr, bounded ? &high : nullptr);
+                else changed |= ImGui::InputScalarN(title.c_str(), type, ptr, n);
+                ImGui::PopID();
+            }
+            return changed;
+        }
+    }, value);
+}
+
+inline void RenderEditor(bool english)
+{
+    namespace HE = HoYoShade::Editor;
+    const auto tr = [english](const char* cn, const char* en) { return english ? en : cn; };
+    const auto status = HE::Read();
+    if (!status.available) {
+        MenuText::TextWrapped("%s", status.managed ? tr("此会话没有 F6 滤镜预设。", "F6 preset unavailable in this session.") :
+            tr("等待 F6 托管核心。外部注入的滤镜仍由 ReShade 面板控制。", "Waiting for the F6-managed core. An external core uses its ReShade overlay."));
+        return;
+    }
+    static bool rejected = false;
+    const auto* view = status.view.get();
+    const auto send = [&](HE::Action action, const char* effect = "", const char* name = "", const char* text = "",
+                          bool enabled = false, int direction = 0, HE::Value value = {}) {
+        const bool current = view && action != HE::Action::EnableMxao && action != HE::Action::LoadAll && action != HE::Action::Reload;
+        rejected = !HE::Request({action, current ? view->lifetime : 0, current ? view->topology : 0,
+            effect, name, text, std::move(value), direction, enabled});
+        return !rejected;
+    };
+
+    // Quick toolbar row
+    ImGui::BeginDisabled(status.busy);
+    if (MenuText::Button(tr("启用 iMMERSE MXAO###mxao", "Enable iMMERSE MXAO###mxao"))) send(HE::Action::EnableMxao);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("启用 Launchpad 和 MXAO，并为原神选择 RGBA8 源数值。",
+        "Enables Launchpad and MXAO, and selects RGBA8 source values for Genshin."));
+    ImGui::SameLine();
+    if (MenuText::Button(tr("加载全部滤镜###all", "Load all effects###all"))) send(HE::Action::LoadAll);
+    ImGui::EndDisabled();
+    if (view && !view->preset.empty()) {
+        ImGui::SameLine();
+        if (MenuText::Button(tr("保存滤镜预设###save", "Save effect preset###save"))) HE::SavePreset();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", view->preset.c_str());
+    }
+    auto sourceValues = status.sourceValues;
+    if (MenuText::Checkbox(tr("原神：允许 RGBA8 源数值###sourceValues", "Genshin: allow RGBA8 source values###sourceValues"), &sourceValues))
+        rejected = !HE::SetSourceValues(sourceValues);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("用于 Neo 未标注颜色编码的超分输入；HDR 不适用。",
+        "For Neo super resolution input with no colour encoding declaration; does not apply to HDR."));
+
+    if (rejected || status.result == HE::Result::Rejected) MenuText::TextWrapped("%s", tr("滤镜请求未生效。", "Effect request was not applied."));
+    else if (status.result == HE::Result::IoError) MenuText::TextWrapped("%s", tr("读写滤镜预设失败。", "Could not read or write the effect preset."));
+    else if (status.result == HE::Result::Stale) MenuText::TextWrapped("%s", tr("滤镜列表已刷新，请重试。", "Effect list changed; try again."));
+    else if (status.result == HE::Result::NoEffects) MenuText::TextWrapped("%s", tr("找不到所选滤镜，或编译失败。", "The requested effects were missing or did not compile."));
+    else if (status.result == HE::Result::LoadTimeout) MenuText::TextWrapped("%s", tr("滤镜加载超时。", "Effect loading timed out."));
+    else if (status.result == HE::Result::Loading) MenuText::TextWrapped("%s", tr("正在加载滤镜…", "Loading effects…"));
+    else if (status.result == HE::Result::Pending && !status.uniformEdit) MenuText::TextWrapped("%s", tr("等待超分输入…", "Waiting for super resolution input…"));
+    if (const char* feedback = L10n::PresetSaveMessage(HE::ReadPresetSave(), english))
+        ImGui::TextWrapped("%s", feedback);
+    if (view && view->mxaoSelected && (!status.busy || status.uniformEdit))
+        ImGui::TextDisabled("%s", tr("Launchpad 和 MXAO 已选中。", "Launchpad and MXAO selected."));
+    if (!view || !view->catalogReady) return;
+
+    ImGui::Spacing();
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const float font = ImGui::GetFontSize();
+    const bool twoCol = availW >= font * 32.0f;
+    const float diagReserve = ImGui::GetFrameHeightWithSpacing() * 2.2f;
+    const float paneHeight = (std::max)(ImGui::GetTextLineHeightWithSpacing() * 14.0f,
+                                        ImGui::GetContentRegionAvail().y - diagReserve);
+
+    auto renderListPane = [&](float width, float height) {
+        static ImGuiTextFilter filter;
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+        if (ImGui::BeginChild("##filter-list-pane", ImVec2(width, height),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding)) {
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            filter.Draw(tr("##filter-search", "##filter-search"));
+            if (!filter.IsActive() && !ImGui::IsItemActive()) {
+                const auto min = ImGui::GetItemRectMin();
+                const auto& pad = ImGui::GetStyle().FramePadding;
+                ImGui::GetWindowDrawList()->AddText(
+                    ImVec2(min.x + pad.x, min.y + pad.y),
+                    ImGui::GetColorU32(ImGuiCol_TextDisabled),
+                    tr("搜索滤镜…", "Search effects..."));
+            }
+            ImGui::Spacing();
+            ImGui::BeginDisabled(status.busy);
+            if (ImGui::BeginChild("techniques", ImVec2(0, 0), ImGuiChildFlags_None)) {
+                for (const auto& item : view->techniques) {
+                    const auto* effect = english ? nullptr : L10n::FindEffect(item.effect);
+                    const auto* localized = effect ? L10n::Find(effect->techniques, item.name) : nullptr;
+                    const char* label = L10n::Label(localized, item.label.empty() ? item.name.c_str() : item.label.c_str());
+                    if (filter.IsActive()) {
+                        const auto searchable = item.effect + '\n' + item.name + '\n' + item.label + '\n' + label;
+                        if (!filter.PassFilter(searchable.c_str())) continue;
+                    }
+                    ImGui::PushID(item.effect.c_str()); ImGui::PushID(item.name.c_str());
+                    bool enabled = item.enabled;
+                    ImGui::BeginDisabled(!item.editable);
+                    if (ImGui::Checkbox("##enabled", &enabled)) send(HE::Action::Toggle, item.effect.c_str(), item.name.c_str(), "", enabled);
+                    ImGui::EndDisabled();
+                    if (enabled && item.editable) {
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::ArrowButton("up", ImGuiDir_Up)) send(HE::Action::Move, item.effect.c_str(), item.name.c_str(), "", true, -1);
+                        ImGui::SameLine(0.0f, 2.0f);
+                        if (ImGui::ArrowButton("down", ImGuiDir_Down)) send(HE::Action::Move, item.effect.c_str(), item.name.c_str(), "", true, 1);
+                    }
+                    ImGui::SameLine();
+                    const bool selected = item.effect == view->effect;
+                    const auto name = std::string(label) + "###parameters";
+                    if (ImGui::Selectable(name.c_str(), selected)) send(HE::Action::SelectEffect, item.effect.c_str());
+                    const char* tip = localized && localized->tooltip ? localized->tooltip : item.tooltip.c_str();
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s%s%s", item.effect.c_str(), *tip ? "\n" : "", tip);
+                    ImGui::PopID(); ImGui::PopID();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::EndDisabled();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    };
+
+    auto renderParamPane = [&](float width, float height) {
+        if (ImGui::BeginChild("##filter-param-pane", ImVec2(width, height),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding)) {
+            if (view->effect.empty()) {
+                ImGui::TextDisabled("%s", tr("请在左侧点击滤镜名称以调整参数。",
+                                             "Select an effect on the left to edit its parameters."));
+            } else {
+                const auto* effect = english ? nullptr : L10n::FindEffect(view->effect);
+                ImGui::SeparatorText(effect ? effect->techniques.front().label : view->effect.c_str());
+                ImGui::PushID(view->effect.c_str());
+                std::vector<const HE::Uniform*> ordered;
+                for (const auto& uniform : view->uniforms) ordered.push_back(&uniform);
+                std::stable_sort(ordered.begin(), ordered.end(), [](auto* a, auto* b) { return a->category < b->category; });
+                std::string_view category;
+                for (const auto* uniform : ordered) {
+                    if (category != uniform->category) {
+                        category = uniform->category;
+                        if (!category.empty()) {
+                            const auto* localized = effect ? L10n::Find(L10n::Categories, category) : nullptr;
+                            ImGui::SeparatorText(L10n::Label(localized, uniform->category.c_str()));
+                        }
+                    }
+                    const auto* localized = effect ? L10n::Find(effect->uniforms, uniform->name) : nullptr;
+                    if (!uniform->help.empty()) {
+                        ImGui::TextWrapped("%s", localized && localized->help ? localized->help : uniform->help.c_str());
+                        continue;
+                    }
+                    ImGui::PushID(uniform->name.c_str());
+                    const auto& edit = status.uniformEdit;
+                    const bool currentEdit = edit && edit->lifetime == view->lifetime && edit->topology == view->topology &&
+                        edit->effect == view->effect && edit->name == uniform->name;
+                    auto value = currentEdit ? edit->value : uniform->value;
+                    ImGui::BeginDisabled(status.busy);
+                    if (ImGui::ArrowButton("reset", ImGuiDir_Left)) send(HE::Action::Reset, view->effect.c_str(), uniform->name.c_str());
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("恢复默认值", "Reset to default"));
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.56f);
+                    ImGui::BeginDisabled(status.busy && !currentEdit);
+                    if (EditUniform(*uniform, localized, value)) send(HE::Action::Set, view->effect.c_str(), uniform->name.c_str(), "", false, 0, std::move(value));
+                    const char* tip = localized && localized->tooltip ? localized->tooltip : uniform->tooltip.c_str();
+                    if (ImGui::IsItemHovered() && *tip) ImGui::SetTooltip("%s", tip);
+                    ImGui::EndDisabled();
+                    ImGui::PopID();
+                }
+                ImGui::BeginDisabled(status.busy);
+                if (!view->definitions.empty() && ImGui::CollapsingHeader(tr("编译定义###definitions", "Preprocessor definitions###definitions"))) {
+                    for (const auto& def : view->definitions) {
+                        ImGui::PushID(def.name.c_str());
+                        const auto* localized = english ? nullptr : L10n::Find(L10n::Definitions, def.name);
+                        const auto label = std::string(L10n::Label(localized, def.name.c_str())) + "###definition";
+                        const auto& inherited = def.inheritedValue ? def.inheritedValue : def.defaultValue;
+                        std::array<char, 1025> value{};
+                        if (def.overrideValue) def.overrideValue->copy(value.data(), value.size() - 1);
+                        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.54f);
+                        const bool submitted = ImGui::InputTextWithHint(label.c_str(), inherited ? inherited->c_str() : "",
+                            value.data(), value.size(), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+                        if ((submitted || ImGui::IsItemDeactivatedAfterEdit()) && def.overrideValue.value_or("") != value.data())
+                            send(HE::Action::SetDefinition, view->effect.c_str(), def.name.c_str(), value.data());
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s%s%s", def.name.c_str(),
+                            localized && localized->tooltip ? "\n" : "", localized && localized->tooltip ? localized->tooltip : "");
+                        ImGui::PopID();
+                    }
+                }
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndChild();
+    };
+
+    if (twoCol) {
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const float leftW = std::clamp(availW * 0.36f, font * 14.0f, font * 22.0f);
+        const float rightW = (std::max)(1.0f, availW - leftW - gap);
+        renderListPane(leftW, paneHeight);
+        ImGui::SameLine(0.0f, gap);
+        renderParamPane(rightW, paneHeight);
+    } else {
+        renderListPane(0.0f, ImGui::GetTextLineHeightWithSpacing() * 11.0f);
+        ImGui::Spacing();
+        renderParamPane(0.0f, ImGui::GetTextLineHeightWithSpacing() * 14.0f);
+    }
+}
+
 template<class ConfigType>
 inline void Render(ConfigType* config, bool vulkan, BeforeSrPath beforeSrPath)
 {
     const bool english = NextgenUi::English();
     const auto tr = [english](const char* cn, const char* en) { return english ? en : cn; };
-    if (!ImGui::CollapsingHeader(tr("HoYoShade 滤镜###hoyoFilters", "HoYoShade filters###hoyoFilters"),
-                                 ImGuiTreeNodeFlags_DefaultOpen))
-        return;
     ImGui::PushID("hoyoFilters");
-    MenuText::TextWrapped("%s", tr("使用 HoYoShade 当前选择的滤镜。滤镜与参数在 HoYoShade 中调整。",
-                                  "Uses the effects selected in HoYoShade. Edit effects and parameters there."));
-    MenuText::SeparatorText(tr("实时设置", "Live settings"));
     unsigned requestedStage = static_cast<unsigned>(config->HoYoShadeStage.value_or_default());
     const auto enabledSetting = config->HoYoShadeEnabled.ReadObserved();
     bool enabled = HoYoShade::ResolveEnabled(enabledSetting, requestedStage);
@@ -133,10 +409,6 @@ inline void Render(ConfigType* config, bool vulkan, BeforeSrPath beforeSrPath)
     if (sourceNr && requestedStage == 2)
         MenuText::TextWrapped("%s", tr("场景超分输出 NR 不支持独立的 NR 前滤镜；请选择超分之前或最终输出。",
             "Scene-output NR supports effects before super resolution or at final output."));
-    if (!config->HoYoShadeEnabled.has_value())
-        MenuText::TextWrapped("%s", tr("开关：自动（选择超分之前时开启，连接兼容核心）。", "Enable: automatic (on before super resolution, using a compatible core)."));
-    if (!config->HoYoShadeStage.has_value())
-        MenuText::TextWrapped("%s", tr("位置：自动（默认 NR 之前）。", "Placement: automatic (before neural rendering by default)."));
     if (vulkan)
         MenuText::TextWrapped("%s", tr("Vulkan 暂不支持滤镜位置控制。", "Filter placement is unavailable on Vulkan."));
     else if (beforeSrPath == BeforeSrPath::Unavailable)
@@ -144,103 +416,78 @@ inline void Render(ConfigType* config, bool vulkan, BeforeSrPath beforeSrPath)
     else if (beforeSrPath == BeforeSrPath::Dx11Native)
         MenuText::TextWrapped("%s", tr("原生 DX11 的超分前滤镜需要由 F6 加载核心；已由外部加载的核心暂不支持此路径。",
             "Native DX11 effects before super resolution require F6 to load the core; an externally loaded core does not yet support this path."));
-    MenuText::TextWrapped("%s", tr("修改实时请求；跨重启保留仍需点击“保存设置”。请保留兼容的 HoYoShade 核心与 ReShade.ini。",
-                                  "Changes request live application. Use Save settings to keep them across restarts. Keep a compatible HoYoShade core and ReShade.ini."));
 
-    MenuText::SeparatorText(tr("本次运行", "This session"));
     const auto live = HoYoShade::ReadLiveSettings();
-    MenuText::TextWrapped("%s: %s · %s", tr("请求", "Requested"),
-                          live.desiredEnabled ? tr("开启", "On") : tr("关闭", "Off"),
-                          StageLabel(live.desiredStage, english));
-    if (live.appliedKnown)
-        MenuText::TextWrapped("%s: %s · %s", tr("渲染侧设置", "Render settings"),
-                              live.appliedEnabled ? tr("开启", "On") : tr("关闭", "Off"),
-                              StageLabel(live.appliedStage, english));
-    if (!live.initialized)
-        MenuText::TextWrapped("%s", tr("尚未初始化。", "Not initialized."));
-    else if (live.pending)
-        MenuText::TextWrapped("%s", tr("应用中：等待真实渲染边界。", "Applying: waiting for a real render boundary."));
-    else if (!live.appliedEnabled)
-        MenuText::TextWrapped("%s", tr("F6 滤镜调度已关闭。", "F6 effect scheduling is off."));
-    else if (live.connecting)
-        MenuText::TextWrapped("%s", tr("连接 HoYoShade 核心中；尚未执行滤镜。", "Connecting to the HoYoShade core; no effect execution established."));
-    else if (!live.accepted)
-        MenuText::TextWrapped("%s: %s", tr("连接未就绪", "Connection not ready"), ReasonLabel(live.connectionReason, english));
-    else if (!live.readable)
-        MenuText::TextWrapped("%s", tr("渲染侧设置已应用；当前来源的准入状态暂不可读。",
-                                      "Render settings applied; current source admission is temporarily unreadable."));
-    else if (live.waitingForEpoch)
-        MenuText::TextWrapped("%s", tr("渲染侧设置已应用；最近滤镜来源仍在等待其旧画面或输出票据退出。",
-                                      "Render settings applied; the most recent effect source is waiting for its old picture or output ticket."));
-    else
-        MenuText::TextWrapped("%s", tr("渲染侧设置已生效；滤镜执行取决于当前来源与启用的 technique。",
-                                      "Render settings applied; effect execution depends on the current source and enabled techniques."));
-    if(!vulkan)RenderMaskStatus(english);
     const auto status = HoYoShade::ReadStatus();
-    if (status.read != HoYoShade::StatusRead::Ready)
     {
-        MenuText::TextWrapped("%s", tr("滤镜观测状态暂不可读。", "Effect observations are temporarily unavailable."));
-        ImGui::PopID();
-        return;
-    }
-    MenuText::TextWrapped("%s: %s", tr("核心", "Core"),
-                          status.accepted ? tr("接口已注册", "Interface registered") : ReasonLabel(status.coreReason, english));
-    const auto& natural = status.natural;
-    if (natural.status == HoYoShade::NaturalStatus::UniqueLive)
-    {
-        MenuText::TextWrapped("%s", tr("已观察到一个滤镜来源；尚不代表当前画面已处理。",
-                                      "One effect source observed; this does not establish processing of the current picture."));
-        if (natural.presetKnown)
-            MenuText::TextWrapped("%s: %s", tr("来源预设", "Source preset"), natural.presetPath.data());
+        const char* summary = !live.initialized ? tr("尚未初始化", "Not initialized")
+            : live.pending ? tr("应用中，等待真实渲染边界", "Applying; waiting for render boundary")
+            : !live.appliedEnabled ? tr("F6 滤镜调度已关闭", "F6 effect scheduling is off")
+            : live.connecting ? tr("正在连接 HoYoShade 核心", "Connecting to HoYoShade core")
+            : !live.accepted ? ReasonLabel(live.connectionReason, english)
+            : !live.readable ? tr("已应用；来源状态暂不可读", "Applied; source state temporarily unreadable")
+            : live.waitingForEpoch ? tr("已应用；等待旧画面退出", "Applied; waiting for prior frame retirement")
+            : tr("已生效", "Active");
+        const char* depthNote = nullptr;
+        if (status.read == HoYoShade::StatusRead::Ready && status.latest.known &&
+            status.latest.stage == HoYoShade::Stage::BeforeSr && requestedStage == 1 && enabled) {
+            const auto& latest = status.latest;
+            const bool recent = latest.observedAt && GetTickCount64() - latest.observedAt < 2000;
+            if (recent)
+                depthNote = latest.depthBound ? tr("已绑定当帧深度", "Current-frame depth bound")
+                    : latest.reason == HoYoShade::Reason::RequiredDepthUnavailable ? tr("本帧深度不可用", "Depth unavailable")
+                    : tr("未到深度绑定", "Depth pending");
+        }
+        if (depthNote)
+            ImGui::TextDisabled("%s: %s · %s · %s", tr("状态", "Status"), summary, StageLabel(live.desiredStage, english), depthNote);
         else
-            MenuText::TextWrapped("%s", tr("来源预设尚未读取。", "Source preset has not been observed."));
-        if (natural.globalEnabledKnown && !natural.globalEnabled)
-            MenuText::TextWrapped("%s", tr("HoYoShade 效果总开关已关闭。", "HoYoShade effects are globally disabled."));
-        if (natural.countsKnown)
+            ImGui::TextDisabled("%s: %s · %s", tr("状态", "Status"), summary, StageLabel(live.desiredStage, english));
+    }
+
+    if (!vulkan && requestedStage == 1 && enabled)
+    {
+        ImGui::Spacing();
+        RenderEditor(english);
+    }
+
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader(tr("运行状态与 UI 遮罩诊断###hoyo-diag", "Runtime status & UI mask diagnostics###hoyo-diag")))
+    {
+        if (!vulkan) RenderMaskStatus(english);
+        MenuText::SeparatorText(tr("本次运行", "This session"));
+        MenuText::TextWrapped("%s: %s · %s", tr("请求", "Requested"),
+                              live.desiredEnabled ? tr("开启", "On") : tr("关闭", "Off"),
+                              StageLabel(live.desiredStage, english));
+        if (live.appliedKnown)
+            MenuText::TextWrapped("%s: %s · %s", tr("渲染侧设置", "Render settings"),
+                                  live.appliedEnabled ? tr("开启", "On") : tr("关闭", "Off"),
+                                  StageLabel(live.appliedStage, english));
+        if (status.read != HoYoShade::StatusRead::Ready)
         {
-            MenuText::TextWrapped("%s: %llu / %llu", tr("已选滤镜", "Selected effects"),
-                                  static_cast<unsigned long long>(natural.enabledTechniques),
-                                  static_cast<unsigned long long>(natural.totalTechniques));
-            if (natural.enabledTechniques == 0)
-                MenuText::TextWrapped("%s", tr("当前没有启用的滤镜，请在 HoYoShade 中选择。",
-                                              "No effects are enabled. Select effects in HoYoShade."));
+            MenuText::TextWrapped("%s", tr("滤镜观测状态暂不可读。", "Effect observations are temporarily unavailable."));
         }
         else
-            MenuText::TextWrapped("%s", tr("滤镜数量尚未确定。", "Effect counts are unknown."));
-    }
-    else if (natural.status == HoYoShade::NaturalStatus::Unobserved)
-        MenuText::TextWrapped("%s", tr("尚未观察到滤镜来源。", "No effect source observed."));
-    else
-        MenuText::TextWrapped("%s", tr("存在多个来源或观测容量不足，无法确定所用预设。",
-                                      "Multiple sources or observation capacity prevent identifying a preset."));
-    if (status.latest.known)
-    {
-        MenuText::TextWrapped("%s: %s", tr("最近处理请求", "Last processing request"),
-                              StageLabel(static_cast<unsigned>(status.latest.stage), english));
-        MenuText::TextWrapped("%s: %llu", tr("最近请求的实际 technique 回调", "Actual technique callbacks for the last request"),
-                              static_cast<unsigned long long>(status.latest.techniques));
-        if (status.latest.submission == HoYoShade::SubmissionState::Submitted && status.latest.techniques != 0)
-            MenuText::TextWrapped("%s", tr("最近请求已提交实际滤镜命令；此历史记录不证明当前 picture 或视觉效果。",
-                                          "The last request submitted effect commands; this historical observation does not establish current pixels."));
-        else if (status.latest.submission == HoYoShade::SubmissionState::Submitted)
-            MenuText::TextWrapped("%s", tr("仅记录到退休/预热提交，实际 technique 为零；未抑制自然滤镜。",
-                                          "Only a retirement/warmup submission was recorded, with zero techniques; natural effects were not suppressed."));
-        else
-            MenuText::TextWrapped("%s", ReasonLabel(status.latest.reason, english));
-    }
-    else
-        MenuText::TextWrapped("%s", tr("尚未观察到处理请求。", "No processing request observed."));
-    if (ImGui::TreeNode(tr("诊断详情###details", "Diagnostic details###details")))
-    {
-        MenuText::TextWrapped("core=%s", HoYoShade::Text(status.coreReason));
-        if (status.latest.known)
-            MenuText::TextWrapped("stage=%s result=%s submission=%u techniques=%llu",
-                                  HoYoShade::Text(status.latest.stage), HoYoShade::Text(status.latest.reason),
-                                  static_cast<unsigned>(status.latest.submission),
-                                  static_cast<unsigned long long>(status.latest.techniques));
-        MenuText::TextWrapped("%s", tr("以上为最近观测，不能代替当前画面的效果或性能验证。",
-                                      "These are recent observations, not confirmation of current pixels or performance."));
-        ImGui::TreePop();
+        {
+            MenuText::TextWrapped("%s: %s", tr("核心", "Core"),
+                                  status.accepted ? tr("接口已注册", "Interface registered") : ReasonLabel(status.coreReason, english));
+            const auto& natural = status.natural;
+            if (natural.status == HoYoShade::NaturalStatus::UniqueLive)
+            {
+                if (natural.presetKnown)
+                    MenuText::TextWrapped("%s: %s", tr("来源预设", "Source preset"), natural.presetPath.data());
+                if (natural.countsKnown)
+                    MenuText::TextWrapped("%s: %llu / %llu", tr("已选滤镜", "Selected effects"),
+                                          static_cast<unsigned long long>(natural.enabledTechniques),
+                                          static_cast<unsigned long long>(natural.totalTechniques));
+            }
+            if (status.latest.known)
+            {
+                MenuText::TextWrapped("stage=%s result=%s submission=%u techniques=%llu",
+                                      HoYoShade::Text(status.latest.stage), HoYoShade::Text(status.latest.reason),
+                                      static_cast<unsigned>(status.latest.submission),
+                                      static_cast<unsigned long long>(status.latest.techniques));
+            }
+        }
     }
     ImGui::PopID();
 }

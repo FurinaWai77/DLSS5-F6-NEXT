@@ -2,6 +2,7 @@
 #include "pch.h"
 #include "GuideDiagnosticsMenu.h"
 #include <Config.h>
+#include <dlssnr/HistoryThresholds.h>
 #include <Util.h>
 #include <runtime/GuideCapture.h>
 #include <runtime/GuideDiagnostics.h>
@@ -29,7 +30,7 @@
 namespace GuideDiagnosticsMenu {
 namespace {
 bool frozen=false,sessionPreviewOff=false;
-bool historyWindowOpen=false,historyTableFrozen=false;
+bool historyWindowOpen=false,historyTableFrozen=false,historyMeasurementRequested=false;
 unsigned historyView=0;
 GuideCapture::Stream StreamFor(unsigned mode) {
     if(mode==1)return GuideCapture::Stream::Source;
@@ -235,46 +236,72 @@ void Visibility(bool visible) noexcept {
         SyncDemand(Config::Instance()); // menu closure does not stop the GPU preview
     }catch(...){}
 }
-// Shared by the ordinary settings page and the per-source inspector. These
-// values drive mode 24 directly; none of the legacy interval-reuse knobs leak in.
-void RenderHistoryTuning(Config* config) {
-    if (!config) return;
-    MenuText::SeparatorText("每源帧持续保留：可信范围");
-    float depth=config->DlssNrPresentedTemporalDepthTolerance.value_or_default();
-    if(MenuText::SliderFloat("持续保留：深度容差",&depth,0.0f,1.0f,"%.3f"))config->DlssNrPresentedTemporalDepthTolerance=depth;
-    float colour=config->DlssNrPresentedTemporalColourTolerance.value_or_default();
-    if(MenuText::SliderFloat("持续保留：颜色容差",&colour,0.005f,0.5f,"%.3f"))config->DlssNrPresentedTemporalColourTolerance=colour;
-    float motion=config->DlssNrPresentedTemporalMotionTolerance.value_or_default();
-    if(MenuText::SliderFloat("持续保留：运动容差",&motion,0.05f,32.0f,"%.2f 工作像素"))config->DlssNrPresentedTemporalMotionTolerance=motion;
-    MenuText::TextWrapped("调高可减少拒绝：深度 1 忽略像素深度差；颜色控制原画与出生纹理差异；运动控制局部运动场差异。与间隔复用的旧调试参数独立。");
-    MenuText::SeparatorText("最终历史稳定（NR 噪点与光照跳变）");
-    int stability=int(std::min(config->DlssNrPresentedTemporalStabilityMs.value_or_default(),2000u));
-    if(MenuText::SliderInt("最终历史稳定时间",&stability,0,2000,"%d ms"))config->DlssNrPresentedTemporalStabilityMs=unsigned(stability);
-    float floor=config->DlssNrPresentedTemporalStabilityFloor.value_or_default();
-    if(MenuText::SliderFloat("低可信区域稳定比例",&floor,0.0f,1.0f,"%.2f"))config->DlssNrPresentedTemporalStabilityFloor=floor;
-    float limit=config->DlssNrPresentedTemporalStabilityClamp.value_or_default();
-    if(MenuText::SliderFloat("稳定变化容差",&limit,0.001f,0.5f,"%.3f"))config->DlssNrPresentedTemporalStabilityClamp=limit;
-    MenuText::TextWrapped("0 ms 关闭短期稳定；仅估计 NR 残差，游戏原画保持当前帧。低可信比例只作用于有效运动与深度对应内的软权重；无效输入、越界和跨表面仍拒绝，原画变化仍独立降低历史权重。变化容差是稳态历史包围盒的下限，噪声统计可适当放宽；不是最终像素变化的硬上限。时间是衰减常数与平均滞后上限，不是旧整帧冻结时长。切场景或源帧断链会重置。");
+void RenderHistoryThresholds(Config& config, bool reconstruction)
+{
+    const float depthMax = reconstruction ? DlssNr::HistoryThresholds::ReconstructionDepthMax : .05f;
+    const float motionMax = reconstruction ? DlssNr::HistoryThresholds::ReconstructionMotionMax : 32.f;
+    float depth = reconstruction ? DlssNr::HistoryThresholds::Depth(config) :
+        std::min(depthMax, config.DlssNrPresentedTemporalDepthTolerance.value_or_default());
+    float motion = reconstruction ? DlssNr::HistoryThresholds::Motion(config) :
+        config.DlssNrPresentedTemporalMotionTolerance.value_or_default();
+    float colour = config.DlssNrPresentedTemporalColourTolerance.value_or_default();
+    if (MenuText::SliderFloat(reconstruction ? "重构：深度阈值" : "持续保留：深度容差", &depth, 0.f, depthMax, "%.3f"))
+    {
+        if (reconstruction) config.DlssNrReconstructionDepthTolerance = depth;
+        else config.DlssNrPresentedTemporalDepthTolerance = depth;
+    }
+    if (reconstruction)
+        MenuText::ItemHelp("放宽相容草层的相对深度，不关闭人物遮挡检查。模型网格路线仍使用其保守限制。");
+    if (MenuText::SliderFloat(reconstruction ? "重构：运动阈值" : "持续保留：运动容差", &motion,
+                              DlssNr::HistoryThresholds::MotionMin, motionMax, "%.2f px"))
+    {
+        if (reconstruction) config.DlssNrReconstructionMotionTolerance = motion;
+        else config.DlssNrPresentedTemporalMotionTolerance = motion;
+    }
+    if (reconstruction)
+        MenuText::ItemHelp("最终场景扣除有证据的共同镜头运动后，才比较局部运动差；不限制转镜速度。");
+    if (MenuText::SliderFloat(reconstruction ? "重构：颜色阈值" : "持续保留：颜色容差", &colour, .005f, .50f, "%.3f"))
+        config.DlssNrPresentedTemporalColourTolerance = colour;
+    if (reconstruction)
+        MenuText::ItemHelp("原画变化过大时减少历史贡献。此值与持续保留共享，不是 Look 的颜色强度。");
+}
+
+void RenderHistoryTuning(Config& config, bool reconstruction) {
+    MenuText::SeparatorText(reconstruction ? "NR重构(实验性)" : "每源帧持续保留：可信范围");
+    RenderHistoryThresholds(config, reconstruction);
+    if (reconstruction) return;
+    MenuText::TextWrapped("持续保留的相对深度容差最多为 5%；颜色限制原画与历史的差异，运动限制局部运动场的差异。");
     if(MenuText::TreeNode("持续保留高级参数")) {
-        float noise=config->DlssNrPresentedTemporalNoiseFloor.value_or_default();
-        if(MenuText::SliderFloat("持续保留：噪声下限",&noise,0.0f,0.1f,"%.3f"))config->DlssNrPresentedTemporalNoiseFloor=noise;
+        float noise=config.DlssNrPresentedTemporalNoiseFloor.value_or_default();
+        if(MenuText::SliderFloat("持续保留：噪声下限",&noise,0.0f,0.1f,"%.3f"))config.DlssNrPresentedTemporalNoiseFloor=noise;
         ImGui::TreePop();
     }
 }
-void OpenHistoryWindow() noexcept {historyWindowOpen=true;}
+void OpenHistoryWindow() noexcept {
+    if(!historyWindowOpen)historyMeasurementRequested=false;
+    historyWindowOpen=true;
+}
 void RenderHistoryWindow(Config* config) {
     if(!historyWindowOpen||!config){NrHistoryDebug::Request(false);GuideCapture::RequestHistoryMeasurement(false);return;}
-    NrHistoryDebug::Request(true);
     ImGui::SetNextWindowSize(ImVec2(860,570),ImGuiCond_FirstUseEver);
-    if(!MenuText::Begin("NR 每帧细节保留调试###NrHistoryPerFrame",&historyWindowOpen))
+    const bool visible=MenuText::Begin("NR 每帧细节保留调试###NrHistoryPerFrame",&historyWindowOpen);
+    if(!visible||!historyWindowOpen)
     {NrHistoryDebug::Request(false);GuideCapture::RequestHistoryMeasurement(false);ImGui::End();return;}
+    NrHistoryDebug::Request(!historyTableFrozen);
     static NrHistoryDebug::View view;
-    GuideCapture::RequestHistoryMeasurement(config->DlssNrPresentedTemporalDetail.value_or_default());
+    const bool reconstruction=config->DlssNrReconstruction.value_or_default();
+    const bool active=config->DlssNrEnabled.value_or_default() &&
+        (reconstruction ? config->DlssNrReconstructionStrength.value_or_default()>0.f : config->DlssNrPresentedTemporalDetail.value_or_default());
+    ImGui::BeginDisabled(!active);
+    MenuText::Checkbox("采样历史贡献（GPU 读回）",&historyMeasurementRequested);
+    ImGui::EndDisabled();
+    const bool measure=active && historyMeasurementRequested;
+    GuideCapture::RequestHistoryMeasurement(measure);
     if(!historyTableFrozen)NrHistoryDebug::Read(view);
     MenuText::TextWrapped("每个真实源帧记录准入和实际提交/完成状态。调节下方参数直接生效；图像只读观察，按需最多 30 Hz，忙时跳过。");
     if(MenuText::TreeNode("调节历史参数（与 NR 设置同步）")) {
-        ImGui::BeginDisabled(!config->DlssNrPresentedTemporalDetail.value_or_default());
-        RenderHistoryTuning(config);
+        ImGui::BeginDisabled(!active);
+        RenderHistoryTuning(*config, reconstruction);
         ImGui::EndDisabled();
         ImGui::TreePop();
     }
@@ -288,7 +315,7 @@ void RenderHistoryWindow(Config* config) {
         historyView=image?unsigned(image-1):0u;
         SyncDemand(config);
     }
-    MenuText::TextWrapped("拒绝图：绿=模型域非零增量；黄绿=低可信稳定生效；蓝=有效但无非零增量；灰=无相邻历史；黄=过期；橙=深度；紫=运动；红=越界；青=出生颜色/结构不匹配；暗红=无效输入。");
+    MenuText::TextWrapped("拒绝图：绿=历史有贡献；黄绿=低可信稳定；蓝=有效但没有修正；灰=无相邻历史；浅灰=无效运动；紫=局部运动不符；褐=全尺寸可见性否决；黄=过期；橙=深度不符；红=越界；青=原画/结构不符；暗红=无效输入。");
     SnapshotStatus();
     const auto now=NrHistoryDebug::Now();
     if(view.count) {
@@ -300,15 +327,17 @@ void RenderHistoryWindow(Config* config) {
         MenuText::Text("MV scale %.6g, %.6g／MV phase %.6g, %.6g／Z phase %.6g, %.6g",
             f.scaleX,f.scaleY,f.motionPhaseX,f.motionPhaseY,f.depthPhaseX,f.depthPhaseY);
         MenuText::Text("源间隔 %.2f ms／衰减 %.2f s／最长 %.2f s／强度 %.3f",f.delta*1000,f.duration,f.maxAge,f.strength);
-        MenuText::Text("实际阈值：深度 %.3f／颜色 %.3f／运动 %.2f px／稳定 %.0f ms／低可信 %.2f／变化 %.3f",
-            f.depthTolerance,f.colourTolerance,f.motionTolerance,f.stabilitySeconds*1000,f.stabilityFloor,f.stabilityClamp);
-        static GuideCapture::ContributionSample measured;
-        GuideCapture::ReadHistoryMeasurement(measured);
-        const auto sampleNow=GuideDiagnostics::Now();
-        if(measured.Matches(f.owner,f.configuration,f.source,sampleNow))
-            MenuText::Text("已完成贡献采样：%.2f%% 采样点／源 %llu／%llu ms 前（独立异步采样，非每帧读回）",
-                measured.changed*100,measured.source,sampleNow-measured.tick);
-        else MenuText::TextUnformatted("已完成贡献采样：等待本配置结果；录制/准入不代表实际贡献。");
+        MenuText::Text("实际阈值：深度 %.3f／颜色 %.3f／运动 %.2f px／重构 %.0f ms",
+            f.depthTolerance,f.colourTolerance,f.motionTolerance,f.stabilitySeconds*1000);
+        if(measure) {
+            static GuideCapture::ContributionSample measured;
+            GuideCapture::ReadHistoryMeasurement(measured);
+            const auto sampleNow=GuideDiagnostics::Now();
+            if(measured.Matches(f.owner,f.configuration,f.source,sampleNow))
+                MenuText::Text("已完成贡献采样：%.2f%% 采样点／源 %llu／%llu ms 前（独立异步采样，非每帧读回）",
+                    measured.changed*100,measured.source,sampleNow-measured.tick);
+            else MenuText::TextUnformatted("已完成贡献采样：等待本配置结果；录制/准入不代表实际贡献。");
+        }
     }else MenuText::TextUnformatted("等待当前源帧；NR 或持续保留关闭时不会伪造历史。");
     if(ImGui::BeginTable("NrHistoryFrames",8,ImGuiTableFlags_BordersInnerV|ImGuiTableFlags_RowBg|ImGuiTableFlags_ScrollY,ImVec2(0,0))) {
         constexpr const char* columns[]{"源帧","历史源","准入/历史","录制","提交","GPU完成","Reset","原因"};
@@ -328,11 +357,10 @@ void RenderHistoryWindow(Config* config) {
         ImGui::EndTable();
     }
     ImGui::End();
-    if(!historyWindowOpen){NrHistoryDebug::Request(false);GuideCapture::RequestHistoryMeasurement(false);}
 }
 void Render(Config* config) {
     const bool nrEnabled=config&&config->DlssNrEnabled.value_or_default();
-    const bool historyEnabled=config&&(config->DlssNrDetailReuse.value_or_default()||config->DlssNrPresentedTemporalDetail.value_or_default());
+    const bool historyEnabled=config&&(config->DlssNrDetailReuse.value_or_default()||(config->DlssNrPresentedTemporalDetail.value_or_default() || config->DlssNrReconstruction.value_or_default()));
     MenuText::SeparatorText("深度与运动诊断");
     static GuideDiagnostics::View view;
     static uint64_t refreshed=0;

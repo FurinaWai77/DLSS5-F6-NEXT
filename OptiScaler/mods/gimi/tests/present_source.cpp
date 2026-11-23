@@ -5,11 +5,16 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 using Microsoft::WRL::ComPtr;
 ID3D11Device* nativeDevice=nullptr;
 unsigned remembered=0, captured=0;
+unsigned taaRemembered=0;
+namespace taa {
+void RememberShader(ID3D11DeviceChild*,const void*,SIZE_T) noexcept { ++taaRemembered; }
+}
 namespace DrawObservationDx11 {
 uint64_t ShaderByteHash(const void*,SIZE_T) { return 1; }
 void RememberShader(ID3D11DeviceChild*,uint64_t,SIZE_T) { ++remembered; }
@@ -64,23 +69,50 @@ int main() {
     assert(!GenericDepthDx11::RegisterModPresentSource(chains[1].Get(),windows[1]));
     observedMainWindow=windows[1]; // game HWND becomes eligible after construction.
     assert(GenericDepthDx11::RegisterModPresentSource(chains[1].Get(),windows[1]));
-    SelectPresentSource(chains[1].Get(),b.Get(),bc.Get()); // B is explicitly selected despite A creating first.
+    const auto registered=AcquirePresentSource(chains[1].Get());
+    assert(registered && registered->window==windows[1]);
+    const auto sourceSize = [&](ID3D11Device* device, ID3D11DeviceContext* context) {
+        std::lock_guard lock(Store().ownerMutex);
+        return Store().presentSources.SizeFor(device, context);
+    };
+    assert(!sourceSize(a.Get(), ac.Get()).Known());
+    assert(sourceSize(b.Get(), bc.Get()).width == 192 && sourceSize(b.Get(), bc.Get()).height == 128);
+    HRESULT resized = chains[1]->ResizeBuffers(0, 256, 144, DXGI_FORMAT_UNKNOWN, 0);
+    assert(SUCCEEDED(resized));
+    GenericDepthDx11::ModPresentSourceResized(chains[1].Get(), DXGI_ERROR_INVALID_CALL);
+    assert(sourceSize(b.Get(), bc.Get()).width == 192);
+    GenericDepthDx11::ModPresentSourceResized(chains[1].Get(), resized);
+    assert(sourceSize(b.Get(), bc.Get()).width == 256 && sourceSize(b.Get(), bc.Get()).height == 144);
+    GenericDepthDx11::ModPresentSourceResized(chains[2].Get(), S_OK);
+    {
+        std::lock_guard lock(Store().ownerMutex);
+        auto& sources = Store().presentSources;
+        sources.ObserveInitialSize(chains[1].Get(), {192, 128}); // Delayed Present.
+        sources.Select(chains[1].Get(), b.Get(), bc.Get(), windows[1], {192, 128});
+    }
+    assert(sourceSize(b.Get(), bc.Get()).width == 256 && sourceSize(b.Get(), bc.Get()).height == 144);
+    SelectPresentSource(chains[1].Get(),b.Get(),bc.Get(),windows[1]); // B is explicitly selected despite A creating first.
     assert(!AcquirePresentSource(chains[0].Get())); // auxiliary A cannot confirm its provisional capture.
     assert(!AcquirePresentSource(chains[2].Get())); // another chain sharing B's context is still auxiliary.
     const auto selected=AcquirePresentSource(chains[1].Get()); assert(selected && selected->live.load());
-    SelectPresentSource(chains[1].Get(),b.Get(),bc.Get());
+    SelectPresentSource(chains[1].Get(),b.Get(),bc.Get(),windows[1]);
     assert(AcquirePresentSource(chains[1].Get())->generation==selected->generation);
-    SelectPresentSource(chains[0].Get(),a.Get(),ac.Get());
+    // A changed game HWND on the SAME raw owner revokes the old window token.
+    SelectPresentSource(chains[1].Get(),b.Get(),bc.Get(),windows[2]);
+    const auto moved=AcquirePresentSource(chains[1].Get());
+    assert(!selected->live.load() && moved->window==windows[2] && moved->generation>selected->generation);
+    SelectPresentSource(chains[0].Get(),a.Get(),ac.Get(),windows[0]);
     assert(!selected->live.load() && !AcquirePresentSource(chains[1].Get()));
+    assert(!sourceSize(b.Get(), bc.Get()).Known() && sourceSize(a.Get(), ac.Get()).width == 192);
     const auto replacement=AcquirePresentSource(chains[0].Get()); assert(replacement->generation>selected->generation);
     ForgetPresentSource(chains[1].Get()); assert(replacement->live.load());
     ForgetPresentSource(chains[0].Get()); assert(!replacement->live.load() && !AcquirePresentSource(chains[0].Get()));
-    SelectPresentSource(chains[0].Get(),a.Get(),ac.Get());
+    SelectPresentSource(chains[0].Get(),a.Get(),ac.Get(),windows[0]);
     const auto serialOwner=AcquirePresentSource(chains[0].Get());
     HANDLE entered=CreateEventW(nullptr,TRUE,FALSE,nullptr), switched=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     assert(entered && switched);
     std::unique_lock ownerLock(Store().ownerMutex);
-    std::thread selector([&] { SetEvent(entered);SelectPresentSource(chains[1].Get(),b.Get(),bc.Get());SetEvent(switched); });
+    std::thread selector([&] { SetEvent(entered);SelectPresentSource(chains[1].Get(),b.Get(),bc.Get(),windows[1]);SetEvent(switched); });
     assert(WaitForSingleObject(entered,5000)==WAIT_OBJECT_0);
     assert(WaitForSingleObject(switched,25)==WAIT_TIMEOUT && serialOwner->live.load());
     ownerLock.unlock(); selector.join();
@@ -95,7 +127,7 @@ int main() {
         if (vertex) { ComPtr<ID3D11VertexShader> shader; assert(SUCCEEDED(hkVisibleCreateVertexShader<0>(a.Get(),code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader))); }
         else { ComPtr<ID3D11PixelShader> shader; assert(SUCCEEDED(hkCreatePixelShader<0>(a.Get(),code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader))); }
     }
-    assert(captured==2 && remembered==2); // real nested proxy -> native callbacks, one registration each.
+    assert(captured==2 && remembered==2 && taaRemembered==2); // real nested proxy -> native callbacks, one registration each.
     for (unsigned i=0;i<3;++i) { chains[i].Reset(); DestroyWindow(windows[i]); }
     std::puts("PASS GIMI production source selection and nested shader ingress with real WARP owners");
 }

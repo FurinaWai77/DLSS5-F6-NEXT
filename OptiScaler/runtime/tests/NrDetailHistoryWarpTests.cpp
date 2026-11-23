@@ -140,7 +140,7 @@ struct DispatchResult
 class Fixture
 {
 public:
-    explicit Fixture(const std::filesystem::path& overrideShader = {})
+    explicit Fixture(const std::filesystem::path& overrideShader = {}, bool reconstructionOnly = false)
     {
         D3D_FEATURE_LEVEL level {};
         RequireHr(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
@@ -152,11 +152,14 @@ public:
         // shader from it so running the executable does not depend on cwd.
         const auto shaderPath = overrideShader.empty() ?
             std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
-                "shaders/dlssnr/precompile/dlssnr_detail_reuse.hlsl" : overrideShader;
+                "shaders/dlssnr/precompile/dlssnr_detail_history_test.hlsl" : overrideShader;
         std::cout << "Compiling production HLSL once: " << shaderPath << std::endl;
+        // Compile each production algorithm separately; FXC has pathological
+        // optimization cost on the combined entrypoint. Full DXIL O3 routing
+        // is exercised separately by the physical-GPU runtime fixture.
         ComPtr<ID3DBlob> code, errors;
         const auto result = D3DCompileFromFile(shaderPath.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                             "CSMain", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+                                             reconstructionOnly ? "ReconstructionTestMain" : "HistoryTestMain", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
         if (errors)
             std::cerr.write(static_cast<const char*>(errors->GetBufferPointer()),
                             static_cast<std::streamsize>(errors->GetBufferSize()));
@@ -166,12 +169,15 @@ public:
         RequireHr(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(),
                             __uuidof(ID3D11ShaderReflection), &reflection), "Reflect production shader");
         auto* cb = reflection->GetConstantBufferByName("Params");
-        const std::array<std::pair<const char*, UINT>, 10> offsets {{
+        const std::array<std::pair<const char*, UINT>, 15> offsets {{
             {"feedbackDeltaSeconds", 196}, {"feedbackDurationSeconds", 200},
             {"feedbackMaxAgeSeconds", 204}, {"feedbackStrength", 208},
             {"feedbackHistoryValid", 212}, {"feedbackRasterOffsetUvX", 216},
             {"feedbackRasterOffsetUvY", 220}, {"feedbackStabilitySeconds", 224},
-            {"feedbackStabilityFloor", 228}, {"feedbackStabilityClamp", 232}
+            {"feedbackStabilityFloor", 228}, {"feedbackStabilityClamp", 232},
+            {"reconstruction",236}, {"reconstructionStrength",240},
+            {"reconstructionSpatial",244}, {"reconstructionResponse",248},
+            {"reconstructionFinalStabilityMix",252}
         }};
         for (const auto& [name, offset] : offsets)
         {
@@ -217,7 +223,7 @@ public:
         const float clear[4] {};
         for (size_t i = 0; i < outputs.size(); ++i)
         {
-            desc.Format = productionFormats && i != 2 && i != 4
+            desc.Format = productionFormats && i != 2 && i != 4 && !(i == 3 && constants.Reconstruction == 2)
                 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT;
             RequireHr(device->CreateTexture2D(&desc, nullptr, &outputs[i]), "Create output texture");
             RequireHr(device->CreateUnorderedAccessView(outputs[i].Get(), nullptr, &uavs[i]), "Create output UAV");
@@ -1307,8 +1313,10 @@ void TestTunableThresholds(Fixture& gpu, Checks& checks)
     Fill(inputs[5],{.45f,0,0,0});
     ExpectFresh(gpu,checks,inputs,c,"tight adjustable depth rejects disagreement");
     c.DepthTolerance=1;
+    ExpectFresh(gpu,checks,inputs,c,"loose depth settings cannot transport a different surface");
+    Fill(inputs[5],{.413f,0,0,0});
     checks.Expect(gpu.Run(inputs,c).primary.Probe().r>inputs[1].Probe().r+.001f,
-                  "depth slider one bypasses pixel depth disagreement");
+                  "loose depth setting still accepts a small same-surface change");
     inputs=FlatInputs();NoFreshResidual(inputs);
     for(auto& pixel:inputs[0].pixels)pixel.r+=.1f;
     NoFreshResidual(inputs);c=FeedbackConstants();c.ClipGamma=.03f;
@@ -1703,12 +1711,55 @@ void TestTaaLowResolutionModelGuides(Fixture& gpu, Checks& checks)
             "0.6 TAA model keeps current source DeviceZ and its independent jitter address phase");
     }
 }
+#include "NrReconstructionWarpCases.inl"
+#include "NrIlluminationWarpCases.inl"
 } // namespace
 
 int main(int argc, char** argv)
 {
     try
     {
+        if ((argc == 2 || argc == 3) && std::string(argv[1]) == "--turn-brightness")
+        {
+            Fixture reconstruction(argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{}, true);
+            Checks checks;
+            TestTurningBrightnessLimit(reconstruction, checks);
+            return checks.Finish();
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--invalid-scene-sample")
+        {
+            Fixture reconstruction(argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{}, true);
+            Checks checks;
+            TestInvalidSceneSample(reconstruction, checks);
+            return checks.Finish();
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--pan")
+        {
+            Fixture reconstruction(argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{}, true);
+            Checks checks;
+            TestReconstructionPan(reconstruction, checks);
+            return checks.Finish();
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--structured-noise")
+        {
+            Fixture reconstruction(argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{}, true);
+            Checks checks;
+            TestReconstructionStructuredNoise(reconstruction, checks);
+            return checks.Finish();
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--illumination-admission")
+        {
+            Fixture gpu(argc==3 ? std::filesystem::path(argv[2]) : std::filesystem::path{},true);
+            Checks checks;TestIlluminationAdmission(gpu,checks);TestIlluminationPartialHistory(gpu,checks);
+            TestIlluminationTurning(gpu,checks);return checks.Finish();
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--illumination")
+        {
+            Fixture reconstruction(argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{}, true);
+            Checks checks;
+            TestIllumination(reconstruction, checks);
+            return checks.Finish();
+        }
         Fixture gpu(argc==3 && std::string(argv[1])=="--shader" ? std::filesystem::path(argv[2]) : std::filesystem::path{});
         Checks checks;
         TestWeightsAndLanding(gpu,checks);
@@ -1737,6 +1788,11 @@ int main(int argc, char** argv)
         TestEmptyResidualChannel(gpu,checks);
         TestModelGuidePhase(gpu,checks);
         TestTaaLowResolutionModelGuides(gpu,checks);
+        Fixture reconstruction({}, true);
+        TestReconstruction(reconstruction,checks);
+        TestIllumination(reconstruction,checks);
+        TestCompactSceneLight(reconstruction,checks);
+    TestCompactCameraChanges(reconstruction,checks);
         return checks.Finish();
     }
     catch (const std::exception& error)

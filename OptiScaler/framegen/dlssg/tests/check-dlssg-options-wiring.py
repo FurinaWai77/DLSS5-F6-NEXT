@@ -186,15 +186,19 @@ for invariant in ("_inputContinuity.OwnerMatches(owner)", "owner == CurrentInput
                   "lifecycle == _providerOptionsLifecycle", "!_teardownPending",
                   "!_ownerChanging", "!_starRailUiFailed"):
     check(invariant in suppress, f"Off acknowledgement lacks current snapshot gate: {invariant}")
-check("options.mode = sl::DLSSGMode::eOff" in suppress and
-      "options.flags |= sl::DLSSGFlags::eRetainResourcesWhenOff" in suppress,
-      "gap releases SDK allocations or leaves generation running")
+check("StarRailRetainedPauseOptions(_lastRunningOptions)" in suppress,
+      "gap submits the previous MFG count instead of the normalized Off payload")
 fg_only_invalidation = body(source, "void DLSSG_Dx12::InvalidateDlssgOptions(")
 check("InvalidateDlssgOptions();" in suppress and "_dispatchOptions.InvalidateDlssg();" in fg_only_invalidation and
       "_reflexOptionsAck" not in fg_only_invalidation,
-      "FG-only retained gap discards the still-running Reflex acknowledgement")
+      "FG mode transaction unexpectedly invalidates the sibling Reflex acknowledgement")
+check(suppress.index("if (!_starRailGapOffAccepted)") < suppress.index("_pacingLifetime->CloseAdmission()") <
+      suppress.index("_reflexOptionsAck.valid = false;") < suppress.index("_reflexOwnership = ReflexOwnership::ReleasePending;") <
+      suppress.index("RetryReflexOff();") < suppress.index("if (!current()) return false;") <
+      suppress.index("_starRailGapOffAccepted = true;"),
+      "retained gap fails to release provider Reflex before admitting a base-only Present")
 check("if (!completed) provider.InvalidateDispatchOptions();" in suppress and
-      suppress.index("finish.completed=true;") > suppress.index("StarRailResidency::SuppressFgGap("),
+      suppress.index("finish.completed = true;") > suppress.index("_starRailGapOffAccepted = true;"),
       "partial or throwing gap failure preserves an untrusted sibling acknowledgement")
 reflex_options = body(dispatch, "const auto setReflexOptions = [&]()")
 check("resumingInputGap && !starRailFrame" in reflex_options and "restartStarRailRuntime" not in reflex_options,
@@ -212,7 +216,7 @@ check(transaction.index("if (!current())") < transaction.index("if (!acknowledge
       "!off() || !current()" in transaction and "clearTags() && current()" in transaction,
       "SDK callbacks or cached acknowledgement can supersede the owner/source")
 check("if (acknowledged) return true" not in transaction and
-      suppress.index("StarRailResidency::SuppressFgGap(") < suppress.index("if (_starRailGapOffAccepted) return true"),
+      suppress.index("StarRailResidency::SuppressFgGap(") < suppress.index("if (!_starRailGapOffAccepted)"),
       "session Off acknowledgement incorrectly caches frame-specific null tags")
 check("_dispatchOptions.InFlight() || _starRailGapSuppressing" in dispatch and
       "if (_starRailGapSuppressing) return false" in suppress,

@@ -44,6 +44,9 @@ int RunPackedHook(const std::wstring& mode) {
     ComPtr<ID3D11DeviceContext> deferred;Hr(device->CreateDeferredContext(0,&deferred));
     unsigned changed=0,rejected=0,recovered=0,fullsizeChanged=0;const unsigned frames=recovery?88:24;
     for(unsigned frame=0;frame<frames;++frame){
+        // Transition from the old origin fixture into a float32 world camera
+        // with the observed .03 near plane. No configuration or provider swap.
+        if(frame==8)camera=taa::test::PackedProjectionConstants(size,size,{100,50,100},.37,.21,.03,5033.195,jx,jy);
         const bool alias=recovery&&frame>=16&&frame<24,badJitter=recovery&&frame>=24&&frame<32,reset=recovery&&frame>=32&&frame<40,multi=recovery&&frame>=40&&frame<48,stale=recovery&&frame>=48&&frame<56;
         state(context.Get(),fill.Get());ID3D11RenderTargetView* color=currentRt.Get();context->OMSetRenderTargets(1,&color,nullptr);context->Draw(3,0);
         auto settings=temporal;if(badJitter)settings[140*4]*=-1;if(reset)settings[167*4]=1;write(resolveCb.Get(),settings,resolveCount);

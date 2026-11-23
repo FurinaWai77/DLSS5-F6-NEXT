@@ -2,6 +2,7 @@
 
 #include "Config.h"
 #include <runtime/ModuleLifetime.h>
+#include <mods/textures/MiTextureStream.h>
 #include "Util.h"
 
 #include <upscalers/IFeature_Dx11.h>
@@ -806,6 +807,7 @@ static NVSDK_NGX_Result EvaluateDx11(ID3D11DeviceContext* InDevCtx,
                                     neo::ngx::F6EvalReceiptV1* receipt,
                                     const interop::BeforeSrInput* beforeSr = nullptr)
 {
+    mi::textures::Pause textureBindings(mi::textures::Enabled());
     const auto noOutput = [receipt](NVSDK_NGX_Result result) {
         if (receipt) receipt->status = neo::ngx::F6OutputStatus::no_output;
         return result;
@@ -932,8 +934,8 @@ static NVSDK_NGX_Result EvaluateDx11(ID3D11DeviceContext* InDevCtx,
         true);
     const bool bridgeFallback = fallback == Upscaler::FSR22_on12;
 
-    // A failed ordinary bridge evaluation must not publish its cached guides as fresh.
-    if (upscaleResult &&
+    // NoOutput can still return success during a backend rebuild.
+    if (upscaleResult && orderedOutput &&
         State::Instance().activeFgInput == FGInput::Upscaler)
     {
         if (WithDx12::IsInited())

@@ -3,9 +3,11 @@
 #include "Upscaler_Inputs_Dx11wDx12.h"
 
 #include "UpscalerFrameParameters.h"
+#include "GameHudlessInput.h"
 #include <framegen/dlssg/FgDepthContract.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
 #include <inputs/taa/TaaSourceOutput.h>
+#include <inputs/taa/TaaSharedInputsDx11.h>
 #include <runtime/GuideCapture.h>
 #include <upscalers/IFeature_Dx11wDx12.h>
 #include <dlssnr/DlssNrFeature_Dx12.h>
@@ -71,7 +73,15 @@ void UpscalerInputsDx11wDx12::Init(ID3D11Device* dx11Device, ID3D11DeviceContext
     _dx12CommandQueue = Dx11WithDx12::GetD3D12CommandQueue();
 }
 
-void UpscalerInputsDx11wDx12::Reset() {}
+void UpscalerInputsDx11wDx12::Reset() {
+    std::lock_guard lock(_hudlessMutex);_hudlessSource.reset();_hudlessResource.Reset();
+}
+UpscalerInputsDx11wDx12::Hudless UpscalerInputsDx11wDx12::GameHudlessFor(
+    const DLSSG_Dx12::UpscalerColourSourcePtr& source) {
+    std::lock_guard lock(_hudlessMutex);
+    if(!source||source!=_hudlessSource)return {};
+    return {_hudlessSource,_hudlessResource,_hudlessFlip};
+}
 
 void UpscalerInputsDx11wDx12::UpscaleStart(NVSDK_NGX_Parameter* InParameters, IFeature_Dx11* feature)
 {
@@ -110,6 +120,11 @@ void UpscalerInputsDx11wDx12::UpscaleStart(NVSDK_NGX_Parameter* InParameters, IF
 
     if (fg == nullptr)
         return;
+
+    const bool directInputs = Dx11WithDx12::GetUpscalerResourceCache().DirectTaaInputs;
+    auto* directTaa = directInputs && feature->Handle() ? taa::source_output::BridgeInputs(feature->Handle()->Id) : nullptr;
+    auto* guideOwner = dynamic_cast<DLSSG_Dx12*>(fg);
+    if (directInputs && (!directTaa || !guideOwner || !guideOwner->OwnsUpscalerDepthContract())) return;
 
     const bool preparedRaster=feature->Handle() &&
         taa::source_output::PreparedRasterGuides(feature->Handle()->Id);
@@ -178,7 +193,7 @@ void UpscalerInputsDx11wDx12::UpscaleStart(NVSDK_NGX_Parameter* InParameters, IF
     auto cmdList = fg->GetUICommandList();
     if (!cmdList) return; // Never send a null recording to DS or SL.
 
-    if (auto* own=dynamic_cast<DLSSG_Dx12*>(fg); own && own->OwnsUpscalerDepthContract())
+    if (auto* own=guideOwner; own && own->OwnsUpscalerDepthContract())
     {
         // Resolve only live current NGX resources to the same interface saved
         // by PrepareTextureFrom11To12. Never dereference an old SourceTexture.
@@ -209,24 +224,30 @@ void UpscalerInputsDx11wDx12::UpscaleStart(NVSDK_NGX_Parameter* InParameters, IF
             }
             sourceNr = bridge->CurrentSourceNrReceipt();
         }
-        const bool tagged=own->SetUpscalerGuidePair(static_cast<IFeature*>(feature),cmdList,InParameters,paramDepth,paramVelocity,
-            feature->RenderWidth(),feature->RenderHeight(),
-            feature->LowResMV()?feature->RenderWidth():feature->TargetWidth(),
-            feature->LowResMV()?feature->RenderHeight():feature->TargetHeight(),
-            (D3D12_RESOURCE_STATES)cfg.DepthResourceBarrier.value_or(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            (D3D12_RESOURCE_STATES)cfg.MVResourceBarrier.value_or(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            evaluatedOutput, sourceNr, DLSSG_Dx12::GuideTransport::SharedDx11);
-        // Return the raw shared guides immediately after their real snapshot
-        // submission, before Present appends final-colour/NR/FG work to this
-        // queue. The existing Signal -> DX11 GPU Wait still orders every next
-        // cache writer; no CPU completion wait or extra input slot is needed.
-        // Guide/offline diagnostics keep the open recording until final colour
-        // is available. Colour-only preview can open its own try-only recording.
-        if (!GuideCapture::NeedsOpenFgGuideRecording())
-            own->SealDx11GuideInputs(tagged,_dx12CommandQueue);
+        try {
+            const bool tagged=own->SetUpscalerGuidePair(static_cast<IFeature*>(feature),cmdList,InParameters,paramDepth,paramVelocity,
+                feature->RenderWidth(),feature->RenderHeight(),
+                feature->LowResMV()?feature->RenderWidth():feature->TargetWidth(),
+                feature->LowResMV()?feature->RenderHeight():feature->TargetHeight(),
+                (D3D12_RESOURCE_STATES)cfg.DepthResourceBarrier.value_or(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                (D3D12_RESOURCE_STATES)cfg.MVResourceBarrier.value_or(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                evaluatedOutput, sourceNr, DLSSG_Dx12::GuideTransport::SharedDx11);
+            // The TAA slot's event is queued when this Evaluate returns. Any
+            // FG borrow must be submitted and its DX11 wait queued before that.
+            if (directTaa || !GuideCapture::NeedsOpenFgGuideRecording())
+                own->SealDx11GuideInputs(tagged,_dx12CommandQueue);
+        } catch (...) {
+            if (directTaa) {
+                directTaa->Quarantine();
+                Dx11WithDx12::BlockFgGuideWrites();
+            }
+            throw;
+        }
+        if (directTaa && Dx11WithDx12::SharedWritesBlocked()) directTaa->Quarantine();
         return;
     }
 
+    if (directInputs) return; // The FG route changed while evaluating this source.
     if (paramVelocity != nullptr)
     {
         Dx12Resource setResource {};
@@ -318,6 +339,17 @@ void UpscalerInputsDx11wDx12::UpscaleEnd(NVSDK_NGX_Parameter* InParameters, IFea
     if (fg == nullptr || State::Instance().activeFgInput != FGInput::Upscaler || _dx12Device == nullptr)
         return;
 
+    // Hold the declared surface until Present; it may receive postprocessing
+    // writes after Evaluate. Never substitute the earlier TAA/SR output.
+    Reset();
+    if(auto* own=dynamic_cast<DLSSG_Dx12*>(fg); own&&own->OwnsUpscalerDepthContract())
+        if(const auto input=fg_inputs::ReadGameHudless<ID3D11Resource>(*InParameters,false)) {
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+            if(SUCCEEDED(input->resource.As(&texture))) {
+                std::lock_guard lock(_hudlessMutex);
+                _hudlessSource=own->CurrentUpscalerColourSource();_hudlessResource=texture;_hudlessFlip=input->flip;
+            }
+        }
     if (fg->IsActive() && Config::Instance()->FGEnabled.value_or_default() &&
         State::Instance().currentSwapchain != nullptr)
         LOG_DEBUG("(FG Dx11wDx12) running, frame: {}", feature->FrameCount());

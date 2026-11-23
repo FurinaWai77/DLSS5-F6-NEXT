@@ -319,21 +319,30 @@ inline bool Render(const char* /*source*/, const char* stable, T* value, T low, 
     {
         const auto a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
         const bool active = ImGui::IsItemActive(), hovered = ImGui::IsItemHovered();
+        const float hoverT = F6Motion::Approach(id ^ 0x62A1u, (active || hovered) ? 1.0f : 0.0f, F6Motion::kHoverSpeed);
+        const float activeT = F6Motion::Approach(id ^ 0x62A2u, active ? 1.0f : 0.0f, F6Motion::kToggleSpeed);
         const float inset = std::min(font * .6f, sliderWidth * .25f);
         const float left = a.x + inset, right = std::max(left, b.x - inset);
         const double span = double(high) - double(low);
         const float ratio = span > 0 ? float((double(*value) - double(low)) / span) : 0.f;
         const float t = std::isfinite(ratio) ? std::clamp(ratio, 0.f, 1.f) : 0.f;
         const float x = left + (right - left) * t, cy = (a.y + b.y) * .5f;
-        const float thickness = font * (active || hovered ? .16f : .12f);
-        const auto accent = ImGui::GetStyleColorVec4(ImGuiCol_SliderGrab);
+        const float thickness = font * (0.12f + 0.06f * hoverT);
+        const auto accent = F6Motion::LerpColor(ImGui::GetStyleColorVec4(ImGuiCol_SliderGrab),
+                                                ImGui::GetStyleColorVec4(ImGuiCol_SliderGrabActive),
+                                                std::max(hoverT * 0.5f, activeT));
         const auto rail = ImGui::GetStyleColorVec4(ImGuiCol_Border);
         auto* draw = ImGui::GetWindowDrawList();
         draw->AddRectFilled(ImVec2(left, cy - thickness * .5f), ImVec2(x, cy + thickness * .5f), ImGui::GetColorU32(accent), thickness * .5f);
         draw->AddRectFilled(ImVec2(x, cy - thickness * .5f), ImVec2(right, cy + thickness * .5f), ImGui::GetColorU32(rail), thickness * .5f);
-        const float radius = std::min(font * (active ? .36f : hovered ? .33f : .30f), sliderWidth * .25f);
-        draw->AddCircleFilled(ImVec2(x, cy), radius, ImGui::GetColorU32(active ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab));
-        draw->AddCircle(ImVec2(x, cy), radius, ImGui::GetColorU32(ImGuiCol_Border));
+        const float radius = std::min(font * (0.30f + 0.04f * hoverT + 0.04f * activeT), sliderWidth * .25f);
+        if (activeT > 0.02f)
+        {
+            const ImVec4 halo = F6Motion::WithAlpha(accent, 0.24f * activeT);
+            draw->AddCircleFilled(ImVec2(x, cy), radius + font * 0.22f * activeT, ImGui::GetColorU32(halo), 24);
+        }
+        draw->AddCircleFilled(ImVec2(x, cy), radius, ImGui::GetColorU32(accent), 20);
+        draw->AddCircle(ImVec2(x, cy), radius, ImGui::GetColorU32(ImGuiCol_Border), 20);
     }
 
     if (row.numberBelow)

@@ -1,6 +1,49 @@
-# GIMI configuration and command core — R478
+# MI configuration and command core
 
 This document describes the command core and its resource/executor integration. `GimiRuntime` owns the existing opt-in hook path; source integration and a successful build do not establish MOD rendering. No provider/proxy/second-loader dependency is introduced.
+
+The shared MI entry now admits the actual executable identities of Genshin,
+Star Rail and Zenless Zone Zero. The menu and runtime use `MiGame.h`; each
+Session supplies the corresponding independent user-state path. Genshin keeps
+its existing path. The `[GIMI]` configuration schema and stable UI IDs remain
+compatible; `gimi/` is the implementation's historical directory name.
+
+Global declarations have one parser for canonical names and `persist`/`locked`
+permissions. Locked values can initialize dependent declarations but cannot be
+assignment, PRE/POST, scalar-store, key-cycle or persistent-restore targets.
+TextPrinter draws retain the declared RGB source factor (`SRC_ALPHA` or `ONE`)
+in their immutable pipeline, with independent `ADD ONE ZERO` alpha behavior.
+
+Key cycles now compile from admitted declarations across all three namespaces
+and selected MOD packages. One owned keyboard snapshot supplies chord edges;
+smart/wrap, multiple values/variables, CPU conditions and Core/MOD input scope
+share a transaction with preallocated cursors. Variables, cursors and latches
+roll back together on failure. Unsupported devices, timed transitions, command
+actions and unsampled draw/native operands still reject explicitly.
+
+The shared core now supports the bounded buffer compute, scalar readback and
+POST clear used by the original ZZMI health bar. Both DX11 routes exercised its
+two original shaders offscreen. The original host configurations import for all
+three games, but duplicate shader hash rules, general compute bindings and
+dynamic viewport commands still block full Core compilation. See the
+[compute delivery and boundaries](../../../docs/F6-MI-COMPUTE-20261118.md).
+
+F6 MI S2 now routes physical scene replacement draws through the existing TAA,
+consumer, final-binding observation and depth owner. The deployed candidate
+passed 32 real-DLL fixtures, including partial-submit no-replay and actual DLSS
+TAA on both DX11 backends. These controlled results establish basic raster
+integration; complete three-game Core compatibility and game acceptance remain
+pending. See the [S2 deployment and test record](../../../docs/F6-MI-S2-20261117.md).
+
+The F6 MI S0/S1 implementation separates logical resource rules in
+`GimiResourceTypes.h`, exact D3D11 descriptor translation in `GimiDx11Plan.h`,
+and original-host settings in `GimiHostConfig`. The production configuration,
+compiler and VM compile without Windows or graphics SDK headers. The current
+execution semantics and supported language remain bounded as described below.
+The [implementation record](../../../docs/F6-MI-S0-S1-20261117.md) links the
+pinned public corpus, direct production semantic tests and real-DLL creation
+history controls. These controls use explicit factory-readiness barriers;
+they do not establish automatic early game ingress or MOD pixels.
 
 F6 device/context/generation routing and its explicit selected-Present activation
 contract are maintained in [RUNTIME-OWNERSHIP.md](RUNTIME-OWNERSHIP.md). Ordinary
@@ -15,10 +58,21 @@ Current original VS/PS must be creation-reflected **unused at t120**. An origina
 
 `Selection.hostRoot` / `[GIMI] HostRoot` is an explicit absolute original root
 INI, not a dependency library and not the persisted-state-only `importRoot`.
-`Ini` remains one selected MOD INI or one selected MOD directory. For the user
-package these are `D:/APPS/XXMI/GIMI/d3dx.ini` and
-`D:/APPS/XXMI/GIMI/Mods/Summer Bikini Vodyanitsa no toggle`, respectively.
-No installed path or costume variable is inferred from a role/character name.
+`Ini` selects a MOD INI or directory. To load multiple packages under one
+original host, use **Choose MOD folder** and **Add folder** in the MI panel, or
+separate the absolute paths with `|` in `Ini`. Leave `Component` empty for
+package mode. No package or variable is selected by character name.
+If the original host stores Mods outside its own directory, set `[GIMI] ModsRoot`
+to the absolute directory declared by the host's `include_recursive`. Each
+selection must be under an admitted host recursive include. Load the host and
+Core once, keep each package's original namespace, and limit its includes and
+assets to its own selected root.
+
+An enabled reload prepares the replacement before adopting it at the selected
+Present. Failed or superseded requests leave the current session in place. The
+old session saves its persistent values before the candidate reads the sidecar.
+Submitted resources remain owned by their original session until its fence
+completes. Explicitly disabling MI still ends capture; it is not a model switch.
 
 Load preserves every original section/entry/source. The root is parsed first
 in its authentic empty namespace. Its real Constants (including costume_mods)
@@ -34,8 +88,11 @@ directory is rejected. Original root glob exclusions apply to selected
 ancestors, descendants and INI filenames; explicit includes retain upstream
 semantics, including explicitly named DISABLED core files. No user resource
 is granted the union of root/core/MOD directories. Conflicting package roots,
-overlapping host ingresses, cycles, missing inputs and original limits still
-reject. Original default namespaces are relative to HostRoot's parent.
+overlapping host ingresses, cycles and original limits still reject. A declared
+DDS that is absent from an explicitly selected package starts as a known null
+binding and emits a warning: plain `ref` clears, and `unless_null` preserves the
+destination. This does not admit missing meshes, corrupt files or paths outside
+the package. Original default namespaces are relative to HostRoot's parent.
 An explicit `NamespaceRoot` must equal that directory in host mode; standalone
 mode retains the separate naming-only contract without expanding authority.
 
@@ -189,7 +246,7 @@ The implementation is based on reading the **local fixed snapshots**, not on exe
 
 ORFix's character names, hashes, shader filter numbers and remap branches are data, not C++ cases. Updating that INI can change those tables without editing this interpreter. **Unmodified ORFix rendering is NOT established**. R990 prepares an immutable link at Present for each qualified original shader identity/generation: its exact ShaderOverride first, followed by matching model-only groups in canonical group-name order. Original explicit filter_index wins; an otherwise unclassified linked shader uses 1, known bound/unmatched uses +0, and null PS uses -0.
 
-The single transactional tape runs VS PRE, PS PRE, original draw (once or skipped), VS POST, PS POST. An explicit draw inside VS PRE stays before PS PRE. TextureOverride lists run only when an actual source-ordered check reaches the current binding, preserving priority/name siblings and the interpreter's explicit/implicit run/check phases. The selected component is only an eligibility constraint and must actually be reached by the completed tape. Missing selection, unknown matching, or tape/preflight failure rolls back before submission. No draw-time group scan, regex, bytecode reflection, IO, Map, upload or growing allocation is added.
+The single bounded VM runs VS PRE, PS PRE, the original boundary (once or skipped), VS POST and PS POST. It preserves Frame/PC/call-stack state across synchronous segments: the executor submits and accepts each content effect before later commands are evaluated. An explicit draw inside VS PRE stays before PS PRE. TextureOverride lists run only when an actual source-ordered check reaches the current binding, preserving priority/name siblings, `this`, and explicit/implicit run/check phases. Eligibility requirements must be reached before the first content effect. A rejected segment rolls back its own semantic journal; earlier accepted state and GPU owners remain retained, and any consumed request cannot be replayed. This ordered Draw slice does not provide generic GPU-to-CPU store/readback. See [the dated implementation and validation report](../../../docs/F6-MI-ORDERED-20261117.md).
 
 M8 permits an explicit `Selection.component` list of 1..32 distinct canonical
 TextureOverride names separated by `|`, within the existing 255-byte component
@@ -201,7 +258,7 @@ binding identity and exact index constraints; no truncated matches or fabricated
 per-part callback is allowed. Skip/filter/resize-only entries cannot serve as
 multi-part eligibility roots, but remain ordinary ordered Check siblings.
 
-Every selected part matching that physical draw is passed to `PrepareDraw` as a
+Every selected part matching that physical draw is passed to `BeginDraw` as a
 bounded `OverrideRequirement`. Each must be reached by a real PRE Check of the
 same target and full original numeric binding lease (object/view/generation,
 stride/offset/format/size). A direct Run, POST-only reach or another same-hash
@@ -226,17 +283,26 @@ The complete `main.ini` brings model-only ShaderRegex plus GUI CustomShaders, AP
 1. At manual Load, call `LoadConfig` with a bounded root and the actual INI dependency files; resolve the exact entry selection from Config. Call `CompilePlan`. On either failure display its diagnostic and leave the entire selected component disabled.
 2. At resource/device preparation, inspect Plan resources, override metadata, expression targets and touch masks. Decode/validate formats and construct immutable GPU objects/lease table. Create a `CommandState` and initialize every required file resource; apply persisted variables only to the flagged slots. Reject unsupported GPU/identity/parameter capabilities before publication. No GPU readiness flag is produced here.
 3. For an eligible immediate-context DrawIndexed, the identity/cache layer returns an exact ordered `ProgramInvocation` sequence: required shader captures and component roots, with valid `thisTarget`s. Root identity eligibility is the caller's responsibility, not a draw-count assumption. Provide bounded cached `CommandQueries` for the actual draw and lease generation.
-4. Prefer `PrepareDraw`: it simulates all root PRE lists, inserts `OriginalDrawBoundary(skipOriginal)`, then all POST lists into **one** preallocated tape. Unknown/missing query, dynamic recursion, argument or budget failure rolls back semantic changes, returns no batch, and leaves the original draw eligible for unchanged forwarding. It requires stable known identities across the draw; GPU-written/unknown identity routes must be rejected upstream.
-5. Validate the whole returned tape and pin every needed lease before its first effect. Save the exact touched pipeline/hazard state. Execute actions in order using existing internal-draw suppression. `SetResource` includes previous/new bindings so retention does not require scanning all aliases. At the explicit boundary call the original draw exactly once unless skip is true. Preserve pre/post positions and restore pipeline state on every exit. `SetParameter` must be genuinely supported, not ignored. Explicit MOD draw actions never recurse through public hooks.
-6. After complete successful submission call `Accept`; after rejection before effects call `Discard`. Batch pointers are borrowed only until Accept/Discard/next preparation. If GPU effects partially happened, restore/quarantine/disable through the real owner; never forward the original as if nothing occurred. CPU acceptance is not GPU completion.
+4. Use `BeginDraw` to prepare through the next content effect or `OriginalDrawBoundary(skipOriginal)`. Validate and retain that entire segment before issuing its effects; queries following the effect remain unevaluated. `PrepareDraw` retains the earlier whole-pair preflight API for callers whose dependencies are provably invariant.
+5. Reserve one packet for the invocation. Append each later segment with `Extend`, submit in order through existing internal-draw suppression, publish its alias prefix with `Commit`, and call `Accept` before `ResumeDraw`. Keep the initial pipeline snapshot until final success or refusal. Parameter reader storage already used by a prefix is immutable; upload only newly appended pages. No explicit MOD operation recurses through public hooks.
+6. Stop at a final accepted segment or refusal. `Discard` rolls back only unaccepted semantic state. Any prior effect or consumed boundary prohibits original-request replay. Restore the pipeline once, and finish the retained packet with the authentic owner/fence or quarantine. CPU acceptance and interpreter completion never prove GPU completion. Batch pointers are borrowed only until Accept/Discard/next preparation.
 
-The phase-by-phase `Prepare/PrepareSequence` APIs retain pre/post invocation identity and context checks for external scheduling. Accept PRE, process the actual boundary, prepare/accept the same POST sequence, then `FinishInvocation`. They do not preflight future POST queries; use `PrepareDraw` for first-slice fail-closed replacement. Failed POST requires recovery/retirement, not forced Finish or replay. Do not use a phase API and a combined API concurrently on one state.
+Automatic package callbacks need a hash match at an input of the original draw: an index buffer for indexed calls, a vertex slot declared by the input layout, or a resource slot declared by the bound stage. A binding left in an unused slot can neither admit a draw nor invoke a package callback once a different slot has admitted it. Dependency callbacks and `filter_index` still use their normal lookups; explicit component selection still uses its named trigger.
+
+The phase-by-phase `Prepare/PrepareSequence` APIs retain pre/post invocation identity and context checks for external scheduling. Accept PRE, process the actual boundary, prepare/accept the same POST sequence, then `FinishInvocation`. They do not preflight future POST queries. The production Draw path uses `BeginDraw/ResumeDraw`; native Present keeps its existing phase contract. Do not mix these scheduling APIs on one active state. Failed POST requires recovery/retirement and cannot authorize replay.
 
 Match queries return compiled **program IDs**, not override-array indices, in Plan override order. Overflow/unknown returns false, never a shortened successful list. The VM checks IDs, resource-vs-shader kind, ordering and exact index metadata. The provider still proves hash algorithm, descriptor/content generation, collision eligibility and actual resource ownership. `filterIndex` must return upstream priority behavior: known null -0, known bound without override +0, highest-priority matching filter_index, or upstream bound-match fallback; unknown is false.
 
 ## Hot-path cost and limits
 
-Only `CommandState` construction allocates runtime storage. Actions, match scratch per depth, expression stack, journal, variable/resource epochs, parameter cache and binding cache are sized there. Execution uses numeric IDs, bounded forward IR, O(1) alias/variable access and lazy O(1) per-batch binding/parameter caching. A journal records each changed semantic slot once, so rollback/commit does not scan every variable/resource. No per-draw file IO/hash/readback/upload/log/string/path copying or vector growth is performed by the core. Query providers and action executors must preserve these rules too.
+`CommandState` sizes interpreter storage at construction: actions, match scratch per depth, expression stack, journal, variable/resource epochs, parameter cache and binding cache. Execution uses numeric IDs, bounded forward IR, O(1) alias/variable access and lazy O(1) per-batch binding/parameter caching. A journal records each changed semantic slot once, so rollback/commit does not scan every variable/resource. Ordinary draws do not do GPU readback; explicit bounded buffer `store` commands call the DX11 executor and can wait for the GPU.
+
+Ordinary raster and native Present submissions draw from the same pool of 16
+preallocated IniParams flights, matching their shared packet limit. A flight
+owns its reader pages until cancellation before submission or retirement by
+the real fence; partial submissions in quarantine keep their lease. Ordered
+raster batches have separate scratch pages. Importing another package does not
+allocate a separate flight pool or increase the byte budget.
 
 Default limits: 32768 instruction/token steps, 1024 actions (including alias/parameter/boundary effects), 32 call depth, 128 matches/check and 128 expression stack. Exhaustion rejects the entire prepared tape; no truncation. Unchanged configuration/plan publication is external. No performance number or cache hit rate is claimed from this source implementation. Larger GIMI libraries can require different limits, but increasing them is not proof of acceptable draw cost.
 
@@ -246,7 +312,7 @@ Keep the package INIs and interpreter code separate. To update: replace the read
 
 The bounded interpreter is independently written from observed semantics. The R1006 private shader tools import the pinned PCRE2 and DXBC static source closure documented in third_party/SOURCES.md with its original licenses. No HackerContext/HackerDevice, foreign proxy, loader, executable or DLL is imported. These notices must accompany any distribution of the corresponding source or binaries.
 
-Not supported yet: general ShaderRegex bytecode changes beyond the exact R1006 output modulation contract, CustomShader, GPU copies or pools, dispatch/auto/instanced/indirect commands, deferred context replay, arbitrary D3D stages/UAV/RTV/CB operations, ShaderOverride duplicate merging execution, keyboard/preset services, the full built-in expression/function set, complete main.ini/TexFx/GUI or real-game rendering acceptance. The exact consumer below is a source implementation; it does not establish full package/material support.
+Not supported yet: general ShaderRegex bytecode changes beyond the exact R1006 output modulation contract, unrestricted CustomShader and compute bindings, general GPU copies and pools, deferred context replay, arbitrary D3D stages/UAV/RTV/CB operations, duplicate ShaderOverride merging, preset services, the full built-in expression/function set, complete main.ini/TexFx/GUI or real-game rendering acceptance. The exact consumer below is a source implementation; it does not establish full package/material support.
 
 ## R1006: retained original source and signature preparation (F6 candidate)
 

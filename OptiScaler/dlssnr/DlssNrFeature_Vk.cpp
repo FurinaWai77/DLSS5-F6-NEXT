@@ -24,6 +24,7 @@
 #include <shaders/dlssnr/DlssNr_ExposureMeter.h>
 #include <shaders/dlssnr/DlssNr_ExposureCalibrate_Run.h>
 #include <dlssnr/DlssNrNative.h>
+#include <dlssnr/NrNvfp4.h>
 #include <dlssnr/DlssNr_GameDefaults.h>
 #include <dlssnr/DlssNr_VkExtensions.h>
 #include <dlssnr/DlssNrDetailReuseHost.h>
@@ -1068,6 +1069,11 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     const bool reduced = workWidth != width || workHeight != height;
     const unsigned int passes = std::clamp(cfg.DlssNrPasses.value_or_default(),
                                            1u, DlssNr::MaxPassCount);
+    if (Profiles::WantsNvfp4(cfg, passes))
+    {
+        Nvfp4::Refuse("NVFP4 requires D3D12 processing; native Vulkan keeps the original picture");
+        return;
+    }
 
     g_vk.instance = instance;
     g_vk.physicalDevice = physicalDevice;
@@ -1524,21 +1530,6 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     encode.Passthrough = linearHdr ? 0u : 1u;
     encode.InputEncoding = shaderConversion; // carried into the resolve, which starts as a copy
     encode.ReversibleMode = cfg.DlssNrReversibleMode.value_or_default();
-    encode.ApplyModel = cfg.DlssNrApplyModel.value_or_default() ? 1u : 0u;
-    encode.TransferStrength = cfg.DlssNrTransferStrength.value_or_default();
-    const auto strength = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 1.0f; };
-    encode.SkinProtection = cfg.DlssNrSkinProtection.value_or_default();
-    encode.ShowSkinMask = cfg.DlssNrShowSkinMask.value_or_default();
-    encode.SkinDetail = strength(cfg.DlssNrSkinDetail.value_or_default());
-    encode.SkinColour = cfg.DlssNrSkinToneEnabled.value_or_default() ? strength(cfg.DlssNrSkinColour.value_or_default()) : 0.0f;
-    encode.EnvironmentDetail = strength(cfg.DlssNrEnvironmentDetail.value_or_default());
-    encode.EnvironmentColour = strength(cfg.DlssNrEnvironmentColour.value_or_default());
-    encode.ColourStrength = cfg.DlssNrColourStrength.value_or_default();
-    DlssNrLook::Fill(encode, cfg); // sampled every resolve frame, including reused model frames
-    encode.ReplaceDetailStrength = cfg.DlssNrReplaceDetailStrength.value_or_default();
-    encode.ModelWorkScale = (reduced && workScale < 1.0f) ? workScale : 1.0f;
-    encode.MaxRatio = std::clamp(cfg.DlssNrMaxRatio.value_or_default(), 1.0f, 8.0f);
-    encode.Transfer = cfg.DlssNrTransfer.value_or_default();
     // Tone-mapped frames keep the Paper white scale; a linear HDR frame is shown at its base white point, or at the
     // white point in force when no exposure is known yet.
     encode.DebugScale = !linearHdr                ? cfg.DlssNrWhitePointScale.value_or_default()
@@ -2316,6 +2307,8 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
 
     DlssNrConstants resolve = encode;
     resolve.Mode = DlssNrMode_Resolve;
+    DlssNrLook::FillFinal(resolve, cfg, false);
+    resolve.ModelWorkScale = (reduced && workScale < 1.0f) ? workScale : 1.0f;
 
     // Supersampling down-leg (Vulkan). Average the Nx model answer back to native with the chosen
     // filter so the resolve composites a native answer against the native proxy 1:1 -- not the single

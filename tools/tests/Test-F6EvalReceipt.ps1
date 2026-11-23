@@ -3,17 +3,40 @@
 param(
     [string]$Artifact,
     [Parameter(Mandatory)][string]$DlssRuntime,
-    [ValidateSet('interop','release','skip','native','before-sr','before-sr-typeless','before-sr-auto','before-sr-default','before-sr-preloaded','before-sr-managed','before-sr-managed-default','before-sr-managed-off','before-sr-managed-missing','before-sr-managed-bad','before-sr-off','before-sr-other','legacy-shutdown','before-sr-caller-srgb','before-sr-caller-unknown','before-sr-caller-linear','before-sr-caller-pq','before-sr-caller-wrong-view','before-sr-caller-wrong-color','before-sr-caller-wrong-extent','before-sr-caller-closed-scope','before-sr-neo-unknown','before-sr-neo-guide-reject','before-sr-neo-srgb','before-sr-neo-gamma-reject')][string[]]$Cases = @('interop','skip','native','before-sr','before-sr-typeless','before-sr-auto','before-sr-default','before-sr-off','before-sr-other'),
+    [ValidateSet('interop','release','skip','native','before-sr','before-sr-typeless','before-sr-auto','before-sr-default','before-sr-preloaded','before-sr-managed','before-sr-managed-default','before-sr-managed-cas','before-sr-managed-off','before-sr-managed-missing','before-sr-managed-bad','before-sr-off','before-sr-other','legacy-shutdown','before-sr-caller-srgb','before-sr-caller-unknown','before-sr-caller-linear','before-sr-caller-pq','before-sr-caller-wrong-view','before-sr-caller-wrong-color','before-sr-caller-wrong-extent','before-sr-caller-closed-scope','before-sr-neo-unknown','before-sr-neo-guide-reject','before-sr-neo-srgb','before-sr-neo-gamma-reject','before-sr-neo-mxao','before-sr-neo-mxao-signature','before-sr-neo-mxao-flip-y','before-sr-neo-mxao-flip-y-reverse-z','before-sr-neo-mxao-native-flip-y','before-sr-neo-mxao-off','before-sr-neo-mxao-gamma-reject','before-sr-neo-mxao-source-values','before-sr-neo-mxao-native-source-values','before-sr-neo-mxao-reload-source-values','before-sr-neo-mxao-transition-source-values')][string[]]$Cases = @('interop','skip','native','before-sr','before-sr-typeless','before-sr-auto','before-sr-default','before-sr-off','before-sr-other'),
     [switch]$IncludeShutdown,
     [string]$OutputDirectory,
     [string]$CorePath = 'D:/APPS/test/TEST/HoYoShadeHub_Portable_1.4.5.0_x64_Full/HoYoShade/ReShade64.dll',
     [string]$NeoRoot,
     [string]$NeoArtifact,
+    [switch]$IsolateManagedConfig,
+    [switch]$DllRelativeHoYoShade,
+    [switch]$LauncherHoYoShade,
+    [string]$ExtractedHoYoShadeBundle,
     [string]$DevCmd = 'D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+$testPackagedCas = [bool]$ExtractedHoYoShadeBundle
+if ($testPackagedCas) {
+    if ($Artifact -or $IsolateManagedConfig -or $PSBoundParameters.ContainsKey('Cases')) {
+        throw 'The extracted bundle supplies its own DLL, configuration and CAS case'
+    }
+    $ExtractedHoYoShadeBundle = (Resolve-Path -LiteralPath $ExtractedHoYoShadeBundle).Path
+    $Artifact = Join-Path $ExtractedHoYoShadeBundle 'OptiScaler.dll'
+    $Cases = @('before-sr-managed-cas')
+    $DllRelativeHoYoShade = $true
+} elseif ($DllRelativeHoYoShade -and ($IsolateManagedConfig -or @($Cases | Where-Object { $_ -notin 'before-sr-managed','before-sr-managed-default' }).Count)) {
+    throw 'DLL-relative fixtures support before-sr-managed and before-sr-managed-default without a config override'
+} elseif ($Cases -contains 'before-sr-managed-cas') {
+    throw 'The CAS case requires -ExtractedHoYoShadeBundle'
+}
+if ($LauncherHoYoShade -and ($DllRelativeHoYoShade -or $IsolateManagedConfig -or @($Cases | Where-Object {
+    $_ -notin 'before-sr-managed','before-sr-neo-mxao-source-values','before-sr-neo-mxao-native-source-values','before-sr-neo-mxao-transition-source-values'
+}).Count)) {
+    throw 'Launcher library cases require the managed probe or a Neo MXAO source-values case without any config override'
+}
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 if (!$Artifact) { $Artifact = Join-Path $root 'build/out/OptiScaler.dll' }
 $artifactPath = (Get-Item -LiteralPath $Artifact).FullName
@@ -34,7 +57,7 @@ $exe = Join-Path $runRoot 'F6EvalReceiptHost.exe'
 $hostSnapshot = Join-Path $runRoot 'host-source'
 $hostInputs = @()
 foreach ($relative in @('F6EvalReceiptV1.h','NeoBeforeSrV1.h','tests/F6EvalReceiptHost.cpp',
-    'tests/NeoBeforeSrCallerFixture.h','tests/NeoBeforeSrCallerFixture.cpp','tests/F6NeoBeforeSrHost.inl')) {
+    'tests/NeoBeforeSrCallerFixture.h','tests/NeoBeforeSrCallerFixture.cpp','tests/F6NeoBeforeSrHost.inl','tests/F6NeoMxaoHost.inl')) {
     $original = Join-Path $root "OptiScaler/inputs/$relative"
     $target = Join-Path $hostSnapshot "OptiScaler/inputs/$relative"
     $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
@@ -82,18 +105,35 @@ $neoCompile = ''
 if ($realNeo) {
     if (!$NeoArtifact) { throw 'Actual Neo case requires -NeoArtifact' }
     Copy-Item -LiteralPath $NeoArtifact -Destination (Join-Path $binaryRoot 'Dx11FsrBridge.dll')
-    $neoCompile = '/DF6_NEO_BEFORE_SR_HOST /I"' + $neoSnapshot + '"'
+    $neoCompile = '/DF6_NEO_BEFORE_SR_HOST /I"' + $neoSnapshot + '" /external:I"' + (Join-Path $root 'OptiScaler') + '" /external:W0'
 }
 $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /utf-8 /std:c++20 /EHsc /W4 /WX /Od {5} /I"{1}" /Fe:"{2}" /Fo:"{3}/" "{4}" /link d3d11.lib d3dcompiler.lib user32.lib dxgi.lib' -f $DevCmd,$sdk,$exe,$runRoot,$source,$neoCompile
 & cmd.exe /d /s /c $command *> $compileLog
 if ($LASTEXITCODE -ne 0) { Get-Content -LiteralPath $compileLog; throw 'F6 V1 host compilation failed' }
+$mxaoInputs = $null
+if (@($Cases | Where-Object { $_.StartsWith('before-sr-neo-mxao') }).Count) {
+    $sourceEffects = Join-Path (Split-Path $CorePath -Parent) 'reshade-shaders/Shaders/iMMERSE'
+    $fixtureEffects = Join-Path $binaryRoot 'mxao'
+    $null = [IO.Directory]::CreateDirectory($fixtureEffects)
+    foreach ($asset in @('MartysMods_LAUNCHPAD.fx','MartysMods_MXAO.fx','MartysMods')) {
+        Copy-Item -LiteralPath (Join-Path $sourceEffects $asset) -Destination $fixtureEffects -Recurse
+    }
+    $sourceTextures = Join-Path (Split-Path $CorePath -Parent) 'reshade-shaders/Textures/iMMERSE'
+    foreach ($asset in @('iMMERSE_bluenoise_opt.png','iMMERSE_bluenoise_temporal.png')) {
+        Copy-Item -LiteralPath (Join-Path $sourceTextures $asset) -Destination $fixtureEffects
+    }
+    $mxaoInputs = @(Get-ChildItem -LiteralPath $fixtureEffects -Recurse -File | ForEach-Object {
+        [pscustomobject]@{ Path=[IO.Path]::GetRelativePath($fixtureEffects,$_.FullName); SHA256=(Get-FileHash -LiteralPath $_.FullName).Hash }
+    })
+    $mxaoInputs | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runRoot 'mxao-shaders.json') -Encoding utf8
+}
 $rows = @()
-function Get-FixtureSelection([string]$Directory)
+function Get-FixtureSelection([string]$Directory, [string]$ConfigName, [string]$PresetName)
 {
     # Compare authored values, allowing the core to add defaults and normalize
     # path spelling. Byte hashes would mistake these changes for lost settings.
     $values = @{}
-    foreach ($name in @('ReShade.ini','preset.ini')) {
+    foreach ($name in @($ConfigName,$PresetName)) {
         $section = ''
         foreach ($line in [IO.File]::ReadAllLines((Join-Path $Directory $name))) {
             if ($line -match '^\s*\[([^]]+)\]\s*$') { $section = $Matches[1]; continue }
@@ -103,45 +143,126 @@ function Get-FixtureSelection([string]$Directory)
         }
     }
     [ordered]@{
-        EffectSearchPaths = [IO.Path]::GetFullPath($values['ReShade.ini/GENERAL/EffectSearchPaths'], $Directory)
-        PresetPath = [IO.Path]::GetFullPath($values['ReShade.ini/GENERAL/PresetPath'], $Directory)
-        TutorialProgress = $values['ReShade.ini/OVERLAY/TutorialProgress']
-        Techniques = $values['preset.ini//Techniques']
-        TechniqueSorting = $values['preset.ini//TechniqueSorting']
+        EffectSearchPaths = if ($values["$ConfigName/GENERAL/EffectSearchPaths"]) {
+            [IO.Path]::GetFullPath($values["$ConfigName/GENERAL/EffectSearchPaths"], $Directory)
+        }
+        PresetPath = [IO.Path]::GetFullPath($values["$ConfigName/GENERAL/PresetPath"], $Directory)
+        TutorialProgress = $values["$ConfigName/OVERLAY/TutorialProgress"]
+        PreprocessorDefinitions = [string]$values["$ConfigName/GENERAL/PreprocessorDefinitions"]
+        PresetDefinitions = [string]$values["$PresetName//PreprocessorDefinitions"]
+        Techniques = $values["$PresetName//Techniques"]
+        TechniqueSorting = $values["$PresetName//TechniqueSorting"]
     } | ConvertTo-Json -Compress
 }
 foreach ($case in $Cases)
 {
     $path = Join-Path $runRoot $case
     $null = [IO.Directory]::CreateDirectory($path)
-    $null = New-Item -ItemType HardLink -Path (Join-Path $path 'OptiScaler.dll') -Target $fixtureArtifact
+    $launcherRoot = Join-Path $path 'Launcher library'
+    $moduleDir = if ($LauncherHoYoShade) { Join-Path $launcherRoot 'cache/games/hk4e_cn/OptiRuntime/fixture/OptiScaler' }
+        elseif ($DllRelativeHoYoShade) { Join-Path $path 'moved, F6' } else { $path }
+    $bundleDir = if ($LauncherHoYoShade) { Join-Path $launcherRoot 'HoYoShade' } else { Join-Path $moduleDir 'HoYoShade' }
+    $null = [IO.Directory]::CreateDirectory($moduleDir)
+    $modulePath = Join-Path $moduleDir 'OptiScaler.dll'
+    $null = New-Item -ItemType HardLink -Path $modulePath -Target $fixtureArtifact
     $null = New-Item -ItemType HardLink -Path (Join-Path $path 'nvngx_dlss.dll') -Target $fixtureRuntime
     $callerFixture = $case.StartsWith('before-sr-caller-')
     $neoFixture = $case.StartsWith('before-sr-neo-')
+    $mxaoFixture = $case.StartsWith('before-sr-neo-mxao')
+    $nativeMxao = $case.StartsWith('before-sr-neo-mxao-native-')
+    $reloadMxao = $case -eq 'before-sr-neo-mxao-reload-source-values'
+    $transitionMxao = $case -eq 'before-sr-neo-mxao-transition-source-values'
+    $sourceValues = $mxaoFixture -and $case.EndsWith('-source-values')
     $managedFixture = $neoFixture -or $callerFixture -or $case.StartsWith('before-sr-managed')
-    $expectsAdmission = $case -in @('before-sr-typeless','before-sr-auto','before-sr-default','before-sr-preloaded','before-sr-managed','before-sr-managed-default','before-sr-caller-srgb','before-sr-neo-srgb')
-    if ($expectsAdmission -or $managedFixture) {
+    $configName = if ($managedFixture -and $IsolateManagedConfig) { 'BeforeSr.ini' } else { 'ReShade.ini' }
+    $configRoot = if ($DllRelativeHoYoShade) { $bundleDir } else { $path }
+    $configPath = Join-Path $configRoot $configName
+    $presetName = if ($testPackagedCas) { 'Presets/BeforeSR-Default.ini' } else { 'preset.ini' }
+    $mxaoTransform = switch ($case) {
+        { $_ -in @('before-sr-neo-mxao-flip-y','before-sr-neo-mxao-native-flip-y') } { 2 }
+        'before-sr-neo-mxao-flip-y-reverse-z' { 3 }
+        default { 0 }
+    }
+    $mxaoExpected = $sourceValues -or $mxaoTransform -ne 0 -or $case -in @('before-sr-neo-mxao','before-sr-neo-mxao-signature')
+    $expectsAdmission = $testPackagedCas -or ($mxaoExpected -and !$nativeMxao -and !$sourceValues) -or $case -in @('before-sr-typeless','before-sr-auto','before-sr-default','before-sr-preloaded','before-sr-managed','before-sr-managed-default','before-sr-caller-srgb','before-sr-neo-srgb','before-sr-neo-mxao-off')
+    if ($testPackagedCas) {
+        Copy-Item -LiteralPath (Join-Path $ExtractedHoYoShadeBundle 'HoYoShade') -Destination $moduleDir -Recurse
+        $defaultPreset = Join-Path $bundleDir $presetName
+        if ([IO.File]::ReadAllText($defaultPreset).Trim() -ne 'Techniques=') { throw 'Expected a disabled package preset' }
+        [IO.File]::WriteAllText($defaultPreset, "Techniques=ContrastAdaptiveSharpen@CAS.fx`n")
+    } elseif ($expectsAdmission -or $managedFixture) {
         $coreHash = (Get-FileHash -LiteralPath $CorePath -Algorithm SHA256).Hash
         if ($coreHash -ne '0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7') {
             throw 'Typeless receipt host requires the pinned ReShade core'
         }
-        $null = [IO.Directory]::CreateDirectory((Join-Path $path 'HoYoShade'))
+        $null = [IO.Directory]::CreateDirectory($bundleDir)
         if ($case -eq 'before-sr-managed-bad') {
             [IO.File]::WriteAllText((Join-Path $path 'HoYoShade/ReShade64.dll'), 'wrong core identity fixture')
         } elseif ($case -ne 'before-sr-managed-missing') {
             if (!(Test-Path -LiteralPath $fixtureCore)) { Copy-Item -LiteralPath $CorePath -Destination $fixtureCore }
-            $null = New-Item -ItemType HardLink -Path (Join-Path $path 'HoYoShade/ReShade64.dll') -Target $fixtureCore
+            $null = New-Item -ItemType HardLink -Path (Join-Path $bundleDir 'ReShade64.dll') -Target $fixtureCore
         }
         if ($managedFixture) {
-            Copy-Item -LiteralPath (Join-Path $root 'OptiScaler/integration/tests/before-sr/Probe.fx') -Destination $path
-            [IO.File]::WriteAllText((Join-Path $path 'preset.ini'), "Techniques=Probe@Probe.fx`nTechniqueSorting=Probe@Probe.fx`n")
-            [IO.File]::WriteAllText((Join-Path $path 'ReShade.ini'), "[GENERAL]`nEffectSearchPaths=$path`nPresetPath=$path/preset.ini`n[OVERLAY]`nTutorialProgress=4`n")
+            if ($mxaoFixture) {
+                $order = 'MartysMods_Launchpad@MartysMods_LAUNCHPAD.fx,MartysMods_MXAO@MartysMods_MXAO.fx'
+                $techniques = if ($case -eq 'before-sr-neo-mxao-off') { '' } else { $order }
+                $effectsRoot = $fixtureEffects
+                $reversed = [int]($mxaoTransform -ne 3)
+                $flipped = [int]($mxaoTransform -ne 0)
+                $definitions = "PreprocessorDefinitions=RESHADE_DEPTH_INPUT_IS_REVERSED=$reversed,RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN=$flipped`n"
+                $preset = "Techniques=$techniques`nTechniqueSorting=$order`nPreprocessorDefinitions=MXAO_USE_LAUNCHPAD_NORMALS=1`n[MartysMods_LAUNCHPAD.fx]`nNORMALS_MODE=1`nHOYO_NORMAL_RADIUS=1.19`n[MartysMods_MXAO.fx]`nHOYO_NORMAL_BLEND=1`n"
+                if ($LauncherHoYoShade) {
+                    # Match a launcher-generated game INI with neither search paths nor depth defines.
+                    $definitions = ''
+                    $shaderDir = Join-Path $bundleDir 'reshade-shaders/Shaders/iMMERSE'
+                    $textureDir = Join-Path $bundleDir 'reshade-shaders/Textures/iMMERSE'
+                    $null = [IO.Directory]::CreateDirectory($shaderDir)
+                    $null = [IO.Directory]::CreateDirectory($textureDir)
+                    foreach ($asset in Get-ChildItem -LiteralPath $fixtureEffects) {
+                        $destination = if ($asset.Extension -eq '.png') { $textureDir } else { $shaderDir }
+                        Copy-Item -LiteralPath $asset.FullName -Destination $destination -Recurse
+                    }
+                }
+            } elseif ($DllRelativeHoYoShade -or $LauncherHoYoShade) {
+                $effectsRoot = Join-Path $bundleDir 'reshade-shaders/Shaders/probe'
+                $textureRoot = Join-Path $bundleDir 'reshade-shaders/Textures/probe'
+                $null = [IO.Directory]::CreateDirectory($effectsRoot)
+                $null = [IO.Directory]::CreateDirectory($textureRoot)
+                Copy-Item -LiteralPath (Join-Path $root 'OptiScaler/integration/tests/before-sr/Probe.fx') -Destination $effectsRoot
+                # 1x1 uncompressed RGB BMP, red = 32. The GPU pixel check needs this file.
+                [IO.File]::WriteAllBytes((Join-Path $textureRoot 'bundle-probe.bmp'), [Convert]::FromHexString(
+                    '424D3A00000000000000360000002800000001000000010000000100180000000000040000000000000000000000000000000000000000002000'))
+                $effectsRoot = 'reshade-shaders/Shaders/**'
+                $definitions = "PreprocessorDefinitions=F6_DLL_RELATIVE_PROBE=1`n"
+                $preset = "Techniques=Probe@Probe.fx`nTechniqueSorting=Probe@Probe.fx`n"
+            } else {
+                Copy-Item -LiteralPath (Join-Path $root 'OptiScaler/integration/tests/before-sr/Probe.fx') -Destination $path
+                $effectsRoot = $path
+                $definitions = ''
+                $preset = "Techniques=Probe@Probe.fx`nTechniqueSorting=Probe@Probe.fx`n"
+            }
+            [IO.File]::WriteAllText((Join-Path $configRoot $presetName), $preset)
+            $colorPolicy = if ($sourceValues) { "[F6_BEFORE_SR]`nUnknownTransfer=SourceValues`n" } else { '' }
+            $effectSearch = $effectsRoot
+            if ($reloadMxao) {
+                Copy-Item -LiteralPath (Join-Path $root 'OptiScaler/integration/tests/before-sr/ReloadProbe.fx') `
+                    -Destination (Join-Path $path 'ReloadProbe.fx.disabled')
+                $effectSearch += ",$path"
+            }
+            $textureSearch = if ($DllRelativeHoYoShade) { 'reshade-shaders/Textures/**' } else { $effectsRoot }
+            $seedPath = if ($DllRelativeHoYoShade) { 'preset.ini' } else { "$path/preset.ini" }
+            $searchConfig = if (!$LauncherHoYoShade) { "EffectSearchPaths=$effectSearch`nTextureSearchPaths=$textureSearch`n" }
+            [IO.File]::WriteAllText($configPath, "[GENERAL]`n$definitions${searchConfig}PresetPath=$seedPath`n[OVERLAY]`nTutorialProgress=4`n$colorPolicy")
+            if ($IsolateManagedConfig) {
+                [IO.File]::WriteAllText((Join-Path $path 'ReShade.ini'), "[OVERLAY]`nTutorialProgress=4`n")
+            }
         }
     }
-    $backend = if ($case -eq 'native') { 'dlss' } else { 'dlss_12' }
+    $backend = if ($case -eq 'native' -or $nativeMxao) { 'dlss' } else { 'dlss_12' }
     $skip = if ($case -eq 'skip') { '2' } else { 'auto' }
     $enabledLine = switch ($case) {
         { $_.StartsWith('before-sr-caller-') -or $_.StartsWith('before-sr-neo-') } { 'Enabled=true' }
+        'before-sr-managed-cas' { 'Enabled=true' }
         { $_ -in @('before-sr-default','before-sr-managed-default') } { '' } # Absent key, not an explicit false.
         'before-sr-auto' { 'Enabled=auto' }
         { $_ -in @('before-sr','before-sr-typeless','before-sr-preloaded','before-sr-other','before-sr-managed','before-sr-managed-missing','before-sr-managed-bad') } { 'Enabled=true' }
@@ -178,10 +299,10 @@ LogToConsole=false
 LogToNGX=true
 LogLevel=1
 LogAsync=false
-LogFileName=./OptiScaler.log
+LogFileName=$path/OptiScaler.log
 "@
-    [IO.File]::WriteAllText((Join-Path $path 'OptiScaler.ini'), $ini, [Text.UTF8Encoding]::new($false))
-    $hostArguments = @('OptiScaler.dll', $case)
+    [IO.File]::WriteAllText((Join-Path $moduleDir 'OptiScaler.ini'), $ini, [Text.UTF8Encoding]::new($false))
+    $hostArguments = @('"' + $modulePath + '"', $case)
     if ($callerFixture) {
         $null = New-Item -ItemType HardLink -Path (Join-Path $path 'NeoBeforeSrCallerFixture.dll') -Target $callerDll
         $hostArguments += 'NeoBeforeSrCallerFixture.dll'
@@ -190,15 +311,22 @@ LogFileName=./OptiScaler.log
         $null = New-Item -ItemType HardLink -Path (Join-Path $path 'Dx11FsrBridge.dll') -Target (Join-Path $binaryRoot 'Dx11FsrBridge.dll')
     }
     if ($IncludeShutdown) { $hostArguments += 'shutdown' }
-    $selectionBefore = if ($managedFixture) { Get-FixtureSelection $path } else { $null }
+    $selectionBefore = if ($managedFixture) { Get-FixtureSelection $configRoot $configName $presetName } else { $null }
     $caseExe = $exe
     if ($managedFixture) {
-        $caseExe = Join-Path $path 'F6EvalReceiptHost.exe'
+        $caseExe = if ($DllRelativeHoYoShade -or $LauncherHoYoShade) { Join-Path $path ('F6PortableFixture-' + [Guid]::NewGuid().ToString('N') + '.exe') }
+            else { Join-Path $path 'F6EvalReceiptHost.exe' }
         Copy-Item -LiteralPath $exe -Destination $caseExe
     }
-    $process = Start-Process -FilePath $caseExe -ArgumentList $hostArguments -WorkingDirectory $path `
-        -RedirectStandardOutput (Join-Path $path 'stdout.log') -RedirectStandardError (Join-Path $path 'stderr.log') `
-        -WindowStyle Hidden -PassThru
+    $savedOverride = $env:F6_BEFORE_SR_CONFIG
+    try {
+        $env:F6_BEFORE_SR_CONFIG = if ($managedFixture -and $IsolateManagedConfig) { $configPath } else { $null }
+        $process = Start-Process -FilePath $caseExe -ArgumentList $hostArguments -WorkingDirectory $path `
+            -RedirectStandardOutput (Join-Path $path 'stdout.log') -RedirectStandardError (Join-Path $path 'stderr.log') `
+            -WindowStyle Hidden -PassThru
+    } finally {
+        $env:F6_BEFORE_SR_CONFIG = $savedOverride
+    }
     $null = $process.Handle
     $complete = $process.WaitForExit(60000)
     if (!$complete) { $process.Kill(); $process.WaitForExit() }
@@ -218,15 +346,56 @@ LogFileName=./OptiScaler.log
         $passed = $passed -and $(if ($managedFixture) { $admission.Count -ge 6 } else { $admission.Count -eq 6 })
     }
     $effects = @()
-    if ($case -eq 'before-sr-neo-srgb') {
-        $effects = @(Select-String -LiteralPath (Join-Path $path 'OptiScaler.log') `
-            -Pattern 'HoYoShade stage owned render submitted .*effects_executed=true' | ForEach-Object Line)
+    $nativeWarmup = $null
+    if ($testPackagedCas -or $case -eq 'before-sr-neo-srgb' -or $mxaoExpected) {
+        $submissionPattern = if ($nativeMxao) {
+            $domain = if ($sourceValues) { 'source_values=true ' } else { '' }
+            'HoYoShade BeforeSR native executed ' + $domain + ".*techniques=2 .*depth_bound=true depth_transform=$mxaoTransform"
+        } elseif ($mxaoExpected) {
+            $depthTransformEvidence = if ($mxaoTransform) { "depth_transform=$mxaoTransform " } else { '' }
+            'HoYoShade stage owned render submitted stage=before-sr .*techniques=2 .*effects_executed=true depth_bound=true ' + $depthTransformEvidence
+        } else { 'HoYoShade stage owned render submitted .*techniques=1 .*effects_executed=true' }
+        $logPath = Join-Path $path 'OptiScaler.log'
+        $submissions = @(Select-String -LiteralPath $logPath -Pattern $submissionPattern)
+        $effects = @($submissions | ForEach-Object Line)
         # Production execution logs are sampled; all six filtered outputs are
         # independently checked by the host, so one real submission proves the path.
         $passed = $passed -and $effects.Count -ge 1
+        if ($nativeMxao) {
+            $nativeWarmup = Select-String -LiteralPath $logPath `
+                -Pattern 'HoYoShade BeforeSR native warmup submitted stream=\d+ frame=\d+ techniques=2\s*$' |
+                Select-Object -First 1
+            $passed = $passed -and $null -ne $nativeWarmup -and $nativeWarmup.LineNumber -lt $submissions[0].LineNumber
+        }
+    } elseif ($case -eq 'before-sr-neo-mxao-off') {
+        $passed = $passed -and !(Select-String -LiteralPath (Join-Path $path 'OptiScaler.log') `
+            -Pattern 'HoYoShade stage owned render submitted .*effects_executed=true' -Quiet)
+    }
+    $sourceValuesOutput = @()
+    if ($sourceValues -and !$nativeMxao) {
+        $logPath = Join-Path $path 'OptiScaler.log'
+        $admitted = Select-String -LiteralPath $logPath -Pattern 'input_query=current-input .*input_transfer=0 .*producer_color=source-values .*sdr=false ' -Quiet
+        $sourceValuesOutput = @(Select-String -LiteralPath $logPath -Pattern 'BeforeSR DLSS output delivered .*techniques=2 depth_bound=true' | ForEach-Object Line)
+        $passed = $passed -and $admitted -and $sourceValuesOutput.Count -ge 1
+    }
+    $reloadEvidence = $null
+    if ($reloadMxao) {
+        $log = [IO.File]::ReadAllText((Join-Path $path 'OptiScaler.log'))
+        $receipts = [regex]::Matches($log, 'F6 evaluate receipt v1 request=(\d+) handle=(\S+) .*?provider_frame=(\d+) status=(\d+) result=(\w+)')
+        $continuous = $receipts.Count -ge 7
+        for ($i = 0; $i -lt $receipts.Count; ++$i) {
+            $r = $receipts[$i].Groups
+            $continuous = $continuous -and [int]$r[1].Value -eq ($i + 1) -and
+                $r[2].Value -eq $receipts[0].Groups[2].Value -and [int]$r[3].Value -eq ($i + 1) -and
+                $r[4].Value -eq '2' -and $r[5].Value -eq '1'
+        }
+        $restored = [regex]::Match($log, '(?m)HoYoShade BeforeSR selection changed during render; source color restored frame=\d+ fence_value=\d+')
+        $reloadEvidence = [pscustomobject]@{ Receipts=$receipts.Count; Continuous=$continuous; Restored=$restored.Value }
+        $passed = $passed -and $continuous -and $restored.Success -and
+            $stdout.Contains('neo reload: expired=1 resumed_depth_scored=3')
     }
     $rejection = @()
-    if (($neoFixture -or $callerFixture) -and !$expectsAdmission) {
+    if (($neoFixture -or $callerFixture) -and !$expectsAdmission -and !$nativeMxao -and !$sourceValues) {
         $logPath = Join-Path $path 'OptiScaler.log'
         if (Test-Path -LiteralPath $logPath) {
             $reason = switch ($case) {
@@ -240,13 +409,37 @@ LogFileName=./OptiScaler.log
             $passed = $passed -and $rejection.Count -eq 6 -and !$executed
         } else { $passed = $false }
     }
+    $transitionEvidence = $null
+    if ($transitionMxao) {
+        $log = [IO.File]::ReadAllText((Join-Path $path 'OptiScaler.log'))
+        $ownedGenerations = @([regex]::Matches($log, 'HoYoShade runtime observed generation=(\d+)') |
+            ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+        $receipts = [regex]::Matches($log, 'F6 evaluate receipt v1 request=(\d+) .*?status=(\d+) result=(\w+)')
+        $continuous = $receipts.Count -ge 6
+        for ($i = 0; $i -lt $receipts.Count; ++$i) {
+            $r = $receipts[$i].Groups
+            $continuous = $continuous -and [int]$r[1].Value -eq ($i + 1) -and $r[2].Value -eq '2' -and $r[3].Value -eq '1'
+        }
+        # The host scores moving AO pixels in both scenes; delivery log lines are sampled.
+        $transitionEvidence = [pscustomobject]@{ OwnedGenerations=$ownedGenerations; Receipts=$receipts.Count; Continuous=$continuous }
+        $passed = $passed -and $ownedGenerations.Count -ge 2 -and $continuous
+    }
     $configCount = $null
     $selectionPreserved = $null
     if ($managedFixture) {
         $configs = @(Get-ChildItem -LiteralPath $path -Filter 'ReShade*.ini' -File -Recurse)
         $configCount = $configs.Count
-        $selectionPreserved = $selectionBefore -eq (Get-FixtureSelection $path)
-        $passed = $passed -and $configCount -eq 1 -and $configs[0].FullName -eq (Join-Path $path 'ReShade.ini') -and $selectionPreserved
+        $selectionPreserved = $selectionBefore -eq (Get-FixtureSelection $configRoot $configName $presetName)
+        $expectedIni = Join-Path $configRoot 'ReShade.ini'
+        $passed = $passed -and $configCount -eq 1 -and $configs[0].FullName -eq $expectedIni -and $selectionPreserved
+        if ($DllRelativeHoYoShade) {
+            $passed = $passed -and (Select-String -LiteralPath (Join-Path $path 'OptiScaler.log') `
+                -SimpleMatch 'unknown_transfer=reject asset_layout=dll-relative' -Quiet)
+        }
+        if ($IsolateManagedConfig -and $case -notin @('before-sr-managed-missing','before-sr-managed-bad','before-sr-managed-off')) {
+            $passed = $passed -and (Select-String -LiteralPath (Join-Path $path 'OptiScaler.log') `
+                -SimpleMatch "main_ini=$configPath ownership=f6" -Quiet)
+        }
         if ($case -in @('before-sr-managed-missing','before-sr-managed-bad')) {
             $passed = $passed -and (Select-String -LiteralPath (Join-Path $path 'OptiScaler.log') `
                 -SimpleMatch 'result=core-disk-identity-rejected accepted=false' -Quiet)
@@ -258,13 +451,17 @@ LogFileName=./OptiScaler.log
         MainIniCount=$configCount; AuthoredSelectionPreserved=$selectionPreserved
         AdmissionEvidence=$admission
         EffectsExecuted=$effects.Count; EffectsEvidence=$effects
+        SourceValuesDlssOutput=$sourceValuesOutput
+        ReloadEvidence=$reloadEvidence
+        TransitionEvidence=$transitionEvidence
+        NativeWarmupEvidence=$(if ($null -ne $nativeWarmup) { $nativeWarmup.Line })
         VendorShutdownExercised=([bool]$IncludeShutdown -or $case -eq 'legacy-shutdown')
-        ArtifactSHA256=(Get-FileHash -LiteralPath (Join-Path $path 'OptiScaler.dll')).Hash
+        ArtifactSHA256=(Get-FileHash -LiteralPath $modulePath).Hash
         CallerSHA256=$(if ($callerFixture) { (Get-FileHash -LiteralPath $callerDll).Hash } else { $null })
         NeoSHA256=$(if ($neoFixture) { (Get-FileHash -LiteralPath (Join-Path $path 'Dx11FsrBridge.dll')).Hash } else { $null })
         RejectionEvidence=$rejection
         RuntimeSHA256=(Get-FileHash -LiteralPath (Join-Path $path 'nvngx_dlss.dll')).Hash
-        IniSHA256=(Get-FileHash -LiteralPath (Join-Path $path 'OptiScaler.ini')).Hash
+        IniSHA256=(Get-FileHash -LiteralPath (Join-Path $moduleDir 'OptiScaler.ini')).Hash
         Evidence=@($stdout -split '\r?\n' | Where-Object { $_ -match '^(receipt |target |before_sr |neo |PASS |FAIL:)' })
     }
     $process.Dispose()

@@ -20,6 +20,9 @@
 
 class IFeature_Dx12 : public virtual IFeature
 {
+  public:
+    enum class OutputPolicy { Observe, RequireCompleteChain };
+
   private:
     // Immutable, call-local context: no member/TLS slot can survive a failed
     // Evaluate, exception, early return or a nested un-slotted call.
@@ -30,6 +33,7 @@ class IFeature_Dx12 : public virtual IFeature
         std::optional<UINT> recordingSlot;
         bool isolatePassResources;
         ID3D12Resource** recordedOutput = nullptr;
+        OutputPolicy outputPolicy = OutputPolicy::Observe;
     };
     bool EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters,
                              const EvaluateContext& context);
@@ -73,7 +77,7 @@ class IFeature_Dx12 : public virtual IFeature
     virtual NVSDK_NGX_Result TryRelease() { return NVSDK_NGX_Result_Success; }
     bool Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
     bool Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters,
-                  ID3D12Resource** recordedOutput = nullptr);
+                  ID3D12Resource** recordedOutput = nullptr, OutputPolicy outputPolicy = OutputPolicy::Observe);
     // Internal Bridge entry; the caller retains ownership of slot/fence admission.
     // The provider result still distinguishes a rebuild from recorded output.
     bool EvaluateForRecordingSlot(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters,

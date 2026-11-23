@@ -10,10 +10,13 @@
 #include <mutex>
 #include <atomic>
 #include <string>
+#include <array>
 
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_defs.h>
 #include "SharedInputRead.h"
+
+namespace taa { class SharedInputsDx11; }
 
 #define DX11_WITH_DX12_CACHED_FRAMES 2
 
@@ -125,23 +128,26 @@ class Dx11WithDx12
         D3D11_TEXTURE2D_RESOURCE_C Output[DX11_WITH_DX12_CACHED_FRAMES] = {};
         ID3D11Resource* ParamOutput[DX11_WITH_DX12_CACHED_FRAMES] = {};
         UINT64 frameId = 0;
+        bool DirectTaaInputs = false;
     };
 
     inline static D3D11_UPSCALER_RESOURCE_CACHE_C UpscalerResourceCache = {};
+    // Retain the upload cache when a TAA slot temporarily supplies its inputs.
+    inline static std::array<D3D11_TEXTURE2D_RESOURCE_C, 3> StagedInputs;
     inline static UINT UpscalerFrameIndex = 0;
     inline static UINT64 UpscalerLocalFrameId = 0;
     inline static UINT64 LastPreparedUpscalerFrameId = 0;
     inline static ResourceMask LastPreparedUpscalerMask = ResourceMask::None;
 
     static bool CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTURE2D_RESOURCE_C* OutResource, bool InCopy,
-                                      bool InDepth, bool InDontUseNTShared);
+                                      bool InDepth, bool InDontUseNTShared, bool forcePrivateCopy = false);
 
     static bool OpenHandle(std::string name, ID3D12Device* dx12Device, ID3D11Resource* resource,
                            D3D11_TEXTURE2D_RESOURCE_C* shared);
 
     static bool PrepareTextureFrom11To12(const std::string& name, ID3D12Device* dx12Device, ID3D11Resource* resource,
                                          D3D11_TEXTURE2D_RESOURCE_C* shared, bool copy, bool depth,
-                                         bool dontUseNTShared, UINT64 frameId);
+                                         bool dontUseNTShared, UINT64 frameId, bool forcePrivateCopy = false);
 
     static D3D11_UPSCALER_RESOURCE_CACHE_C& GetUpscalerResourceCache();
 
@@ -155,10 +161,12 @@ class Dx11WithDx12
     static bool ResetUpscalerResourceCache(bool releaseSyncResources = false);
     static interop::SharedInputReadRef AcquireUpscalerInputRead(ID3D12CommandQueue*, ID3D12Fence*, uint64_t ready,
         uint64_t stream, uint64_t generation, uint64_t frame) noexcept;
+    static bool ReturnUpscalerInputReadToDx11(const interop::SharedInputReadRef&);
 
     static bool SyncDx11ToDx12();
     static bool SyncDx12ToDx11(ID3D12CommandQueue* completedReaderQueue = nullptr);
     static void BlockFgGuideWrites() noexcept { FgGuideWritesBlocked.store(true, std::memory_order_release); }
+    static bool SharedWritesBlocked() noexcept { return FgGuideWritesBlocked.load(std::memory_order_acquire); }
     // Frozen after this call's successful preparation. Borrowed only until its
     // synchronous copy returns; this is neither a resource owner nor a fence.
     struct OutputCopy
@@ -182,7 +190,8 @@ class Dx11WithDx12
 
     static PrepareResourcesResult PrepareUpscalerResources(const NVSDK_NGX_Parameter* parameters, ResourceMask mask,
                                                            UINT frameIndex, UINT64 frameId, bool dontUseNTShared,
-                                                           bool reactiveRequired, bool syncAfterPrepare);
+                                                           bool reactiveRequired, bool syncAfterPrepare,
+                                                           bool taaInput = false, const taa::SharedInputsDx11* taaSlot = nullptr);
 
     static ID3D12Device* GetD3D12Device();
     static ID3D12CommandQueue* GetD3D12CommandQueue();

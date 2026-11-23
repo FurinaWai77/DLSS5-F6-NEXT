@@ -1,4 +1,4 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 [CmdletBinding()]
 param(
     [string]$DevCmd = 'D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat',
@@ -19,9 +19,26 @@ $include = Join-Path $root 'OptiScaler/include'
 $simpleini = Join-Path $root 'external/simpleini'
 $env:VSLANG = '1033'
 $suites = @(
+    @{ Name = 'ZzmiDx12MeshWarp'; Source = 'OptiScaler/mods/zzmi/tests/mesh_warp.cpp'; AdditionalSource = @('OptiScaler/mods/zzmi/tests/pipeline_slots.cpp','OptiScaler/mods/zzmi/ZzmiDx12.cpp','OptiScaler/mods/zzmi/ZzmiMesh.cpp','OptiScaler/mods/zzmi/ZzmiOverlay.cpp','OptiScaler/mods/zzmi/ZzmiMaterial.cpp','OptiScaler/mods/zzmi/ZzmiVertexContract.cpp','OptiScaler/mods/gimi/GimiDds.cpp','OptiScaler/mods/gimi/GimiPlan.cpp','OptiScaler/mods/gimi/GimiConfig.cpp','OptiScaler/mods/gimi/GimiHostConfig.cpp','OptiScaler/mods/gimi/GimiIdentity.cpp','OptiScaler/mods/gimi/GimiFormats.cpp','OptiScaler/mods/gimi/GimiCommands.cpp','OptiScaler/mods/gimi/GimiUserState.cpp'); CompilerFlags = '/fp:precise /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING'; Libraries = ('user32.lib d3d12.lib dxgi.lib d3dcompiler.lib "{0}"' -f (Join-Path $root 'OptiScaler/library/detours/detours.lib')) },
+    @{ Name = 'MiKeyInput'; Source = 'OptiScaler/mods/gimi/tests/key_input.cpp'; AdditionalSource = @('OptiScaler/mods/gimi/GimiConfig.cpp', 'OptiScaler/mods/gimi/GimiHostConfig.cpp', 'OptiScaler/mods/gimi/GimiPlan.cpp', 'OptiScaler/mods/gimi/GimiCommands.cpp'); Optimization = '/O2'; CompilerFlags = '/fp:precise /D_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING'; CheckNoWindowsHeaders = $true },
+    @{ Name = 'MiModPicker'; Source = 'OptiScaler/menu/tests/MiModPickerTests.cpp'; CompilerFlags = '/DNOMINMAX /DWIN32_LEAN_AND_MEAN' },
+    @{ Name = 'Nvfp4Selection'; Source = 'OptiScaler/dlssnr/tests/nvfp4/fixture.cpp'; AdditionalSource = 'OptiScaler/dlssnr/NrNvfp4.cpp'; StubInclude = 'OptiScaler/dlssnr/tests/nvfp4/stubs' },
+    @{ Name = 'Nvfp4UploadLifetime'; Source = 'OptiScaler/dlssnr/tests/nvfp4/UploadLifetimeTests.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
+    @{ Name = 'Nvfp4DispatchAdmission'; Source = 'OptiScaler/dlssnr/tests/nvfp4/DispatchAdmissionTests.cpp'; StubInclude = 'OptiScaler/dlssnr/tests/nvfp4/stubs' },
     @{ Name = 'FrameOutputRate'; Source = 'OptiScaler/framegen/tests/FrameOutputRateTests.cpp' },
     @{ Name = 'FgRuntimeStatus'; Source = 'OptiScaler/framegen/tests/FgRuntimeStatusTests.cpp' },
+    @{ Name = 'GimiLanguage'; Source = 'OptiScaler/mods/gimi/tests/command_semantics.cpp'; AdditionalSource = @('OptiScaler/mods/gimi/GimiConfig.cpp', 'OptiScaler/mods/gimi/GimiHostConfig.cpp', 'OptiScaler/mods/gimi/GimiPlan.cpp', 'OptiScaler/mods/gimi/GimiCommands.cpp'); Optimization = '/O2'; CompilerFlags = '/fp:precise /D_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING'; CheckNoWindowsHeaders = $true },
+    @{ Name = 'GimiDiffusePrefilter'; Source = 'OptiScaler/mods/gimi/tests/diffuse_prefilter.cpp'; Optimization = '/O2' },
+    @{ Name = 'GimiDx11Plan'; Source = 'OptiScaler/mods/gimi/tests/dx11_plan.cpp'; AdditionalSource = @('OptiScaler/mods/gimi/GimiConfig.cpp', 'OptiScaler/mods/gimi/GimiHostConfig.cpp', 'OptiScaler/mods/gimi/GimiPlan.cpp', 'OptiScaler/mods/gimi/GimiDrawCache.cpp', 'OptiScaler/mods/gimi/GimiFormats.cpp', 'OptiScaler/mods/gimi/GimiIdentity.cpp'); CompilerFlags = '/DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING' },
+    @{ Name = 'MiTextBlend'; Source = 'OptiScaler/mods/gimi/tests/text_blend.cpp'; AdditionalSource = @('OptiScaler/mods/gimi/GimiConfig.cpp', 'OptiScaler/mods/gimi/GimiHostConfig.cpp', 'OptiScaler/mods/gimi/GimiPlan.cpp', 'OptiScaler/mods/gimi/GimiTextRender.cpp'); CompilerFlags = '/DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING'; Libraries = 'd3d11.lib dxgi.lib d3dcompiler.lib user32.lib' },
+    @{ Name = 'MiUserState'; Source = 'OptiScaler/mods/gimi/tests/user_state.cpp'; AdditionalSource = @('OptiScaler/mods/gimi/GimiConfig.cpp', 'OptiScaler/mods/gimi/GimiHostConfig.cpp', 'OptiScaler/mods/gimi/GimiPlan.cpp', 'OptiScaler/mods/gimi/GimiCommands.cpp', 'OptiScaler/mods/gimi/GimiUserState.cpp'); Optimization = '/O2'; CompilerFlags = '/fp:precise /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING'; Libraries = 'Shell32.lib Ole32.lib Uuid.lib' },
+    @{ Name = 'Dx11StateGuardWarp'; Source = 'OptiScaler/upscalers/tests/upstream-absorption/StateGuardWarpTests.cpp'; Libraries = 'd3d11.lib d3dcompiler.lib' },
+    @{ Name = 'Dx11ShaderOwnership'; Source = 'OptiScaler/upscalers/tests/upstream-absorption/ShaderOwnershipTests.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d11.lib' },
+    @{ Name = 'PresentQueue'; Source = 'OptiScaler/menu/tests/PresentQueueTests.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
+    @{ Name = 'DlssgGameInterface'; Source = 'OptiScaler/framegen/dlssg/tests/DlssgGameInterfaceTests.cpp' },
+    @{ Name = 'FactoryHookTarget'; Source = 'OptiScaler/hooks/tests/FactoryHookTargetTests.cpp'; Libraries = 'dxgi.lib' },
     @{ Name = 'TaaSourceOutput'; Source = 'OptiScaler/inputs/taa/tests/TaaSourceOutputTests.cpp' },
+    @{ Name = 'TaaFrameTiming'; Source = 'OptiScaler/inputs/taa/tests/TaaFrameTimingTests.cpp' },
     @{ Name = 'TaaAutomaticWarp'; Source = 'OptiScaler/inputs/taa/tests/TaaAutomaticWarpTests.cpp'; Libraries = 'd3d11.lib d3dcompiler.lib' },
     @{ Name = 'TaaProjectionJitter'; Source = 'OptiScaler/inputs/taa/tests/TaaProjectionJitterTests.cpp'; Libraries = 'd3d11.lib d3dcompiler.lib' },
     @{ Name = 'TaaShaderAnalysis'; Source = 'OptiScaler/inputs/taa/tests/TaaShaderAnalysisTests.cpp'; Libraries = 'd3dcompiler.lib' },
@@ -61,6 +78,7 @@ $suites = @(
     @{ Name = 'NrWatchedLists'; Source = 'OptiScaler/runtime/tests/NrWatchedListsTests.cpp' },
     @{ Name = 'GuideSourceMetadata'; Source = 'OptiScaler/runtime/tests/GuideSourceMetadataTests.cpp' },
     @{ Name = 'GuideCalibration'; Source = 'OptiScaler/runtime/tests/GuideCalibrationTests.cpp' },
+    @{ Name = 'GameHudlessWarp'; Source = 'OptiScaler/framegen/dlssg/tests/GameHudlessWarpTests.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'FgColourJoin'; Source = 'OptiScaler/framegen/dlssg/tests/FgColourJoinTests.cpp' },
     @{ Name = 'GuideCaptureWarp'; Source = 'OptiScaler/runtime/tests/GuideCaptureWarpTests.cpp'; AdditionalSource = 'OptiScaler/runtime/GuideCapture.cpp'; Libraries = 'd3d12.lib dxgi.lib d3dcompiler.lib'; StubInclude = 'build/common-core-tests' },
     @{ Name = 'GuidePreviewWarp'; Source = 'OptiScaler/runtime/tests/GuidePreviewWarpTests.cpp'; Libraries = 'd3d12.lib dxgi.lib d3dcompiler.lib'; StubInclude = 'build/common-core-tests' },
@@ -115,6 +133,10 @@ if ($SuiteName.Count) {
     $suites = @($suites | Where-Object { $_.Name -in $SuiteName })
 }
 
+if ('Dx11ShaderOwnership' -in $suites.Name) {
+    & $Python -B (Join-Path $root 'OptiScaler/upscalers/tests/upstream-absorption/prepare.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot extract current shader ownership implementation' }
+}
 if ('Dx11BackendBinding' -in $suites.Name) {
     & $Python -B (Join-Path $root 'OptiScaler/upscalers/tests/backend-binding/prepare.py')
     if ($LASTEXITCODE -ne 0) { throw 'Cannot extract actual DX11 backend/source binding' }
@@ -132,6 +154,10 @@ if ('BridgeRetirementWarp' -in $suites.Name) {
 if ('Dx11OutputCopy' -in $suites.Name) {
     & $Python -B (Join-Path $root 'OptiScaler/with_dx12/tests/output-copy/prepare.py')
     if ($LASTEXITCODE -ne 0) { throw 'Cannot extract current DX11 output copy implementation' }
+}
+if ('Nvfp4DispatchAdmission' -in $suites.Name) {
+    & $Python -B (Join-Path $root 'OptiScaler/dlssnr/tests/nvfp4/prepare_admission.py')
+    if ($LASTEXITCODE -ne 0) { throw 'NVFP4 full-model admission must precede GPU state changes' }
 }
 if ('NrReconfiguration' -in $suites.Name) {
     & $Python -B (Join-Path $root 'OptiScaler/dlssnr/tests/nr-reconfiguration/prepare.py') --emit
@@ -169,6 +195,11 @@ if ('LookControls' -in $suites.Name) {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare production Look controls fixture' }
 }
 
+if ('ZzmiDx12MeshWarp' -in $suites.Name) {
+    & $Python -B (Join-Path $root 'OptiScaler/menu/tests/test_zzmi_inspector.py')
+    if ($LASTEXITCODE -ne 0) { throw 'ZZMI inspector wiring failed' }
+}
+
 if ('ResourceFlipWarp' -in $suites.Name) {
     & (Join-Path $root 'OptiScaler/shaders/resource_flip/Generate-RFShader.ps1') -CheckOnly
 }
@@ -189,7 +220,9 @@ foreach ($suite in $suites) {
     $null = [IO.Directory]::CreateDirectory($suiteOutput)
     $obj = $suiteOutput + '/'
     $sources = '"' + $source + '"'
-    if ($suite.ContainsKey('AdditionalSource')) { $sources += ' "' + (Join-Path $root $suite.AdditionalSource) + '"' }
+    if ($suite.ContainsKey('AdditionalSource')) {
+        foreach ($additionalSource in @($suite.AdditionalSource)) { $sources += ' "' + (Join-Path $root $additionalSource) + '"' }
+    }
     # All arguments are local paths constructed above. One compiler owner runs
     # the suites in sequence. Graphics fixtures use real software WARP devices;
     # remaining suites are CPU-only. No SDK entry point or game is executed.
@@ -199,10 +232,33 @@ foreach ($suite in $suites) {
         $stub = Join-Path $root $suite.StubInclude
         $command = $command.Replace('cl /nologo', ('cl /I"{0}" /nologo' -f $stub))
     }
+    if ($suite.ContainsKey('Optimization')) { $command = $command.Replace('/Od ', ($suite.Optimization + ' ')) }
     if ($suite.ContainsKey('CompilerFlags')) { $command += ' ' + $suite.CompilerFlags }
+    if ($suite.Name -eq 'ZzmiDx12MeshWarp') {
+        $resource = Join-Path $suiteOutput 'ZzmiBuiltin.res'
+        $compileResource = 'pushd "{0}/OptiScaler" && rc /nologo /fo "{1}" mods\zzmi\ZzmiBuiltin.rc && popd && cl /nologo' -f $root,$resource
+        $command = $command.Replace('cl /nologo', $compileResource)
+        $command += ' "{0}/OptiScaler/mods/zzmi/ZzmiBuiltin.cpp" "{0}/OptiScaler/mods/zzmi/ZzmiSkinning.cpp" "{1}"' -f $root,$resource
+    }
+    if ($suite.ContainsKey('CheckNoWindowsHeaders')) { $command += ' /sourceDependencies "' + $suiteOutput + '/"' }
     if ($suite.ContainsKey('Libraries')) { $command += ' /link ' + $suite.Libraries }
     & cmd.exe /d /s /c $command
     if ($LASTEXITCODE -ne 0) { throw "CPU suite $($suite.Name) failed with exit $LASTEXITCODE" }
+    if ($suite.ContainsKey('CheckNoWindowsHeaders')) {
+        $dependencies = @(Get-ChildItem -LiteralPath $suiteOutput -Filter '*.json' -File)
+        $sourceCount = 1
+        if ($suite.ContainsKey('AdditionalSource')) { $sourceCount += @($suite.AdditionalSource).Count }
+        if ($dependencies.Count -ne $sourceCount) { throw "Missing compiler dependency evidence for $($suite.Name)" }
+        foreach ($dependency in $dependencies) {
+            $compiled = Get-Content -LiteralPath $dependency.FullName -Raw | ConvertFrom-Json
+            foreach ($header in $compiled.Data.Includes) {
+                if ([IO.Path]::GetFileName($header) -match '^(windows|d3d.*|dxgi.*|unknwn)\.h$') {
+                    throw "Portable language source $($compiled.Data.Source) imports $header"
+                }
+            }
+        }
+        Write-Output "$($suite.Name): all $sourceCount production/test translation units compile without Windows or graphics SDK headers"
+    }
     if ($suite.ContainsKey('ProcessEnvironment')) {
         $previous = [Environment]::GetEnvironmentVariable('OPTISCALER_HOOK_CPU_TIMING', 'Process')
         try {
@@ -232,13 +288,27 @@ foreach ($suite in $suites) {
     } else {
         & $exe
         if ($LASTEXITCODE -ne 0) { throw "CPU suite $($suite.Name) failed with exit $LASTEXITCODE" }
+        if ($suite.Name -eq 'ZzmiDx12MeshWarp') {
+            & $exe --phoenix-collar (Join-Path $root 'configs/zenless-zone-zero/PhoenixBodyB/BodyB.ini')
+            if ($LASTEXITCODE) { throw 'Phoenix Body B package regression' }
+            $kits = (Get-ItemProperty 'HKLM:/SOFTWARE/Microsoft/Windows Kits/Installed Roots').KitsRoot10
+            $dxc = Get-ChildItem -Path (Join-Path $kits 'bin/10.*/x64/dxc.exe') -File |
+                Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+            if (!$dxc) { throw 'Windows SDK x64 dxc.exe is required for the stripped DXIL case' }
+            $vertex = Join-Path $suiteOutput 'stripped-input.dxil'
+            & $dxc.FullName -T vs_6_0 -E main -Qstrip_reflect -Fo $vertex (Join-Path $root 'OptiScaler/mods/zzmi/tests/stripped-input.hlsl')
+            if ($LASTEXITCODE) { throw 'Could not compile the stripped DXIL vertex fixture' }
+            & $exe --stripped-dxil $vertex
+            if ($LASTEXITCODE) { throw 'Stripped DXIL signature and binding range regression' }
+        }
         if ($suite.Name -eq 'NrDetailHistoryWarp') {
             # Reintroduce the rolling-reference defect only in an ignored shader
             # copy. The production-pixel test must detect the original failure.
             $negativeRoot = Join-Path $suiteOutput 'rolling-reference-negative'
             $null = [IO.Directory]::CreateDirectory($negativeRoot)
             $shaderRoot = Join-Path $root 'OptiScaler/shaders/dlssnr/precompile'
-            foreach ($file in @('dlssnr_detail_reuse.hlsl','dlssnr_detail_history.hlsli','dlssnr_replace_curve.hlsli')) {
+            $historyInputs = @('dlssnr_detail_history_test.hlsl','dlssnr_detail_reuse.hlsl','dlssnr_detail_history.hlsli','dlssnr_reconstruction.hlsli', 'dlssnr_illumination.hlsli','dlssnr_replace_curve.hlsli','dlssnr_scene_residual.hlsli','dlssnr_scene_signal.hlsli','dlssnr_game_colour.hlsli','dlssnr_pq.hlsli')
+            foreach ($file in $historyInputs) {
                 Copy-Item -LiteralPath (Join-Path $shaderRoot $file) -Destination (Join-Path $negativeRoot $file) -Force
             }
             $historyPath = Join-Path $negativeRoot 'dlssnr_detail_history.hlsli'
@@ -247,7 +317,7 @@ foreach ($suite in $suites) {
             if (!$historySource.Contains($original)) { throw 'History birth-reference negative no longer matches production' }
             [IO.File]::WriteAllText($historyPath,$historySource.Replace($original,'result.context = float4(proxy.rgb, z);'))
             $negativeLog = Join-Path $negativeRoot 'result.log'
-            & $exe --shader (Join-Path $negativeRoot 'dlssnr_detail_reuse.hlsl') *> $negativeLog
+            & $exe --shader (Join-Path $negativeRoot 'dlssnr_detail_history_test.hlsl') *> $negativeLog
             if ($LASTEXITCODE -ne 1 -or
                 !(Select-String -LiteralPath $negativeLog -SimpleMatch 'FAIL: gradual appearance drift cannot carry an unrelated old edit' -Quiet)) {
                 throw "History birth-reference negative did not detect the original defect; inspect $negativeLog"
@@ -257,7 +327,7 @@ foreach ($suite in $suites) {
             # three-frame test must fail even while long ancestry stays correct.
             $adjacentRoot = Join-Path $suiteOutput 'adjacent-raw-negative'
             $null = [IO.Directory]::CreateDirectory($adjacentRoot)
-            foreach ($file in @('dlssnr_detail_reuse.hlsl','dlssnr_detail_history.hlsli','dlssnr_replace_curve.hlsli')) {
+            foreach ($file in $historyInputs) {
                 Copy-Item -LiteralPath (Join-Path $shaderRoot $file) -Destination (Join-Path $adjacentRoot $file) -Force
             }
             $adjacentPath = Join-Path $adjacentRoot 'dlssnr_detail_history.hlsli'
@@ -266,7 +336,7 @@ foreach ($suite in $suites) {
             if (!$adjacentSource.Contains($adjacentRead)) { throw 'Adjacent-raw negative no longer matches production' }
             [IO.File]::WriteAllText($adjacentPath, $adjacentSource.Replace($adjacentRead, 'const float3 adjacentRaw = context.rgb;'))
             $adjacentLog = Join-Path $adjacentRoot 'result.log'
-            & $exe --shader (Join-Path $adjacentRoot 'dlssnr_detail_reuse.hlsl') *> $adjacentLog
+            & $exe --shader (Join-Path $adjacentRoot 'dlssnr_detail_history_test.hlsl') *> $adjacentLog
             if ($LASTEXITCODE -ne 1 -or
                 !(Select-String -LiteralPath $adjacentLog -SimpleMatch 'FAIL: short stability follows adjacent raw even when the long birth differs' -Quiet) -or
                 !(Select-String -LiteralPath $adjacentLog -SimpleMatch 'FAIL: return to birth colour does not hide an adjacent-frame appearance change' -Quiet)) {

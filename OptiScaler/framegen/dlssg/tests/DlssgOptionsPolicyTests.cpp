@@ -177,15 +177,28 @@ void KeepaliveUsesSourceAgeAndRetriesWarnings()
     CHECK(f.Apply(On(), true).submitted); // Explicit resume cannot inherit an On hit.
 }
 
-void RetainedFgGapsPreserveReflexScopeAndKeepalive()
+void StarRailPauseClearsSixfoldOptions()
+{
+    auto running = On(5);
+    running.dynamicTargetFrameRate = 144;
+    running.numBackBuffers = 3;
+    const auto paused = StarRailRetainedPauseOptions(running);
+    CHECK(Known(paused));
+    CHECK(!Running(paused));
+    CHECK(paused.flags & sl::DLSSGFlags::eRetainResourcesWhenOff);
+    CHECK(paused.numFramesToGenerate == sl::DLSSGOptions{}.numFramesToGenerate);
+    CHECK(paused.dynamicTargetFrameRate == 0);
+    CHECK(paused.numBackBuffers == running.numBackBuffers);
+    CHECK(running.numFramesToGenerate == 5);
+}
+
+void FgOnlyInvalidationPreservesReflexScopeAndKeepalive()
 {
     Fixture f;
     CHECK(f.Apply(On(5)).confirmed);
     CHECK(f.Apply(f.reflex, Reflex()).confirmed);
     const auto reflexEpoch = f.reflex.epoch;
     const auto reflexFrame = f.reflex.sourceFrame;
-    // Match the root adapter: successful SDK Off+retain leaves Reflex running,
-    // then revokes only FG. Generic Release/real Off still revokes both.
     for (unsigned gap = 0; gap != 37; ++gap)
     {
         const auto before = f.calls;
@@ -215,8 +228,6 @@ void RetainedFgGapsPreserveReflexScopeAndKeepalive()
     f.frame = 1201;
     CHECK(f.Apply(f.reflex, Reflex()).reason == Reason::Keepalive);
 
-    // Real teardown may also request retained resources. It explicitly closes
-    // both ACK lifetimes before SDK Off, unlike the successful FG-only gap.
     f.state.Invalidate();
     auto off = On(5);
     off.mode = sl::DLSSGMode::eOff;
@@ -809,7 +820,8 @@ int main()
     UnownedSdkRequiresARealCallEverySource();
     SixfoldSourcesReuseOptionsButFreshGapRecoveryReallyReenables();
     KeepaliveUsesSourceAgeAndRetriesWarnings();
-    RetainedFgGapsPreserveReflexScopeAndKeepalive();
+    FgOnlyInvalidationPreservesReflexScopeAndKeepalive();
+    StarRailPauseClearsSixfoldOptions();
     PartialInvalidationCannotCertifyInflightTransactions();
     FailuresAfterPartialInvalidationRevokeBothAcknowledgements();
     SubmissionReasonsDescribeCallsAndHits();

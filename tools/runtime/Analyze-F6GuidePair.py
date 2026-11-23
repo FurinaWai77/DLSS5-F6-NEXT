@@ -21,6 +21,7 @@ COUNTS = ("eligible", "depthSamples", "motionSamples", "compared", "occluded", "
 VIEWS = ("warped", "residual", "depthContribution")
 NONFINITE = ("NaN", "+Infinity", "-Infinity")
 ALGORITHM = "GuidePairExport::Compare/GuideCalibration::Detail::ScoreCandidate/Observe"
+FG_STREAM = 2
 
 
 def require(condition, reason):
@@ -58,11 +59,13 @@ def check_frame(frame):
     w, h = frame["width"], frame["height"]
     require(integer(w) and integer(h) and 3 <= w <= 160 and 3 <= h <= 100, "reduced grid bounds")
     n = w * h
-    for key in ("valid", "colourPresent", "depthPresent", "motionPresent"):
+    for key in ("valid", "depthPresent", "motionPresent"):
         require(frame[key] is True, key + " must be observed")
     require(type(frame["contributionPresent"]) is bool, "contribution presence")
     require(integer(frame["stream"]) and frame["stream"] < 4, "stream")
-    vectors(frame["colour"], n, 4, "raw colour", raw=True)
+    has_colour = frame["colourPresent"]
+    require(type(has_colour) is bool and (has_colour or frame["stream"] == FG_STREAM), "colour presence")
+    vectors(frame["colour"], n if has_colour else 0, 4, "raw colour", raw=True)
     vectors(frame["motion"], n, 2, "raw motion", raw=True)
     require(len(frame["depth"]) == n and all(raw_number(v) for v in frame["depth"]), "raw depth")
     contribution = frame["contribution"]
@@ -149,6 +152,10 @@ def analyze(document):
     require(all(frames[0][k] == frames[1][k] for k in ("stream", "width", "height")), "stream/grid changed")
     comparison = document["comparison"]
     rows, best, ambiguity = summarize_candidates(comparison)
+    colour_present = [frame["colourPresent"] for frame in frames]
+    if not all(colour_present):
+        require(comparison["mode"] == "rejected" and not comparison["numericAvailable"]
+                and not comparison["valid"] and not comparison["phaseKnown"], "guide-only FG pair cannot score colour reprojection")
     # Report the production scorer's refusal as written. Do not repair timestamps,
     # epochs or metadata to obtain numeric evidence during offline analysis.
     if comparison["valid"]:
@@ -158,10 +165,10 @@ def analyze(document):
     for candidate in comparison["candidates"]:
         for name in VIEWS:
             check_view(candidate["images"][name], frames[1]["width"], frames[1]["height"])
-    phase_known = all(s["phaseVerified"] and s["addressPhaseKnown"] for s in (a, b))
+    phase_known = all(colour_present) and all(s["phaseVerified"] and s["addressPhaseKnown"] for s in (a, b))
     return {"schema": "f6.guide-pair-report.v1", "identity": identity,
             "sources": [a["source"], b["source"]], "epochs": [a["epoch"], b["epoch"]],
-            "phaseKnown": phase_known, "scoreValid": comparison["valid"],
+            "colourPresent": colour_present, "phaseKnown": phase_known, "scoreValid": comparison["valid"],
             "mode": comparison["mode"], "numericAvailable": comparison["numericAvailable"],
             "assumptions": comparison["assumptions"],
             "scoreReason": comparison["reason"], "candidates": rows,

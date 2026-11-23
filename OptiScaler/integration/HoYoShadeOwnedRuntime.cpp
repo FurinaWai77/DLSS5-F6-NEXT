@@ -26,6 +26,10 @@ using Microsoft::WRL::ComPtr;
 namespace api = reshade::api;
 constexpr uint64_t MaxValue = (std::numeric_limits<uint64_t>::max)();
 constexpr size_t MaxPath = 2048, MaxPayloads = 8;
+// ReShade's DXGI swapchain implementation reads the Special K color-space tag
+// at runtime creation. Its CUSTOM value maps to the same unknown color space
+// that ReShade uses with an external RTV. This chain is never presented.
+constexpr GUID ReShadeColorSpaceTag{0x018b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x05, 0xe5}};
 using CreateRuntime = bool (*)(api::device_api, void*, void*, void*, const char*, api::effect_runtime**);
 using DestroyRuntime = void (*)(api::effect_runtime*);
 using UpdateRuntime = void (*)(api::effect_runtime*);
@@ -33,7 +37,7 @@ enum class Phase { Free, Creating, Live, Collecting, Quarantined };
 struct Entry
 {
     Phase phase = Phase::Free;
-    bool active = false, retiring = false, exclusiveRuntime = false;
+    bool active = false, retiring = false, exclusiveRuntime = false, headless = false, untaggedColor = false;
     unsigned resourceReservations = 0; // skips runtime teardown while resize holds an exact pin
     uint64_t token = 0, owner = 0, generation = 0, fenceValue = 0;
     DWORD windowThread = 0;
@@ -207,9 +211,14 @@ HRESULT CreateOwnedSwapchain(Entry& e, const DXGI_SWAP_CHAIN_DESC1& desc)
 #ifdef HOYOSHADE_OWNED_RUNTIME_TEST
         if (testHooks.createSwapchain) return testHooks.createSwapchain(e.factory.Get(), e.queue.Get(), e.window, &desc, out);
 #endif
+        if (e.headless) return e.factory->CreateSwapChainForComposition(e.queue.Get(), &desc, nullptr, out);
         return e.factory->CreateSwapChainForHwnd(e.queue.Get(), e.window, &desc, nullptr, nullptr, out);
     });
     e.swapchain = e.swapchainOwner.Get();
+    if (SUCCEEDED(hr) && e.swapchain && e.headless) {
+        constexpr DXGI_COLOR_SPACE_TYPE color = DXGI_COLOR_SPACE_CUSTOM;
+        e.untaggedColor = SUCCEEDED(e.swapchain->SetPrivateData(ReShadeColorSpaceTag, sizeof(color), &color));
+    }
     return hr;
 }
 HRESULT CreateOwnedFence(Entry& e)
@@ -239,7 +248,7 @@ bool ValidBinding(const Binding& b)
 {
     const bool dx11=b.device11 && b.context11 && !b.device && !b.queue;
     const bool dx12=b.device && b.queue && !b.device11 && !b.context11;
-    if (!b.owner || !b.generation || (!dx11 && !dx12) || !b.factory ||
+    if (!b.owner || !b.generation || (!dx11 && !dx12) || (b.headless && !dx12) || !b.factory ||
         b.width < 160 || b.height < 120 || b.width > 16384 || b.height > 16384 ||
         !b.configPathUtf8 || !b.configPathUtf8[0] ||
         strnlen_s(b.configPathUtf8, MaxPath) >= MaxPath ||
@@ -292,7 +301,8 @@ bool Matches(const Entry& e, const Binding& b, HMODULE core)
     return e.device.Get() == b.device && e.queue.Get() == b.queue &&
         e.device11.Get()==b.device11 && e.context11.Get()==b.context11 && e.factory.Get() == b.factory &&
         e.width == b.width && e.height == b.height && e.format == b.format && e.core == core &&
-        std::strcmp(e.config.data(), b.configPathUtf8) == 0 && e.exclusiveRuntime == b.exclusiveRuntime;
+        std::strcmp(e.config.data(), b.configPathUtf8) == 0 && e.exclusiveRuntime == b.exclusiveRuntime &&
+        e.headless == b.headless;
 }
 void ObservePayloads(Entry& entry,PayloadEvent event) noexcept
 {
@@ -486,6 +496,27 @@ reshade::api::command_list* Lease::List() const noexcept
 { auto* e = Active(_slot, _token, _thread, _submitted); return e ? e->sdkList : nullptr; }
 ID3D12GraphicsCommandList* Lease::NativeList() const noexcept
 { auto* e = Active(_slot, _token, _thread, _submitted); return e ? e->nativeList.Get() : nullptr; }
+ComPtr<ID3D12Resource> Lease::PrivateBackBuffer() const noexcept
+{
+    try {
+        auto* e = Active(_slot, _token, _thread, _submitted);
+        if (!e || !_updated || !e->headless || !e->untaggedColor || !e->device || !e->swapchain || !e->runtime) return {};
+        PrivateGraphics::Scope privateGraphics;
+        ComPtr<IDXGISwapChain3> chain;
+        ComPtr<ID3D12Resource> buffer;
+        ComPtr<ID3D12Device> device;
+        if (FAILED(e->swapchain.As(&chain)) ||
+            FAILED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&buffer))) || !buffer ||
+            FAILED(buffer->GetDevice(IID_PPV_ARGS(&device))) || device.Get() != e->device.Get() ||
+            e->runtime->get_current_back_buffer().handle != reinterpret_cast<uint64_t>(buffer.Get())) return {};
+        const auto desc = buffer->GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != e->width ||
+            desc.Height != e->height || desc.Format != e->format || desc.MipLevels != 1 ||
+            desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0 ||
+            !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) return {};
+        return buffer;
+    } catch (...) { return {}; }
+}
 uint64_t Lease::Generation() const noexcept
 { auto* e = Active(_slot, _token, _thread, _submitted); return e ? e->generation : 0; }
 EntryReceipt Lease::Receipt() const noexcept
@@ -723,6 +754,7 @@ Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acc
                 std::memcpy(e.config.data(), b.configPathUtf8, std::strlen(b.configPathUtf8) + 1);
                 e.configLifetime = b.configLifetime;
                 e.exclusiveRuntime = b.exclusiveRuntime;
+                e.headless = b.headless;
                 e.core = loadedCore; e.destroy = destroy; e.update = update;
                 e.windowThread = GetCurrentThreadId();
                 createNew = true;
@@ -737,14 +769,17 @@ Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acc
         if (acquireWall) acquireWall->Context(*trace);
         if (createNew)
         {
-            report.At(DiagnosticOperation::CreateWindow);
-            e.window = MeasureWarmup(measured, WallOperation::CreateWindow, [&] { return CreateOwnedWindow(b); });
-            if (!e.window)
-            { const auto error = GetLastError(); report.Code(CodeKind::Win32, error); Quarantine(e); return report.Result(Status::CreateFailed); }
+            if (!e.headless) {
+                report.At(DiagnosticOperation::CreateWindow);
+                e.window = MeasureWarmup(measured, WallOperation::CreateWindow, [&] { return CreateOwnedWindow(b); });
+                if (!e.window)
+                { const auto error = GetLastError(); report.Code(CodeKind::Win32, error); Quarantine(e); return report.Result(Status::CreateFailed); }
+            }
             DXGI_SWAP_CHAIN_DESC1 desc{};
             desc.Width = b.width; desc.Height = b.height; desc.Format = b.format;
             desc.SampleDesc.Count = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-            desc.BufferCount = 2; desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            desc.BufferCount = 2;
+            desc.SwapEffect = e.headless ? DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL : DXGI_SWAP_EFFECT_FLIP_DISCARD;
             report.At(DiagnosticOperation::CreateSwapchain);
             const auto swapchainHr = MeasureWarmup(measured, WallOperation::CreateSwapchain, [&] { return CreateOwnedSwapchain(e, desc); });
             if (FAILED(swapchainHr) || !e.swapchain)

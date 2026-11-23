@@ -48,10 +48,16 @@ void Output(bool providerOutput, bool willPresent, Feature* fg, bool vulkanGame)
     (void)providerOutput;
     // INSERT_OUTPUT_REFLEX
 }
-void Source(bool willPresent, const void* This, Feature* fg, Feature* executionOwner) {
+void Source(bool willPresent, const void* This, Feature* fg, Feature* executionOwner,
+            bool starRailF5DsScheduling = false) {
     auto& state = State::Instance();
     const auto fgPacingActive = [&] { return fg && fg->IsActive(); };
     // INSERT_SOURCE_REFLEX
+}
+bool FinalCap(bool starRailF5DsScheduling, uint64_t starRailDispatchedFrame, bool active) {
+    const auto fgPacingActive = [&] { return active; };
+    // INSERT_FINAL_CAP
+    return fgPacingAdmitted();
 }
 unsigned checks = 0;
 void Check(bool ok, const char* message) {
@@ -85,6 +91,18 @@ int main() try {
         Check(completedInsideSdk, "SDK output worker must finish while source holds continuity");
         Check(updates == 1, "six physical outputs cannot count as six source cap updates");
     }
+    updates = 0;
+    state.swapchainInteropApi = SwapchainInteropApi::Dx11wDx12;
+    Source(true, &fg, &fg, &fg, true);
+    Check(updates == 0, "StarRail defers Reflex cap until final admission");
+    Check(FinalCap(true, 14, true) && updates == 1 && applied == 5,
+          "admitted 6x source divides the cap once");
+    Check(!FinalCap(true, 0, true) && updates == 2 && applied == 0,
+          "menu clears the divided cap even when the provider stays active");
+    Check(!FinalCap(true, 0, true) && updates == 3 && applied == 0,
+          "repeated menu frames keep the undivided cap");
+    Check(FinalCap(true, 15, true) && updates == 4 && applied == 5,
+          "fresh world admission restores 6x pacing");
     updates = 0;
     fg.active = false;
     Source(true, &fg, &fg, &fg);

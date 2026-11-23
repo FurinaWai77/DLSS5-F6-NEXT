@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+﻿// SPDX-License-Identifier: GPL-3.0-or-later
 // Lead compiles this standalone TU; see README.md. No generated/copied policy.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -25,6 +25,7 @@
 #pragma warning(push)
 #pragma warning(disable: 4324) // Production constants have deliberate CB alignment.
 #include <shaders/dlssnr/DlssNr_Common.h>
+#include <shaders/dlssnr/DlssNr_HistoryExposure.h>
 #include <shaders/dlssnr/DlssNr_DetailReuseConstants.h>
 #include <shaders/dlssnr/DlssNr_DetailStabilitySample.h>
 #pragma warning(pop)
@@ -32,6 +33,7 @@
 #include <shaders/dlssnr/NrGpuExecutionLifetime.h>
 #include <shaders/dlssnr/DlssNr_WatchedLists.h>
 #include <shaders/dlssnr/DlssNr_HistoryDebug.h>
+#include <dlssnr/HistoryThresholds.h>
 #include "../../precompile/dlssnr_detail_reuse_Shader.h"
 
 using Microsoft::WRL::ComPtr;
@@ -62,9 +64,12 @@ struct Config {
     Setting<uint32_t> DlssNrPresentedTemporalDurationMs {1000}, DlssNrPresentedTemporalMaxAgeMs {1000};
     Setting<float> DlssNrPresentedTemporalStrength {.8f};
     Setting<float> DlssNrPresentedTemporalDepthTolerance {.08f}, DlssNrPresentedTemporalColourTolerance {.08f},
-        DlssNrPresentedTemporalMotionTolerance {2}, DlssNrPresentedTemporalNoiseFloor {.01f},
-        DlssNrPresentedTemporalStabilityFloor {.65f}, DlssNrPresentedTemporalStabilityClamp {.08f};
-    Setting<uint32_t> DlssNrPresentedTemporalStabilityMs {0};
+        DlssNrPresentedTemporalMotionTolerance {2}, DlssNrPresentedTemporalNoiseFloor {.01f};
+    Setting<bool> DlssNrReconstruction {false};
+    std::optional<float> DlssNrReconstructionDepthTolerance, DlssNrReconstructionMotionTolerance;
+    Setting<uint32_t> DlssNrReconstructionHistoryMs {100};
+    Setting<float> DlssNrReconstructionStrength {.85f}, DlssNrReconstructionSpatial {.45f}, DlssNrReconstructionResponse {.75f};
+    Setting<float> DlssNrReconstructionFinalStabilityMix {0.f};
     Setting<float> DlssNrDetailReuseClipGamma {1.25f}, DlssNrDetailReuseClipFalloff {1},
         DlssNrDetailReuseSigmaFloor {.01f};
     Setting<bool> DlssNrDepthTextureFlipY {false}, DlssNrMotionTextureFlipY {false}, DlssNrMotionYInverted {false};
@@ -121,7 +126,21 @@ struct Pass {
         DlssNrDetailReuseConstants constants;
         std::array<ID3D12Resource*, 9> resources;
         DlssNrDetailStabilitySample previous, next;
+        ID3D12Resource* oldLighting = nullptr; ID3D12Resource* newLighting = nullptr;
     };
+    struct SceneCall { DlssNrConstants constants; std::array<ID3D12Resource*,10> resources; };
+    std::vector<SceneCall> sceneCalls;
+    unsigned failSceneCall = 0;
+    bool inPlaceScene = false;
+    bool PrepareSceneComposeInPlace(const D3D12_RESOURCE_DESC&) const { return inPlaceScene; }
+    bool DispatchPass(ID3D12GraphicsCommandList*, const DlssNrConstants& c, ID3D12Resource* source,
+                      ID3D12Resource* model, ID3D12Resource* original, ID3D12Resource* depth, ID3D12Resource* fullRaw,
+                      ID3D12Resource* target, ID3D12Resource* keep, ID3D12Resource* priorVisibility=nullptr,
+                      ID3D12Resource* sceneMotion=nullptr, ID3D12Resource* sceneMotionChange=nullptr)
+    {
+        sceneCalls.push_back({c,{source,model,original,target,keep,depth,fullRaw,priorVisibility,sceneMotion,sceneMotionChange}});
+        return sceneCalls.size() != failSceneCall;
+    }
     bool ready = true;
     unsigned failCall = 0;
     std::vector<Call> calls;
@@ -163,8 +182,8 @@ struct Pass {
         const auto stride=device->GetDescriptorHandleIncrementSize(heapDesc.Type);
         const auto handle=[&](unsigned slot){return D3D12_CPU_DESCRIPTOR_HANDLE{first.ptr+SIZE_T(slot)*stride};};
         const auto& r=call.resources;
-        ID3D12Resource* srv[] {r[0],r[1],r[2],r[3],r[4],r[7],call.previous.residual,call.previous.raw};
-        ID3D12Resource* uav[] {r[5],r[6],r[8],call.next.residual,call.next.raw};
+        ID3D12Resource* srv[] {r[0],r[1],r[2],r[3],r[4],r[7],call.oldLighting?call.oldLighting:call.previous.residual,call.previous.raw};
+        ID3D12Resource* uav[] {r[5],r[6],r[8],call.newLighting?call.newLighting:call.next.residual,call.next.raw};
         for(unsigned i=0;i<std::size(srv);++i)device->CreateShaderResourceView(srv[i]?srv[i]:srv[0],nullptr,handle(i));
         for(unsigned i=0;i<std::size(uav);++i)device->CreateUnorderedAccessView(uav[i]?uav[i]:uav[0],nullptr,nullptr,handle(unsigned(std::size(srv))+i));
         D3D12_HEAP_PROPERTIES upload {};upload.Type=D3D12_HEAP_TYPE_UPLOAD;
@@ -192,12 +211,13 @@ struct Pass {
         ID3D12Resource* detail, ID3D12Resource* colour, ID3D12Resource* motion,
         ID3D12Resource* output, ID3D12Resource* secondary = nullptr, ID3D12Resource* depth = nullptr,
         ID3D12Resource* birthContext = nullptr,
-        DlssNrDetailStabilitySample oldStability = {}, DlssNrDetailStabilitySample newStability = {})
+        DlssNrDetailStabilitySample oldStability = {}, DlssNrDetailStabilitySample newStability = {},
+        ID3D12Resource* oldLighting = nullptr, ID3D12Resource* newLighting = nullptr)
     {
         calls.push_back({constants, {input, answer, detail, colour, motion, output, secondary, depth, birthContext},
-                         oldStability, newStability});
+                         oldStability, newStability, oldLighting, newLighting});
         if (failCall && calls.size() == failCall) return false;
-        for (auto* resource : {output, secondary, birthContext, newStability.residual, newStability.raw}) {
+        for (auto* resource : {output, secondary, birthContext, newStability.residual, newStability.raw, newLighting}) {
             if (!resource) continue;
             D3D12_RESOURCE_BARRIER barrier {};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -238,6 +258,8 @@ struct Frame {
         currentDepthVerified = true, nativeGuideContractVerified = true,
         nativeGuidePhaseVerified = true, preSrProducerQueueVerified = true,
         orderedNativeQueue = false, exposureContractKnown = true;
+    bool sceneDomain = false;
+    ID3D12Resource* sceneOutput = nullptr;
     bool vulkan = false, unsupportedVulkanGameOrigin = false, edgeCompression = false,
         blocked = false, depthInverted = false, passthrough = false, modelReset = false;
     std::array<uint64_t, 3> preSrOwner {11, 22, 33};
@@ -554,6 +576,122 @@ static void FinishedNativeRoute()
     Check(DetailHistory::SafeToRelease(), "finished-picture owners retire only after both completion and Reset");
     DetailHistory::Release(); TickRetired();
 }
+static void SceneDomain(bool failCompose = false, bool packed = false, bool reconstruction = false,
+                        bool inPlace = false)
+{
+    World world;
+    world.pass.inPlaceScene = inPlace;
+    world.config.DlssNrReconstruction.value=reconstruction;
+    auto first=world.New(), second=world.New();
+    const auto make=[&](Recording& record,uint64_t source) {
+        auto frame=world.Frame(record,source);
+        world.info.BeforeUpscale=false;world.info.FinishedPicture=world.info.NativeSceneRoute=true;
+        world.info.SceneGuideOwner[0]=0x101;world.info.SceneGuideOwner[1]=0x202;world.info.SceneGuideOwner[2]=73;
+        frame.beforeUpscale=false;frame.finishedPicture=true;frame.nativePreSrRoute=false;frame.orderedNativeQueue=true;
+        frame.sceneDomain=true;frame.sceneOutput=world.fresh.Get();
+        frame.edgeCompression=packed;
+        return frame;
+    };
+    DlssNrConstants c {};c.Width=8;c.Height=4;c.MaxRatio=1;c.LookMode=1;c.LookStrength=1.4f;
+    auto a=make(first,40);
+    if (packed) {
+        Check(!DetailHistory::Before(a).active,"packed model input remains forbidden before unpack/resolve");
+    }
+    DetailHistory::AfterScene(a,c,true);
+    Check(DetailHistory::Status().recorded&&!DetailHistory::Status().historyUsable,"scene route records its first seed");
+    Check(world.pass.sceneCalls.size()==1&&world.pass.sceneCalls[0].constants.Mode==(reconstruction ? DlssNrMode_LightVisibilitySeed : DlssNrMode_HistoryScene),
+        "scene seed prepares history without composing or copying to the resolved frame");
+    Check((DetailHistory::sceneCompose == nullptr) == inPlace, "only the copying path allocates a compose texture");
+    Check(world.pass.calls.back().resources[0]==(reconstruction ? a.modelInput : DetailHistory::sceneRaw)&&
+          world.pass.calls.back().resources[1]==(reconstruction ? a.sceneOutput : DetailHistory::sceneFresh),"history consumes the canonical scene pair");
+    if (reconstruction)
+    {
+        const auto& constants = world.pass.calls.back().constants;
+        Check(constants.Reconstruction==3 && constants.WorkWidth==4 && constants.WorkHeight==2 &&
+            constants.ScenePictureWidth==a.workWidth && constants.ScenePictureHeight==a.workHeight,
+            "only the light grid is halved; motion uses the original work pixels");
+        Check(!DetailHistory::lighting[0]&&!DetailHistory::lighting[1]&&!DetailHistory::sceneRaw&&!DetailHistory::sceneFresh,
+            "compact history has no RGB lighting pair or intermediate encoding textures");
+        Check(DetailHistory::motionChange && world.pass.calls.back().newLighting==DetailHistory::motionChange,
+            "half-resolution history produces the local camera-motion evidence");
+        Check(world.pass.sceneCalls[0].resources[3]==DetailHistory::visibility[DetailHistory::activeWrite] &&
+            world.pass.sceneCalls[0].resources[8]==a.motion,"seed owns only the current full-size visibility, not the delivery target");
+        static_assert(NrDetailHistoryPolicy::ReconstructionSceneExtent(7)==4 && NrDetailHistoryPolicy::ReconstructionSceneExtent(1)==1);
+    }
+    world.Execute(first);
+    auto b=make(second,41);
+    if(failCompose)world.pass.failSceneCall=reconstruction ? 2 : 3;
+    c.WhitePoint=37;c.UseExposureWhitePoint=1; // changing meter never changes the fixed-domain key
+    DetailHistory::AfterScene(b,c,true);
+    Check(world.pass.sceneCalls.size()==(reconstruction ? 2u : 3u) && world.pass.sceneCalls.back().constants.Mode==
+        (reconstruction ? (inPlace ? DlssNrMode_LightComposeInPlace : DlssNrMode_LightCompose) :
+                          (inPlace ? DlssNrMode_HistoryComposeInPlace : DlssNrMode_HistoryCompose)),
+        "adjacent scene source records correction after exposure restoration");
+    const auto& compose=world.pass.sceneCalls.back();
+    if (reconstruction) Check(compose.resources[7]==world.pass.sceneCalls.front().resources[3] &&
+        compose.resources[4]==DetailHistory::visibility[DetailHistory::activeWrite] && compose.resources[7]!=compose.resources[4] &&
+        compose.resources[8]==b.motion && compose.resources[9]==DetailHistory::motionChange &&
+        compose.constants.SceneMotionTolerance==world.pass.calls.back().constants.MotionReject,
+        "compose uses published visibility, current motion evidence and the same motion tolerance");
+    Check(compose.constants.MaxRatio==(reconstruction ? 8.f : c.MaxRatio) && !compose.constants.LookMode,
+        "scene reconstruction neither reapplies final Look nor inherits its highlight ceiling");
+    Check(inPlace ? compose.resources[2] == nullptr && compose.resources[3] == b.sceneOutput :
+                    compose.resources[2] == b.sceneOutput && compose.resources[3] == DetailHistory::sceneCompose,
+        "compose binds the scene as either an SRV or the output UAV");
+    Check((reconstruction ? compose.resources[6]==b.modelInput && compose.resources[0]==DetailHistory::colourDepth[DetailHistory::activeWrite] :
+        world.pass.sceneCalls[1].resources[5]==b.depth) && compose.resources[5]==b.depth &&
+        compose.constants.sceneDepth.width==b.depthWidth && compose.constants.sceneDepth.inverted==unsigned(b.depthInverted),
+        "encode and full-size compose bind the current authenticated depth and mapping");
+    Check(world.pass.calls.back().constants.WorkWidth==(reconstruction ? 4u : 8u) && compose.constants.Width==c.Width,
+        "only scene reconstruction reduces history resolution, never the delivery extent");
+    Check(!DetailHistory::fusedReadable,"scene adapter restores the history output state");
+    if(failCompose)Check(!DetailHistory::recordings.current.publish,"failed composition cannot publish history");
+    else Check(DetailHistory::Status().historyUsable&&DetailHistory::recordings.current.publish,
+        "changing exposure permits adjacent fixed-domain history");
+    world.Execute(second);
+    world.Drain();
+    Check(!DetailHistory::SafeToRelease(),"scene adapter allocations survive completed executable command lists");
+    world.Reset(first);world.Reset(second);DetailHistory::Collect();
+    if (reconstruction && !failCompose)
+    {
+        auto changed = world.New();
+        c.LookHighlights = 2.0f;
+        const auto callsBeforeEdit = world.pass.sceneCalls.size();
+        DetailHistory::AfterScene(make(changed,42),c,true);
+        Check(DetailHistory::Status().recorded && !DetailHistory::Status().historyUsable &&
+            world.pass.sceneCalls.size() == callsBeforeEdit+1 && world.pass.sceneCalls.back().constants.Mode==DlssNrMode_LightVisibilitySeed,
+            "changing final highlights seeds the new edit without composing the old Look");
+        world.Execute(changed);
+        auto settled = world.New();
+        DetailHistory::AfterScene(make(settled,43),c,true);
+        Check(DetailHistory::Status().recorded && DetailHistory::Status().historyUsable,
+            "the next adjacent source reuses the new Look");
+        world.Execute(settled);
+        world.Drain();
+        world.Reset(changed);world.Reset(settled);
+        DetailHistory::Collect();
+    }
+    Check(DetailHistory::SafeToRelease(),"scene pair and full-size scratch retire after completion and Reset");
+    DetailHistory::Release();TickRetired();
+    Check(!DetailHistory::sceneRaw&&!DetailHistory::sceneFresh&&!DetailHistory::sceneCompose&&!DetailHistory::motionChange&&g_nrGpuWork.Empty(),
+        "all scene adapter resources leave through the production collector");
+}
+
+static void SceneIncomplete()
+{
+    World world; auto recording=world.New(); auto frame=world.Frame(recording,40);
+    frame.edgeCompression=frame.sceneDomain=true;frame.sceneOutput=world.fresh.Get();
+    DlssNrConstants c{};c.Width=8;c.Height=4;
+    DetailHistory::AfterScene(frame,c,false);
+    Check(!DetailHistory::Status().active&&!DetailHistory::Status().recorded,
+        "failed current model/unpack/resolve never records history");
+    Check(world.pass.calls.empty()&&world.pass.sceneCalls.empty(),
+        "incomplete scene never dispatches history shaders");
+    Check(std::string(DetailHistory::Status().reason)=="current-scene-resolve-incomplete",
+        "failure reason identifies missing completed scene");
+    world.Reset(recording);DetailHistory::Release();TickRetired();
+}
+
 static void Pending()
 {
     World world; auto first = world.New(); auto second = world.New();
@@ -686,14 +824,23 @@ static void Reconfigure(const std::string& change)
     Check(DetailHistory::constants.FeedbackHistoryValid == 0, "changed config has zero old-history sampling permission");
     Capture(world, b); world.Execute(second); world.Finish(second);
 }
-static void ZeroWeight(bool strengthZero)
+static void ZeroWeight(bool strengthZero, bool reconstruction=false)
 {
     // No texture/cache/dispatch is needed when history has zero visible weight.
     World world;
-    if (strengthZero) world.config.DlssNrPresentedTemporalStrength.value = 0;
+    if (reconstruction) {
+        world.config.DlssNrReconstruction.value=true;
+        world.config.DlssNrReconstructionStrength.value=0;
+    } else if (strengthZero) world.config.DlssNrPresentedTemporalStrength.value = 0;
     else world.config.DlssNrPresentedTemporalDurationMs.value = 0;
     for (uint64_t ordinal=1; ordinal<4; ++ordinal) {
         auto recording=world.New(); auto frame=world.Frame(recording,ordinal);
+        if (reconstruction) {
+            frame.sceneDomain=true; frame.sceneOutput=world.fresh.Get();
+            DetailHistory::AfterScene(frame,DlssNrConstants{},true);
+            Check(world.pass.sceneCalls.empty(),"zero reconstruction records no scene conversion or composition");
+            frame.sceneDomain=false;
+        }
         Check(!DetailHistory::Before(frame).active,"zero duration bypasses history preparation");
         auto* answer=world.fresh.Get(); DetailHistory::After(frame,true,answer);
         Check(answer==world.fresh.Get() && world.pass.calls.empty() &&
@@ -716,10 +863,10 @@ static void DispatchFailure()
     world.Reset(first); DetailHistory::Release(); TickRetired();
 }
 
-static void FinishedNativeDxil(const char* oldShader=nullptr, bool stabilizer=false)
+static void FinishedNativeDxil(const char* oldShader=nullptr, bool reconstruction=false)
 {
     World world(true);
-    if(stabilizer) world.config.DlssNrPresentedTemporalStabilityMs.value=200;
+    world.config.DlssNrReconstruction.value=reconstruction;
     world.pass.executeShader=true;
     if(oldShader)
     {
@@ -731,7 +878,7 @@ static void FinishedNativeDxil(const char* oldShader=nullptr, bool stabilizer=fa
         const auto read=std::fread(world.pass.shaderOverride.data(),1,size_t(length),file);std::fclose(file);
         Check(read==size_t(length),"old-binary negative shader read completely");
     }
-    world.config.DlssNrPresentedTemporalDurationMs.value=stabilizer?0:820;
+    world.config.DlssNrPresentedTemporalDurationMs.value=820;
     world.config.DlssNrPresentedTemporalMaxAgeMs.value=2346;
     world.info.BeforeUpscale=false;world.info.FinishedPicture=world.info.NativeSceneRoute=true;
     world.info.SceneGuideOwner[0]=0x101;world.info.SceneGuideOwner[1]=0x202;world.info.SceneGuideOwner[2]=73;
@@ -762,7 +909,7 @@ static void FinishedNativeDxil(const char* oldShader=nullptr, bool stabilizer=fa
     {
         const auto prior=n?D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         const uint16_t raw[] {0x3800,0x3800,0x3800,0x3c00}; // exact FP16 .5 RGB, alpha 1
-        const uint16_t answer[] {uint16_t(stabilizer?(n%2?0x3700:0x3880):(n?0x3800:0x3880)),0x3800,0x3800,0x3c00}; // seed adds .0625 red
+        const uint16_t answer[] {uint16_t(reconstruction?(n%2?0x3700:0x3880):(n?0x3800:0x3880)),0x3800,0x3800,0x3c00}; // seed adds .0625 red
         const float depth=.5f,motion[] {n%2?-.25f:.25f,0};
         upload(world.input.Get(),prior,raw,sizeof(raw));upload(world.fresh.Get(),prior,answer,sizeof(answer));
         upload(world.depth.Get(),prior,&depth,sizeof(depth));upload(world.motion.Get(),prior,motion,sizeof(motion));
@@ -795,7 +942,8 @@ static void FinishedNativeDxil(const char* oldShader=nullptr, bool stabilizer=fa
                           footprint.Offset+2*footprint.Footprint.RowPitch+4*8);
         const float red=std::ldexp(1.0f+float(probe[0]&1023)/1024.0f,int((probe[0]>>10)&31)-15);
         readback->Unmap(0,nullptr);
-        Check(stabilizer ? (n<2||(red>.46f&&red<.54f)) : (red>.505f&&red<=.5625f),
+        if(reconstruction)std::printf("Reconstruction physical source=%u red=%.6f\n",n+1,red);
+        Check(reconstruction ? (n<8u||(red>.46f&&red<.54f)) : (red>.505f&&red<=.5625f),
               "embedded production DXIL retains detail or suppresses alternating signed NR noise through actual published FP16 sources");
         Check(DetailHistory::Status().historySource==n+1,"physical recording publishes only its exact current source");
         world.Reset(recording);
@@ -803,44 +951,21 @@ static void FinishedNativeDxil(const char* oldShader=nullptr, bool stabilizer=fa
     world.Finish(recording);
 }
 
-static void StabilityOwnership()
+static void DetailOnlyOwnership()
 {
-    World world;world.config.DlssNrPresentedTemporalStabilityMs.value=200;
-    world.config.DlssNrPresentedTemporalDurationMs.value=0;
-    auto first=world.New();auto second=world.New();Gate gate(world,world.queue.Get());
-    auto a=world.Frame(first,1);Check(DetailHistory::Before(a).active,"stabilizer runs independently of long duration");
+    World world;
+    auto first=world.New();
+    auto a=world.Frame(first,1);Check(DetailHistory::Before(a).active,"persistent detail seeds without reconstruction");
     Capture(world,a);
-    Check(DetailHistory::stability[0] && DetailHistory::stability[1], "enabled stabilizer owns two paired samples");
-    const auto saved = DetailHistory::stability[DetailHistory::activeWrite];
-    Check(DetailHistory::StabilityRawFormat(DXGI_FORMAT_R8G8B8A8_TYPELESS) == DXGI_FORMAT_R32G32B32A32_FLOAT &&
-          DetailHistory::StabilityRawFormat(DXGI_FORMAT_R16G16B16A16_FLOAT) == DXGI_FORMAT_R32G32B32A32_FLOAT &&
-          DetailHistory::StabilityRawFormat(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) == DXGI_FORMAT_R32G32B32A32_FLOAT &&
-          saved.raw->GetDesc().Format == DetailHistory::StabilityRawFormat(a.modelInput->GetDesc().Format),
-          "raw storage preserves source precision without always allocating RGBA32F");
-    Check(world.pass.calls.back().next.residual == saved.residual && world.pass.calls.back().next.raw == saved.raw,
-          "one production dispatch writes both surfaces in the exact retained slot");
+    const auto& call=world.pass.calls.back();
+    Check(!call.previous && !call.next && !call.newLighting,"no slow history reads or writes");
     uint64_t expectedBytes = DetailHistory::AllocationBytes(world.device.Get(), DetailHistory::fused->GetDesc());
     for (unsigned i = 0; i < 2; ++i)
-        for (auto* texture : { DetailHistory::detail[i], DetailHistory::colourDepth[i],
-                               DetailHistory::stability[i].residual, DetailHistory::stability[i].raw })
+        for (auto* texture : { DetailHistory::detail[i], DetailHistory::colourDepth[i] })
             expectedBytes += DetailHistory::AllocationBytes(world.device.Get(), texture->GetDesc());
-    Check(DetailHistory::Status().bytes == expectedBytes, "both source textures count against the unchanged allocation budget");
-    world.Execute(first);world.Reset(first);
-    auto b=world.Frame(second,2);Check(DetailHistory::Before(b).historyUsable,"published adjacent source feeds both histories");
-    Capture(world,b);
-    const auto& next = world.pass.calls.back();
-    Check(next.previous.residual == saved.residual && next.previous.raw == saved.raw &&
-          next.next.residual != saved.residual && next.next.raw != saved.raw,
-          "next source reads both halves of the published slot and writes the other slot");
-    world.Execute(second);
-    auto use=DetailHistory::recordings.current.resourceUse;
-    Check(!use->GpuComplete(),"real queue gate blocks stabilization execution too");
-    DetailHistory::Release();Check(bool(DetailHistory::stability[0]),"release cannot free either blocked stabilization operand");
-    world.Reset(second);Check(!use->Complete(),"Reset alone never retires stabilization state");
-    gate.Open();world.Drain();DetailHistory::Collect();DetailHistory::Release();TickRetired();
-    Check(!DetailHistory::stability[0].raw && !DetailHistory::stability[1].raw &&
-          !DetailHistory::stability[0].residual && !DetailHistory::stability[1].residual && releasedResources == 9,
-          "all nine resources retire only after exact queue completion and Reset");
+    Check(DetailHistory::Status().bytes == expectedBytes,"only live history is allocated");
+    world.Execute(first);world.Drain();world.Reset(first);DetailHistory::Release();TickRetired();
+    Check(releasedResources==5,"retired only the five live detail surfaces");
 }
 static void MissingContract()
 {
@@ -868,10 +993,69 @@ static void MissingContract()
     Check(DetailHistory::Before(frame).active,"qualified current frame still seeds after rejected contracts");
     world.Close(recording);world.Reset(recording);
 }
+
+
+
+
+static void IlluminationOwnership()
+{
+    World world; world.config.DlssNrReconstruction.value=true;
+    auto first=world.New();auto second=world.New();Gate gate(world,world.queue.Get());
+    auto a=world.Frame(first,1);Check(DetailHistory::Before(a).active,"illumination seeds in reconstruction");
+    Capture(world,a);
+    const auto saved=DetailHistory::lighting[DetailHistory::activeWrite];
+    Check(saved&&world.pass.calls.back().newLighting==saved,"illumination output belongs to exact current slot");
+    uint64_t bytes=DetailHistory::AllocationBytes(world.device.Get(),DetailHistory::fused->GetDesc());
+    for(unsigned i=0;i<2;++i)for(auto* texture:{DetailHistory::detail[i],DetailHistory::colourDepth[i],DetailHistory::lighting[i]})
+        bytes+=DetailHistory::AllocationBytes(world.device.Get(),texture->GetDesc());
+    Check(DetailHistory::Status().bytes==bytes,"both full-precision illumination states count against actual budget");
+    world.Execute(first);world.Reset(first);
+    auto b=world.Frame(second,2);Check(DetailHistory::Before(b).historyUsable,"illumination uses published adjacent source");
+    Capture(world,b);
+    Check(world.pass.calls.back().oldLighting==saved&&world.pass.calls.back().newLighting!=saved,"illumination rotates with full residual and raw context");
+    world.Execute(second);auto use=DetailHistory::recordings.current.resourceUse;
+    Check(!use->GpuComplete(),"real queue gate blocks illumination execution");
+    DetailHistory::Release();Check(bool(DetailHistory::lighting[0]),"blocked lighting operands cannot be released");
+    world.Reset(second);Check(!use->Complete(),"Reset alone cannot retire lighting");
+    gate.Open();world.Drain();DetailHistory::Collect();DetailHistory::Release();TickRetired();
+    Check(!DetailHistory::lighting[0]&&!DetailHistory::lighting[1]&&releasedResources==7,"all seven resources retire after actual queue completion and Reset");
+}
+static void ReconstructionContract()
+{
+    World world;
+    world.config.DlssNrReconstruction.value=true;
+    const auto oldDuration=world.config.DlssNrPresentedTemporalDurationMs.value;
+    auto recording=world.New();
+    for(unsigned n=0;n<11;++n)
+    {
+        if(n==2)world.config.DlssNrReconstructionStrength.value=.6f;
+        if(n==3)world.config.DlssNrReconstructionSpatial.value=.2f;
+        if(n==4)world.config.DlssNrReconstructionResponse.value=.9f;
+        if(n==5)world.config.DlssNrReconstructionHistoryMs.value=60;
+        if(n==6)world.config.DlssNrReconstructionFinalStabilityMix.value=.5f;
+        if(n==7)world.config.DlssNrPresentedTemporalDepthTolerance.value=.20f;
+        if(n==8)world.config.DlssNrPresentedTemporalMotionTolerance.value=32.f;
+        if(n==9)world.config.DlssNrPresentedTemporalColourTolerance.value=.50f;
+        if(n==10)world.config.DlssNrReconstruction.value=false;
+        auto frame=world.Frame(recording,n+1);
+        const auto plan=DetailHistory::Before(frame);
+        Check(plan.active&&plan.historyUsable==(n==1),"reconstruction mode and every tuning change invalidate previous history");
+        Check(DetailHistory::constants.Reconstruction==2u*unsigned(n<10),"dispatch selects current reconstruction mode");
+        Check(n!=6||DetailHistory::constants.ReconstructionFinalStabilityMix==.5f,"blend setting reaches current dispatch");
+        Check(n!=7||DetailHistory::constants.DepthTolerance==.20f,"depth threshold reaches current dispatch");
+        Check(n!=8||DetailHistory::constants.MotionReject==32.f,"motion threshold reaches current dispatch");
+        Check(n!=9||DetailHistory::constants.ClipGamma==.50f,"colour threshold reaches current dispatch");
+        Check(bool(DetailHistory::lighting[0])==(n<10)&&bool(DetailHistory::lighting[1])==(n<10),"illumination pair follows reconstruction lifetime");
+        Check(world.config.DlssNrPresentedTemporalDurationMs.value==oldDuration,"reconstruction preserves saved legacy detail duration");
+        Capture(world,frame);world.Execute(recording);world.Drain();world.Reset(recording);
+    }
+    world.Finish(recording);
+}
 static const char* cases[] {
-    "missing-contract",
-    "cached-feature-change", "stability-ownership",
-    "fresh", "adjacent", "finished-native-route", "pending", "completion-only", "wrong-queue", "history-signal", "registry-signal",
+    "missing-contract", "illumination-ownership", "reconstruction-contract", "reconstruction-scene-domain",
+    "cached-feature-change", "detail-only-ownership", "reconstruction-zero",
+    "fresh", "adjacent", "finished-native-route", "scene-domain", "scene-compose-failure", "scene-packed",
+    "scene-in-place", "scene-in-place-failure", "scene-incomplete", "pending", "completion-only", "wrong-queue", "history-signal", "registry-signal",
     "replay", "reconfigure-strength", "reconfigure-revision", "reconfigure-encoding", "reconfigure-mapping",
     "reconfigure-duration-zero", "duration-zero", "strength-zero", "dispatch-failure"
 };
@@ -886,20 +1070,30 @@ int main(int argc, char** argv)
         for (const auto* name : cases) std::puts(name);
         return 0;
     }
-    if(argc==2&&std::string(argv[1])=="--list-hardware") {std::puts("finished-native-dxil");std::puts("stability-native-dxil");return 0;}
+    if(argc==2&&std::string(argv[1])=="--list-hardware") {std::puts("finished-native-dxil");std::puts("reconstruction-native-dxil");return 0;}
     if (argc != 3 || std::string(argv[1]) != "--case") {
         std::fprintf(stderr, "Usage: DetailHistoryRuntime.exe --list | --case NAME\n"); return 2;
     }
     const std::string name = argv[2];
     try {
         if (name == "missing-contract") MissingContract();
+        else if (name == "illumination-ownership") IlluminationOwnership();
+        else if (name == "reconstruction-contract") ReconstructionContract();
+        else if (name == "reconstruction-zero") ZeroWeight(true,true);
+        else if (name == "reconstruction-scene-domain") SceneDomain(false,false,true);
         else if (name == "cached-feature-change") CachedFeatureChange();
-        else if (name == "stability-ownership") StabilityOwnership();
+        else if (name == "detail-only-ownership") DetailOnlyOwnership();
         else if (name == "fresh") Fresh();
         else if (name == "adjacent") Adjacent();
         else if (name == "finished-native-route") FinishedNativeRoute();
+        else if (name == "scene-domain") SceneDomain();
+        else if (name == "scene-compose-failure") SceneDomain(true);
+        else if (name == "scene-packed") SceneDomain(false,true);
+        else if (name == "scene-in-place") SceneDomain(false,true,true,true);
+        else if (name == "scene-in-place-failure") SceneDomain(true,false,false,true);
+        else if (name == "scene-incomplete") SceneIncomplete();
         else if (name == "finished-native-dxil") FinishedNativeDxil();
-        else if (name == "stability-native-dxil") FinishedNativeDxil(nullptr,true);
+        else if (name == "reconstruction-native-dxil") FinishedNativeDxil(nullptr,true);
         else if (name == "pending") Pending();
         else if (name == "completion-only") CompletionOnly();
         else if (name == "wrong-queue" || name == "history-signal" || name == "registry-signal" || name == "replay") Fault(name);
@@ -911,7 +1105,7 @@ int main(int argc, char** argv)
         else if (name == "dispatch-failure") DispatchFailure();
         else return 2;
         std::printf("PASS %s: %u checks (production module/lifetime; %s)\n", name.c_str(), checks,
-                    (name=="finished-native-dxil"||name=="stability-native-dxil")?"physical GPU, embedded production DXIL and actual FP16 pixels":"real WARP, shader seam");
+                    (name=="finished-native-dxil"||name=="reconstruction-native-dxil")?"physical GPU, embedded production DXIL and actual FP16 pixels":"real WARP, shader seam");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL %s after %u checks: %s\n", name.c_str(), checks, error.what()); return 1;

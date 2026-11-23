@@ -20,7 +20,7 @@ constexpr size_t MaxItems = 4096, MaxScalars = 65536;
 enum class CacheEvent { Init, Reload, Preset, Order, Destroy };
 struct EventState {
     api::effect_runtime* runtime = nullptr;
-    uint64_t revision = 0, topology = 0;
+    uint64_t revision = 0, topology = 0, presetRevision = 0;
     bool reloadObserved = false;
 };
 // Protected by HoYoShade's existing executionMutex, including reentrant owned
@@ -88,6 +88,7 @@ inline void Observe(api::effect_runtime* runtime, CacheEvent event) noexcept
     state->revision = ++table.serial;
     if (event != CacheEvent::Order) state->topology = state->revision;
     if (event == CacheEvent::Reload) state->reloadObserved = true;
+    if (event == CacheEvent::Preset) state->presetRevision = state->revision;
 }
 struct Files {
     std::filesystem::path directory;

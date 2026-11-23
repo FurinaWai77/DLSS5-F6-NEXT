@@ -91,6 +91,15 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // from the committed one). Null on backends/builds where the finished-colour shader is absent.
     ID3D12PipelineState* _finishedColorPipelineState = nullptr;
 
+    // Post-resolve scene history shares the completion-aware dispatch ring,
+    // but has no exposure/group-reduction code in its compute program.
+    ID3D12PipelineState* _sceneHistoryPipelineState = nullptr;
+    ID3D12PipelineState* _sceneComposeInPlacePipelineState = nullptr;
+    bool _sceneHistoryPipelineFailed = false;
+    bool _sceneComposeInPlacePipelineFailed = false;
+    DXGI_FORMAT _sceneComposeViewFormat = DXGI_FORMAT_UNKNOWN;
+    bool _sceneComposeTypedLoad = false;
+
     // Display-only input preview, independent bytecode; uses the completion-aware shared ring.
 
     // "Tune for this scene"'s stats pass (dlssnr_detail_stats.hlsl), built on first use the same way. Only
@@ -106,6 +115,8 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // failed to build.
     ID3D12PipelineState* _detailReusePipelineState = nullptr;
     bool _detailReusePipelineFailed = false;
+    ID3D12PipelineState* _reconstructionPipelineState = nullptr;
+    bool _reconstructionPipelineFailed = false;
 
     // Compress screen edges (dlssnr_spatial.hlsl): the colour pack / unpack and the depth + motion pack are two
     // pipelines of one shader, built on first use the same way. Not retried once they failed to build.
@@ -176,17 +187,13 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
                   ID3D12Resource* motion, ID3D12Resource* output, const DlssNrFrameInfo& frame,
                   ID3D12CommandQueue* timingQueue = nullptr);
 
-    // Records one pass. Resources that a given mode does not read may be null; a stand-in is bound in
-    // their place so every descriptor in the table is valid.
-    // One compute pass. The public entry below drives three of these plus the model.
+    // Records one pass. Unused inputs may be null; t4 can carry the layer UI mask.
     bool DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssNrConstants& InConstants,
                   ID3D12Resource* InSource, ID3D12Resource* InModel, ID3D12Resource* InOriginal,
-                  ID3D12Resource* InMotion,
-                  // Vestigial. Fed to the slot the removed edit accumulator read its history from;
-                  // nothing reads it now and every caller passes nullptr. Kept only so the binding
-                  // table keeps its shape -- not evidence that temporal accumulation exists.
-                  ID3D12Resource* InPrevEdit, ID3D12Resource* OutTarget,
-                  ID3D12Resource* OutKeep);
+                  ID3D12Resource* InMotion, ID3D12Resource* InPrevEdit, ID3D12Resource* OutTarget,
+                    ID3D12Resource* OutKeep, ID3D12Resource* previousVisibility = nullptr,
+                    ID3D12Resource* sceneMotion = nullptr, ID3D12Resource* sceneMotionChange = nullptr);
+    bool PrepareSceneComposeInPlace(const D3D12_RESOURCE_DESC& output);
 
     // One compute pass of Finished Picture's shader (dlssnr_finished_color.hlsl). Same descriptor
     // table shape as DispatchPass; binds _finishedColorPipelineState instead of _pipelineState.
@@ -220,7 +227,8 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
                              ID3D12Resource* In2, ID3D12Resource* In3, ID3D12Resource* In4, ID3D12Resource* OutTarget,
                              ID3D12Resource* OutSecond, ID3D12Resource* InHistoryDistrust = nullptr,
                              ID3D12Resource* OutContext = nullptr,
-                             DlssNrDetailStabilitySample InStability = {}, DlssNrDetailStabilitySample OutStability = {});
+                             DlssNrDetailStabilitySample InStability = {}, DlssNrDetailStabilitySample OutStability = {},
+                             ID3D12Resource* InLighting = nullptr, ID3D12Resource* OutLighting = nullptr);
 
     // Compress screen edges (dlssnr_spatial.hlsl, DlssNr_Spatial.h). SpatialReady builds the pipelines on first use and
     // says whether there are any; DispatchSpatial is false (no-op) without them. Same descriptor table shape as

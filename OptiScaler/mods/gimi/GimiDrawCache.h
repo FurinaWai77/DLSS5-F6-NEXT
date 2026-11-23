@@ -6,7 +6,6 @@
 
 namespace gimi
 {
-inline constexpr unsigned GimiVertexSlots = 8;
 inline constexpr unsigned GimiCachedMatches = 128;
 
 struct ShaderIdentity
@@ -17,7 +16,7 @@ struct ShaderIdentity
     // hash. Capture/bytecode hashing integration is owned by the next adapter.
 };
 // Prepared once for this original shader object/generation and immutable Plan.
-// The explicit ShaderOverride stays first; model groups append in canonical
+// Exact ShaderOverride sections precede model groups, both in canonical
 // order. Draw never scans groups, matches regex, or rewrites these lists.
 struct ShaderEntryLink
 {
@@ -36,7 +35,7 @@ struct ShaderEntryResult
     explicit operator bool() const noexcept { return link.valid; }
 };
 // Present/load preparation only. Unknown non-null models, stage mismatch,
-// duplicate overrides and capacity overflow reject the complete link.
+// missing pattern matches and capacity overflow reject the complete link.
 struct ShaderGroupMatches
 {
     const Id* programs = nullptr;
@@ -137,16 +136,30 @@ inline bool operator==(const OutputViewMetadata& a, const OutputViewMetadata& b)
         a.firstSlice == b.firstSlice && a.sliceCount == b.sliceCount && a.firstSubresource == b.firstSubresource &&
         a.flags == b.flags && a.format == b.format && a.depth == b.depth;
 }
-struct DescriptorMatches
+struct DescriptorPrograms
+{
+    std::array<Id, GimiCachedMatches> programs{};
+    std::uint32_t count = 0;
+    bool overflow = false;
+};
+// Buffer descriptor rules distinguish only exact INDEX_BUFFER and usage.
+// The plan owns the candidate order; an exact game identity supplies the key.
+class BufferDescriptorTable
+{
+    std::array<DescriptorPrograms, 4> byUsage_{};
+    DescriptorPrograms empty_{};
+    bool active_ = false;
+public:
+    explicit BufferDescriptorTable(const Plan&) noexcept;
+    bool Active() const noexcept { return active_; }
+    const DescriptorPrograms* Find(const ResourceIdentity&) const noexcept;
+};
+struct DescriptorMatches : DescriptorPrograms
 {
     std::uint64_t planGeneration = 0, object = 0, deviceGeneration = 0, descriptorGeneration = 0;
     OutputViewMetadata output;
-    std::array<Id, GimiCachedMatches> programs{};
-    std::uint32_t count = 0;
-    bool ready = false, overflow = false;
+    bool ready = false;
 };
-DescriptorMatches PrepareBufferDescriptorMatches(const Plan&, std::uint64_t planGeneration,
-                                                  const ResourceIdentity&) noexcept;
 DescriptorMatches PrepareTextureDescriptorMatches(const Plan&, std::uint64_t planGeneration,
                                                     const ResourceIdentity&, OutputViewMetadata) noexcept;
 struct MatchSubject
@@ -155,7 +168,7 @@ struct MatchSubject
     Binding binding;
     ResourceIdentity resource;
     ShaderIdentity shader;
-    const DescriptorMatches* descriptors = nullptr; // retained serial owner, never a resource-read lease
+    const DescriptorMatches* descriptors = nullptr; // retained OM view, never a resource-read lease
 };
 enum class MatchStatus : std::uint8_t { Disabled, NoMatch, Matched, Unknown, Unsupported, Limit };
 struct DrawMatches
@@ -174,7 +187,7 @@ struct DrawMatches
 class DrawCache final
 {
 public:
-    DrawCache(std::shared_ptr<const Plan>, std::shared_ptr<const LayoutContract>,
+    DrawCache(std::shared_ptr<const Plan>, std::shared_ptr<const LayoutContract>, const BufferDescriptorTable&,
               D3D11_PRIMITIVE_TOPOLOGY topology, std::uint64_t planGeneration,
               std::uint32_t slots = 256);
     ~DrawCache();
@@ -185,12 +198,13 @@ public:
     static bool Enabled(const std::atomic_bool& gate) noexcept { return gate.load(std::memory_order_acquire); }
     const DrawMatches& Lookup(bool enabled, const IndexedDrawSnapshot&, const MatchSubject&) noexcept;
     bool CopyTextureMatches(bool enabled, const IndexedDrawSnapshot&, const MatchSubject&,
-                            Id* output, std::uint32_t capacity, std::uint32_t& count) noexcept;
+                            Id* output, std::uint32_t capacity, std::uint32_t& count, bool packageCheck = false) noexcept;
     bool Filter(bool enabled, const IndexedDrawSnapshot&, const MatchSubject&, float&) noexcept;
 private:
     struct Storage;
     std::unique_ptr<Storage> state_;
-    const DrawMatches& LookupQuery(bool enabled, const IndexedDrawSnapshot&, const MatchSubject&, bool metadataQuery) noexcept;
+    enum class Query : std::uint8_t { Raster, Check, PackageCheck, Filter };
+    const DrawMatches& LookupQuery(bool enabled, const IndexedDrawSnapshot&, const MatchSubject&, Query) noexcept;
 };
 struct DrawCacheResult
 {
@@ -198,9 +212,8 @@ struct DrawCacheResult
     std::vector<Diagnostic> diagnostics;
     explicit operator bool() const noexcept { return cache != nullptr; }
 };
-// Preferred load entry: rejects ambiguous ShaderOverride duplicate/overrule
-// semantics, unreasonable limits and topology with actual plan source locations.
-DrawCacheResult CreateDrawCache(std::shared_ptr<const Plan>, std::shared_ptr<const LayoutContract>,
+// Preferred load entry: rejects unsupported limits and topology with plan sources.
+DrawCacheResult CreateDrawCache(std::shared_ptr<const Plan>, std::shared_ptr<const LayoutContract>, const BufferDescriptorTable&,
                                D3D11_PRIMITIVE_TOPOLOGY, std::uint64_t planGeneration,
                                std::uint32_t slots = 256);
 
@@ -219,12 +232,19 @@ struct CachedIdentityQueries
     bool (*readPixelConstant)(void*, Id, Id, float&) noexcept = nullptr;
     bool (*nativeValue)(void*, NativeValue, Binding, float&) noexcept = nullptr;
 };
+struct PackageTextureCheckScope
+{
+    const void* drawInputs = nullptr;
+    bool (*usesInput)(const void*, Target) noexcept = nullptr;
+    const std::uint8_t* programFlags = nullptr;
+};
 class DrawQueryAdapter final
 {
     DrawCache* cache_;
     const Plan* plan_;
     const IndexedDrawSnapshot* draw_;
     CachedIdentityQueries queries_;
+    PackageTextureCheckScope package_;
     bool enabled_;
     bool Subject(const Plan&, const MatchQuery&, MatchSubject&) const noexcept;
     static bool Read(void*, Target, Binding&) noexcept;
@@ -236,8 +256,8 @@ public:
     // Stack-safe, allocation-free; lifetime must cover PrepareDraw. Providers
     // are cached O(1) lookups. The original draw snapshot is fixed for this tape.
     DrawQueryAdapter(DrawCache& cache, const Plan& plan, const IndexedDrawSnapshot& draw,
-                     CachedIdentityQueries queries, bool enabled) noexcept
-        : cache_(&cache), plan_(&plan), draw_(&draw), queries_(queries), enabled_(enabled) {}
+                     CachedIdentityQueries queries, bool enabled, PackageTextureCheckScope package = {}) noexcept
+        : cache_(&cache), plan_(&plan), draw_(&draw), queries_(queries), package_(package), enabled_(enabled) {}
     CommandQueries Commands() noexcept;
 };
 // Outside the hook, for Unknown/Unsupported/Limit after rejecting the ENTIRE

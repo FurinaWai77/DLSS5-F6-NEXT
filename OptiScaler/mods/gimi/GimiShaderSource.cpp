@@ -66,7 +66,7 @@ ShaderSourceResult CaptureShaderSource(ShaderIdentity original, ShaderModel mode
     ID3D11ShaderReflection& reflection, const D3D11_SHADER_DESC& desc, std::size_t available) noexcept
 {
     if (!ValidIdentity(original)) return {{}, ShaderSourceStatus::InvalidIdentity};
-    if (model == ShaderModel::Unknown || ReflectedModel(desc.Version) != model || reflection.GetNumInterfaceSlots())
+    if (model == ShaderModel::Unknown || ReflectedModel(desc.Version) != model)
         return {{}, ShaderSourceStatus::UnsupportedModel};
     if (!bytes || !size || size > GimiShaderByteLimit) return {{}, ShaderSourceStatus::SizeLimit};
     if (available < sizeof(ShaderSource) || size > available - sizeof(ShaderSource))
@@ -85,13 +85,61 @@ ShaderSourceResult CaptureShaderSource(ShaderIdentity original, ShaderModel mode
 }
 bool MatchesOriginalShaderSignature(const ShaderSource& source, ID3D11ShaderReflection& reflection) noexcept
 {
+    return MatchesShaderSignature(source.Model(), source.Signature(), reflection);
+}
+bool MatchesShaderSignature(ShaderModel model, const ShaderSignature& expected, ID3D11ShaderReflection& reflection) noexcept
+{
     D3D11_SHADER_DESC desc{};
-    if (FAILED(reflection.GetDesc(&desc)) || ReflectedModel(desc.Version) != source.Model() || reflection.GetNumInterfaceSlots()) return false;
+    if (FAILED(reflection.GetDesc(&desc)) || ReflectedModel(desc.Version) != model) return false;
     ShaderSignature actual;
-    const auto& expected = source.Signature();
     if (!ReadSignature(reflection, desc, actual) || actual.inputCount != expected.inputCount || actual.outputCount != expected.outputCount) return false;
     for (UINT i = 0; i < actual.inputCount; ++i) if (!SameParameter(actual.inputs[i], expected.inputs[i])) return false;
     for (UINT i = 0; i < actual.outputCount; ++i) if (!SameParameter(actual.outputs[i], expected.outputs[i])) return false;
+    return true;
+}
+bool PreparePixelCoverageSignature(const ShaderSource& source, const ShaderSource* producer,
+    const std::vector<PixelInputUse>& uses, ShaderSignature& signature) noexcept
+{
+    signature = source.Signature();
+    for (const auto use : uses)
+    {
+        const auto system = use.position ? D3D_NAME_POSITION : D3D_NAME_UNDEFINED;
+        const BYTE used = use.mask;
+        ShaderSignatureParameter* existing = nullptr;
+        for (UINT index = 0; index < signature.inputCount; ++index)
+        {
+            auto& input = signature.inputs[index];
+            if (input.registerIndex != use.registerIndex || !(input.mask & use.mask)) continue;
+            if (existing || input.systemValue != system || input.component != D3D_REGISTER_COMPONENT_FLOAT32 ||
+                input.stream || input.precision != D3D_MIN_PRECISION_DEFAULT || (use.mask & ~input.mask)) return false;
+            existing = &input;
+        }
+        if (existing && !(used & ~existing->readWriteMask)) continue;
+        if (!producer) return false;
+        const auto& output = producer->Signature();
+        const ShaderSignatureParameter* match = nullptr;
+        for (UINT index = 0; index < output.outputCount; ++index)
+        {
+            const auto& parameter = output.outputs[index];
+            if (parameter.registerIndex != use.registerIndex || parameter.systemValue != system ||
+                parameter.component != D3D_REGISTER_COMPONENT_FLOAT32 || parameter.stream ||
+                parameter.precision != D3D_MIN_PRECISION_DEFAULT || (use.mask & ~parameter.mask) ||
+                (use.mask & parameter.readWriteMask)) continue;
+            if (existing && (existing->semanticIndex != parameter.semanticIndex ||
+                _stricmp(existing->semantic.data(), parameter.semantic.data()))) continue;
+            if (match) return false;
+            match = &parameter;
+        }
+        if (!match) return false;
+        if (existing) existing->readWriteMask |= used;
+        else
+        {
+            if (signature.inputCount == signature.inputs.size()) return false;
+            auto& added = signature.inputs[signature.inputCount++];
+            added = *match;
+            added.mask = match->mask; added.readWriteMask = used;
+        }
+    }
     return true;
 }
 bool PreparePixelTarget6Signature(const ShaderSource& source, PixelTarget6Signature& out) noexcept
@@ -123,7 +171,7 @@ bool MatchesPixelTarget6Signature(const PixelTarget6Signature& contract, ID3D11S
     if (!contract.valid || !ValidIdentity(contract.original) || contract.expected.inputCount > GimiSignatureCapacity ||
         !contract.expected.outputCount || contract.expected.outputCount > GimiSignatureCapacity) return false;
     D3D11_SHADER_DESC desc{};
-    if (FAILED(reflection.GetDesc(&desc)) || ReflectedModel(desc.Version) != ShaderModel::PS50 || reflection.GetNumInterfaceSlots()) return false;
+    if (FAILED(reflection.GetDesc(&desc)) || ReflectedModel(desc.Version) != ShaderModel::PS50) return false;
     ShaderSignature actual;
     if (!ReadSignature(reflection, desc, actual) || actual.inputCount != contract.expected.inputCount ||
         actual.outputCount != contract.expected.outputCount) return false;

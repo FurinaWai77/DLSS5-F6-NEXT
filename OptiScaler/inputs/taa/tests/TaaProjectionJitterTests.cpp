@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <thread>
+#include <map>
 
 using namespace taa;
 namespace {
@@ -36,9 +37,45 @@ void Captured(const std::filesystem::path& root) {
     Check(valid==30&&unknown==1,"all fixed-run known samples accepted and the unknown sample excluded");
     std::printf("PASS captured matrices: evidence=%s known=%u unknown=%u\n",root.string().c_str(),valid,unknown);
 }
+void PackedWorldCameras() {
+    unsigned cameras=0,oldRejected=0,wrongCameras=0;
+    constexpr std::array<std::array<unsigned,2>,2> extents{{{256,256},{2544,1584}}};
+    for(const auto extent:extents)for(const double nearPlane:{.03,.1})
+        for(const double distance:{0.,30.,100.,1000.,10000.})for(const double yaw:{0.,.37,1.8})
+            for(const auto jitter:std::array<std::array<double,2>,3>{{{.25,-.125},{-.375,.3888889},{.4375,-.2777778}}}) {
+                const std::array<double,3> eye{distance,distance*.5,-distance*.7};
+                const auto values=test::PackedProjectionConstants(extent[0],extent[1],eye,yaw,.21,nearPlane,5033.195,jitter[0],jitter[1]);
+                jitter::PackedProjectionDiagnostics d;
+                const auto result=jitter::PackedProjection(values,extent[0],extent[1],&d);
+                Check(bool(result)&&d.rasterExamined,"float32 rigid world camera remains certified at both near planes");
+                Check(std::abs(result->offset.x-jitter[0])<.005&&std::abs(result->offset.y-jitter[1])<.005,
+                    "world camera retains independently specified render-pixel jitter within resolve tolerance");
+                Check(result->camera&&std::abs(result->camera->nearView-nearPlane)<1e-5,
+                    "world camera retains its actual reverse-Z near plane");
+                ++cameras;if(d.productError>1e-4||d.rasterError>1e-4)++oldRejected;
+                const auto differentInverse=[&](const auto& other,const char* message) {
+                    auto mismatch=values;std::copy_n(other.begin()+134*4,16,mismatch.begin()+134*4);
+                    Check(!jitter::PackedProjection(mismatch,extent[0],extent[1]),message);++wrongCameras;
+                };
+                auto moved=eye;moved[0]+=distance<10000?.01:.1;
+                differentInverse(test::PackedProjectionConstants(extent[0],extent[1],moved,yaw,.21,nearPlane,5033.195,jitter[0],jitter[1]),
+                    "resolvable translation from another frame cannot borrow current projection");
+                differentInverse(test::PackedProjectionConstants(extent[0],extent[1],eye,yaw+.001,.21,nearPlane,5033.195,jitter[0],jitter[1]),
+                    "different camera rotation remains rejected at large world coordinates");
+                differentInverse(test::PackedProjectionConstants(extent[0],extent[1],eye,yaw,.21,nearPlane*1.001,5033.195,jitter[0],jitter[1]),
+                    "different camera near plane remains rejected at large world coordinates");
+                differentInverse(test::PackedProjectionConstants(extent[0],extent[1],eye,yaw,.21,nearPlane,5033.195,jitter[0],jitter[1],1.001),
+                    "different camera FOV remains rejected at large world coordinates");
+                differentInverse(test::PackedProjectionConstants(extent[0],extent[1],eye,yaw,.21,nearPlane,5033.195,3,jitter[1]),
+                    "jitter outside the supported render-pixel range remains rejected");
+            }
+    Check(oldRejected>100,"regression includes many coherent float32 cameras rejected by the former absolute gate");
+    std::printf("PASS packed world cameras: valid=%u old_absolute_rejected=%u mismatched=%u\n",cameras,oldRejected,wrongCameras);
+}
 }
 int main(int argc,char** argv) {
     try {
+        PackedWorldCameras();
         // Exact float matrices from PID46068 owner3551 (AE camera motion).
         std::array<float,552> packed{};
         const float inverse[]{0.6470582485f,0.000000000f,0.000000000f,0.000000000f,0.000000000f,-0.4044114053f,0.000000000f,0.000000000f,301.0989685f,18.64962769f,155.6968842f,9.999799728f,0.006157339085f,0.0001749410731f,1.003118157f,0.0002002675901f},current[]{1.545455933f,0.000000000f,0.000000000f,0.000000000f,0.000000000f,-2.472729445f,0.000000000f,0.000000000f,0.000000000f,0.000000000f,-0.00002002716064f,1.000000000f,-46.53445053f,4.611640453f,0.1003138274f,-15.56999969f};
@@ -46,6 +83,10 @@ int main(int argc,char** argv) {
         std::copy(std::begin(current),std::end(current),packed.begin()+118*4);
         auto contract=jitter::PackedProjection(packed,2544,1584);
         Check(contract&&contract->depthInverted&&std::abs(contract->offset.x+.25f)<.001f&&std::abs(contract->offset.y-.3888889f)<.001f,"real packed camera inverse proves reverse depth and NGX jitter");
+        Check(contract->camera && contract->camera->nearView>.099f && contract->camera->nearView<.101f &&
+            contract->camera->farView>4990 && contract->camera->farView<4997 &&
+            std::abs(contract->camera->verticalFovRadians-.768607f)<1e-5f &&
+            !contract->camera->metersPerViewUnit, "packed projection carries real view-unit camera, not inferred meters");
         auto badPacked=packed;badPacked[118*4]+=.1f;Check(!jitter::PackedProjection(badPacked,2544,1584),"different camera projection cannot borrow inverse");
         badPacked=packed;badPacked[137*4]+=.01f;Check(!jitter::PackedProjection(badPacked,2544,1584),"arbitrary asymmetric projection exceeds supported jitter");
         badPacked=packed;badPacked[120*4+2]=std::numeric_limits<float>::quiet_NaN();Check(!jitter::PackedProjection(badPacked,2544,1584),"nonfinite packed matrix rejected");
@@ -74,6 +115,34 @@ int main(int argc,char** argv) {
         rejectedAs(badPacked,2544,1584,"jitter outside supported range");
         auto cb=test::ProjectionConstants(16,16);auto offset=jitter::Projection(cb,16,16);
         Check(offset&&offset->x==.25f&&offset->y==-.125f,"projection shift converts to NGX render-pixel convention");
+        std::optional<input_camera::Perspective> camera;
+        Check(bool(jitter::Projection(cb,16,16,&camera)) && camera && camera->depthInverted &&
+            std::abs(camera->nearView-.1f)<1e-5f && std::abs(camera->farView-10000.f)<.1f,
+            "ordinary projection carries positive real near/far distances");
+        Check(std::abs(camera->verticalFovRadians-2*std::atan(1/3.2f))<1e-6f &&
+            std::abs(camera->projectionAspect-1.6f)<1e-6f,"FOV and aspect come from the projection");
+        struct Parameters {
+            std::map<std::string,float> values;
+            void Erase(const char* key){values.erase(key);}
+            void Set(const char* key,float value){values[key]=value;}
+        } parameters;
+        const input_camera::Keys keys{"near","far","fov","meters"};
+        input_camera::Write(parameters,camera,true,keys);
+        Check(parameters.values["near"]>9999 && std::abs(parameters.values["far"]-.1f)<1e-5f,
+            "reverse depth planes change order once at the request boundary");
+        Check(!parameters.values.contains("meters"),"unknown physical scale remains unavailable");
+        input_camera::Write(parameters,{},true,keys);
+        Check(parameters.values.empty(),"missing next-frame camera removes every old optional key");
+        input_camera::Write(parameters,camera,false,keys);
+        Check(parameters.values.empty(),"camera cannot cross a mismatched depth convention");
+        jitter::Matrix forward{};forward[0][0]=2;forward[1][1]=3.2;forward[2][2]=100.f/99.9f;
+        forward[2][3]=1;forward[3][2]=-.1*100.f/99.9f;
+        const auto forwardCamera=input_camera::FromProjection(forward);
+        Check(forwardCamera&&!forwardCamera->depthInverted&&std::abs(forwardCamera->nearView-.1f)<1e-5f&&
+            std::abs(forwardCamera->farView-100.f)<.01f,"forward depth preserves positive near/far and convention");
+        input_camera::Write(parameters,forwardCamera,false,keys);
+        Check(std::abs(parameters.values["near"]-.1f)<1e-5f&&std::abs(parameters.values["far"]-100.f)<.01f,
+            "forward depth enters the same shared camera request contract");
         auto invalid=cb;invalid[72]+=.1f;Check(!jitter::Projection(invalid,16,16),"different projection scale rejected");
         invalid=cb;invalid[74]=.1f;Check(!jitter::Projection(invalid,16,16),"nonrigid view rejected");
         invalid=cb;invalid[20]=.1f;Check(!jitter::Projection(invalid,16,16),"different camera eye rejected");
@@ -109,7 +178,7 @@ int main(int argc,char** argv) {
         tracker.After(cookie,DrawObservationDx11::Completion::Consumed,7);Check(!tracker.Current(),"GIMI-consumed producer cannot publish jitter");
         next();cookie=before();tracker.After(cookie,DrawObservationDx11::Completion::OriginalReturned,8);Check(!tracker.Current(),"request revision change drops pending source");
         next();cookie=before();tracker.After(cookie,DrawObservationDx11::Completion::OriginalReturned,7);
-        Check(tracker.Current()&&tracker.Current()->Matches(context.Get(),7,motion.Get(),depth.Get(),16,16,DXGI_FORMAT_R16G16_FLOAT),"current complete same-owner projection sample");
+        Check(tracker.Current()&&tracker.Current()->camera&&tracker.Current()->Matches(context.Get(),7,motion.Get(),depth.Get(),16,16,DXGI_FORMAT_R16G16_FLOAT),"current complete same-owner projection sample");
         Check(!tracker.Current()->Matches(context.Get(),8,motion.Get(),depth.Get(),16,16,DXGI_FORMAT_R16G16_FLOAT),"wrong request revision rejected");
         Check(!tracker.Current()->Matches(context.Get(),7,target.Get(),depth.Get(),16,16,DXGI_FORMAT_R16G16_FLOAT),"same-sized different motion texture rejected");
         Check(!tracker.Current()->Matches(context.Get(),7,motion.Get(),target.Get(),16,16,DXGI_FORMAT_R16G16_FLOAT),"different native depth camera rejected");
@@ -128,7 +197,7 @@ int main(int argc,char** argv) {
         PassDx11 pass(device.Get(),context.Get());const Invocation call{Stage::Pixel,3};
         Check(pass.Probe(*resolved.profile,call,input),pass.Error().c_str());
         Check(!pass.Probe(*resolved.profile,call),"projection profile cannot fall back to missing CB jitter");
-        Check(pass.Begin(*resolved.profile,call,true,input),pass.Error().c_str());
+        Check(pass.Begin(*resolved.profile,call,input),pass.Error().c_str());
         Check(!pass.Finish([&](const Frame& frame){Check(frame.jitterX==.25f&&frame.jitterY==-.125f,"Begin freezes measured jitter through the transaction");return false;}),"no fabricated provider output authorizes copyback");
         context->Flush();for(unsigned i=0;!pass.Idle()&&i<10000;++i)Sleep(1);Check(pass.Idle(),"slot retires through its actual GPU event");
         Check(!before()&&!tracker.Current(),"multiple same-frame cameras invalidate the first source");

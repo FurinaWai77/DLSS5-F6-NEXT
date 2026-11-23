@@ -336,7 +336,7 @@ int main(){try{
           completedPair[0].stamp.epoch==completedPair[1].stamp.epoch,
           "offline pair retains adjacent source identity and one epoch");
     for(const auto& member:completedPair){
-        Check(!member.colourPresent&&member.depthPresent&&member.motionPresent&&member.width==63&&member.height==41,
+        Check(!member.colourPresent&&member.colour.empty()&&member.depthPresent&&member.motionPresent&&member.width==63&&member.height==41,
               "frozen colour does not invent a colour input for the actual guide-only pair");
         Check(member.motion[0].x==.125f&&member.motion[0].y==-.25f&&std::abs(member.depth[0]-1.f/42)<1e-6f,
               "offline pair contains the actual aligned depth and signed motion pixels");

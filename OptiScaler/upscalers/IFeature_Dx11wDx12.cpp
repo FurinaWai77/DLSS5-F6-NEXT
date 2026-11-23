@@ -1,5 +1,6 @@
 ﻿#include <pch.h>
 #include <inputs/taa/TaaSourceOutput.h>
+#include <inputs/taa/TaaSharedInputsDx11.h>
 #include <native/OpticalFgNrPolicy.h>
 #include <integration/HoYoShade.h>
 #include <integration/HoYoShadeNaturalAssociation.h>
@@ -427,7 +428,8 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
     CallerCpuTrace::Scope prepareCpu(CallerCpuTrace::Op::PrepareResources, this, Handle() ? Handle()->Id : 0, _frameCount, resourceFrame);
     const auto prepareResult = Dx11WithDx12::PrepareUpscalerResources(
         InParameters, mask, resourceFrame, cacheFrameKey, Config::Instance()->DontUseNTShared.value_or_default(),
-        reactiveRequired, true);
+        reactiveRequired, true, Handle() && taa::source_output::Authorized(Handle()->Id),
+        Handle() ? taa::source_output::BridgeInputs(Handle()->Id) : nullptr);
     prepareCpu.Finish();
 
     if (!prepareResult.Success)
@@ -694,6 +696,14 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                                           const interop::BeforeSrInput* beforeSr)
 {
     if (orderedOutput) *orderedOutput = nullptr;
+    // All instances translate into one shared cache. Refuse callbacks that
+    // re-enter Evaluate before they can change that cache or its command list.
+    static std::atomic_flag evaluating;
+    if (evaluating.test_and_set(std::memory_order_acquire)) return false;
+    struct EvaluateReservation {
+        std::atomic_flag& flag;
+        ~EvaluateReservation() { flag.clear(std::memory_order_release); }
+    } reservation{evaluating};
     HoYoShade::BeginBeforeSrSource(InDeviceContext, reinterpret_cast<uint64_t>(this));
     const uint64_t nrSourceAttempt = nrSourceAttempts.fetch_add(1, std::memory_order_relaxed) + 1;
     const bool preparedRasterGuides = Handle() && taa::source_output::PreparedRasterGuides(Handle()->Id);
@@ -815,7 +825,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     // Do not unbind/rebind or snapshot all CS/OM slots a third time. Optional
     // consumers, unknown witnesses and external calls retain the complete guard.
     std::unique_ptr<Dx11BridgeStateGuard> savedState;
-    savedState=std::make_unique<Dx11BridgeStateGuard>(InDeviceContext);
+    savedState=std::make_unique<Dx11BridgeStateGuard>(InDeviceContext, Device->GetFeatureLevel());
     OptiBridge::ResourceParameterGuard<NVSDK_NGX_Parameter,ID3D11Resource,NVSDK_NGX_Result,6> restoreParameters(
         InParameters,
         {NVSDK_NGX_Parameter_Color,NVSDK_NGX_Parameter_Depth,NVSDK_NGX_Parameter_MotionVectors,
@@ -829,8 +839,47 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     bool commandListRecording = false;
     bool commandListExecuted = false;
     bool commandListExecuteReturned = false;
+    bool returnedToDx11 = false;
+    taa::SharedInputsDx11* directTaa = nullptr;
     Dx11WithDx12::OutputCopy outputCopy;
     ID3D12Resource* recordedOutput = nullptr;
+    HoYoShade::StageResult beforeSrFilter;
+    HoYoShade::ColorEndpoint beforeSrInput;
+    interop::SharedInputReadRef beforeSrRead;
+    bool beforeSrInvoked = false;
+    bool beforeSrTailKnown = false;
+    const auto quarantineBeforeSr = [&]() noexcept {
+        beforeSrRead->Quarantine();
+        beforeSrRead.reset();
+        SetSubmissionUnfenced(true);
+    };
+    const auto returnBeforeSr = [&]() noexcept {
+        if (!beforeSrRead) return;
+        if (!beforeSrInvoked) {
+            beforeSrRead->CancelUntouched();
+            beforeSrRead.reset();
+            return;
+        }
+        try {
+            if (beforeSrTailKnown && !submissionUnfenced &&
+                Dx11WithDx12::ReturnUpscalerInputReadToDx11(beforeSrRead)) {
+                beforeSrRead.reset();
+                return;
+            }
+        } catch (...) {} // A partial or failed handoff cannot release the cache.
+        quarantineBeforeSr();
+    };
+    const auto protectSharedInputs = [&]() noexcept {
+        returnBeforeSr();
+        if (directTaa && (submissionUnfenced || (commandListExecuted && !returnedToDx11))) {
+            directTaa->Quarantine();
+            Dx11WithDx12::BlockFgGuideWrites();
+        }
+    };
+    struct ReturnOnExit {
+        const decltype(protectSharedInputs)& finish;
+        ~ReturnOnExit() { finish(); }
+    } finishSharedInputs{protectSharedInputs};
     auto sourceNrResult = source_colour::Result::Unknown;
     try
     {
@@ -841,6 +890,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             LOG_ERROR("Can't process Dx11 textures!");
             break;
         }
+        if (cache.DirectTaaInputs && Handle()) directTaa = taa::source_output::BridgeInputs(Handle()->Id);
 
         if (State::Instance().changeBackend[Handle()->Id])
         {
@@ -862,8 +912,6 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                                   Config::Instance()->DisableReactiveMask.value_or(false));
 
         LOG_DEBUG("Dispatch!!");
-        HoYoShade::StageResult beforeSrFilter;
-        HoYoShade::ColorEndpoint beforeSrInput;
         IFeature_Dx12* beforeSrProvider = nullptr;
         bool beforeSrFlagsKnown = false;
         decltype(dx12Feature->GetFeatureFlags()) beforeSrFlags{};
@@ -942,6 +990,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             const auto sharedRead = Dx11WithDx12::AcquireUpscalerInputRead(Dx12CommandQueue, Dx12Fence, producerValue,
                 endpoint.stream, endpoint.generation, endpoint.frame);
             if (!sharedRead) break;
+            beforeSrRead = sharedRead;
             endpoint.inputOwner = sharedRead;
             unsigned depthX = 0, depthY = 0;
             InParameters->Get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, &depthX);
@@ -950,7 +999,8 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                 sharedRead->sourceColor11.Get(), sharedRead->sourceDepth11.Get(), dx11Mv.SourceTexture,
                 dx11Color.SourceDesc.Format, hoyoColor->GetDesc().Format,
                 endpoint.width, endpoint.height, endpoint.colorX, endpoint.colorY, depthX, depthY};
-            const auto producerColor = HoYoShade::BindBeforeSrInput(endpoint, beforeSr, producerBinding);
+            const auto producerColor = HoYoShade::BindBeforeSrInput(endpoint, beforeSr, producerBinding,
+                HoYoShade::ManagedBeforeSrUnknownTransfer());
             const bool producerMatches = HoYoShade::MatchesBeforeSrInput(beforeSr, producerBinding);
             // Bounded evidence only. The NGX parameter is a resource, not the
             // producer's SRV or transfer declaration. Correlate it to the bridge
@@ -992,33 +1042,37 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                 endpoint.depth = HoYoShade::Depth::FromBridge(sharedRead, endpoint.width, endpoint.height,
                     producerMatches ? (beforeSr->frame.flags & interop::k_sr_depth_inverted) != 0 :
                         (beforeSrFlags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0);
+            beforeSrInvoked = true;
             const auto filtered = HoYoShade::RenderStage(endpoint);
             if (filtered.Uncertain()) {
                 // No SR consumer may read a color with uncertain barriers or
                 // an unsignalled owned batch. Keep this feature's transport.
-                sharedRead->Quarantine(); SetSubmissionUnfenced(true);  break;
+                quarantineBeforeSr();
+                break;
             }
             if (filtered.Submitted()) {
-                // RenderStage submitted and restored THIS input on THIS queue.
-                // SR's later Execute therefore consumes the real copyback;
-                // CPU return alone is never interpreted as GPU completion.
+                // RenderStage ordered the restored input before SR on this
+                // consumer queue, via queue order or the effect batch's fence.
                 if (!filtered.completion.fence || !filtered.completion.value ||
                     filtered.completion.value == UINT64_MAX ||
                     filtered.completion.fence->GetCompletedValue() == UINT64_MAX ||
                     !sharedRead->BindCompletion(filtered.completion.fence.Get(), filtered.completion.value)) {
-                    sharedRead->Quarantine(); SetSubmissionUnfenced(true);  break;
+                    quarantineBeforeSr();
+                    break;
                 }
-                if (
-                    (WithDx12::GetD3D12CommandQueue() != Dx12CommandQueue ||
-                     !Dx11WithDx12::SyncDx12ToDx11(Dx12CommandQueue)) || !sharedRead->ReturnedAfterGpuWait()) {
-                    // Even if provider evaluation later fails, the legacy
-                    // D3D11 cache/unknown readers must not race filter copyback.
-                    // Failed handoff keeps the actual owners until restart.
-                    sharedRead->Quarantine(); SetSubmissionUnfenced(true);  break;
+                beforeSrTailKnown = true;
+                if (!dx11Color.OwnsSharedTexture || !dx11Depth.OwnsSharedTexture || !dx11Mv.OwnsSharedTexture) {
+                    // Game-visible aliases can have DX11 users outside the cache.
+                    // Only private transport can defer the filter's handback.
+                    returnBeforeSr();
+                    if (submissionUnfenced) break;
                 }
                 beforeSrFilter = filtered;
                 beforeSrInput = endpoint;
-            } else sharedRead->CancelUntouched();
+            } else {
+                sharedRead->CancelUntouched();
+                beforeSrRead.reset();
+            }
         }
         const bool bridgeFinishedNr = !sourceOutputNr && (Config::Instance()->DlssNrFinishedPicture.value_or_default() &&
             !Config::Instance()->DlssNrRunBeforeSr.value_or_default() &&
@@ -1090,7 +1144,9 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             // Only the authenticated Genshin transport has acquired its
             // selected recording dependencies. Other routes retain their legacy entry.
             if (!beforeSrConsumerMatches()) {  return false; }
-            return HookCpuTiming::Call(HookCpuTiming::Stage::ProviderEvaluate,[&]{return dx12Feature->Evaluate(cmdList, InParameters, (sourceOutputNr || orderedOutput) ? &recordedOutput : nullptr);},HookCpuTiming::ResultKind::Boolean);
+            const auto policy = (sourceOutputNr || orderedOutput) ? IFeature_Dx12::OutputPolicy::RequireCompleteChain
+                                                                : IFeature_Dx12::OutputPolicy::Observe;
+            return HookCpuTiming::Call(HookCpuTiming::Stage::ProviderEvaluate,[&]{return dx12Feature->Evaluate(cmdList, InParameters, &recordedOutput, policy);},HookCpuTiming::ResultKind::Boolean);
         };
         dx12EvalResult = evaluateProvider();
         providerEvaluateCpu.Finish();
@@ -1110,7 +1166,8 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             sourceNrResult = DlssNr::EvaluateSourceOutput(cmdList, InParameters, recordedOutput, Dx12CommandQueue,
                 nrSourceAttempt, dx12Feature->GetUpscalerType() == Upscaler::DLSSD,
                 nrSource );
-        else if (!sourceOutputNr && !native::OpticalFgNrEnabled() && dx12EvalResult && Config::Instance()->DlssNrEnabled.value_or_default())
+        else if (!sourceOutputNr && !native::OpticalFgNrEnabled() && dx12EvalResult && recordedOutput &&
+                 recordedOutput == outputCopy.source && Config::Instance()->DlssNrEnabled.value_or_default())
         {
             if (!bridgeFinishedNr)
                 DlssNr::EvaluateAfterUpscale(cmdList, InParameters, Dx12CommandQueue,
@@ -1194,10 +1251,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
         if (!dx12EvalResult || !commandListExecuted)
             break;
 
-        // Optional source NR must not change ordinary SR delivery semantics.
-        // Only callers requesting an ordered output require audited write proof.
-        const bool canDeliver = parametersRestored &&
-            (!orderedOutput || (recordedOutput && recordedOutput == outputCopy.source));
+        const bool canDeliver = parametersRestored && recordedOutput && recordedOutput == outputCopy.source;
 #if defined(F6_PRESENTATION_PROBE)
         if (canDeliver && sourceOutputNr && recordedOutput && recordedOutput == outputCopy.source && F6PresentationProbe::observer)
         {
@@ -1214,13 +1268,26 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             LOG_ERROR("Can't copy output texture back!");
             break;
         }
+        returnedToDx11 = true;
+        if (beforeSrRead) {
+            if (!beforeSrRead->ReturnedAfterGpuWait()) {
+                quarantineBeforeSr();
+                break;
+            }
+            beforeSrRead.reset();
+        }
         if (!canDeliver) break;
 
         DlssNr::FinishedPictureDx11BridgeOutputHandoff(Dx12CommandQueue, cmdList);evalResult = true;
         if (orderedOutput) *orderedOutput = restoreParamOutput;
+        if (beforeSrFilter.EffectsExecuted() && GetUpscalerType() == Upscaler::DLSS_on12)
+            HoYoShade::ReportBeforeSrDlssOutput(beforeSrFilter, beforeSrInput, recordedOutput,
+                Dx12CommandAllocatorFenceValue[commandFrame]);
 
     } while (false);
 
+    // Covers refusals and recording failures after the filter already submitted.
+    returnBeforeSr();
     if (evalResult)
         _frameCount++;
     else Dx11WithDx12::ClearLastPreparedUpscalerFrameState();callerCpuScope.Result(evalResult);

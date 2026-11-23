@@ -31,6 +31,8 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
 {
     std::shared_ptr<framegen::final_output::Provider> _finalOutputProvider;
   public:
+    // Observation only. Caller already holds the Present execution guard.
+    dlssg::options::ProviderOwner PacingOwner() const { return CurrentProviderOwner(); }
     // Minted only alongside accepted guides. The snapshot is copied once from
     // that source; SDK/provider counters never replace its Evaluate ordinal.
     class UpscalerColourSource final
@@ -146,6 +148,14 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
         UpscalerColourSourcePtr source;
         Dx12Resource input{}; // Hudfix retains its real capture allocation.
     } _upscalerPendingHudless[BUFFER_COUNT];
+    struct GameHudlessSource {
+        UpscalerColourSourcePtr source;
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        D3D12_RESOURCE_STATES state=D3D12_RESOURCE_STATE_COMMON;
+        bool flip=false;
+    } _gameHudlessSources[BUFFER_COUNT];
+    Microsoft::WRL::ComPtr<ID3D12Resource> _gameHudlessReads[BUFFER_COUNT];
+    UINT64 _gameHudlessReadValues[BUFFER_COUNT]{};
     UpscalerColourSourcePtr _upscalerHudlessCapture;
     const Dx12Resource* _upscalerColourPublication=nullptr;
     UINT64 _upscalerColourSerial=0;
@@ -331,6 +341,13 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     // Source pause, SDK suppression and final GPU retirement are independent.
     // Protected by continuity. No cached token/resource gets a new lifetime.
     bool _starRailRuntimeOwner = false, _starRailGapOffAccepted = false;
+    struct StarRailRecovery
+    {
+        bool active = false, offRetried = false, resumeAttempted = false;
+        UINT64 warningFrame = 0, warningGeneration = 0;
+        UINT64 lastPresented = 0, presentedGeneration = 0;
+        unsigned sourcePresents = 0;
+    } _starRailRecovery;
     bool _starRailGapSuppressing = false; // Prevent reentrant On during the Off/null-tag transaction.
     bool _starRailDispatchPending = false;
     UINT64 _starRailDispatchFrame = 0, _starRailDispatchGeneration = 0;
@@ -469,6 +486,16 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     // Final admission returns that successful Dispatch's exact source frame for
     // PresentStart/End/Sleep, never a later FrameCount read after callbacks.
     StarRailPresent PrepareStarRailPresent(bool beforeSdkPresent = false, UINT64* dispatchedFrame = nullptr);
+    struct StarRailRecoveryPresent
+    {
+        dlssg::options::ProviderOwner provider;
+        dlssg::InputOwner input;
+        UINT64 frame = 0, generation = 0;
+        bool base = false;
+    };
+    StarRailRecoveryPresent CaptureStarRailRecoveryPresent(IDXGISwapChain* chain, UINT flags,
+        bool base, UINT64 dispatchedFrame) const;
+    void CompleteStarRailRecoveryPresent(const StarRailRecoveryPresent& present, HRESULT result);
     // Caller holds the existing Present execution guard.
     bool UsesStarRailF5DsScheduling() const { return IsStarRailF5DsOwner(); }
     bool CompletePendingTeardown() override final;
@@ -501,6 +528,11 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     // Called in the same Inputs guard after the actual shared-cache pair.
     bool SealDx11GuideInputs(bool tagsAccepted, ID3D12CommandQueue* sourceQueue);
     UpscalerColourSourcePtr CurrentUpscalerColourSource();
+    static bool AllowsHudless();
+    void StageGameHudless(const UpscalerColourSourcePtr& source, ID3D12Resource* resource,
+        D3D12_RESOURCE_STATES state, bool flip);
+    bool CaptureGameHudless(const UpscalerColourSourcePtr& source, ID3D12GraphicsCommandList* list,
+        ID3D12Resource* resource, D3D12_RESOURCE_STATES state, bool flip);
     void CaptureUpscalerHudless(const UpscalerColourSourcePtr& source,
         ID3D12GraphicsCommandList* list, ID3D12Resource* output, D3D12_RESOURCE_STATES state);
     // Called on the real source Present stack after the actual NR endpoint.

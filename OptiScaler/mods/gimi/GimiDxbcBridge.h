@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
-namespace gimi { struct PixelTarget6Signature; namespace dxbc {
+namespace gimi { struct PixelTarget6Signature; struct ShaderSignature; namespace dxbc {
 // Serialized internal tool only, called at Present preparation. No IO/logger.
 bool Disassemble(const std::vector<std::uint8_t>&, std::string&, std::string& error);
 // Preserve all original signature/resource metadata chunks. Only executable
@@ -14,4 +14,6 @@ bool AssemblePreservingSignatures(const std::string&, const std::vector<std::uin
 // Narrow authentic signature extension; all original descriptors/chunks survive.
 bool AssemblePixelTarget6(const std::string&, const std::vector<std::uint8_t>& original,
                          const PixelTarget6Signature&, std::vector<std::uint8_t>&, std::string& error);
+bool AssemblePixelCoverage(const std::string&, const std::vector<std::uint8_t>& original,
+                          const ShaderSignature&, std::vector<std::uint8_t>&, std::string& error);
 } }

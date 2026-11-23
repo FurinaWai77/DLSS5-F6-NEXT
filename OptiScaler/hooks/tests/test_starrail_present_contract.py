@@ -33,6 +33,7 @@ def function(signature):
 gap = function("bool DLSSG_Dx12::PresentStarRailInputGap(").replace("DLSSG_Dx12::", "")
 prepare = function("DLSSG_Dx12::StarRailPresent DLSSG_Dx12::PrepareStarRailPresent(")
 prepare = prepare.replace("DLSSG_Dx12::", "")
+complete = function("void DLSSG_Dx12::CompleteStarRailRecoveryPresent(").replace("DLSSG_Dx12::", "")
 if args.legacy_gap_grace:
     gap = gap.replace("return _inputContinuity.Held() ?", "if (++legacyGapCount < 4) return true;\n    return _inputContinuity.Held() ?")
 
@@ -55,10 +56,10 @@ assert "static_cast<uint32_t>(sourceFrame)" in helper and "sourceFrame > UINT32_
 assert "BeginDlssgPacing(" in helper and "sourcePacingTokenFrame=markerTokenFrame" in helper
 assert "static_cast<uint64_t>(*localToken)==sourcePacingTokenFrame" in hooks
 assert hooks.index("presentMutexRelease.Release();", sdk_at) < hooks.index("pacingLease->Sleep();", sdk_at)
-assert hooks.index("if (directDlssSource) presentExecution.Finish();", sdk_at) < hooks.index("pacingLease->Sleep();", sdk_at)
+assert hooks.index("if (ownedDlssgSource) presentExecution.Finish();", sdk_at) < hooks.index("pacingLease->Sleep();", sdk_at)
 start_assignment_at = helper.index("sourcePacingStartCalled=")
 start_assignment = helper[start_assignment_at:helper.index(";", start_assignment_at) + 1]
-lease_at = hooks.index("if (genshinPacing && fgPacingAfterPresent && sourcePacingStartCalled && sourcePacingEndCalled &&")
+lease_at = hooks.index("if (sourcePacing && result == S_OK && fgPacingAfterPresent && sourcePacingStartCalled && sourcePacingEndCalled &&")
 condition_at = hooks.index("(", lease_at)
 condition_end, depth = condition_at + 1, 1
 while depth:
@@ -68,11 +69,14 @@ lease_condition = hooks[condition_at + 1:condition_end - 1]
 
 fixture = r'''
 #include <framegen/dlssg/DlssgInputContinuity.h>
+#include <framegen/dlssg/DlssgOptionsPolicy.h>
 #include <runtime/StarRailResidencyPolicy.h>
 #include <cstdio>
 #include <mutex>
 #include <stdexcept>
 using UINT64 = unsigned long long;
+constexpr HRESULT S_OK = 0;
+#define LOG_INFO(...) ((void)0)
 constexpr unsigned BUFFER_COUNT = 4;
 unsigned checks = 0;
 void Check(bool ok, const char* message) {
@@ -80,7 +84,6 @@ void Check(bool ok, const char* message) {
 }
 // Execute the actual Start-result and post-SDK lease gates. The SDK token and
 // marker results are fake; real token-domain lifetime is tested separately.
-namespace sl { enum class Result { eOk, eErrorInvalidState }; }
 struct TokenView {
     uint64_t value=41;
     operator uint64_t() const { return value; }
@@ -95,7 +98,8 @@ bool MarkerAllowsLease(bool markerOk, bool mutateInStart, bool endCalled, bool m
     // INSERT_START_ASSIGNMENT
     if(mutateInSdk) ++token.value;
     const bool sourcePacingEndCalled=endCalled;
-    const bool genshinPacing=true, fgPacingAfterPresent=true;
+    const bool sourcePacing=true, fgPacingAfterPresent=true;
+    const int result=S_OK;
     const auto tokenResult=sl::Result::eOk;
     return // INSERT_LEASE_CONDITION
         ;
@@ -127,6 +131,23 @@ struct Provider {
     void RefuseDepthContract(const char*) { _starRailUiFailed=true; }
     void Deactivate() { ++deactivations; }
     void FailStarRailUiFrame() { _starRailUiFailed=true; }
+    struct {
+        bool active=false, offRetried=false, resumeAttempted=false;
+        UINT64 warningFrame=0, warningGeneration=0, lastPresented=0, presentedGeneration=0;
+        unsigned sourcePresents=0;
+    } _starRailRecovery;
+    struct StarRailRecoveryPresent {
+        dlssg::options::ProviderOwner provider;
+        dlssg::InputOwner input;
+        UINT64 frame=0,generation=0;
+        bool base=false;
+    };
+    struct Pacing { void CloseAdmission(){} } pacing;
+    Pacing* _pacingLifetime=&pacing;
+    dlssg::options::ProviderOwner providerOwner{};
+    dlssg::options::ProviderOwner CurrentProviderOwner() const { return providerOwner; }
+    // INSERT_COMPLETE
+    bool& _starRailGapOffAccepted=offAccepted;
     int SelectStarRailF5DsFrame(UINT64& selected) {
         selected=_frameCount; return fresh ? int(GetIndex()) : -1;
     }
@@ -201,6 +222,49 @@ int main() try {
         Check(!q.offAccepted, "failed suppression cannot publish an Off acknowledgement");
     }
     Provider busy; busy._starRailUiBusy=true;
+    Provider warning;
+    warning._frameCount=11398;
+    warning._starRailDispatchPending=false;
+    warning._starRailRecovery.active=true;
+    warning._starRailRecovery.warningFrame=11398;
+    warning._starRailRecovery.warningGeneration=warning._inputContinuity.SourceGeneration();
+    Check(warning.PrepareStarRailPresent(true,&frame)==P::Failed && !warning._starRailUiFailed &&
+          warning.offCalls==0,"same source cannot repeat rejected Off");
+    ++warning._frameCount;
+    Check(warning.PrepareStarRailPresent(true,&frame)==P::NativeFallback && warning.offCalls==1 &&
+          warning._starRailRecovery.offRetried,"retry Off on new source before allowing visible Present");
+    const auto base=[&] {
+        return Provider::StarRailRecoveryPresent{warning.providerOwner,warning.inputOwner,
+            warning._frameCount,warning._inputContinuity.SourceGeneration(),true};
+    };
+    warning.CompleteStarRailRecoveryPresent(base(),S_OK);
+    warning.CompleteStarRailRecoveryPresent(base(),S_OK);
+    Check(warning._starRailRecovery.sourcePresents==1,"duplicate base Present counts once");
+    ++warning._frameCount;
+    auto wrongOwner=base();
+    ++wrongOwner.provider.lifecycle;
+    warning.CompleteStarRailRecoveryPresent(wrongOwner,S_OK);
+    Check(warning._starRailRecovery.sourcePresents==1,"foreign owner cannot advance recovery");
+    warning.CompleteStarRailRecoveryPresent(base(),S_OK);
+    Check(warning._starRailRecovery.sourcePresents==2,"second current source allows one enable attempt");
+    ++warning._frameCount;
+    const auto old=base();
+    warning._inputContinuity.RestartSource(warning._frameCount,warning.inputOwner);
+    warning.CompleteStarRailRecoveryPresent(old,S_OK);
+    Check(warning._starRailRecovery.sourcePresents==0,"reentrant generation change discards old Present");
+    warning._starRailRecovery.resumeAttempted=true;
+    warning.offAccepted=false;
+    warning._inputContinuity.Resume();
+    auto generated=base();
+    generated.base=false;
+    warning.CompleteStarRailRecoveryPresent(generated,-1);
+    Check(warning._starRailRecovery.resumeAttempted && warning._inputContinuity.Held() && !warning.offAccepted,
+          "failed generated Present returns to Off without authorizing a second enable");
+    warning.CompleteStarRailRecoveryPresent(generated,S_OK);
+    Check(warning._starRailRecovery.active,"old completion cannot clear a failed attempt");
+    warning._inputContinuity.Resume();
+    warning.CompleteStarRailRecoveryPresent(generated,S_OK);
+    Check(!warning._starRailRecovery.active,"successful generated Present completes recovery");
     Check(busy.PrepareStarRailPresent(true,&frame)==P::NativeFallback && frame==0 && busy.offCalls==1,
           "busy source also suppresses its first unpaired SDK Present");
     std::printf("PASS %u StarRail real-admission CPU checks; marker/SDK/unlock wiring passed\n",checks);
@@ -208,7 +272,7 @@ int main() try {
 } catch(const std::exception& e) {
     std::fprintf(stderr,"FAIL: %s\n",e.what()); return 1;
 }
-'''.replace("// INSERT_GAP", gap).replace("// INSERT_PREPARE", prepare).replace(
+'''.replace("// INSERT_GAP", gap).replace("// INSERT_PREPARE", prepare).replace("// INSERT_COMPLETE", complete).replace(
     "// INSERT_START_ASSIGNMENT", start_assignment).replace("// INSERT_LEASE_CONDITION", lease_condition)
 with tempfile.TemporaryDirectory(prefix=".starrail-present-", dir=HERE, ignore_cleanup_errors=True) as temporary:
     directory=Path(temporary)
@@ -219,7 +283,7 @@ with tempfile.TemporaryDirectory(prefix=".starrail-present-", dir=HERE, ignore_c
     batch.write_text(
         '@echo off\ncall "D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64\n'
         'if errorlevel 1 exit /b %errorlevel%\n'
-        f'cl /nologo /std:c++20 /EHsc /W4 /WX /Od /I"{ROOT / "OptiScaler"}" /Fe:"{exe}" /Fo:"{directory}/" "{cpp}"\n'
+        f'cl /nologo /std:c++20 /EHsc /W4 /WX /Od /I"{ROOT / "OptiScaler"}" /I"{ROOT / "external/streamline"}" /Fe:"{exe}" /Fo:"{directory}/" "{cpp}"\n'
         'if errorlevel 1 exit /b %errorlevel%\n'
         f'"{exe}"\nexit /b %errorlevel%\n',encoding="utf-8",newline="\r\n")
     completed=subprocess.run(["cmd.exe","/d","/c",str(batch)],cwd=directory)

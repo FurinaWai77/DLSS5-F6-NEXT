@@ -53,6 +53,9 @@ enum class Stage : unsigned {
     FgFrameLimitSleep,
     FgSdkPresent,
     FgPclMarker,
+    MiRaster,
+    MiDispatch,
+    MiDispatchWrites,
     Count
 };
 enum Field : unsigned {
@@ -115,7 +118,10 @@ inline const char* StageName(unsigned i) noexcept {
         "FgReflexSleep",
         "FgFrameLimitSleep",
         "FgSdkPresent",
-        "FgPclMarker"};
+        "FgPclMarker",
+        "MiRaster",
+        "MiDispatch",
+        "MiDispatchWrites"};
     static_assert(std::size(names)==StageCount);
     return names[i];
 }

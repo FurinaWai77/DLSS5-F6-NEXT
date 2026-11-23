@@ -363,6 +363,13 @@ NvAPI_Status ReflexHooks::hkNvAPI_D3D_SetSleepMode(IUnknown* pDev, NV_SET_SLEEP_
     return o_NvAPI_D3D_SetSleepMode(pDev, pSetSleepModeParams);
 }
 
+void ReflexHooks::noteSleepDevice(IUnknown* device, bool ownCall)
+{
+    std::scoped_lock lock(_sleepObservationMutex);
+    if (ownCall) _ownSleepDev = device;
+    else _observedSleepDev = device;
+}
+
 NvAPI_Status ReflexHooks::hkNvAPI_D3D_Sleep(IUnknown* pDev)
 {
 #ifdef LOG_REFLEX_CALLS
@@ -404,7 +411,7 @@ NvAPI_Status ReflexHooks::hkNvAPI_D3D_Sleep(IUnknown* pDev)
         }
         else
         {
-            _lastSleepDev = pDev;
+            noteSleepDevice(pDev, _ownCall);
             return o_NvAPI_D3D_Sleep(pDev);
         }
     }
@@ -417,10 +424,7 @@ NvAPI_Status ReflexHooks::hkNvAPI_D3D_Sleep(IUnknown* pDev)
     // 0, low latency off), skipping OptiScaler's own limiter. Our SetSleepMode carries the cap itself
     // (native/NativeLowLatency.cpp).
     // The menu's Reflex timing graph still reads ours (updateTimingData).
-    if (_ownCall)
-        _ownSleepDev = pDev;
-    else
-        _lastSleepDev = pDev;
+    noteSleepDevice(pDev, _ownCall);
 
     return o_NvAPI_D3D_Sleep(pDev);
 }
@@ -1112,7 +1116,7 @@ bool ReflexHooks::updateTimingData(TimingReportSnapshot& snapshot)
                     return -1.0;
                 return static_cast<double>(finish - begin) / 1000.0;
             };
-            LOG_INFO("R858 Reflex raw: pid={} frame={} range_ms={:.4f} submit_ms={:.4f} present_ms={:.4f} driver_ms={:.4f} queue_ms={:.4f} gpu_ms={:.4f} estimated={} raw_units=us gpu_active_ms={:.4f} gpu_active_valid={} report_frame_valid={} report_begin_us={} report_end_us={} queue_valid={} queue_begin_us={} queue_end_us={} gpu_valid={} gpu_begin_us={} gpu_end_us={} selection=latest_valid_completed report_index={} newest_index={} newest_slot_frame={} skipped_invalid_slots={} report_device=0x{:x} report_unchanged_ms={} queue_nested_valid={} before_gpu_ms={:.4f} simulation_source={} submit_source={} present_source={} report_api={} report_device_generation={} bridge_enriched=false nr_enriched=false enrichment=unknown_report_instance sample_age_ms=UNKNOWN physical_queue=UNKNOWN display_owner=UNKNOWN",
+            LOG_INFO("R858 Reflex raw: pid={} frame={} range_ms={:.4f} submit_ms={:.4f} present_ms={:.4f} driver_ms={:.4f} queue_ms={:.4f} gpu_ms={:.4f} estimated={} raw_units=us gpu_active_ms={:.4f} gpu_active_valid={} report_frame_valid={} report_begin_us={} report_end_us={} queue_valid={} queue_begin_us={} queue_end_us={} gpu_valid={} gpu_begin_us={} gpu_end_us={} selection=latest_valid_completed report_index={} newest_index={} newest_slot_frame={} skipped_invalid_slots={} report_device=0x{:x} report_unchanged_ms={} queue_nested_valid={} before_gpu_ms={:.4f} simulation_source={} submit_source={} present_source={} report_api={} report_device_generation={} bridge_enriched=false nr_enriched=false enrichment=unknown_report_instance sample_age_ms=UNKNOWN physical_queue=UNKNOWN display_owner=UNKNOWN sim_ms={:.4f}",
                 GetCurrentProcessId(),report.frameId,rangeUs/1000.0,
                 duration(frameReport.renderSubmitStartTime,frameReport.renderSubmitEndTime),
                 duration(frameReport.presentStartTime,frameReport.presentEndTime),
@@ -1128,7 +1132,8 @@ bool ReflexHooks::updateTimingData(TimingReportSnapshot& snapshot)
                 selection.index,selection.newestIndex,selection.newestFrame,selection.newestIndex-selection.index,
                 route.device.address,freshness.UnchangedMs(reportTick),report.beforeGpuQueueMs.has_value(),
                 report.beforeGpuQueueMs.value_or(-1.0),Timing::Name(report.simulation),Timing::Name(report.renderSubmit),
-                Timing::Name(report.present),route.device.api == Timing::Api::D3D ? "d3d" : "vulkan",route.device.generation);
+                Timing::Name(report.present),route.device.api == Timing::Api::D3D ? "d3d" : "vulkan",route.device.generation,
+                duration(frameReport.simStartTime,frameReport.simEndTime));
         }
         timingData[TimingType::TimeRange] = TimingEntry { .position = 0, .length = rangeUs };
         UPDATE_TIMING_ENTRY(sim, Simulation)
@@ -1146,22 +1151,22 @@ bool ReflexHooks::updateTimingData(TimingReportSnapshot& snapshot)
         return true;
     };
 
-    std::scoped_lock lock(_sleepModeMutex);
-
-    // The game's Reflex device, else Optical F5Low's own Sleep device
-    // A marker-only game can provide timing with FG off too. Read its existing
-    // device under the same lifetime lock; this does not enable Sleep or FG.
-    auto* markersDev = _lastFrameId[SIMULATION_START].load() != 0 ? _lastDev[SIMULATION_START].load() : nullptr;
-
-    if (auto sleepDev =
-            _lastSleepDev != nullptr ? _lastSleepDev : (_ownSleepDev != nullptr ? _ownSleepDev : markersDev);
-        sleepDev && o_NvAPI_D3D_GetLatency)
+    Microsoft::WRL::ComPtr<IUnknown> sleepDevice;
     {
-        static NV_LATENCY_RESULT_PARAMS results;
+        std::scoped_lock lock(_sleepModeMutex, _sleepObservationMutex);
+        auto* markersDev = _lastFrameId[SIMULATION_START].load() != 0 ? _lastDev[SIMULATION_START].load() : nullptr;
+        sleepDevice = _lastSleepDev ? _lastSleepDev : _observedSleepDev ? _observedSleepDev :
+            _ownSleepDev ? _ownSleepDev : markersDev;
+    }
+    // Pin the exact D3D device; the external query and its callbacks run without
+    // either publication lock. No observation grants mode/cap ownership.
+    if (sleepDevice && o_NvAPI_D3D_GetLatency)
+    {
+        static thread_local NV_LATENCY_RESULT_PARAMS results;
         results = {};
         results.version = NV_LATENCY_RESULT_PARAMS_VER;
         ReportRoute route;
-        if (const auto result = readD3DLatency(sleepDev, &results, &route); result != NVAPI_OK)
+        if (const auto result = readD3DLatency(sleepDevice.Get(), &results, &route); result != NVAPI_OK)
         {
             LOG_WARN("NvAPI_D3D_GetLatency failed: {}", magic_enum::enum_name(result));
             return false;
@@ -1171,6 +1176,8 @@ bool ReflexHooks::updateTimingData(TimingReportSnapshot& snapshot)
         return selection && processFrameReport(results.frameReport[selection->index], *selection, route);
     }
 
+    // Vulkan handles retain their existing serialized lifetime contract.
+    std::scoped_lock lock(_sleepModeMutex);
     const auto vkDevice = _lastVkSleepDev ? _lastVkSleepDev : _vkTimingMarkerDevice.load(std::memory_order_relaxed);
     if (vkDevice && o_NvAPI_Vulkan_GetLatency)
     {
@@ -1247,33 +1254,46 @@ void ReflexHooks::update(bool fgActive, bool isVulkan)
         }
     }
 
-    if (bridgedXell != nullptr && (_lastVkSleepDev || _lastLl2ModeSet || gameIsSendingMarkers()))
+    std::unique_lock updateLock(_updateMutex, std::try_to_lock);
+    if (!updateLock.owns_lock()) return; // a reentrant/concurrent observation can use the next update
+    bool d3dModeKnown, vkModeKnown, ll2ModeKnown, d3dLowLatency, vkLowLatency;
+    {
+        std::scoped_lock modeLock(_sleepModeMutex);
+        d3dModeKnown = _lastSleepDev != nullptr;
+        vkModeKnown = _lastVkSleepDev != nullptr;
+        ll2ModeKnown = _lastLl2ModeSet;
+        d3dLowLatency = _lastSleepParams.bLowLatencyMode;
+        vkLowLatency = _lastVkSleepParams.bLowLatencyMode;
+    }
+    // Only immutable facts escape the short publication lock. Cap setters keep
+    // their own serialization, with no outer state lock held across callbacks.
+    if (bridgedXell != nullptr && (vkModeKnown || ll2ModeKnown || gameIsSendingMarkers()))
     {
         // XeFG's XeLL holds the cap, with the game's sleep mode or one we send (setFPSLimit) once markers come, as on
         // D3D; while it cannot (XellHoldsCap) OptiScaler's limiter does. The Vulkan present and the bridge's D3D12
         // present both come here: the answer must not depend on fgActive, or it flips every frame.
         State::Instance().reflexLimitsFps = XellHoldsCap();
     }
-    else if (isVulkan && _lastVkSleepDev)
+    else if (isVulkan && vkModeKnown)
     {
         // fgActive doesn't matter for vulkan
         // isUsingAsMainNvapi() because fakenvapi might override the reflex' setting and we don't know it
-        State::Instance().reflexLimitsFps = fakenvapi::isUsingAsMainNvapi() || _lastVkSleepParams.bLowLatencyMode;
+        State::Instance().reflexLimitsFps = fakenvapi::isUsingAsMainNvapi() || vkLowLatency;
     }
-    else if (!isVulkan && XefgOutput() && (_lastSleepDev || gameIsSendingMarkers()))
+    else if (!isVulkan && XefgOutput() && (d3dModeKnown || gameIsSendingMarkers()))
     {
         // The game's Reflex goes to XeFG's XeLL with low latency on (SleepModeForOutput), with a mode from us when it
         // never sets one: XeLL holds the cap while it can (XellHoldsCap), OptiScaler's limiter otherwise.
         State::Instance().reflexLimitsFps = XellHoldsCap();
     }
-    else if (_lastSleepDev)
+    else if (d3dModeKnown)
     {
         // Don't use when: Real Reflex markers + FSR FG + Reflex disabled, causes huge input latency
         State::Instance().reflexLimitsFps =
-            fakenvapi::isUsingAsMainNvapi() || !fgActive || _lastSleepParams.bLowLatencyMode;
+            fakenvapi::isUsingAsMainNvapi() || !fgActive || d3dLowLatency;
         State::Instance().reflexShowWarning = State::Instance().activeFgOutput == FGOutput::FSRFG &&
                                               !fakenvapi::isUsingAsMainNvapi() && fgActive &&
-                                              _lastSleepParams.bLowLatencyMode;
+                                              d3dLowLatency;
     }
     else
     {
@@ -1361,7 +1381,8 @@ void ReflexHooks::update(bool fgActive, bool isVulkan)
     // Native Evaluate reports the game's count. Our DLSSG provider must use
     // its applied count, never that stale report or the saved request while
     // disabled/paused/recreating. Other outputs retain their own cap policy.
-    const UINT framesToGenerate = hasFgProvider ? appliedFramesToGenerate : _FgNumFramesToGenerate;
+    const UINT framesToGenerate = hasFgProvider ? appliedFramesToGenerate :
+        _FgNumFramesToGenerate.load(std::memory_order_relaxed);
     if (fgActive && fgOutput == FGOutput::FSRFG)
     {
         currentFps /= 2;
@@ -1538,15 +1559,7 @@ bool ReflexHooks::ensureTable(PFN_NvApi_QueryInterface queryInterface)
     return _inited;
 }
 
-namespace
-{
-struct OwnCallScope
-{
-    explicit OwnCallScope(bool& flag) : _flag(flag) { _flag = true; }
-    ~OwnCallScope() { _flag = false; }
-    bool& _flag;
-};
-} // namespace
+using reflex::OwnCallScope;
 
 NvAPI_Status ReflexHooks::ownSetSleepMode(IUnknown* pDev, NV_SET_SLEEP_MODE_PARAMS* pParams)
 {
@@ -1607,10 +1620,16 @@ void ReflexHooks::forgetSleepDevice(IUnknown* pDev)
 
     ForgetTimingDevice(Timing::Api::D3D, pDev);
     if (pDev != nullptr && _lastSleepDev == pDev)
+    {
         _lastSleepDev = nullptr;
+        _lastSleepParams = {};
+    }
 
-    if (pDev != nullptr && _ownSleepDev == pDev)
-        _ownSleepDev = nullptr;
+    {
+        std::scoped_lock observationLock(_sleepObservationMutex);
+        if (pDev != nullptr && _ownSleepDev == pDev) _ownSleepDev = nullptr;
+        if (pDev != nullptr && _observedSleepDev == pDev) _observedSleepDev = nullptr;
+    }
 
     // The markers' devices too: GetLatency and setFPSLimit fall back to the last simulation start's (the next marker
     // puts a live one back)

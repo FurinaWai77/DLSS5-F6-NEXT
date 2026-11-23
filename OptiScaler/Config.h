@@ -14,6 +14,8 @@
 #include <vector>
 #include <runtime/ObservedSetting.h>
 #include <inputs/taa/TaaProfile.h>
+#include <mods/gimi/GimiSelection.h>
+#include <array>
 
 enum HasDefaultValue
 {
@@ -290,6 +292,15 @@ class Config
     // Full frames: how far the model's new detail is pulled toward the moved previous detail (0..1), so full and
     // reused frames differ less. 0 = off.
     CustomOptional<float> DlssNrDetailReuseSteady { 0.0f };
+    // Independent full-model residual reconstruction. Existing reuse settings are retained.
+    CustomOptional<bool> DlssNrReconstruction { false };
+    CustomOptional<float> DlssNrReconstructionStrength { 0.85f };
+    CustomOptional<float> DlssNrReconstructionSpatial { 0.45f };
+    CustomOptional<float> DlssNrReconstructionResponse { 0.75f };
+    CustomOptional<float> DlssNrReconstructionFinalStabilityMix { 0.0f };
+    CustomOptional<float, NoDefault> DlssNrReconstructionDepthTolerance;
+    CustomOptional<float, NoDefault> DlssNrReconstructionMotionTolerance;
+    CustomOptional<uint32_t> DlssNrReconstructionHistoryMs { 100 };
     CustomOptional<bool> DlssNrPresentedTemporalDetail { false }; // opt-in, current-picture D3D12 history only
     // Zero disables long-detail carry. Positive milliseconds control its decay;
     // the separate final stabilizer may run with long-detail duration set to zero.
@@ -304,9 +315,6 @@ class Config
     CustomOptional<float> DlssNrPresentedTemporalColourTolerance { 0.08f };
     CustomOptional<float> DlssNrPresentedTemporalMotionTolerance { 2.0f };
     CustomOptional<float> DlssNrPresentedTemporalNoiseFloor { 0.01f };
-    CustomOptional<uint32_t> DlssNrPresentedTemporalStabilityMs { 0 };
-    CustomOptional<float> DlssNrPresentedTemporalStabilityFloor { 0.65f };
-    CustomOptional<float> DlssNrPresentedTemporalStabilityClamp { 0.08f };
     CustomOptional<bool> DlssNrGameMotionReuse { true };
     CustomOptional<bool> DlssNrMotionYInverted { false };
     CustomOptional<bool> DlssNrDepthTextureFlipY { false };
@@ -383,6 +391,7 @@ class Config
     CustomOptional<bool> DlssNrAutoMask { true };
     // Optional final-composition filter, not NVIDIA's semantic auto mask.
     CustomOptional<bool> DlssNrSkinProtection { false };
+    CustomOptional<bool> DlssNrSkinFaithful { false };
     CustomOptional<bool> DlssNrSkinToneEnabled { true };
     CustomOptional<float> DlssNrSkinDetail { 1.0f };
     CustomOptional<float> DlssNrSkinColour { 1.0f };
@@ -1166,15 +1175,13 @@ class Config
     CustomOptional<bool> DrawUiMaskNr { false };
     CustomOptional<bool> DrawUiMaskFilters { false };
     CustomOptional<std::string> DrawUiMaskRules { std::string{} };
-    // Statically integrated, bounded single-component MOD runtime; off by default.
+    gimi::runtime::Selection MiSelection() const;
+    void SetMiSelection(const gimi::runtime::Selection&);
     CustomOptional<bool> GimiEnabled { false };
-    CustomOptional<std::string> GimiIni { std::string{} };
-    CustomOptional<std::string> GimiComponent { std::string{} };
-    CustomOptional<std::string> GimiTrigger { std::string{"ib"} };
-    CustomOptional<std::string> GimiLibraries { std::string{} };
-    CustomOptional<std::string> GimiHostRoot { std::string{} };
-    CustomOptional<std::string> GimiNamespaceRoot { std::string{} };
-    CustomOptional<std::string> GimiImportRoot { std::string{} };
+    std::array<CustomOptional<std::string, NoDefault>, std::size(gimi::runtime::SelectionFields)> miSelectionStrings;
+    CustomOptional<bool> MiTexturesEnabled { false };
+    CustomOptional<bool> MiDirectStorage { false };
+    CustomOptional<std::string> MiTexturePacks { std::string{} };
     // Preserve explicit false on save: auto may enable a requested BeforeSR placement.
     FramePipeline::ObservedSetting<CustomOptional<bool, SoftDefault>,bool> HoYoShadeEnabled { false };
     CustomOptional<int> HoYoShadeStage { 2 }; // 1=before SR, 2=before NR, 3=final output

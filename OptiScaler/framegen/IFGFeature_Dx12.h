@@ -5,6 +5,7 @@
 #include "FgPacingLease.h"
 #include "DlssgPacingLifetime.h"
 #include "FgRuntimeStatus.h"
+#include "FgProviderIdentity.h"
 
 #include <upscalers/IFeature.h>
 
@@ -80,7 +81,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     framegen::RuntimeSnapshot RuntimeIdentity(HRESULT result) const;
     framegen::RuntimeSnapshot RuntimeObservation(UINT flags, HRESULT result) const;
     void InvalidateRuntimeObservation()
-    { framegen::RuntimeState().Invalidate(reinterpret_cast<uintptr_t>(static_cast<IFGFeature*>(this)), _runtimeInstance); }
+    { framegen::RuntimeState().Invalidate(framegen::ProviderIdentity(this), _runtimeInstance); }
     std::atomic_bool _preparedRasterGuides{false};
 
     enum class UIAllocatorStatus { Ready, Busy, Invalid };
@@ -182,6 +183,6 @@ class IFGFeature_Dx12 : public virtual IFGFeature
 
     bool HasResource(FG_ResourceType type, int index = -1) override final;
 
-    IFGFeature_Dx12() { framegen::RuntimeState().Invalidate(reinterpret_cast<uintptr_t>(static_cast<IFGFeature*>(this)), 0); }
+    IFGFeature_Dx12() { framegen::RuntimeState().Invalidate(framegen::ProviderIdentity(this), 0); }
     virtual ~IFGFeature_Dx12() { InvalidateRuntimeObservation(); }
 };

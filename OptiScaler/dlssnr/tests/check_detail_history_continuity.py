@@ -65,7 +65,7 @@ class HistoryContinuity(unittest.TestCase):
         self.assertNotIn("OpticalFlow", before)
 
     def test_presented_feedback_is_independent_of_legacy_reuse_toggle(self):
-        self.assertIn("RequestsPresentedFeedback(\n        cfg.DlssNrPresentedTemporalDetail.value_or_default(), vulkanGame)", DX12)
+        self.assertIn("RequestsPresentedFeedback(\n        (cfg.DlssNrPresentedTemporalDetail.value_or_default() || cfg.DlssNrReconstruction.value_or_default()), vulkanGame)", DX12)
         self.assertNotIn("DlssNrDetailReuse.value_or_default() &&\n        cfg.DlssNrPresentedTemporalDetail", DX12)
         self.assertIn("RequiresFullModelEvaluation(", DX12)
 

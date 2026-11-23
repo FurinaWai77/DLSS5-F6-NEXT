@@ -148,6 +148,7 @@ void DLSSG_Dx12::Deactivate()
     _starRailDispatchPending = false;
     _starRailRecordingGeneration = 0;
     _starRailGapOffAccepted = false;
+    _starRailRecovery = {};
     _starRailF5DsMarker.store(UINT64_MAX, std::memory_order_release);
     _starRailUiBusy = _starRailUiGap = false;
     _inputContinuity.Clear();
@@ -572,6 +573,7 @@ void DLSSG_Dx12::QuarantineFailedTeardown()
         work.backbuffer.Detach(); work.ui.Detach(); work.hudless.Detach();
         dlssgFence[i] = nullptr;
         _dx11GuideInputs[i][0].Detach(); _dx11GuideInputs[i][1].Detach();
+        _gameHudlessReads[i].Detach(); // The real UI copy may still read its explicit source.
         _guideDepthScale[i].release(); // Preserve descriptors/constants/buffer after uncertain submission.
         _guideFlip[i][0].release();_guideFlip[i][1].release();
     }
@@ -651,6 +653,7 @@ bool DLSSG_Dx12::ReleaseObjectsChecked()
         _dx11GuideInputs[i][0].Reset(); _dx11GuideInputs[i][1].Reset();
         _dx11GuideBorrowed[i]=false; _dx11GuideSealedFrame[i]=0;
         _dx11GuideSubmissions[i]={};
+        _gameHudlessSources[i]={}; _gameHudlessReads[i].Reset(); _gameHudlessReadValues[i]=0;
 
         // Reset command list state
         _scCommandListResetted[i] = false;

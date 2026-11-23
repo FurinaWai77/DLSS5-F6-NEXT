@@ -106,6 +106,28 @@ class GuidePairTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ANALYZER.analyze(data)
 
+    def test_fg_pair_without_colour_does_not_claim_reprojection(self):
+        data = document()
+        for frame in data["frames"]:
+            frame.update(stream=ANALYZER.FG_STREAM, colourPresent=False, colour=[])
+        report = ANALYZER.analyze(data)
+        self.assertEqual(report["colourPresent"], [False, False])
+        self.assertFalse(report["numericAvailable"])
+        self.assertFalse(report["phaseKnown"])
+        self.assertEqual(data["frames"][1]["motion"][0], [1, 1])
+        invalid = copy.deepcopy(data)
+        invalid["comparison"].update(numericAvailable=True)
+        with self.assertRaisesRegex(ValueError, "cannot score"):
+            ANALYZER.analyze(invalid)
+        invalid = copy.deepcopy(data)
+        invalid["frames"][0]["colour"] = [[0, 0, 0, 1]] * 64
+        with self.assertRaisesRegex(ValueError, "raw colour"):
+            ANALYZER.analyze(invalid)
+        for frame in data["frames"]:
+            frame["stream"] = 0
+        with self.assertRaisesRegex(ValueError, "colour presence"):
+            ANALYZER.analyze(data)
+
     def test_ranking_is_observational_and_ties_abstain(self):
         comparison = document()["comparison"]
         comparison.update(valid=True, candidates=candidates(True), mode="phase-verified observation", phaseKnown=True)

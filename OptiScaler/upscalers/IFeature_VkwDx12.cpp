@@ -2156,7 +2156,7 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
     return IsInited();
 }
 
-bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
+FeatureEvaluation IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
 {
     LOG_FUNC();
 
@@ -2164,8 +2164,8 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
     GenericDepthVk::NoteUpscalerCall();
     std::scoped_lock evaluateLock(EvaluateMutex);
 
-    if (!IsInited())
-        return false;
+    if (!IsInited() || !InParameters)
+        return FeatureEvaluation::Failed;
 
     auto frame = _frameCount % VKDX12_BUFFER_COUNT;
     auto cmdList = Dx12CommandList[frame];
@@ -2194,6 +2194,7 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
     };
 
     bool dx12EvalResult = false;
+    ID3D12Resource* recordedOutput = nullptr;
     bool interopPrepared = false;
     bool feedFrameGeneration = false;
     do
@@ -2226,13 +2227,6 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
         // NON_PIXEL_SHADER_RESOURCE (ProcessVulkanTextures), the output a UAV. Frame generation copies them on this list.
         feedFrameGeneration = FeedsFrameGeneration();
 
-        if (feedFrameGeneration)
-        {
-            UpscalerInputsDx12::Init(_bridgeDevice);
-            UpscalerInputsDx12::UpscaleStart(cmdList, InParameters, dx12Feature.get());
-            UpscalerInputsDx12::UpscaleEnd(cmdList, InParameters, dx12Feature.get());
-        }
-
         static bool lastFed = false;
 
         if (feedFrameGeneration != lastFed)
@@ -2242,7 +2236,16 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
                      feedFrameGeneration ? "feeds" : "no longer feeds");
         }
 
-        dx12EvalResult = dx12Feature->Evaluate(cmdList, InParameters);
+        const auto sourceFrame = dx12Feature->FrameCount();
+        dx12EvalResult = dx12Feature->Evaluate(cmdList, InParameters, &recordedOutput);
+        if (!dx12EvalResult || recordedOutput != vkOut.Dx12Resource)
+            recordedOutput = nullptr;
+        if (feedFrameGeneration && recordedOutput)
+        {
+            UpscalerInputsDx12::Init(_bridgeDevice);
+            const auto fgInputs = UpscalerInputsDx12::UpscaleStart(cmdList, InParameters, dx12Feature.get(), sourceFrame);
+            UpscalerInputsDx12::UpscaleEnd(cmdList, InParameters, dx12Feature.get(), recordedOutput, fgInputs);
+        }
 
         // The parameter block still holds the D3D12 resources written above -- the Vulkan handles are
         // not put back until after this -- so the pass reads exactly what the upscaler just wrote.
@@ -2255,19 +2258,19 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
                      dx12EvalResult, Config::Instance()->DlssNrEnabled.value_or_default());
         }
 
-        if (dx12EvalResult && Config::Instance()->DlssNrEnabled.value_or_default())
+        if (recordedOutput && Config::Instance()->DlssNrEnabled.value_or_default())
             DlssNr::EvaluateAfterUpscale(cmdList, InParameters, Dx12CommandQueue,
                                          dx12Feature->GetUpscalerType() == Upscaler::DLSSD,
                                          _frameCount);
 
     } while (false);
 
-    if (!dx12EvalResult)
+    if (!recordedOutput)
     {
         if (interopPrepared)
             AbortPendingInterop(InCmdBuffer, frame);
         RestoreVulkanParameters();
-        return false;
+        return dx12EvalResult ? FeatureEvaluation::NoOutput : FeatureEvaluation::Failed;
     }
 
     if (!CopyBackOutput(InCmdBuffer))
@@ -2275,25 +2278,18 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
         LOG_ERROR("Can't copy output texture back!");
         AbortPendingInterop(InCmdBuffer, frame);
         RestoreVulkanParameters();
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     // Frame generation reads its copies on its own queue at the bridge's next D3D12 present: after this submission
     if (feedFrameGeneration)
         VkPresentBridge::FrameGenerationInputsQueued(_lastCompleteFence, _lastCompleteValue);
 
-    // Not restoring the original values of NVSDK_NGX_Parameter_Color etc.
-    // Unsure if that's a potential problem but in theory the game should only be setting those
-    InParameters->Set(NVSDK_NGX_Parameter_Color, (void*) nullptr);
-    InParameters->Set(NVSDK_NGX_Parameter_MotionVectors, (void*) nullptr);
-    InParameters->Set(NVSDK_NGX_Parameter_Output, (void*) nullptr);
-    InParameters->Set(NVSDK_NGX_Parameter_Depth, (void*) nullptr);
-    InParameters->Set(NVSDK_NGX_Parameter_ExposureTexture, (void*) nullptr);
-    InParameters->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, (void*) nullptr);
+    RestoreVulkanParameters();
 
     _frameCount++;
 
-    return true;
+    return FeatureEvaluation::OutputRecorded;
 }
 
 bool IFeature_VkwDx12::CreateSharedFenceSemaphore()

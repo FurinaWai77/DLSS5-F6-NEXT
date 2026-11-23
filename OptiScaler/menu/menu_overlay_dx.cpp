@@ -1,5 +1,6 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include <atomic>
+#include <mods/textures/MiTextureStream.h>
 #include <climits>
 #include <cstdint>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include "menu_overlay_dx.h"
 #include "MenuHotpathContext.h"
 #include "PreviewOutputCache.h"
+#include "PresentQueue.h"
 #include <wrapped/wrapped_swapchain.h>
 
 #include <Util.h>
@@ -28,7 +30,7 @@
 // menu
 // DXGI allows up to 16 buffers; XeFG with many generated frames (6X) has more than 8
 static int const NUM_BACK_BUFFERS = 16;
-static int const SRV_HEAP_SIZE = 64;
+static int const SRV_HEAP_SIZE = 128;
 static bool _dx11Device = false;
 static bool _dx12Device = false;
 // Changes only when the existing owner actually initializes a backend.
@@ -794,29 +796,6 @@ static bool _d3d12Captured = false;
 // for showing
 static bool _showRenderImGuiDebugOnce = true;
 
-static IID streamlineRiid {};
-static bool CheckForRealObject(std::string functionName, IUnknown* pObject, IUnknown** ppRealObject)
-{
-    if (streamlineRiid.Data1 == 0)
-    {
-        auto iidResult = IIDFromString(L"{ADEC44E2-61F0-45C3-AD9F-1B37379284FF}", &streamlineRiid);
-
-        if (iidResult != S_OK)
-            return false;
-    }
-
-    auto qResult = pObject->QueryInterface(streamlineRiid, (void**) ppRealObject);
-
-    if (qResult == S_OK && *ppRealObject != nullptr)
-    {
-        LOG_INFO("{} Streamline proxy found!", functionName);
-        (*ppRealObject)->Release();
-        return true;
-    }
-
-    return false;
-}
-
 static int GetCorrectDXGIFormat(int eCurrentFormat)
 {
     switch (eCurrentFormat)
@@ -1086,6 +1065,7 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
                 }
 
                 MenuCpuSpan record(MenuCpuStage::Record);
+                mi::textures::Pause textureBindings(mi::textures::Enabled());
                 g_pd3dDeviceContext->OMSetRenderTargets(1, &g_pd3dRenderTarget, NULL);
                 const bool written = RenderWithBackbufferReceipt(ImGui::GetDrawData(),
                     [](ImDrawData* data) { ImGui_ImplDX11_RenderDrawData(data); });
@@ -1526,6 +1506,8 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     }
     if (pSwapChain == nullptr || pDevice == nullptr || (Flags & DXGI_PRESENT_TEST) != 0)
         return;
+    ComPtr<ID3D11Device> queriedDevice;
+    pDevice->QueryInterface(IID_PPV_ARGS(&queriedDevice));
     struct PreviewProgressOnPresent { ~PreviewProgressOnPresent(){LogGuidePreviewProgress();} } previewProgressOnPresent;
     // Capture route permission before any menu callbacks can edit the FG
     // request. A selected FG source remains excluded even when requested Off;
@@ -1534,7 +1516,7 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     // D3D12's finder closes its frame with the native input step (NativeMotionDx12::OnPresent / OnFGPresent). Under
     // Dx11wDx12SC the D3D11 finder's frame is closed by NativeMotionDx11::OnFGPresent instead: frame generation's present
     // still reaches here, and a second close in the same frame sees no draws and resets every candidate's warm-up.
-    if (State::Instance().swapchainInteropApi == SwapchainInteropApi::None)
+    if (queriedDevice && State::Instance().swapchainInteropApi == SwapchainInteropApi::None)
         GenericDepthDx11::OnPresent(pSwapChain);
 
     if (!Config::Instance()->OverlayMenu.value_or_default())
@@ -1543,12 +1525,8 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         // Normally this step runs inside RenderImGui_DX11, as part of the overlay's own device capture; with the
         // overlay off that capture never happens, so grab the device just for this call -- it does nothing unless
         // native input (no frame generation) is actually on.
-        ID3D11Device* device = nullptr;
-        if (pDevice->QueryInterface(IID_PPV_ARGS(&device)) == S_OK)
-        {
-            NativeMotionDx11::OnPresent(pSwapChain, device);
-            device->Release();
-        }
+        if (queriedDevice)
+            NativeMotionDx11::OnPresent(pSwapChain, queriedDevice.Get());
 
         MenuOverlayBase::Present();
         return;
@@ -1647,9 +1625,16 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         if (g_overlayCleanupPending.load(std::memory_order_acquire))
             return;
     }
+    auto resolvedQueue = queriedDevice ? ComPtr<ID3D12CommandQueue>{} : MenuPresent::ResolveQueue(pDevice);
+    IUnknown* selectedQueue = resolvedQueue ? static_cast<IUnknown*>(resolvedQueue.Get()) : pDevice;
+    if (!queriedDevice && !resolvedQueue)
+    {
+        g_presentResult->Decision = "backend-device-unavailable";
+        return;
+    }
     // Identity is checked before initiating drains, queue changes or window
     // teardown. A foreign child cannot itself request generation retirement.
-    if (!OutputMenuGenerationMatches(pSwapChain, pDevice, false))
+    if (!OutputMenuGenerationMatches(pSwapChain, selectedQueue, false))
     {
         // Only an authenticated native-only fallback may retire its own retained
         // child menu generation. Ordinary parent Presents keep the child's owner.
@@ -1661,9 +1646,6 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
             return;
         }
     auto completion = g_overlayGpuCompletion.Poll();
-    IUnknown* selectedQueue = pDevice;
-    if (!CheckForRealObject(__FUNCTION__, pDevice, &selectedQueue))
-        selectedQueue = pDevice;
     // Both ordinary and physical-FG outputs use independent frame slots. Only
     // shared resource/lifecycle changes require whole-generation quiescence.
     if (completion == OverlayGpuCompletion::State::Removed)
@@ -1705,20 +1687,19 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     ID3D12Device* device12 = nullptr;
 
     // try to obtain directx objects and find the path
-    if (pDevice->QueryInterface(IID_PPV_ARGS(&device)) == S_OK)
+    if (queriedDevice)
     {
+        device = queriedDevice.Detach();
         if (!_dx11Device)
             LOG_DEBUG("D3D11Device captured");
 
     }
-    else if (pDevice->QueryInterface(IID_PPV_ARGS(&cq)) == S_OK)
+    else if (resolvedQueue)
     {
+        resolvedQueue.CopyTo(&cq);
         if (!_dx12Device)
             LOG_DEBUG("D3D12CommandQueue captured");
 
-        IUnknown* selectedQueue = nullptr;
-        if (!CheckForRealObject(__FUNCTION__, pDevice, &selectedQueue))
-            selectedQueue = pDevice;
         if (g_overlayGpuCompletion.Queue != nullptr && g_overlayGpuCompletion.Queue != selectedQueue)
             CleanupRenderTargetDx12(true); // Old completion was proved above; never transplant its fence.
         if (g_overlayCleanupPending.load(std::memory_order_acquire))
@@ -1728,7 +1709,7 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
             return;
         }
 
-        if (((ID3D12CommandQueue*) selectedQueue)->GetDevice(IID_PPV_ARGS(&device12)) == S_OK)
+        if (cq->GetDevice(IID_PPV_ARGS(&device12)) == S_OK)
         {
             if (!_dx12Device)
                 LOG_DEBUG("D3D12Device captured");
@@ -1842,7 +1823,7 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         g_presentResult->Decision = "backend-not-initialized";
         return;
     }
-    if (_dx12Device && !OutputMenuGenerationMatches(pSwapChain, pDevice, true))
+    if (_dx12Device && !OutputMenuGenerationMatches(pSwapChain, selectedQueue, true))
     {
         SAFE_RELEASE(cq);
         SAFE_RELEASE(device);

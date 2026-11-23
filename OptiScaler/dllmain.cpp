@@ -214,6 +214,22 @@ static void RunAgilityUpgrade(HMODULE dx12Module)
     }
 }
 
+static const wchar_t* GetAsiPluginSkipReason(std::wstring_view name)
+{
+    if (name != L"mfgunlocker.asi" && name != L"mfgunlocker-loadlate.asi")
+        return nullptr;
+
+    // The loader runs before the game has selected a device. Use the first
+    // NVIDIA hardware adapter in F6's GPU preference order for this NVIDIA-only plugin.
+    for (const auto& gpu : IdentifyGpu::getAllGpus())
+    {
+        if (gpu.vendorId == VendorId::Nvidia && !gpu.softwareAdapter)
+            return gpu.nvidiaArchInfo.architecture_id == NV_GPU_ARCHITECTURE_GB200 ?
+                       L"Blackwell NVIDIA adapter uses native DLSS frame generation" : nullptr;
+    }
+    return nullptr;
+}
+
 // Only configuration is captured in the loader callout. Scanning, LoadLibrary
 // and optional plugin exports all run on the post-attach worker.
 void LoadAsiPlugins()
@@ -230,7 +246,7 @@ void LoadAsiPlugins()
             Config::Instance()->VulkanSpoofing.set_volatile_value(false);
         if (!Config::Instance()->VulkanExtensionSpoofing.has_value())
             Config::Instance()->VulkanExtensionSpoofing.set_volatile_value(false);
-    });
+    }, GetAsiPluginSkipReason);
 }
 
 // nvapi64.dll is loaded only because the startup check below (isNvidiaViaNvapi) keeps it loaded after NvAPI_Initialize.

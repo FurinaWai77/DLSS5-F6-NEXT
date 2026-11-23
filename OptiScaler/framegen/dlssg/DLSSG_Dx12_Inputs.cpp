@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include "GameHudlessCopy.h"
 #include <runtime/ModuleLifetime.h>
 #include <runtime/D3D12DeviceIdentity.h>
 #include <with_dx12/dx11_with_dx12.h>
@@ -543,6 +544,18 @@ bool DLSSG_Dx12::SetUpscalerGuidePair(IFeature* selectedFeature, ID3D12GraphicsC
     const bool nativeZzz=!ownedRecording && nativeZzzSource;
     std::shared_ptr<NativeGuideUse> nativeRecording; // Keep CPU references valid across COM/SDK reentry.
     D3D12_RESOURCE_DESC selectedOutputDescription{};
+    if (!nativeZzz && evaluatedOutput)
+    {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> output;
+        if (FAILED(reinterpret_cast<IUnknown*>(evaluatedOutput)->QueryInterface(IID_PPV_ARGS(&output))))
+            return RefuseDepthContract("bridge-selected-sr-output",false);
+        D3D11_TEXTURE2D_DESC d{}; output->GetDesc(&d);
+        selectedOutputDescription.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        selectedOutputDescription.Width=d.Width; selectedOutputDescription.Height=d.Height;
+        selectedOutputDescription.DepthOrArraySize=static_cast<UINT16>(d.ArraySize);
+        selectedOutputDescription.MipLevels=static_cast<UINT16>(d.MipLevels);
+        selectedOutputDescription.Format=d.Format; selectedOutputDescription.SampleDesc=d.SampleDesc;
+    }
     // Native ZZZ records on the real SR list, not a provider UI list. Track
     // that exact recording's Execute/Signal/Reset before reusing shader state.
     if (!ownedRecording && !nativeZzz)
@@ -848,9 +861,65 @@ DLSSG_Dx12::UpscalerColourSourcePtr DLSSG_Dx12::CurrentUpscalerColourSource()
     return UpscalerColourCurrent(source) ? source : nullptr;
 }
 
+bool DLSSG_Dx12::AllowsHudless()
+{
+    return !Config::Instance()->FGDisableHudless.value_or_default() && !native::OpticalFgNrEnabled();
+}
+
+void DLSSG_Dx12::StageGameHudless(const UpscalerColourSourcePtr& source, ID3D12Resource* resource,
+    D3D12_RESOURCE_STATES state, bool flip)
+{
+    if (!AllowsHudless()) return;
+    std::lock_guard lock(_inputContinuityMutex);
+    if(!UpscalerColourCurrent(source)||source->bridge||!_upscalerColourSucceeded[GetIndex()]||
+       !resource||!dlssg::depth_contract::OnDevice(_device,resource))return;
+    const auto d=resource->GetDesc();
+    if(d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||d.SampleDesc.Count!=1||d.DepthOrArraySize!=1||
+       d.MipLevels!=1||d.Width!=source->outputDescription.Width||d.Height!=source->outputDescription.Height)return;
+    _gameHudlessSources[GetIndex()]={source,resource,state,flip};
+}
+bool DLSSG_Dx12::CaptureGameHudless(const UpscalerColourSourcePtr& source, ID3D12GraphicsCommandList* list,
+    ID3D12Resource* resource, D3D12_RESOURCE_STATES state, bool flip)
+{
+    if (!AllowsHudless()) return false;
+    std::lock_guard lock(_inputContinuityMutex);
+    if(!UpscalerColourCurrent(source)||!_upscalerColourSucceeded[GetIndex()]||!list||!resource||
+       !dlssg::depth_contract::OnDevice(_device,resource)||!dlssg::depth_contract::OnDevice(_device,list))return false;
+    const auto d=resource->GetDesc();
+    if(d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||d.DepthOrArraySize!=1||d.MipLevels!=1||
+       d.SampleDesc.Count!=1||d.Width!=source->outputDescription.Width||d.Height!=source->outputDescription.Height)return false;
+    const auto slot=GetIndex();
+    if (!source->bridge)
+    {
+        if (list!=_uiCommandList[slot] || !_uiCommandListResetted[slot] || !_uiFence ||
+            !_uiAllocatorFenceValues[slot]) return false;
+        const auto completed=_uiFence->GetCompletedValue();
+        if (completed==UINT64_MAX || (_gameHudlessReadValues[slot] &&
+            completed<_gameHudlessReadValues[slot])) return false;
+    }
+    auto& copy=_resourceCopy[slot][FG_ResourceType::HudlessColor];
+    _teardownBorrowedInputs=true; // retain the real UI/copy and SDK-use retirement gates
+    if(flip&&!dlssg::hudless::RowColour(d.Format))return false;
+    if(!CreateBufferResource(_device,resource,D3D12_RESOURCE_STATE_COPY_DEST,&copy))return false;
+    if (!source->bridge)
+    {
+        // Stage may be replaced by a later Evaluate. This independent reference
+        // belongs to the actual UI copy recording and its reserved fence value.
+        _gameHudlessReads[slot]=resource;
+        _gameHudlessReadValues[slot]=_uiAllocatorFenceValues[slot];
+    }
+    if(!dlssg::hudless::Record(list,resource,copy,state,flip))return false;
+    Dx12Resource input{};input.type=FG_ResourceType::HudlessColor;input.resource=copy;
+    input.width=d.Width;input.height=d.Height;input.frameIndex=slot;
+    input.state=D3D12_RESOURCE_STATE_COPY_DEST;input.validity=FG_ResourceValidity::UntilPresent;
+    _upscalerPendingHudless[slot]={source,input};
+    return true;
+}
+
 void DLSSG_Dx12::CaptureUpscalerHudless(const UpscalerColourSourcePtr& source,
     ID3D12GraphicsCommandList* list, ID3D12Resource* output, D3D12_RESOURCE_STATES state)
 {
+    if (!AllowsHudless()) return;
     std::lock_guard continuityLock(_inputContinuityMutex);
     if (!UpscalerColourCurrent(source) || source->bridge || !_upscalerColourSucceeded[GetIndex()] ||
         source->list!=reinterpret_cast<uintptr_t>(list) || source->key.output!=reinterpret_cast<uintptr_t>(output)) return;
@@ -938,6 +1007,11 @@ void DLSSG_Dx12::JoinUpscalerFinalColour(const UpscalerColourSourcePtr& source, 
     if (!publish(tag)) return;
     // Do not republish raw/pre-NR HUDless beside a processed final image. The
     // absence of a compatible optional tag never suppresses FG itself.
+    const auto& explicitInput=_gameHudlessSources[slot];
+    if(AllowsHudless()&&explicitInput.source==source&&explicitInput.resource&&
+       dlssg::colour::CanUseHudless(source->key,explicitInput.source->key,mutation))
+        if(auto* list=GetUICommandList(slot))
+            CaptureGameHudless(source,list,explicitInput.resource.Get(),explicitInput.state,explicitInput.flip);
     auto candidate=_upscalerPendingHudless[slot];
     if (candidate.source && dlssg::colour::CanUseHudless(source->key,candidate.source->key,mutation))
     {

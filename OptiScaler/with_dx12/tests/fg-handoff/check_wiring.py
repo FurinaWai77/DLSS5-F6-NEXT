@@ -59,7 +59,7 @@ class HandoffWiring(unittest.TestCase):
         start = body.index('const bool tagged=own->SetUpscalerGuidePair(')
         end = body.index('return;', start)
         self.assertIn('DLSSG_Dx12::GuideTransport::SharedDx11', body[start:end])
-        self.assertIn('if (!GuideCapture::NeedsOpenFgGuideRecording())', body[start:end])
+        self.assertIn('if (directTaa || !GuideCapture::NeedsOpenFgGuideRecording())', body[start:end])
         self.assertIn('GuideCapture::NeedsOpenFgGuideRecording()', body[start:end])
         self.assertNotIn('GetPreviewDemand()', body[start:end])
         self.assertIn('own->SealDx11GuideInputs(tagged,_dx12CommandQueue)', body[start:end])

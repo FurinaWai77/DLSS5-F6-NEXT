@@ -1,11 +1,23 @@
 #include "GimiRuntime.h"
+#include "GimiSelectionPlan.h"
+#include <mods/zzmi/ZzmiDx12.h>
+#include "GimiDxbcLinkage.h"
+#include "MiGame.h"
 #include "GimiCaptureRouting.h"
+#include "GimiIndexContent.h"
 #include "GimiUserState.h"
 #include <menu/input/input_system.h>
+#include <Logger.h>
+#include <runtime/HookCpuTiming.h>
 #include "GimiFormatText.h"
+#include "GimiDx11Parameters.h"
+#include "GimiDx11FrameTiming.h"
+#include "GimiBufferCompute.h"
 #include "GimiShaderSource.h"
 #include "GimiShaderTools.h"
 #include "GimiRasterObservers.h"
+#include <mods/MiWorkLane.h>
+#include <runtime/ModuleLifetime.h>
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
@@ -17,11 +29,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 #pragma comment(lib, "Shcore.lib") // documented OS API, no runtime loader or second core
@@ -31,13 +45,15 @@ namespace gimi::runtime
 namespace
 {
 using Microsoft::WRL::ComPtr;
-constexpr std::size_t ResourceCapacity = 4096, ViewCapacity = 4096, ShaderCapacity = 2048;
-constexpr std::size_t LayoutCapacity = 256, WindowCapacity = 512, PendingWindows = 128;
+constexpr std::size_t OutputResourceCapacity = 4096, OutputViewCapacity = 4096;
+constexpr std::size_t WindowCapacity = 512, PendingWindows = 128;
 constexpr std::size_t Flights = 16, RetiredCapacity = 8;
 constexpr std::size_t CpuBudget = 128u * 1024u * 1024u;
+constexpr std::size_t PackageStreamBudget = 64u * 1024u * 1024u;
 std::atomic_bool enabled{false}, presentNeeded{false}, mapCaptureLive{false};
-std::atomic<std::uint64_t> nextId{1}, contractRevision{1};
+std::atomic<std::uint64_t> nextId{1}, contractRevision{0};
 std::atomic_bool streamCaptureLive{false};
+std::atomic_bool dispatchCaptureLive{false};
 CaptureRouting captureRouting;
 
 CaptureRoute DeviceEvent(ID3D11Device* device) noexcept
@@ -66,8 +82,9 @@ std::int64_t NativeTicks() noexcept
 }
 const std::int64_t nativeLaunchTicks = NativeTicks();
 constexpr auto NativeTime = NativeValueBit(NativeValue::Time);
+constexpr auto RelativeCursorValues = NativeValueBit(NativeValue::CursorX) | NativeValueBit(NativeValue::CursorY);
 constexpr auto NativeWindowValues = static_cast<std::uint16_t>(NativeValueBit(NativeValue::WindowWidth) |
-    NativeValueBit(NativeValue::WindowHeight) | NativeValueBit(NativeValue::EffectiveDpi));
+    NativeValueBit(NativeValue::WindowHeight) | NativeValueBit(NativeValue::EffectiveDpi) | RelativeCursorValues);
 constexpr auto NativeRenderTargetValues = static_cast<std::uint16_t>(NativeValueBit(NativeValue::RenderTargetWidth) |
     NativeValueBit(NativeValue::RenderTargetHeight));
 constexpr auto NativeResolutionValues = static_cast<std::uint16_t>(NativeValueBit(NativeValue::ResolutionWidth) |
@@ -87,6 +104,20 @@ bool WindowIdentity(HWND window, DWORD owner) noexcept
     return window && owner && IsWindow(window) &&
         GetWindowThreadProcessId(window, &process) == owner && process == GetCurrentProcessId();
 }
+struct InputRoot
+{
+    HWND window = nullptr;
+    DWORD thread = 0;
+    bool operator==(const InputRoot&) const = default;
+};
+InputRoot FindInputRoot(HWND window) noexcept
+{
+    DWORD process = 0;
+    if (!window || !GetWindowThreadProcessId(window, &process) || process != GetCurrentProcessId()) return {};
+    const auto root = GetAncestor(window, GA_ROOT);
+    const auto thread = GetWindowThreadProcessId(root, &process);
+    return thread && process == GetCurrentProcessId() ? InputRoot{root, thread} : InputRoot{};
+}
 bool NativeWindowIdentity(IDXGISwapChain* chain, HWND& window, DWORD& owner) noexcept
 {
     DXGI_SWAP_CHAIN_DESC desc{};
@@ -100,7 +131,7 @@ void SampleNativeWindow(HWND window, DWORD owner, std::uint16_t required, Native
 {
     if (!(required & NativeWindowValues) || !WindowIdentity(window, owner)) return;
     constexpr auto dimensions = NativeValueBit(NativeValue::WindowWidth) | NativeValueBit(NativeValue::WindowHeight);
-    if (required & dimensions)
+    if (required & (dimensions | RelativeCursorValues))
     {
         // Preserve the calling thread's real client-coordinate DPI context.
         // M12 exposes successful client samples, including small/zero sizes, so
@@ -113,6 +144,15 @@ void SampleNativeWindow(HWND window, DWORD owner, std::uint16_t required, Native
                 NativeFact(out, NativeValue::WindowWidth, static_cast<float>(client.right));
             if (required & NativeValueBit(NativeValue::WindowHeight))
                 NativeFact(out, NativeValue::WindowHeight, static_cast<float>(client.bottom));
+            if ((required & RelativeCursorValues) && client.right > 0 && client.bottom > 0)
+            {
+                POINT position{};
+                if (GetCursorPos(&position) && ScreenToClient(window, &position))
+                {
+                    NativeFact(out, NativeValue::CursorX, static_cast<float>(position.x) / client.right);
+                    NativeFact(out, NativeValue::CursorY, static_cast<float>(position.y) / client.bottom);
+                }
+            }
         }
     }
     if (required & NativeValueBit(NativeValue::EffectiveDpi))
@@ -198,15 +238,15 @@ std::uint64_t Ids(std::uint64_t count = 1)
     }
     throw std::runtime_error("GIMI creation identity contention");
 }
-bool GenshinProcess() noexcept
+Game CurrentGame() noexcept
 {
     // Executable identity only, evaluated outside any draw. No routing by DLL
     // name, active feature label or a stale launcher selection.
-    static const bool result = [] {
+    static const Game result = [] {
         wchar_t path[32768]{}; const auto n = GetModuleFileNameW(nullptr, path, 32768);
-        if (!n || n >= 32768) return false;
+        if (!n || n >= 32768) return Game::Unknown;
         const auto* name = wcsrchr(path, L'\\'); name = name ? name + 1 : path;
-        return !_wcsicmp(name, L"YuanShen.exe") || !_wcsicmp(name, L"GenshinImpact.exe");
+        return GameFromExecutable(name);
     }();
     return result;
 }
@@ -222,15 +262,17 @@ std::size_t Bucket(std::uint64_t v, std::size_t capacity) noexcept
 }
 // Fixed open-addressed tables. Pointer keys ONLY locate a retained COM object;
 // the public Binding/Identity always carries a separately allocated lease ID.
+constexpr std::size_t RegistryProbeLimit = 32;
 template<class T, std::size_t N> struct Table
 {
     struct Slot { std::uint64_t key = 0; std::shared_ptr<T> value; };
     std::array<Slot, N> slots{};
+    std::size_t used = 0;
     std::shared_ptr<T> Find(std::uint64_t key) const noexcept
     {
         if (!key) return {};
         auto at = Bucket(key, N);
-        for (std::size_t i = 0; i < 32; ++i, at = (at + 1) & (N - 1))
+        for (std::size_t i = 0; i < RegistryProbeLimit; ++i, at = (at + 1) & (N - 1))
         {
             if (!slots[at].key) return {};
             if (slots[at].key == key) return slots[at].value;
@@ -241,52 +283,13 @@ template<class T, std::size_t N> struct Table
     {
         if (!key) return false;
         auto at = Bucket(key, N);
-        for (std::size_t i = 0; i < 32; ++i, at = (at + 1) & (N - 1))
-            if (!slots[at].key) { slots[at] = {key, std::move(value)}; return true; }
+        for (std::size_t i = 0; i < RegistryProbeLimit; ++i, at = (at + 1) & (N - 1))
+            if (!slots[at].key) { slots[at] = {key, std::move(value)}; ++used; return true; }
             else if (slots[at].key == key) return slots[at].value == value;
         return false;
     }
 };
 template<class T> std::uint64_t Pointer(T* p) noexcept { return reinterpret_cast<std::uintptr_t>(p); }
-
-// Non-owning exact-key prefilter for already registered resources. No getter,
-// owner lock or allocation for unrelated Maps. Stale keys only cause a bounded
-// registry recheck; they NEVER authorize access/lifetime. Process-lifetime keys
-// avoid reset races; fixed capacity exhaustion fails the component closed.
-constexpr std::size_t MapKeyCapacity = 8192;
-struct MapKey
-{
-    std::atomic<std::uint64_t> key{0}, generation{0};
-};
-std::array<MapKey, MapKeyCapacity> mapKeys{};
-bool RegisterMapResource(ID3D11Resource* resource, std::uint64_t generation) noexcept
-{
-    const auto key = Pointer(resource); auto at = Bucket(key, MapKeyCapacity);
-    for (unsigned probe = 0; probe < 32; ++probe, at = (at + 1) & (MapKeyCapacity - 1))
-    {
-        auto found = mapKeys[at].key.load(std::memory_order_acquire);
-        if (found == key || (!found && mapKeys[at].key.compare_exchange_strong(found, key, std::memory_order_acq_rel)) || found == key)
-        { mapKeys[at].generation.store(generation, std::memory_order_release); return true; }
-    }
-    return false;
-}
-CaptureRoute ResourceEvent(ID3D11DeviceContext* context, ID3D11Resource* resource) noexcept
-{
-    if (!Enabled() || !mapCaptureLive.load(std::memory_order_acquire) || !resource) return {};
-    const auto key = Pointer(resource); auto at = Bucket(key, MapKeyCapacity);
-    for (unsigned probe = 0; probe < 32; ++probe, at = (at + 1) & (MapKeyCapacity - 1))
-    {
-        const auto found = mapKeys[at].key.load(std::memory_order_acquire);
-        if (!found) return {};
-        if (found == key)
-        {
-            const auto generation = mapKeys[at].generation.load(std::memory_order_acquire);
-            const auto route = ContextEvent(context);
-            return route && route.generation == generation ? route : CaptureRoute{};
-        }
-    }
-    return {};
-}
 
 // Dedicated GIMI CPU authority: no Genshin payload/lease/hash authorizes it.
 // All storage is reserved at creation, bounded independently of IA snapshots.
@@ -297,15 +300,21 @@ struct alignas(16) ConstantBlock { std::array<std::uint8_t, 16> data; };
 struct ConstantContent
 {
     std::vector<ConstantBlock> bytes, staging;
+    std::atomic_bool writeMissed{false};
     std::uint64_t revision = 1, published = 0, generation = 0;
-    std::uint64_t mapRevision = 0, mapContract = 0;
+    std::uint64_t mapRevision = 0, mapContract = 0, mapSequence = 0;
     DWORD mapThread = 0;
     ID3D11DeviceContext* context = nullptr; // retained by Capture
     UINT begin = 0, end = 0;
     bool pending = false;
     std::uint8_t* Data() noexcept { return reinterpret_cast<std::uint8_t*>(bytes.data()); }
     std::uint8_t* Staging() noexcept { return reinterpret_cast<std::uint8_t*>(staging.data()); }
-    void Revoke() noexcept { begin = end = 0; published = mapRevision = mapContract = 0; mapThread = 0; pending = false; if (revision != UINT64_MAX) ++revision; }
+    void Revoke() noexcept
+    {
+        begin = end = 0; published = mapRevision = mapContract = 0; mapThread = 0; pending = false;
+        if (revision != UINT64_MAX) ++revision;
+        writeMissed.store(false, std::memory_order_release);
+    }
 };
 // SEH is isolated from C++ owners. Bad CPU input never publishes partial bytes.
 bool CopyConstantCpu(void* destination, const void* source, std::size_t bytes) noexcept
@@ -314,23 +323,149 @@ bool CopyConstantCpu(void* destination, const void* source, std::size_t bytes) n
     __try { std::memcpy(destination, source, bytes); return true; }
     __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+struct GameCaptureBudget
+{
+    std::atomic_size_t indexBytes{0}, constantBytes{0}, packageStreamBytes{0};
+};
+struct GameCaptureCharge
+{
+    std::shared_ptr<GameCaptureBudget> budget;
+    std::size_t indexBytes = 0, constantBytes = 0, packageStreamBytes = 0;
+    ~GameCaptureCharge()
+    {
+        if (!budget) return;
+        budget->indexBytes.fetch_sub(indexBytes, std::memory_order_relaxed);
+        budget->constantBytes.fetch_sub(constantBytes, std::memory_order_relaxed);
+        budget->packageStreamBytes.fetch_sub(packageStreamBytes, std::memory_order_relaxed);
+    }
+};
+struct PackageStreamAllocation
+{
+    GameCaptureCharge charge;
+    Dx11PackageStream stream;
+};
+// Dynamic buffer readers are single-subresource GPU inputs. Keep their real Map
+// interval independent of the optional CPU shadow and interpreter mutex.
+struct DynamicBufferMap
+{
+    enum State : std::uint64_t { Unknown, Ready, MappingUnknown, MappingReady, StateMask = 3 };
+    std::atomic_uint64_t value{Unknown};
+    void Init(bool ready) noexcept { value.store(ready ? Ready : Unknown, std::memory_order_relaxed); }
+    std::uint64_t Load() const noexcept { return value.load(std::memory_order_acquire); }
+    bool Mapped() const noexcept { return (Load() & MappingUnknown) != 0; }
+    bool Readable() const noexcept { return (Load() & StateMask) == Ready; }
+    std::uint64_t Sequence() const noexcept { return Load() >> 2; }
+    bool Begin() noexcept
+    {
+        auto old = Load();
+        if ((old & MappingUnknown) || old >= UINT64_MAX - 5) return false;
+        const auto next = (old & ~StateMask) + 4 + ((old & Ready) ? MappingReady : MappingUnknown);
+        return value.compare_exchange_strong(old, next, std::memory_order_acq_rel);
+    }
+    bool Finish(bool unmapped) noexcept
+    {
+        auto old = Load();
+        if (!(old & MappingUnknown)) return false;
+        const auto next = (old & ~StateMask) | ((unmapped || (old & Ready)) ? Ready : Unknown);
+        return value.compare_exchange_strong(old, next, std::memory_order_acq_rel);
+    }
+};
+bool PureConstantBuffer(const D3D11_BUFFER_DESC& desc) noexcept
+{
+    if (desc.BindFlags != D3D11_BIND_CONSTANT_BUFFER || desc.MiscFlags ||
+        desc.StructureByteStride || !desc.ByteWidth || desc.ByteWidth % 16) return false;
+    if (desc.Usage == D3D11_USAGE_DYNAMIC) return desc.CPUAccessFlags == D3D11_CPU_ACCESS_WRITE;
+    return (desc.Usage == D3D11_USAGE_IMMUTABLE || desc.Usage == D3D11_USAGE_DEFAULT) && !desc.CPUAccessFlags;
+}
 struct GameResource final : Dx11GameLease
 {
-    ComPtr<ID3D11Resource> resource;
-    ComPtr<ID3D11Buffer> buffer;
-    ComPtr<ID3D11Texture2D> texture;
+    GameCaptureCharge charge; // destroyed after its CPU payload
+    bool buffer = false;
     IdentityRecord record;
-    DescriptorMatches descriptorMatches; // plan/object/device/descriptor keyed, prepared off-draw
-    std::vector<std::uint8_t> cpu; // creation-time bytes only; never resized in a draw
+    std::vector<std::uint8_t> indexBytes; // only index window preparation needs the creation payload
     std::unique_ptr<ConstantContent> constant;
+    std::atomic_bool unavailable{false}, dispatchGapReported{false}, dispatchWriteMissed{false};
+    std::atomic_bool streamTextureValid{false};
+    std::uint32_t streamTextureDataHash = 0;
+    bool CoverageUnknown() const noexcept { return unavailable.load(std::memory_order_acquire); }
+    bool UsesDynamicMap() const noexcept
+    {
+        return dynamicConstant || (buffer && vertexReadOnly && !capturedInput && !gpuBuffer &&
+            bufferDesc.Usage == D3D11_USAGE_DYNAMIC && bufferDesc.CPUAccessFlags == D3D11_CPU_ACCESS_WRITE);
+    }
+    bool Mapped() const noexcept { return UsesDynamicMap() ? dynamicMap.Mapped() : mapped; }
+    bool Unavailable() const noexcept { return Mapped() || CoverageUnknown(); }
+    bool CpuWitnessCurrent() const noexcept
+    {
+        return constant && !constant->writeMissed.load(std::memory_order_acquire) &&
+            (!dynamicConstant || constant->mapSequence == dynamicMap.Sequence());
+    }
     // A creation-time CPU identity, immutable storage OR write-observed
-    // DEFAULT IA input. Revoked on every later write/map, never rehashed in draw.
+    // DEFAULT input. Revoked on write/map (also on writable IB UAV binding),
+    // never rehashed in draw.
     bool capturedInput = false;
+    const char* initialContent = "not-texture"; // creation evidence, never promotes later writes
     bool gpuBuffer = false, gpuOrdered = false, soCursorKnown = false;
+    bool DispatchVertexBuffer() const noexcept
+    {
+        constexpr UINT required = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS;
+        return gpuBuffer && (bufferDesc.BindFlags & required) == required &&
+            !(bufferDesc.BindFlags & ~(required | D3D11_BIND_SHADER_RESOURCE));
+    }
+    std::uint64_t soGap = UINT64_MAX;
+    unsigned soRouteSlot = 0;
+    bool StreamProofCurrent() const noexcept { return soGap == captureRouting.StreamGapEpoch(soRouteSlot); }
     std::uint64_t soCursorUpper = 0, gpuRevision = 1;
+    std::uint64_t soSequenceBegin = 0, soWriteBegin = 0, soWriteEnd = 0;
+    struct DispatchWrite
+    {
+        std::uint64_t session = 0, revision = 0, frame = 0;
+        UINT bytes = 0, stride = 0;
+        bool isolated = false;
+        std::array<std::uint64_t, 2> meshInputs{};
+    };
+    DispatchWrite dispatchWrite;
+    bool HasDispatchWrite(std::uint64_t session, std::uint64_t frame) const noexcept
+    {
+        return !Unavailable() && !dispatchWriteMissed.load(std::memory_order_acquire) &&
+            dispatchWrite.bytes && frame && dispatchWrite.session == session &&
+            dispatchWrite.revision == gpuRevision && dispatchWrite.frame == frame;
+    }
+    void PublishDispatchWrite(std::uint64_t session, std::uint64_t frame, UINT bytes, UINT stride, bool isolated,
+                              std::array<std::uint64_t, 2> meshInputs) noexcept
+    {
+        dispatchWrite = {session, gpuRevision, frame, bytes, stride, isolated, meshInputs};
+        dispatchWriteMissed.store(false, std::memory_order_release);
+    }
+    std::shared_ptr<const Dx11PackageStream> dispatchStream;
+    bool dispatchSampled = false;
+    std::uint64_t packageProducerSession = 0;
+    std::shared_ptr<const Dx11PackageStream> packageStream;
+    struct MeshWriter
+    {
+        std::uint64_t session = 0, revision = 0, frame = 0, draw = 0, begin = 0, end = 0;
+        Id rule = InvalidId;
+        Dx11PackagePoseKey pose;
+        bool Covers(std::uint64_t expectedSession, std::uint64_t expectedRevision,
+                    UINT first, UINT last) const noexcept
+        { return session == expectedSession && revision == expectedRevision && first >= begin && last <= end; }
+    } meshWriter;
+    struct MeshAttempt
+    {
+        std::uint64_t session = 0, frame = 0, draw = 0;
+        Id rule = InvalidId;
+        std::string_view stage;
+    } meshAttempt;
+    void PublishStreamWrite(std::uint64_t upper) noexcept
+    {
+        soWriteBegin = soSequenceBegin;
+        soWriteEnd = soCursorUpper = upper;
+    }
     D3D11_BUFFER_DESC originalBufferDesc{};
     BufferResizeRule resize;
     bool vertexReadOnly = false, mapped = false;
+    bool boundConstant = false, dynamicConstant = false;
+    DynamicBufferMap dynamicMap;
     D3D11_BUFFER_DESC bufferDesc{};
     D3D11_TEXTURE2D_DESC textureDesc{};
     std::uint64_t readObject = 0, readGeneration = 0;
@@ -338,10 +473,96 @@ struct GameResource final : Dx11GameLease
 struct GameView final : Dx11GameLease
 {
     std::shared_ptr<GameResource> resource;
-    ComPtr<ID3D11ShaderResourceView> srv;
     std::uint64_t id = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    bool streamFullTexture = false;
 };
+// Private data belongs to the D3D object and holds only metadata. The tag
+// cannot keep the object alive or take the interpreter lock during Release.
+constexpr GUID ResourceTag = {0xf6a60001,0x080e,0x46ed,{0x99,0xa6,0xd1,0x2f,0xca,0xbe,0x05,0x37}};
+constexpr GUID ViewTag = {0xf6a60002,0x080e,0x46ed,{0x99,0xa6,0xd1,0x2f,0xca,0xbe,0x05,0x37}};
+constexpr GUID LayoutTag = {0xf6a60003,0x080e,0x46ed,{0x99,0xa6,0xd1,0x2f,0xca,0xbe,0x05,0x37}};
+constexpr GUID ShaderTag = {0xf6a60004,0x080e,0x46ed,{0x99,0xa6,0xd1,0x2f,0xca,0xbe,0x05,0x37}};
+template<class T> class GameTag final : public IUnknown
+{
+    std::atomic<ULONG> refs{1};
+public:
+    const std::shared_ptr<T> metadata;
+    explicit GameTag(std::shared_ptr<T> data) noexcept : metadata(std::move(data)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (id != __uuidof(IUnknown)) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this); AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const auto count = --refs;
+        if (!count) delete this;
+        return count;
+    }
+};
+template<class T> std::shared_ptr<T> FindGameTag(ID3D11DeviceChild* child, REFGUID key) noexcept
+{
+    ComPtr<IUnknown> tag;
+    UINT size = sizeof(IUnknown*);
+    if (!child || FAILED(child->GetPrivateData(key, &size, tag.GetAddressOf())) || size != sizeof(IUnknown*) || !tag) return {};
+    return static_cast<GameTag<T>*>(tag.Get())->metadata;
+}
+template<class T> bool AttachGameTag(ID3D11DeviceChild* child, REFGUID key, const std::shared_ptr<T>& data)
+{
+    ComPtr<IUnknown> tag;
+    tag.Attach(new GameTag<T>(data));
+    return SUCCEEDED(child->SetPrivateDataInterface(key, tag.Get()));
+}
+std::shared_ptr<GameResource> FindGameResource(ID3D11Resource* resource, std::uint64_t generation) noexcept
+{
+    auto owner = FindGameTag<GameResource>(resource, ResourceTag);
+    return owner && owner->readGeneration == generation ? std::move(owner) : nullptr;
+}
+std::shared_ptr<GameView> FindGameView(ID3D11ShaderResourceView* view, std::uint64_t generation) noexcept
+{
+    auto owner = FindGameTag<GameView>(view, ViewTag);
+    return owner && owner->resource->readGeneration == generation ? std::move(owner) : nullptr;
+}
+CaptureRoute ResourceEvent(ID3D11DeviceContext* context, ID3D11Resource* resource,
+                           std::shared_ptr<GameResource>* exact = nullptr) noexcept
+{
+    if (!CaptureEnabled() || !mapCaptureLive.load(std::memory_order_acquire) || !resource) return {};
+    auto owner = FindGameTag<GameResource>(resource, ResourceTag);
+    if (!owner || (!owner->buffer && !owner->capturedInput && !owner->vertexReadOnly &&
+        !owner->streamTextureValid.load(std::memory_order_acquire))) return {};
+    const auto route = ContextEvent(context);
+    if (!route || route.generation != owner->readGeneration) return {};
+    if (exact) *exact = std::move(owner);
+    return route;
+}
+void MissedResourceEvent(CaptureRoute route, GameResource& resource, ID3D11DeviceContext* context,
+                         CaptureLoss contention, CaptureLoss ownership) noexcept
+{
+    if (!captureRouting.Current(route)) return;
+    if (!resource.buffer) resource.streamTextureValid.store(false, std::memory_order_release);
+    if (!captureRouting.ImmediateOwner(route, Pointer(context), GetCurrentThreadId()))
+    { captureRouting.Lose(route, ownership); return; }
+    if (contention == CaptureLoss::WriteContention && resource.buffer && resource.vertexReadOnly && !resource.capturedInput &&
+        resource.bufferDesc.Usage == D3D11_USAGE_DEFAULT && PureConstantBuffer(resource.bufferDesc))
+    {
+        if (resource.constant) resource.constant->writeMissed.store(true, std::memory_order_release);
+        captureRouting.NoteResourceGap(route, contention);
+        return;
+    }
+    const bool refreshable = contention == CaptureLoss::WriteContention && resource.DispatchVertexBuffer();
+    if (refreshable) resource.dispatchWriteMissed.store(true, std::memory_order_release);
+    auto& flag = refreshable ? resource.dispatchGapReported : resource.unavailable;
+    const bool firstGap = !flag.exchange(true, std::memory_order_acq_rel);
+    captureRouting.NoteResourceGap(route, contention);
+    if (firstGap && resource.buffer && (resource.bufferDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE))
+        LOG_INFO("MI shader buffer write gap: pid={} capture={} object={} usage={} bind={:X} bytes={} reason={} refreshable={}",
+            GetCurrentProcessId(), route.generation, resource.readObject, unsigned(resource.bufferDesc.Usage),
+            resource.bufferDesc.BindFlags, resource.bufferDesc.ByteWidth, unsigned(contention), refreshable);
+}
 struct OutputResource
 {
     ComPtr<ID3D11Texture2D> texture;
@@ -356,50 +577,171 @@ struct OutputView final : Dx11GameLease
     OutputViewMetadata descriptor;
     DescriptorMatches matches;
 };
-struct OutputJob
-{
-    ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11DepthStencilView> dsv;
-};
-struct GameUnorderedView
-{
-    std::shared_ptr<GameResource> resource;
-    ComPtr<ID3D11UnorderedAccessView> view;
-    D3D11_UNORDERED_ACCESS_VIEW_DESC descriptor{};
-};
 ResourceIdentity GameIdentity(const GameResource& game) noexcept
 {
+    if (game.CoverageUnknown()) return {};
     auto out = game.record.Snapshot();
     if (game.gpuBuffer)
     {
         out.buffer = game.bufferDesc;
-        // This SO slice does not certify concurrent CS/PS UAV writers. UAV
-        // creation/resize is real, but such storage cannot become a readable
-        // identity until exact bound-UAV GPU write tracking is implemented.
-        out.gpuOrdered = game.gpuOrdered && !game.mapped && !(game.bufferDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS);
+        out.gpuOrdered = game.gpuOrdered && game.StreamProofCurrent() && !game.mapped &&
+            !(game.bufferDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS);
         out.contentKnown = false; out.contentGeneration = game.gpuRevision;
     }
     return out;
 }
 struct Shader
 {
-    ComPtr<ID3D11DeviceChild> shader;
     ShaderIdentity identity;
-    bool vertex = false, plain = false, iniParameterSlotUnused = false;
+    bool plain = false, iniParameterSlotUnused = false;
     ShaderModel model = ShaderModel::Unknown; // authentic creation reflection only
     std::shared_ptr<const ShaderSource> source; // original bytes/signature, never a replacement
     ShaderSourceStatus sourceStatus = ShaderSourceStatus::Unknown;
+    const char* vertexInputFailure = "unreflected";
     Dx11VertexInputs inputs;
-    Dx11PixelInputs pixelInputs;
+    dxbc::PixelBindings pixelInputs;
+    const char* pixelInputFailure = "unreflected";
+    bool creationLinkage = false;
+    HRESULT reflectResult = E_UNEXPECTED, descResult = E_UNEXPECTED;
+    UINT reflectedVersion = 0, interfaceSlots = 0;
+    std::uint64_t computeOutputs = 0;
+    UINT computeConstant0Bytes = 0;
     Dx11StreamOutputContract stream;
+};
+struct DispatchPacket;
+std::uint64_t OriginalShaderHash(const void* bytes, SIZE_T size) noexcept
+{
+    const auto* data = static_cast<const std::uint8_t*>(bytes);
+    std::uint64_t hash = 0;
+    for (SIZE_T index = 0; index < size; ++index) hash = (hash * 1099511628211ULL) ^ data[index];
+    return hash;
+}
+std::shared_ptr<const Shader> FindGameShader(ID3D11DeviceChild* shader, std::uint64_t generation) noexcept
+{
+    auto owner = FindGameTag<const Shader>(shader, ShaderTag);
+    return owner && owner->identity.generation == generation ? std::move(owner) : nullptr;
+}
+
+// Sources can outlive their shader and capture generation. Account for them
+// until the last reader drops its lease, without locking on Release.
+std::atomic_size_t shaderSourceBytes{0};
+struct ShaderSourceLease
+{
+    std::shared_ptr<const ShaderSource> source;
+    const std::size_t bytes;
+    explicit ShaderSourceLease(std::shared_ptr<const ShaderSource> value) noexcept
+        : source(std::move(value)), bytes(source->PayloadBytes())
+    {
+        shaderSourceBytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    ~ShaderSourceLease()
+    {
+        source.reset();
+        shaderSourceBytes.fetch_sub(bytes, std::memory_order_relaxed);
+    }
 };
 struct Layout
 {
-    ComPtr<ID3D11InputLayout> layout;
-    std::uint64_t id = 0;
+    struct VertexRegister
+    {
+        UINT index = UINT_MAX;
+        D3D_REGISTER_COMPONENT_TYPE component = D3D_REGISTER_COMPONENT_UNKNOWN;
+        BYTE mask = 0;
+    };
+    std::uint64_t id = 0, generation = 0;
     std::vector<LayoutElement> elements;
+    std::vector<VertexRegister> registers;
     std::uint32_t slots = 0;
-    bool exact = false;
+    const char* failure = nullptr;
+    mutable std::uint64_t lastVertexShader = 0;
+    mutable std::uint32_t lastReadSlots = 0;
+};
+std::shared_ptr<const Layout> FindGameLayout(ID3D11InputLayout* layout, std::uint64_t generation) noexcept
+{
+    auto owner = FindGameTag<const Layout>(layout, LayoutTag);
+    return owner && owner->generation == generation ? std::move(owner) : nullptr;
+}
+void CaptureLayoutRegisters(Layout& layout, const void* bytes, SIZE_T size)
+{
+    if (!bytes || !size || layout.failure) return;
+    ComPtr<ID3D11ShaderReflection> reflection;
+    D3D11_SHADER_DESC desc{};
+    if (FAILED(D3DReflect(bytes, size, IID_PPV_ARGS(&reflection))) || !reflection || FAILED(reflection->GetDesc(&desc)) ||
+        D3D11_SHVER_GET_TYPE(desc.Version) != D3D11_SHVER_VERTEX_SHADER ||
+        desc.InputParameters > D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT) return;
+    std::vector<Layout::VertexRegister> registers(layout.elements.size());
+    for (UINT index = 0; index < desc.InputParameters; ++index)
+    {
+        D3D11_SIGNATURE_PARAMETER_DESC input{};
+        if (FAILED(reflection->GetInputParameterDesc(index, &input)) || !input.SemanticName) return;
+        if (input.SystemValueType != D3D_NAME_UNDEFINED) continue;
+        for (std::size_t element = 0; element < layout.elements.size(); ++element)
+        {
+            const auto& declared = layout.elements[element];
+            if (declared.semanticIndex == input.SemanticIndex && !_stricmp(declared.semantic.c_str(), input.SemanticName))
+                registers[element] = {input.Register, input.ComponentType, input.Mask};
+        }
+    }
+    layout.registers = std::move(registers);
+}
+
+std::uint32_t ReadVertexSlots(const Layout& layout, const Shader* shader) noexcept
+{
+    if (!shader || !shader->source || layout.failure || layout.registers.size() != layout.elements.size())
+        return layout.slots;
+    if (layout.lastVertexShader == shader->identity.object) return layout.lastReadSlots;
+    const auto& signature = shader->source->Signature();
+    std::uint32_t slots = 0;
+    for (UINT index = 0; index < signature.inputCount; ++index)
+    {
+        const auto& input = signature.inputs[index];
+        if (input.systemValue != D3D_NAME_UNDEFINED || !input.readWriteMask) continue;
+        bool found = false;
+        for (std::size_t element = 0; element < layout.elements.size(); ++element)
+        {
+            const auto& declared = layout.elements[element];
+            if (declared.semanticIndex != input.semanticIndex || _stricmp(declared.semantic.c_str(), input.semantic.data())) continue;
+            const auto& reg = layout.registers[element];
+            if (reg.index == input.registerIndex && reg.component == input.component && reg.mask == input.mask)
+            {
+                slots |= 1u << declared.slot;
+                found = true;
+            }
+            break;
+        }
+        if (!found) { slots = layout.slots; break; }
+    }
+    layout.lastVertexShader = shader->identity.object;
+    layout.lastReadSlots = slots ? slots : layout.slots;
+    return layout.lastReadSlots;
+}
+
+struct PackageDrawInputs
+{
+    std::uint32_t vertexSlots;
+    const Shader* vertex;
+    const Shader* pixel;
+    bool indexed;
+
+    bool Uses(Target target) const noexcept
+    {
+        switch (target.kind)
+        {
+        case TargetKind::IndexBuffer:
+            return indexed && target.index == 0;
+        case TargetKind::VertexBuffer:
+            return target.index < GimiVertexSlots && (vertexSlots & (1u << target.index));
+        case TargetKind::VertexTexture:
+            return vertex && vertex->inputs.qualified && target.index < vertex->inputs.resources.size() &&
+                vertex->inputs.resources[target.index].kind != Dx11VertexReadKind::None;
+        case TargetKind::PixelTexture:
+            return pixel && pixel->pixelInputs.qualified && pixel->pixelInputs.DeclaresResource(target.index);
+        default:
+            return false;
+        }
+    }
+    static bool UsesInput(const void* scope, Target target) noexcept
+    { return static_cast<const PackageDrawInputs*>(scope)->Uses(target); }
 };
 struct Capture
 {
@@ -408,30 +750,44 @@ struct Capture
     ComPtr<ID3D11DeviceContext1> rangeContext;
     std::uint64_t generation = 0, invalidation = 1, vertexReadRevision = 1;
     unsigned routeSlot = 0;
+    CaptureSource firstSource = CaptureSource::DeviceAdoption;
     bool coverage = false, creations = false, exhausted = false, opaque = false;
     std::uint64_t creationAttempt = 0;
+    std::uint64_t creationPresentAttempt = 0;
     LONG creationResult = NO_ERROR;
+    bool creationPolicyPublished = false;
     HookServices hooks;
-    HashPolicy hashPolicy;
-    std::size_t cpuBytes = 0, constantCpuBytes = 0;
-    std::size_t shaderSourceBytes = 0; // separate bounded creation payload; no resource-budget regression
-    Table<GameResource, ResourceCapacity> resources, resourceIds;
-    Table<GameView, ViewCapacity> views, viewIds;
-    Table<GameUnorderedView, ViewCapacity> unorderedViews;
-    Table<OutputResource, ResourceCapacity> outputResources;
-    Table<OutputView, ViewCapacity> outputViews, outputViewIds;
+    std::shared_ptr<GameCaptureBudget> gameBudget = std::make_shared<GameCaptureBudget>();
+    Table<OutputResource, OutputResourceCapacity> outputResources;
+    Table<OutputView, OutputViewCapacity> outputViews, outputViewIds;
     std::vector<BufferResizeRule> resizeRules; // Present-only publication
-    std::uint64_t resizeRevision = 0, streamRevision = 1;
+    std::uint64_t resizeRevision = 0, streamRevision = 1, streamBindingGap = 0;
     bool streamCoverage = false;
     std::array<std::shared_ptr<GameResource>, D3D11_SO_BUFFER_SLOT_COUNT> streamTargets{};
-    Table<Shader, ShaderCapacity> shaders;
-    Table<Layout, LayoutCapacity> layouts;
-    void ObserveResolution(UINT width, UINT height) noexcept
+    std::array<ComPtr<ID3D11Buffer>, D3D11_SO_BUFFER_SLOT_COUNT> streamBuffers{};
+    std::array<UINT, D3D11_SO_BUFFER_SLOT_COUNT> streamOffsets{};
+    const char* stopReason = nullptr;
+    std::size_t stopUsed = 0, stopCapacity = 0;
+    bool stopReported = false;
+    void Stop(const char* reason, std::size_t used = 0, std::size_t capacity = 0) noexcept
     {
-        if (!width || !height) return;
-        hashPolicy.resolutionKnown = true; hashPolicy.screenWidth = width; hashPolicy.screenHeight = height;
-        // Future creation callbacks use this actual swap-chain observation.
-        // Earlier texture identities are not rehashed against a later size.
+        if (exhausted) return;
+        exhausted = true; stopReason = reason; stopUsed = used; stopCapacity = capacity;
+    }
+    template<class T, std::size_t N>
+    bool Register(Table<T, N>& table, std::uint64_t key, const std::shared_ptr<T>& value, const char* name) noexcept
+    {
+        if (table.Add(key, value)) return true;
+        Stop(name, table.used, N);
+        return false;
+    }
+    void ReportStop()
+    {
+        if (!exhausted || stopReported) return;
+        stopReported = true;
+        LOG_WARN("MI capture stopped: pid={} generation={} reason={} used={} capacity={} probeLimit={} indexBytes={} constantBytes={} shaderBytes={}",
+            GetCurrentProcessId(), generation, stopReason, stopUsed, stopCapacity, RegistryProbeLimit,
+            gameBudget->indexBytes.load(), gameBudget->constantBytes.load(), shaderSourceBytes.load(std::memory_order_relaxed));
     }
 };
 // Process-lifetime map owner, independent of active Session/Capture. Once a
@@ -441,11 +797,11 @@ struct ConstantMap
 {
     std::weak_ptr<Capture> capture; // map retains only its exact resource/context, not the whole registry
     std::shared_ptr<GameResource> resource;
+    ComPtr<ID3D11Resource> mappedResource;
     ComPtr<ID3D11DeviceContext> context;
     void* driver = nullptr;
     const void* cpu = nullptr;
     std::uint64_t revision = 0, contract = 0;
-    unsigned routeSlot = 0;
     DWORD thread = 0;
     bool writeback = false;
 };
@@ -455,53 +811,139 @@ struct ConstantMaps
     std::array<ConstantMap, 32> slots{};
 };
 ConstantMaps& ConstantMapStore() { static auto* maps = new ConstantMaps; return *maps; }
+struct PipelineKey
+{
+    std::shared_ptr<const Layout> layout;
+    std::shared_ptr<const Shader> vs, ps;
+    std::array<std::uint32_t, GimiVertexSlots> strides{};
+    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    std::shared_ptr<const Shader> gs;
+    bool operator==(const PipelineKey&) const noexcept = default;
+};
+struct PipelineKeyHash
+{
+    std::size_t operator()(const PipelineKey& key) const noexcept
+    {
+        std::size_t hash = 0;
+        const auto mix = [&](std::size_t part) {
+            hash ^= part + std::size_t{0x9e3779b97f4a7c15ull} + (hash << 6) + (hash >> 2);
+        };
+        mix(std::hash<const void*>{}(key.layout.get()));
+        mix(std::hash<const void*>{}(key.vs.get()));
+        mix(std::hash<const void*>{}(key.ps.get()));
+        mix(std::hash<const void*>{}(key.gs.get()));
+        mix(key.topology);
+        for (const auto stride : key.strides) mix(stride);
+        return hash;
+    }
+};
+enum class PipelineUse : std::uint8_t { Observer, Replacement, StreamProducer };
 struct Pipeline final : Dx11PipelineOwner
 {
-    std::shared_ptr<Layout> input;
-    std::shared_ptr<Shader> vs, ps;
     ComPtr<ID3D11DeviceContext1> rangeContext;
     std::shared_ptr<const LayoutContract> contract;
     std::unique_ptr<DrawCache> cache;
     QualifiedLayout qualified;
-    std::array<std::uint32_t, GimiVertexSlots> strides{};
-    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    std::shared_ptr<Shader> gs;
     ShaderEntryLink vertexEntry, pixelEntry;
     std::shared_ptr<const Dx11PixelReplacement> pixelReplacement;
     std::shared_ptr<const Dx11VertexReplacement> vertexReplacement;
     std::array<ProgramInvocation, GimiCachedMatches> programs{};
     std::uint32_t programCount = 0; // VS roots, then PS roots; POST same order
+    bool reportedSelectedSubmission = false;
+    std::uint32_t reportedConstantSlots = 0;
 };
-struct Witness
+struct PipelineCache
 {
-    bool pending = false;
-    std::shared_ptr<Layout> layout;
-    std::shared_ptr<Shader> vs, ps;
-    std::array<std::uint32_t, GimiVertexSlots> strides{};
-    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    std::shared_ptr<Shader> gs;
-    bool observerOnly = false;
+    // Keep the same total match slots as 16 pipelines * 256 entries. Exact
+    // pipeline contracts are cheap relative to their per-draw match tables.
+    static constexpr std::size_t Capacity = 256;
+    static constexpr std::uint32_t MatchSlots = 16;
+    struct Entry
+    {
+        std::shared_ptr<Pipeline> pipeline; // null is a prepared refusal
+        std::uint64_t lastUse = 0;
+        PipelineUse use = PipelineUse::Observer;
+    };
+    std::unordered_map<PipelineKey, Entry, PipelineKeyHash> entries;
+    std::uint64_t replacements = 0, refusals = 0;
+
+    Entry* Find(const PipelineKey& key, PipelineUse use, std::uint64_t draw) noexcept
+    {
+        const auto found = entries.find(key);
+        if (found == entries.end()) return nullptr;
+        auto& entry = found->second;
+        entry.use = (std::max)(entry.use, use);
+        entry.lastUse = draw;
+        return &entry;
+    }
+
+    // Only Present can allocate or evict. A late observation cannot evict a
+    // selected consumer, and a consumer cannot evict its stream producer.
+    bool MakeRoom(PipelineUse use, bool forRefusal) noexcept
+    {
+        if (entries.size() < Capacity) return true;
+        auto oldest = entries.end();
+        const auto rank = [](const Entry& entry) {
+            // A refusal must not displace a usable contract of the same rank.
+            return std::pair{entry.use, bool(entry.pipeline)};
+        };
+        for (auto it = entries.begin(); it != entries.end(); ++it)
+        {
+            const auto current = rank(it->second);
+            if (current > std::pair{use, !forRefusal}) continue;
+            if (oldest == entries.end() || current < rank(oldest->second) ||
+                (current == rank(oldest->second) && it->second.lastUse < oldest->second.lastUse)) oldest = it;
+        }
+        if (oldest == entries.end()) return false;
+        if (oldest->second.pipeline) ++replacements;
+        // Submitted packets retain their own pipeline lease.
+        entries.erase(oldest);
+        return true;
+    }
+
+    bool CanPrepare(PipelineUse use) const noexcept
+    {
+        return entries.size() < Capacity || std::any_of(entries.begin(), entries.end(),
+            [use](const auto& pair) { return pair.second.use <= use; });
+    }
+
+    void Publish(const PipelineKey& key, std::shared_ptr<Pipeline> pipeline, PipelineUse use, std::uint64_t draw)
+    {
+        if (!pipeline) ++refusals;
+        if (MakeRoom(use, !pipeline)) entries.emplace(key, Entry{std::move(pipeline), draw, use});
+    }
+};
+struct Witness : PipelineKey
+{
+    ComPtr<ID3D11VertexShader> originalVertex;
+    ComPtr<ID3D11PixelShader> originalPixel;
+    PipelineUse use = PipelineUse::Observer;
 };
 struct WindowJob
 {
     bool valid = false;
-    Dx11LeaseView value;
+    ResourceIdentity identity;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     UINT offset = 0, first = 0, count = 0;
 };
 bool SameWindow(const WindowJob& a, const WindowJob& b) noexcept
 {
-    return a.valid && b.valid && a.value.identity.object == b.value.identity.object &&
-        a.value.identity.contentGeneration == b.value.identity.contentGeneration &&
+    return a.valid && b.valid && a.identity.object == b.identity.object &&
+        a.identity.contentGeneration == b.identity.contentGeneration &&
         a.format == b.format && a.offset == b.offset && a.first == b.first && a.count == b.count;
 }
 struct Session;
+struct SelectionLoad;
 struct State
 {
     std::mutex requestMutex, ownerMutex;
     PresentSources presentSources;
+    IDXGISwapChain* resizingPresentSource = nullptr; // protected by ownerMutex
     Selection selection;
-    std::uint64_t revision = 1, loaded = 0;
+    std::uint64_t revision = 1, attempted = 0, loaded = 0; // requested, processed, applied
+    mi::WorkLane prepareLane;
+    std::shared_ptr<mi::WorkLane::Task<SelectionLoad>> preparing;
+    std::uint64_t preparingRevision = 0;
     std::uint64_t nativePresentTicket = 0; // one serial interpreter; owner lock never spans the original
     std::uint64_t observedRasterTicket = 0; // CPU observation only; owned by the outer original hook
     std::shared_ptr<Capture> capture;
@@ -536,18 +978,83 @@ std::shared_ptr<Capture> Captured(State& state, CaptureRoute event) noexcept
     const auto& candidate = state.candidates[event.slot];
     return candidate && candidate->generation == event.generation ? candidate : nullptr;
 }
+HashPolicy TextureHashPolicy(const State& state, const Capture& capture) noexcept
+{
+    const auto size = state.presentSources.SizeFor(capture.device.Get(), capture.context.Get());
+    HashPolicy policy;
+    policy.resolutionKnown = size.Known();
+    policy.screenWidth = size.width;
+    policy.screenHeight = size.height;
+    return policy;
+}
 void RefreshCaptureFlags(State& state) noexcept
 {
     bool maps = false, streams = false;
     const auto observe = [&](const std::shared_ptr<Capture>& capture) {
         if (!capture) return;
-        maps |= capture->coverage && capture->creations;
+        maps |= capture->coverage;
         for (const auto& target : capture->streamTargets) streams |= static_cast<bool>(target);
     };
     observe(state.capture);
     for (const auto& candidate : state.candidates) observe(candidate);
-    mapCaptureLive.store(Enabled() && maps, std::memory_order_release);
+    mapCaptureLive.store(CaptureEnabled() && maps, std::memory_order_release);
     streamCaptureLive.store(Enabled() && streams, std::memory_order_release);
+}
+
+struct DispatchPacket
+{
+    static constexpr UINT PoseInputSlot = 20;
+    static constexpr UINT PoseInputCount = 3;
+    struct Scratch
+    {
+        ComPtr<ID3D11Buffer> buffer;
+        ComPtr<ID3D11UnorderedAccessView> view;
+        UINT bytes = 0, stride = 0;
+    };
+    struct Call
+    {
+        const BufferComputeShader* shader = nullptr;
+        std::array<ID3D11ShaderResourceView*, PoseInputCount> inputs{};
+        ID3D11UnorderedAccessView* output = nullptr;
+        GameResource* target = nullptr;
+        ComPtr<ID3D11Buffer> destination;
+        std::shared_ptr<const Scratch> scratch;
+        std::shared_ptr<const Dx11PackageStream> isolated;
+        std::array<std::uint64_t, 2> meshInputs{};
+        UINT slot = 0, stride = 0, bytes = 0, parameters = 0;
+        UINT x = 0, y = 0, z = 0;
+    };
+    std::shared_ptr<const BufferComputeLibrary> library;
+    std::shared_ptr<const Dx11StaticResources> statics;
+    std::shared_ptr<Dx11ParameterPages> pages;
+    ComPtr<ID3D11ComputeShader> original;
+    ComPtr<ID3D11Buffer> constants;
+    std::array<ComPtr<ID3D11ShaderResourceView>, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> inputs;
+    std::array<ComPtr<ID3D11UnorderedAccessView>, D3D11_1_UAV_SLOT_COUNT> outputs;
+    std::array<std::shared_ptr<GameResource>, D3D11_1_UAV_SLOT_COUNT> targets;
+    std::array<Binding, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> inputBindings{};
+    std::array<bool, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> inputCaptured{};
+    std::array<Binding, D3D11_PS_CS_UAV_REGISTER_COUNT> outputBindings{};
+    std::vector<Call> calls;
+    std::uint64_t originalWrites = 0;
+    UINT outputCount = D3D11_PS_CS_UAV_REGISTER_COUNT;
+};
+
+std::shared_ptr<const Dx11PackageStream> AllocatePackageVertexBuffer(Capture& capture, UINT bytes, UINT producerBind = 0) noexcept
+{
+    const auto& budget = capture.gameBudget;
+    if (!bytes || bytes > PackageStreamBudget - budget->packageStreamBytes.load(std::memory_order_relaxed)) return {};
+    std::shared_ptr<PackageStreamAllocation> allocation;
+    try { allocation = std::make_shared<PackageStreamAllocation>(); }
+    catch (...) { return {}; }
+    const D3D11_BUFFER_DESC desc{bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER | producerBind, 0, 0, 0};
+    auto* stream = &allocation->stream;
+    if (FAILED(capture.device->CreateBuffer(&desc, nullptr, &stream->buffer)) || !stream->buffer) return {};
+    stream->byteWidth = bytes;
+    allocation->charge.budget = budget;
+    allocation->charge.packageStreamBytes = bytes;
+    budget->packageStreamBytes.fetch_add(bytes, std::memory_order_relaxed);
+    return {std::move(allocation), stream};
 }
 
 struct Session final : Dx11ResourceProvider, Dx11DrawOwner
@@ -555,10 +1062,24 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     State& root;
     std::shared_ptr<Capture> capture;
     std::shared_ptr<const Plan> plan;
+    BufferDescriptorTable bufferDescriptors;
     RasterObservers observers;
     std::uint64_t observedContract = 0;
     std::shared_ptr<const ShaderRegexLibrary> shaderTools;
     std::shared_ptr<const FormatTextLibrary> formatText;
+    std::shared_ptr<Dx11BufferCompute> buffers;
+    std::shared_ptr<const BufferComputeLibrary> dispatchShaders;
+    std::shared_ptr<const Dx11ParameterFlights> parameterFlights;
+    const char* dispatchFailure = nullptr;
+    struct DispatchPoseRefusal
+    {
+        std::uint64_t shader = 0, count = 0;
+        Id compute = InvalidId;
+        std::string_view reason;
+    };
+    std::array<DispatchPoseRefusal, 24> dispatchPoseRefusals{};
+    std::vector<std::shared_ptr<const DispatchPacket::Scratch>> dispatchScratch;
+    UINT dispatchScratchBytes = 0;
     std::shared_ptr<const NativeTextShaderLibrary> textRender;
     std::shared_ptr<const Dx11StaticResources> statics;
     std::unique_ptr<CommandState> commands;
@@ -570,11 +1091,9 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     std::array<InputPacket, 64> inputPackets{};
     std::uint32_t inputHead = 0, inputCount = 0;
     std::uint64_t lastInputGeneration = 0;
-    HWND inputOwner = nullptr;
-    std::array<bool, 4> chordPrevious{};
-    std::array<int, 4> cycleCursors{-1, -1, -1, -1};
-    std::array<std::uint8_t, 4> cycleChords{}; // compiled once: F6/F12/CtrlF12/F10
-    bool rootInputDisabled = false, rootTogglePrevious = false;
+    InputRoot inputOwner;
+    std::weak_ptr<const NativePresentSource> inputSource;
+    bool primeKeyEdges = true, rootInputDisabled = false, rootTogglePrevious = false;
     std::unique_ptr<Dx11Executor> executor;
     std::unique_ptr<NativeComputeExecutor> compute;
     Id selected = InvalidId; // first component for diagnostics; single shader eligibility
@@ -594,12 +1113,144 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     PresentValueRequirements presentValues{}; // all branches, per PHYSICAL native phase
     float drawFrameTime = 0; // not available until this Session's real native PRE
     bool drawFrameTimeKnown = false;
-    bool presentCompute = false; // one PRE GPU packet, POST remains CPU-only
-    std::uint32_t parameterState = 0;
-    bool shaderSelection = false;
+    // Numeric diagnostics only, under the existing owner lock. No draw logging,
+    // extra resource getter, content readback, hash or retained GPU owner.
+    struct AdmissionDiagnostics
+    {
+        std::uint64_t probes = 0, nulls = 0, hashes = 0, misses = 0, candidates = 0, pipelineMissing = 0;
+        // untracked view/resource, unavailable, missing content, unknown hash, identity
+        std::array<std::uint64_t, 6> failures{};
+        std::uint64_t rejectedCreationHits = 0;
+        std::uint32_t lastRejectedCreationHit = 0;
+        std::uint64_t presents = 0;
+        bool reported = false, capturedInput = false, reportedStop = false;
+        const char* initialContent = "none";
+        unsigned lastFailure = 0;
+        std::uint32_t expectedHash = 0, lastMissHash = 0;
+        ResourceIdentity lastIdentity;
+        D3D11_TEXTURE2D_DESC lastTexture{};
+    };
+    mutable AdmissionDiagnostics admission;
+    enum class IndexAdmission : unsigned
+    {
+        Null, Untagged, OldGeneration, InvalidIdentity, Retention, InvalidBinding, NoHash, Miss, Hit, Count
+    };
+    struct IndexAdmissionDiagnostics
+    {
+        std::array<std::uint64_t, static_cast<unsigned>(IndexAdmission::Count)> counts{};
+        D3D11_BUFFER_DESC desc{};
+        D3D11_BUFFER_DESC firstUntagged{};
+        std::uint64_t ownerGeneration = 0;
+        std::uint32_t first = 0, count = 0, expected = 0, actual = 0, offset = 0;
+        unsigned format = 0;
+        IndexAdmission last = IndexAdmission::Count;
+        bool contentKnown = false, reported = false;
+        const char* creation = "none";
+    };
+    mutable IndexAdmissionDiagnostics indexAdmission;
+    struct DrawFailureSampler
+    {
+        struct Key
+        {
+            Id rule, program;
+            UINT command;
+            Phase phase;
+            Target target;
+            std::string_view reason;
+            bool consumed;
+            bool operator==(const Key&) const noexcept = default;
+        };
+        std::array<Key, 8> keys{};
+        std::size_t used = 0;
+        std::uint64_t window = UINT64_MAX, suppressed = 0;
+        bool Admit(const Key& key) noexcept
+        {
+            const auto now = GetTickCount64() / 2000;
+            if (window != now) { window = now; used = 0; }
+            if (used == keys.size() || std::find(keys.begin(), keys.begin() + used, key) != keys.begin() + used)
+            { ++suppressed; return false; }
+            keys[used++] = key; return true;
+        }
+    } bindingFailures, meshReadFailures;
+    struct SelectedRasterDiagnostics
+    {
+        std::uint64_t candidates = 0, submitted = 0, pipelineMiss = 0, pipelineRefused = 0, executorRefused = 0;
+        unsigned lastError = 0, lastPrepare = 0;
+        std::uint64_t lastVs = 0, lastPs = 0;
+    } selectedRaster;
+    unsigned loggedRasterRejections = 0;
+    enum class StreamAdmission : unsigned
+    {
+        NoCandidate, StageContract, MissingPipelineIdentity, InputContract, VertexBinding,
+        PipelinePending, PipelineRefused, NoCommands, PacketBusy, Execute, Submitted,
+        Count
+    };
+    std::array<std::uint64_t, static_cast<unsigned>(StreamAdmission::Count)> streamAdmission{};
+    struct MeshDiagnostics
+    {
+        struct Segment
+        {
+            Id program = InvalidId;
+            UINT command = 0;
+            Phase phase = Phase::Pre;
+            std::array<std::uint32_t, 5> streamSamples{};
+        };
+        std::array<Segment, 8> segments{};
+        std::uint32_t samples = 0;
+        std::uint64_t matched = 0, submitted = 0, skipped = 0, busy = 0, pipelineMiss = 0, refused = 0, meshDraws = 0;
+        Dx11ExecutionError failure = Dx11ExecutionError::None;
+    };
+    std::vector<MeshDiagnostics> meshSamples;
+    struct MeshPositionVersion
+    {
+        std::uint64_t object = 0, revision = 0, frame = 0;
+        bool operator==(const MeshPositionVersion&) const noexcept = default;
+    };
+    struct MeshPoseHistory
+    {
+        Id rule = InvalidId;
+        Dx11PackagePoseKey pose;
+        MeshPositionVersion pending, presented;
+    };
+    std::array<MeshPoseHistory, 512> meshPoses{};
+    bool meshPositionPending = false;
+    Id meshRule = InvalidId;
+    std::uint64_t meshFrame = 0, previousPresentedMeshFrame = 0;
+    Dx11FrameTiming srmiTiming;
+    struct SrmiRenderPassKey
+    {
+        Id rule = InvalidId;
+        UINT firstIndex = 0;
+        std::uint64_t pixelShader = 0;
+        DXGI_FORMAT targetFormat = DXGI_FORMAT_UNKNOWN;
+        bool operator==(const SrmiRenderPassKey&) const noexcept = default;
+    };
+    std::array<SrmiRenderPassKey, 24> srmiColorPasses{};
+    UINT srmiColorTraces = 0, srmiDepthTraces = 0, srmiFallbackTraces = 0;
+    std::uint64_t srmiTracedColorDraw = 0;
+    std::weak_ptr<const NativePresentSource> meshSource;
+    bool meshPresentOpen = false;
+    mutable Binding previousDispatchVertex;
+    mutable std::uint64_t dispatchHistoryPrimary = 0;
+    bool FirstMeshSample(Id rule, unsigned bit) noexcept
+    {
+        if (rule >= meshSamples.size()) return false;
+        const auto mask = 1u << bit;
+        auto& samples = meshSamples[rule].samples;
+        const auto previous = samples;
+        samples |= mask;
+        return !(previous & mask);
+    }
+    std::array<const char*, 8> reportedVertexBounds{};
+    mutable const char* vertexReaderRefusal = nullptr;
+    mutable std::uint64_t vertexReaderObject = 0;
+    bool presentCompute = false; // typed native tapes; CPU-only phases need no GPU reservation
+    bool nativeCapacityDeferred = false;
+    bool shaderSelection = false, packageSelection = false;
     std::uint64_t generation = 0, consumer = 0, invocation = 0, signal = 0, aliasEpoch = 0;
     DWORD thread = 0;
     bool accepting = true, quarantined = false;
+    bool captureLossReported = false;
     ComPtr<ID3D11Fence> fence;
     ComPtr<ID3D11DeviceContext4> submit;
     enum class PacketState { Empty, Reserved, Unsealed, Fenced, Quarantine };
@@ -607,19 +1258,22 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     {
         std::shared_ptr<const Dx11ExecutionLease> lease;
         std::shared_ptr<NativeComputePacket> compute;
+        ComPtr<IDXGISwapChain> presentBufferSource;
+        std::shared_ptr<Dx11BufferCompute> bufferRead; // failed store copy, real fence/quarantine retention
+        std::shared_ptr<DispatchPacket> dispatch;
         PacketState state = PacketState::Empty;
         std::uint64_t ticket = 0, fenceValue = 0;
+        std::uint32_t validatedAliases = 0, committedAliases = 0;
+        bool rasterBatch = false, extendedRasterBatch = false;
+        std::size_t rasterPinStart = 0;
     };
     std::array<Packet, Flights> packets{};
-    std::vector<Dx11RetainedBinding> aliases, aliasScratch;
+    std::array<Dx11RasterOwners, Flights> rasterOwners{};
+    std::vector<Dx11RetainedBinding> aliases;
+    std::vector<Binding> aliasScratch;
     std::vector<std::uint64_t> aliasStamp;
-    std::array<std::shared_ptr<Pipeline>, 16> pipelines{};
+    PipelineCache pipelines;
     Witness witness;
-    // Negative preparation witnesses are exact objects/topology/strides, never
-    // a fabricated shader result. A failed optional observer cannot repeatedly
-    // invoke the assembler or close the selected clothing session.
-    std::array<Witness, 4> observerRefusals{};
-    unsigned observerRefusalCount = 0;
     std::array<OverrideRequirement, MaxOverrideRequirements> observerRequirements{};
     unsigned observerRequirementCount = 0;
     Id observerRequiredRoot = InvalidId;
@@ -627,6 +1281,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     unsigned observerReadCount = 0;
     struct WindowEntry { WindowJob key; IndexWindow window; };
     mutable std::array<WindowJob, PendingWindows> jobs{};
+    mutable std::array<std::weak_ptr<GameResource>, PendingWindows> windowResources{};
     std::array<WindowEntry, WindowCapacity> windows{};
     mutable UINT jobsCount = 0;
     IndexedDrawSnapshot snapshot;
@@ -637,27 +1292,147 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     std::array<bool, 128> vertexTextureKnown{};
     std::array<bool, GimiVertexSlots> vertexKnown{};
     bool indexKnown = false;
-    // Fixed count and byte budget; recycling requires all packet/alias owners
-    // to have retired. Allocation is solely in PreparePrivateTextures at Present.
+    struct RasterTextures
+    {
+        static constexpr unsigned Slots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+        using Mask = std::array<std::uint64_t, Slots / 64>;
+        struct Slot
+        {
+            ComPtr<ID3D11ShaderResourceView> srv;
+            std::shared_ptr<GameView> view;
+        };
+        std::array<Slot, Slots> bindings;
+        Mask read{};
+
+        void Capture(ID3D11DeviceContext* context, bool vertex, Mask requested) noexcept
+        {
+            read = requested;
+            for (unsigned word = 0; word < requested.size(); ++word)
+            {
+                auto remaining = requested[word];
+                while (remaining)
+                {
+                    const auto bit = std::countr_zero(remaining);
+                    const auto count = std::countr_one(remaining >> bit);
+                    const auto slot = word * 64 + bit;
+                    ID3D11ShaderResourceView* views[64];
+                    if (vertex) context->VSGetShaderResources(slot, count, views);
+                    else context->PSGetShaderResources(slot, count, views);
+                    for (int i = 0; i < count; ++i)
+                    {
+                        auto& binding = bindings[slot + i];
+                        binding.srv.Attach(views[i]);
+                        binding.view = FindGameTag<GameView>(views[i], ViewTag);
+                    }
+                    remaining &= ~(UINT64_MAX >> (64 - count) << bit);
+                }
+            }
+        }
+        const Slot* Find(unsigned slot) const noexcept
+        { return read[slot / 64] & (1ull << (slot % 64)) ? &bindings[slot] : nullptr; }
+        void Clear() noexcept
+        {
+            for (unsigned word = 0; word < read.size(); ++word)
+                for (auto mask = std::exchange(read[word], 0); mask; mask &= mask - 1)
+                    bindings[word * 64 + std::countr_zero(mask)] = {};
+        }
+    } pixelTextures, vertexTextures;
+    bool reuseRasterTextures = false;
+    struct GameReference
+    {
+        ComPtr<ID3D11Resource> resource;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        std::shared_ptr<GameResource> metadata;
+        std::shared_ptr<GameView> view;
+        ID3D11Buffer* Buffer() const noexcept
+        { return metadata->buffer ? static_cast<ID3D11Buffer*>(resource.Get()) : nullptr; }
+        void Describe(Binding binding, ResourceIdentity identity, Dx11RetainedBinding& out) const noexcept
+        {
+            out.value = {resource.Get(), Buffer(), srv.Get(), binding, identity};
+            out.game = view ? std::static_pointer_cast<Dx11GameLease>(view) : metadata;
+            out.nativeResource = resource; out.nativeView = srv;
+        }
+    };
+    static constexpr auto GameReferenceCapacity = 2 * D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT + GimiVertexSlots + 1;
+    mutable std::vector<GameReference> gameReferences;
+    struct GameReferenceScope
+    {
+        Session& session;
+        ~GameReferenceScope()
+        {
+            session.gameReferences.clear();
+            session.reuseRasterTextures = false;
+            session.pixelTextures.Clear();
+            session.vertexTextures.Clear();
+            session.previousDispatchVertex = {};
+            session.dispatchHistoryPrimary = 0;
+        }
+    };
+    const GameReference* FindGameReference(Binding binding) const noexcept
+    {
+        for (auto it = gameReferences.rbegin(); it != gameReferences.rend(); ++it)
+            if (it->metadata->readObject == binding.object && it->metadata->readGeneration == binding.generation &&
+                (it->view ? it->view->id : 0) == binding.view) return &*it;
+        return nullptr;
+    }
+    const GameReference* GetGameReference(Binding binding, GameReference& retained) const noexcept
+    {
+        if (const auto* current = FindGameReference(binding)) return current;
+        // Borrow a D3D object only through an already committed alias owner.
+        // Aliases can outlive the original slot, including game VB and IB.
+        for (const auto& alias : aliases)
+        {
+            if (!alias.nativeResource || !Same(alias.value.binding, binding)) continue;
+            const auto owner = FindGameResource(alias.nativeResource.Get(), capture->generation);
+            if (!owner || owner->readObject != binding.object) return nullptr;
+            const auto view = FindGameView(alias.nativeView.Get(), capture->generation);
+            if (binding.view && (!view || view->id != binding.view || view->resource != owner)) return nullptr;
+            retained = {alias.nativeResource, alias.nativeView, owner, view};
+            return &retained;
+        }
+        return nullptr;
+    }
+    bool PinGameResource(ID3D11Resource* resource, const std::shared_ptr<GameResource>& metadata, Binding binding) const noexcept
+    {
+        if (!resource) return !binding.object;
+        if (FindGameReference(binding)) return true;
+        if (gameReferences.size() == GameReferenceCapacity) return false;
+        gameReferences.push_back({resource, {}, metadata, {}});
+        return true;
+    }
+    bool PinGameView(ID3D11ShaderResourceView* srv, const std::shared_ptr<GameView>& view, Binding binding) const noexcept
+    {
+        if (FindGameReference(binding)) return true;
+        if (gameReferences.size() == GameReferenceCapacity) return false;
+        ComPtr<ID3D11Resource> resource;
+        srv->GetResource(&resource);
+        if (!resource) return false;
+        gameReferences.push_back({std::move(resource), srv, view->resource, view});
+        return true;
+    }
+    // Fixed count and byte budget; recycling requires all packet/alias owners to have retired.
     static constexpr std::size_t PrivateTextureSlots = PrivateTextureCapacity;
     static constexpr std::uint64_t PrivateTextureBudget = PrivateTextureByteBudget;
     std::array<std::shared_ptr<Dx11OwnedTextureLease>, PrivateTextureSlots> privateTextures{};
-    // Rebuilt only at Present; draw resolves at most log2(capacity) numeric keys.
     std::array<std::pair<std::uint64_t, unsigned>, PrivateTextureSlots> privateTextureIndex{};
     unsigned privateTextureIndexCount = 0;
-    struct PrivateTextureJob
+    std::uint64_t privateTextureBytes = 0;
+    struct OutputFailure
     {
-        Dx11OutputBinding source;
-        OwnedTexturePurpose purpose = OwnedTexturePurpose::DepthCopy;
+        const char* reason = nullptr;
+        Binding binding;
+        D3D11_TEXTURE2D_DESC texture{};
+        OutputViewMetadata view;
         Id alias = InvalidId;
     };
-    mutable std::array<PrivateTextureJob, PrivateTextureSlots> privateTextureJobs{};
-    mutable std::array<OutputJob, 128> outputJobs{}; // direct-mapped witnesses; collision stays UNKNOWN
+    mutable OutputFailure outputFailure;
     mutable std::array<Binding, 9> outputBindings{};
     mutable std::array<bool, 9> outputKnown{};
-    std::uint64_t drawInvalidation = 0, drawVertexReadRevision = 0;
+    std::uint64_t drawInvalidation = 0, drawVertexReadRevision = 0, drawResourceGap = 0, drawStreamGap = 0;
 
-    explicit Session(State& state, std::shared_ptr<Capture> store) : root(state), capture(std::move(store)) {}
+    Session(State& state, std::shared_ptr<Capture> store, std::shared_ptr<const Plan> compiled)
+        : root(state), capture(std::move(store)), plan(std::move(compiled)), bufferDescriptors(*plan)
+    { gameReferences.reserve(GameReferenceCapacity); }
     void PublishUserState() noexcept
     {
         auto& o = root.observation;
@@ -689,70 +1464,78 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         }
         PublishUserState(); return true;
     }
-    void QueueInput(const OptiInput::KeyboardFrame& frame, bool allow) noexcept
+    void ResetInputQueue() noexcept
+    {
+        inputHead = inputCount = 0;
+        primeKeyEdges = true;
+    }
+    void SetInputOwner(InputRoot owner, const NativePresentSourcePtr& source) noexcept
+    {
+        if (inputOwner == owner && inputSource.lock() == source) return;
+        commands->ReleaseKeyHolds();
+        inputOwner = owner; inputSource = source;
+        ResetInputQueue();
+    }
+    void QueueInput(const OptiInput::KeyboardFrame& frame, InputRoot owner, bool allow) noexcept
     {
         if (plan->KeyCycles().empty() || !accepting || stateSaveBlocked) return;
-        // A snapshot belongs to this interpreter's authentic serial caller and
-        // one stable game/input root, not an arbitrary foreground app.
-        if (!frame.valid || !frame.generation || frame.thread != thread ||
-            (inputOwner && inputOwner != frame.owner))
+        const auto source = inputSource.lock();
+        // Menu/FG can sample on a different thread. Only the selected native
+        // game window can enqueue, and only the serial owner interprets it.
+        if (!source || !source->live.load(std::memory_order_acquire) ||
+            !inputOwner.window || owner != inputOwner || !frame.valid || !frame.generation ||
+            frame.thread != GetCurrentThreadId())
         {
-            accepting = false;
-            root.Message("Unsupported: GIMI input frame/owner changed; reload required"); return;
+            ++root.observation.inputRejected; return;
         }
         if (frame.generation <= lastInputGeneration) return;
         if (inputCount == inputPackets.size())
         {
-            accepting = false; ++root.observation.inputRejected;
-            root.Message("Unsupported: GIMI input queue overflow across interpreter pair; no edge replay"); return;
+            ResetInputQueue(); ++root.observation.inputRejected;
         }
-        inputOwner = frame.owner; lastInputGeneration = frame.generation;
+        lastInputGeneration = frame.generation;
         inputPackets[(inputHead + inputCount) % inputPackets.size()] = {frame, allow}; ++inputCount;
         ++root.observation.inputSnapshots;
     }
     void ConsumeInput() noexcept
     {
-        if (!accepting || root.nativePresentTicket || !commands->CanInitialize()) return;
+        if (!accepting || !inputCount || GetCurrentThreadId() != thread || root.nativePresentTicket ||
+            root.observedRasterTicket || !commands->CanInitialize()) return;
+        const auto source = inputSource.lock();
+        if (!source || !source->live.load(std::memory_order_acquire))
+        { commands->ReleaseKeyHolds(); ResetInputQueue(); return; }
         while (inputCount)
         {
             const auto packet = inputPackets[inputHead];
             inputHead = (inputHead + 1) % static_cast<std::uint32_t>(inputPackets.size()); --inputCount;
-            // XXMI focus/disable skips preserve action last_state. F6 uses its
-            // own root-HWND focus and suppresses core keys while its menu/key
-            // capture is active: explicit product semantics, not shared XXMI.
-            if (!packet.frame.focused || !packet.accepting) continue;
+            if (!packet.frame.focused || !packet.accepting)
+            {
+                commands->ReleaseKeyHolds(); primeKeyEdges = true; continue;
+            }
             const auto& keys = packet.frame.down;
             const bool ctrl = keys[VK_CONTROL] || keys[VK_LCONTROL] || keys[VK_RCONTROL];
             const bool alt = keys[VK_MENU] || keys[VK_LMENU] || keys[VK_RMENU];
             const bool shift = keys[VK_SHIFT] || keys[VK_LSHIFT] || keys[VK_RSHIFT];
-            const bool none = !ctrl && !alt && !shift && !keys[VK_LWIN] && !keys[VK_RWIN];
+            const bool toggle = ctrl && alt && shift && keys[VK_END];
+            if (primeKeyEdges)
+            {
+                commands->PrimeKeyEdges(keys);
+                rootTogglePrevious = toggle;
+                primeKeyEdges = false;
+                continue;
+            }
             const auto& host = plan->Configuration()->host;
             // Root input toggle is a host control, not a Key-cycle action. In
-            // upstream mods scope it does not disable Core/GIMI's four cycles.
-            // Required MOD-local Key sections still reject at compile time.
-            if (host.toggleInput)
+            // upstream mods scope it does not disable admitted Core cycles.
+            const bool nextDisabled = rootInputDisabled != (host.toggleInput && toggle && !rootTogglePrevious);
+            const bool suppressed = nextDisabled && host.disableAllInput;
+            if (suppressed) commands->ReleaseKeyHolds();
+            if (!suppressed && !commands->ApplyKeyCycles(keys, !nextDisabled))
             {
-                const bool toggle = ctrl && alt && shift && keys[VK_END];
-                if (toggle && !rootTogglePrevious) rootInputDisabled = !rootInputDisabled;
-                rootTogglePrevious = toggle;
+                ResetInputQueue(); ++root.observation.inputRejected; break;
             }
-            if (rootInputDisabled && host.disableAllInput) continue;
-            std::array<bool, 4> down{};
-            for (unsigned i = 0; i < down.size(); ++i)
-                switch (cycleChords[i])
-                {
-                case 0: down[i] = none && keys[VK_F6]; break;
-                case 1: down[i] = none && keys[VK_F12]; break;
-                case 2: down[i] = ctrl && keys[VK_F12]; break; // other modifiers allowed upstream
-                case 3: down[i] = none && keys[VK_F10]; break;
-                default: accepting = false; return;
-                }
-            if (!commands->ApplyKeyCycles(down, chordPrevious, cycleCursors))
-            {
-                accepting = false; ++root.observation.inputRejected;
-                root.Message("Unsupported: fixed GIMI input transaction failed; variables/edges rolled back"); return;
-            }
-            ++root.observation.inputConsumed;
+            if (host.toggleInput) { rootInputDisabled = nextDisabled; rootTogglePrevious = toggle; }
+            if (!suppressed) ++root.observation.inputConsumed;
         }
         userState.PollDirty(*commands); PublishUserState();
     }
@@ -762,27 +1545,47 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     {
         accepting = false; quarantined = true;
         for (auto& p : packets) if (p.state != PacketState::Empty) p.state = PacketState::Quarantine;
-        if (this == root.active.get()) root.Message(reason);
+        if (reason && this == root.active.get()) root.Message(reason);
     }
-    void RetireAtPresent() noexcept
+    std::size_t FreePacketCount() const noexcept
     {
-        // Kept independent of accepting/enabled/plan generation. A disabled or
-        // replaced plan still seals and retires already submitted real packets.
-        if (!HasPackets() || quarantined) return;
-        if (!fence || !submit || FAILED(capture->device->GetDeviceRemovedReason()))
-        { Quarantine("Quarantine: MOD device lost; submitted leases remain owned"); return; }
+        return static_cast<std::size_t>(std::count_if(packets.begin(), packets.end(),
+            [](const Packet& packet) { return packet.state == PacketState::Empty; }));
+    }
+    UINT64 PresentBufferFence(IDXGISwapChain* chain) const noexcept
+    {
+        UINT64 target = 0;
+        for (const auto& packet : packets)
+        {
+            if (packet.presentBufferSource.Get() != chain) continue;
+            if (packet.state != PacketState::Fenced || !packet.fenceValue) return UINT64_MAX;
+            target = (std::max)(target, packet.fenceValue);
+        }
+        return target;
+    }
+    void PollPacketCompletion() noexcept
+    {
         const auto completed = fence->GetCompletedValue();
         if (completed == UINT64_MAX)
         { Quarantine("Quarantine: MOD fence reports device removal"); return; }
-        for (auto& p : packets)
-            if (p.state == PacketState::Fenced && p.fenceValue && p.fenceValue <= completed)
-            { if (p.compute) p.compute->Retire(); p = {}; }
-        bool unsealed = false;
-        for (const auto& p : packets) unsealed |= p.state == PacketState::Unsealed;
-        if (!unsealed) return;
-        // Polling a fence is thread-safe; issuing on a retained immediate
-        // context still belongs to its original serial Present thread.
-        if (GetCurrentThreadId() != thread) return;
+        for (std::size_t index = 0; index < packets.size(); ++index)
+        {
+            auto& packet = packets[index];
+            if (packet.state != PacketState::Fenced || !packet.fenceValue || packet.fenceValue > completed) continue;
+            if (packet.compute) packet.compute->Retire();
+            if (packet.lease) packet.lease->Retire();
+            if (packet.rasterBatch) rasterOwners[index].Trim();
+            packet = {};
+        }
+    }
+    std::size_t UnsealedPacketCount() const noexcept
+    {
+        return static_cast<std::size_t>(std::count_if(packets.begin(), packets.end(),
+            [](const Packet& packet) { return packet.state == PacketState::Unsealed; }));
+    }
+    void SealPackets() noexcept
+    {
+        if (quarantined || GetCurrentThreadId() != thread) return;
         if (signal >= UINT64_MAX - 1)
         { Quarantine("Quarantine: MOD fence value exhausted"); return; }
         const auto value = signal + 1;
@@ -792,6 +1595,29 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         for (auto& p : packets) if (p.state == PacketState::Unsealed)
         { p.state = PacketState::Fenced; p.fenceValue = value; }
     }
+    void ServicePackets() noexcept
+    {
+        if (!HasPackets() || quarantined) return;
+        if (!fence || !submit || FAILED(capture->device->GetDeviceRemovedReason()))
+        { Quarantine("Quarantine: MOD device lost; submitted leases remain owned"); return; }
+        PollPacketCompletion();
+        if (UnsealedPacketCount()) SealPackets();
+    }
+    bool AdmitRasterPacket() noexcept
+    {
+        if (quarantined) return false;
+        const auto available = FreePacketCount();
+        if (available > Flights / 2) return true;
+        if (available == Flights / 2 || available == 0)
+        {
+            PollPacketCompletion();
+            if (quarantined) return false;
+        }
+        const auto unsealed = UnsealedPacketCount();
+        if (unsealed && (available == 0 || available == Flights / 2 || unsealed >= Flights / 4))
+            SealPackets();
+        return !quarantined && (available != 0 || FreePacketCount() != 0);
+    }
     bool Current(ID3D11Device* device, ID3D11DeviceContext* context, const DrawEpochs& e) const noexcept override
     {
         return accepting && !quarantined && device == capture->device.Get() && context == capture->context.Get() &&
@@ -799,20 +1625,24 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             e.device == capture->generation && e.context == capture->generation && e.bindings == drawInvalidation &&
             capture->coverage && capture->creations && !capture->opaque && !capture->exhausted &&
             !captureRouting.Lost(capture->generation, capture->routeSlot) &&
+            drawResourceGap == captureRouting.ResourceGapEpoch(capture->routeSlot) &&
+            drawStreamGap == captureRouting.StreamGapEpoch(capture->routeSlot) &&
             drawInvalidation == capture->invalidation && drawVertexReadRevision == capture->vertexReadRevision;
     }
     bool StreamsCurrent(const Dx11StreamOutputBinding& streams) const noexcept
     {
-        if (!streams.mask) return true; // ordinary raster has no SO producer
-        if (!capture->streamCoverage || streams.revision != capture->streamRevision) return false;
+        if (drawStreamGap != captureRouting.StreamGapEpoch(capture->routeSlot)) return false;
+        if (!streams.mask) return true; // executor authenticated the actual SO slots as empty
+        if (!capture->streamCoverage || drawStreamGap != capture->streamBindingGap ||
+            streams.revision != capture->streamRevision) return false;
         for (UINT slot = 0; slot < streams.targets.size(); ++slot)
         {
             const auto& target = streams.targets[slot];
             const auto& game = capture->streamTargets[slot];
             if (!(streams.mask & (1u << slot))) { if (game) return false; continue; }
-            if (!game || game.get() != target.owner.get() || game->buffer.Get() != target.buffer ||
+            if (!game || game.get() != target.owner.get() || capture->streamBuffers[slot].Get() != target.buffer ||
                 game->readObject != target.object || game->readGeneration != target.deviceGeneration ||
-                target.deviceGeneration != capture->generation || !game->soCursorKnown || game->mapped ||
+                target.deviceGeneration != capture->generation || game->soGap != drawStreamGap || !game->soCursorKnown || game->Unavailable() ||
                 game->soCursorUpper != target.cursorUpper || game->gpuRevision != target.contentGeneration)
                 return false;
         }
@@ -825,92 +1655,166 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         // including a replacement Session on the same Capture after reload.
         for (const auto& target : streams.targets) if (target.buffer)
         {
-            const auto game = capture->resources.Find(Pointer(target.buffer));
+            const auto game = FindGameResource(target.buffer, capture->generation);
             if (!game || game.get() != target.owner.get())
-            { capture->opaque = true; continue; }
+            {
+                captureRouting.Lose(RouteOf(*capture), CaptureLoss::StreamPartialOwner);
+                capture->opaque = true;
+                continue;
+            }
             game->gpuOrdered = false; game->soCursorKnown = false;
             if (game->gpuRevision == UINT64_MAX || capture->invalidation == UINT64_MAX ||
-                capture->vertexReadRevision == UINT64_MAX) capture->exhausted = true;
+                capture->vertexReadRevision == UINT64_MAX) capture->Stop("stream-write-revision");
             else { ++game->gpuRevision; ++capture->invalidation; ++capture->vertexReadRevision; }
         }
+    }
+    bool ValidateAliases(const Dx11ExecutionLease& lease, UINT first) noexcept
+    {
+        // Authenticate only this new range against the last committed prefix.
+        // Scratch entries preserve repeated A->B->C changes within a segment.
+        // Only aliases touched by this tape are visited; no resource-set scan.
+        if (aliasEpoch == UINT64_MAX) return false;
+        const auto stamp = ++aliasEpoch;
+        for (UINT n = first; n < lease.AliasCount(); ++n)
+        {
+            const auto& change = lease.Aliases()[n]; const auto id = change.resource;
+            if (id >= aliases.size()) return false;
+            const auto& before = aliasStamp[id] == stamp ? aliasScratch[id] : aliases[id].value.binding;
+            if (!Same(before, change.previous.value.binding)) return false;
+            aliasScratch[id] = change.next.value.binding; aliasStamp[id] = stamp;
+        }
+        return true;
     }
     bool Reserve(std::shared_ptr<const Dx11ExecutionLease> lease, std::uint64_t& ticket) noexcept override
     {
         if (!accepting || !lease || lease->PlanOwner() != plan || invocation == UINT64_MAX ||
             !StreamsCurrent(lease->StreamOutput())) return false;
-        if (plan->Touches().iniParameters && (lease->ParameterOwner() != statics ||
-            lease->InitialParameters() != parameterState || !statics->ParameterView(lease->FinalParameters()))) return false;
-        Packet* free = nullptr;
-        for (auto& p : packets)
+        if (lease->InitialParameterRevision() != commands->ParameterRevision() ||
+            (plan->Touches().iniParameters && lease->ParameterOwner() != statics)) return false;
+        const bool batch = lease->UsesRasterBatch();
+        std::size_t free = packets.size(), open = packets.size();
+        for (std::size_t index = 0; index < packets.size(); ++index)
         {
-            if (p.state != PacketState::Empty && p.ticket == invocation) return false;
-            if (p.state == PacketState::Empty && !free) free = &p;
+            const auto& packet = packets[index];
+            if (packet.state == PacketState::Reserved && packet.lease && packet.ticket == invocation) return false;
+            if (packet.state == PacketState::Empty && free == packets.size()) free = index;
+            if (batch && packet.state == PacketState::Unsealed && packet.rasterBatch &&
+                (open == packets.size() || packets[open].ticket < packet.ticket)) open = index;
         }
-        if (!free) return false;
-        // Validate the entire ordered alias journal before publishing a slot.
-        // Only aliases touched by this tape are visited; no resource-set scan.
-        if (aliasEpoch == UINT64_MAX) return false;
-        const auto stamp = ++aliasEpoch;
-        for (UINT n = 0; n < lease->AliasCount(); ++n)
-        {
-            const auto& change = lease->Aliases()[n]; const auto id = change.resource;
-            if (id >= aliases.size()) return false;
-            const auto& before = aliasStamp[id] == stamp ? aliasScratch[id] : aliases[id];
-            if (!Same(before.value.binding, change.previous.value.binding)) return false;
-            aliasScratch[id] = change.next; aliasStamp[id] = stamp;
-        }
-        free->lease = std::move(lease); free->state = PacketState::Reserved;
-        free->ticket = ticket = invocation;
+        if (free == packets.size() && open == packets.size()) return false;
+        if (!ValidateAliases(*lease, 0)) return false;
+        const auto pin = [&](std::size_t index) {
+            auto& owners = rasterOwners[index];
+            const auto start = owners.Count();
+            if (!lease->KeepRasterOwners(owners)) { owners.Trim(start); return false; }
+            auto& packet = packets[index];
+            packet.rasterPinStart = start;
+            packet.extendedRasterBatch = packet.state == PacketState::Unsealed;
+            return true;
+        };
+        auto index = free;
+        if (batch && open != packets.size() && pin(open)) index = open;
+        else if (free == packets.size() || (batch && !pin(free))) return false;
+        auto& packet = packets[index];
+        packet.validatedAliases = lease->AliasCount(); packet.committedAliases = 0;
+        packet.rasterBatch = batch;
+        packet.lease = std::move(lease); packet.state = PacketState::Reserved;
+        packet.ticket = ticket = invocation;
         presentNeeded.store(true, std::memory_order_release);
         return true;
     }
-    void Finish(std::uint64_t ticket, Dx11ExecutionOutcome result) noexcept override
+    bool Extend(std::uint64_t ticket, std::uint64_t parameterRevision) noexcept override
     {
         for (auto& p : packets) if (p.ticket == ticket && p.state == PacketState::Reserved && p.lease)
         {
-            if (result == Dx11ExecutionOutcome::Cancelled) { p = {}; return; }
-            const auto& streams = p.lease->StreamOutput();
-            const auto& issued = p.lease->StreamBytesIssued();
+            if (p.rasterBatch || !accepting || quarantined || p.validatedAliases != p.committedAliases ||
+                parameterRevision != commands->ParameterRevision() ||
+                !Current(capture->device.Get(), capture->context.Get(), p.lease->Pipeline().epochs) ||
+                !StreamsCurrent(p.lease->StreamOutput()) ||
+                !ValidateAliases(*p.lease, p.committedAliases)) return false;
+            p.validatedAliases = p.lease->AliasCount(); return true;
+        }
+        return false;
+    }
+    bool Commit(std::uint64_t ticket) noexcept override
+    {
+        for (auto& p : packets) if (p.ticket == ticket && p.state == PacketState::Reserved && p.lease)
+        {
+            if (!Current(capture->device.Get(), capture->context.Get(), p.lease->Pipeline().epochs) ||
+                !StreamsCurrent(p.lease->StreamOutput()) || p.validatedAliases != p.lease->AliasCount()) return false;
+            for (UINT n = p.committedAliases; n < p.validatedAliases; ++n)
+            {
+                const auto& change = p.lease->Aliases()[n];
+                aliases[change.resource] = change.next;
+            }
+            for (UINT n = 0; n < p.lease->ResourceCount(); ++n)
+                if (const auto& kept = p.lease->Resources()[n]; kept.textureWritten && kept.ownedTexture)
+                { kept.ownedTexture->ordered = true; kept.ownedTexture->identity.gpuOrdered = true; }
+            p.committedAliases = p.validatedAliases;
+            // SO remains bound as an output throughout this invocation. Its
+            // cumulative issued range is published once by Finish, preserving
+            // the exact entry snapshot and forbidding premature read promotion.
+            return true;
+        }
+        return false;
+    }
+    bool Finish(std::uint64_t ticket, Dx11ExecutionOutcome result) noexcept override
+    {
+        for (auto& p : packets) if (p.ticket == ticket && p.state == PacketState::Reserved && p.lease)
+        {
+            auto lease = p.lease;
+            if (p.rasterBatch) p.lease.reset();
+            if (result == Dx11ExecutionOutcome::NoGpuWork)
+            {
+                if (p.rasterBatch) rasterOwners[static_cast<std::size_t>(&p - packets.data())].Trim(p.rasterPinStart);
+                if (p.extendedRasterBatch) p.state = PacketState::Unsealed;
+                else p = {};
+                return true;
+            }
+            const auto& streams = lease->StreamOutput();
+            const auto& issued = lease->StreamBytesIssued();
+            const auto& package = lease->PackageStream();
+            const auto nativeBytes = lease->NativeStreamBytesIssued();
             if (result == Dx11ExecutionOutcome::Quarantine || !StreamsCurrent(streams))
             {
                 RevokeStreamWrites(streams);
                 p.state = PacketState::Quarantine;
-                Quarantine("Quarantine: partial MOD submission or SO generation lost; output revoked, real owners retained"); return;
+                Quarantine("Quarantine: partial MOD submission or SO generation lost; output revoked, real owners retained"); return false;
             }
             // Validate EVERY destination before publishing any readable output.
             // This is same-immediate-context GPU ordering, never CPU completion.
             for (UINT slot = 0; slot < streams.targets.size(); ++slot) if (issued[slot])
             {
                 const auto& game = capture->streamTargets[slot];
+                const auto nativeWrite = package ? nativeBytes : issued[slot];
                 if (!game || game->soCursorUpper > game->bufferDesc.ByteWidth ||
-                    issued[slot] > game->bufferDesc.ByteWidth - game->soCursorUpper || game->gpuRevision == UINT64_MAX ||
+                    nativeWrite > game->bufferDesc.ByteWidth - game->soCursorUpper ||
+                    (package && (slot || !nativeWrite || issued[slot] > package->byteWidth)) || game->gpuRevision == UINT64_MAX ||
                     capture->invalidation == UINT64_MAX || capture->vertexReadRevision == UINT64_MAX)
                 {
                     RevokeStreamWrites(streams);
-                    Quarantine("Quarantine: submitted SO range/generation cannot publish; real owners retained"); return;
+                    Quarantine("Quarantine: submitted SO range/generation cannot publish; real owners retained"); return false;
                 }
             }
             bool wrote = false;
             for (UINT slot = 0; slot < streams.targets.size(); ++slot) if (issued[slot])
             {
                 auto& game = *capture->streamTargets[slot];
-                game.soCursorUpper += issued[slot]; game.gpuOrdered = true; ++game.gpuRevision; wrote = true;
+                game.PublishStreamWrite(game.soCursorUpper + (package ? nativeBytes : issued[slot]));
+                game.gpuOrdered = true; ++game.gpuRevision; wrote = true;
+                if (package)
+                {
+                    game.packageStream = package;
+                    game.meshWriter = {generation, game.gpuRevision, meshFrame, invocation, 0, issued[slot],
+                        meshRule, lease->PackagePoseKey()};
+                }
             }
             if (wrote) { ++capture->invalidation; ++capture->vertexReadRevision; }
-            for (UINT n = 0; n < p.lease->AliasCount(); ++n)
-            {
-                const auto& change = p.lease->Aliases()[n];
-                aliases[change.resource] = change.next; // capacity/ordered ownership reserved above
-            }
-            for (UINT n = 0; n < p.lease->ResourceCount(); ++n)
-                if (const auto& kept = p.lease->Resources()[n]; kept.textureWritten && kept.ownedTexture)
-                { kept.ownedTexture->ordered = true; kept.ownedTexture->identity.gpuOrdered = true; }
-            // Commit only after the complete PRE/original/POST transaction.
-            // Quarantine/Cancel above keep the old CPU state and every real GPU owner.
-            if (plan->Touches().iniParameters) parameterState = p.lease->FinalParameters();
-            p.state = PacketState::Unsealed; return;
+            // Alias/private initialization prefixes were acknowledged by
+            // Commit. Unsubmitted suffix owners may be retained, never published.
+            p.state = PacketState::Unsealed; return true;
         }
-        Quarantine("Quarantine: MOD reservation ownership was lost");
+        Quarantine("Quarantine: MOD reservation ownership was lost"); return false;
     }
 
     static bool NativeBinding(void* owner, Target target, Binding& out) noexcept
@@ -922,24 +1826,24 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         if (target.kind == TargetKind::VertexTexture) self->capture->context->VSGetShaderResources(target.index, 1, &actual);
         else self->capture->context->PSGetShaderResources(target.index, 1, &actual);
         if (!actual) return true;
-        const auto view = self->capture->views.Find(Pointer(actual.Get()));
-        if (!view || view->srv.Get() != actual.Get() || !view->resource || view->resource->mapped) return false;
+        const auto view = FindGameView(actual.Get(), self->capture->generation);
+        if (!view || view->resource->Unavailable()) return false;
         const auto identity = GameIdentity(*view->resource);
         if (!identity.object || identity.deviceGeneration != self->capture->generation || !view->id) return false;
         out.object = identity.object; out.view = view->id; out.format = view->format; out.generation = identity.deviceGeneration;
-        return true;
+        return self->PinGameView(actual.Get(), view, out);
     }
     bool RetainNativeReference(Binding binding, Dx11RetainedBinding& out) const noexcept override
     {
         out = {};
         if (!binding.object) return !binding.view && !binding.generation && !binding.stride && !binding.offset && !binding.format && !binding.byteSize;
         if (binding.generation != capture->generation || binding.stride || binding.offset || binding.byteSize || !binding.view) return false;
-        const auto view = capture->viewIds.Find(binding.view);
-        if (!view || !view->resource || view->resource->mapped || view->format != binding.format) return false;
-        const auto identity = GameIdentity(*view->resource);
+        GameReference retained;
+        const auto* ref = GetGameReference(binding, retained);
+        if (!ref || !ref->view || ref->metadata->Unavailable() || ref->view->format != binding.format) return false;
+        const auto identity = GameIdentity(*ref->metadata);
         if (identity.object != binding.object || identity.deviceGeneration != binding.generation) return false;
-        out.game = view;
-        out.value = {view->resource->resource.Get(), view->resource->buffer.Get(), view->srv.Get(), binding, identity};
+        ref->Describe(binding, identity, out);
         // No hash/content/stableReadOnly/sampleable claim is granted. This lease
         // can survive alias publication and restore ONLY its exact original slot.
         return true;
@@ -977,8 +1881,8 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         if (c.rangeContext) c.rangeContext->PSGetConstantBuffers1(slot, 1, &buffer, &first, &count);
         else c.context->PSGetConstantBuffers(slot, 1, &buffer);
         if (!buffer) return fail("actual PS slot is null");
-        const auto game = c.resources.Find(Pointer(buffer.Get()));
-        if (!game || game->buffer.Get() != buffer.Get() || game->readGeneration != c.generation || !game->constant)
+        const auto game = FindGameResource(buffer.Get(), c.generation);
+        if (!game || !game->buffer || !game->constant)
             return fail("actual buffer has no GIMI CPU-content owner/budget");
         const auto& cb = *game->constant;
         if (!c.rangeContext) count = game->bufferDesc.ByteWidth / 16;
@@ -986,18 +1890,13 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         const auto offset = std::uint64_t(first) * 16 + relative;
         if (!count || relative + 4 > std::uint64_t(count) * 16 || offset + 4 > game->bufferDesc.ByteWidth)
             return fail("actual 11.1 first/count or buffer byte range excludes scalar");
-        if (game->mapped || cb.pending || cb.generation != c.generation || cb.context != c.context.Get() ||
+        if (game->Unavailable() || !game->CpuWitnessCurrent() || cb.pending || cb.generation != c.generation || cb.context != c.context.Get() ||
             !cb.published || cb.published != cb.revision || cb.revision == UINT64_MAX || offset < cb.begin || offset + 4 > cb.end)
             return fail("mapped/pending/invalid CPU revision or uncovered byte range");
         if (FAILED(c.device->GetDeviceRemovedReason())) return fail("actual device is removed");
         std::memcpy(&value, reinterpret_cast<const std::uint8_t*>(cb.bytes.data()) + offset, 4);
         if (!std::isfinite(value)) return fail("actual CPU scalar is non-finite");
         return true;
-    }
-    static bool NativeParameter(void* owner, Id scalar, float& value) noexcept
-    {
-        const auto* self = static_cast<const Session*>(owner);
-        return self && self->statics && self->statics->ReadParameter(self->parameterState, scalar, value);
     }
     static bool NativeFilter(void* owner, const Plan& plan, const MatchQuery& query, float& value) noexcept
     {
@@ -1014,15 +1913,22 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     {
         const auto ticket = Ids(); // exhaustion fails before opening the POST journal
         CommandQueries queries; queries.context = this;
-        queries.readParameter = NativeParameter; queries.filterIndex = NativeFilter;
+        queries.filterIndex = NativeFilter; queries.readBufferScalar=NativeStore;
         const auto prepared = commands->PrepareNativePost(values, queries);
-        if (!prepared || !compute) return false;
+        if (!prepared) return false;
+        bool gpuWork = false;
+        for (unsigned i = 0; i < prepared.batch.count; ++i)
+            gpuWork |= prepared.batch.actions[i].op != ActionOp::SetParameter;
+        // Variables and parameters commit directly. Neither an active GPU
+        // predicate nor occupied reader flights can reject a CPU-only POST.
+        if (!gpuWork) return commands->AcceptNativePresent();
+        if (!compute) { commands->DiscardNativePresent(); return false; }
         std::uint64_t nesting = 0;
         if (!EnterInternal(capture->context.Get(), nesting)) { commands->DiscardNativePresent(); return false; }
         struct Leave { Session& s; std::uint64_t n; ~Leave() { s.LeaveInternal(s.capture->context.Get(), n); } } leave{*this, nesting};
         if (!InternalActive(capture->context.Get())) { commands->DiscardNativePresent(); return false; }
         const char* failure = nullptr;
-        auto packet = compute->Prepare(capture->context.Get(), chain, window, prepared.batch, parameterState, failure, this);
+        auto packet = compute->Prepare(capture->context.Get(), chain, window, prepared.batch, *commands, failure, this);
         if (!packet) { commands->DiscardNativePresent(); root.Message(failure ? failure : "Private native POST preflight failed"); return false; }
         // Use a fresh reservation: PRE may still own an unsealed packet under
         // the native-pair token. Neither real owner can be overwritten by POST.
@@ -1037,15 +1943,17 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     // Called only under the same serial owner lock as the raster reservation.
     // The immutable packet and ordered alias journal are retained before the
     // first setter/upload/clear/dispatch. No GPU work occurs in this callback.
-    bool ReserveCompute(std::shared_ptr<NativeComputePacket> lease, std::uint64_t ticket) noexcept
+    bool ReserveCompute(std::shared_ptr<NativeComputePacket> lease, std::uint64_t ticket,
+                        IDXGISwapChain* sourceChain = nullptr) noexcept
     {
         if (!accepting || quarantined || !lease || lease->Commands() != plan.get() ||
             !ticket || ticket == UINT64_MAX || aliasEpoch == UINT64_MAX) return false;
         if (lease->ReaderEpoch() && lease->ReaderEpoch() != ticket) return false;
+        if (lease->InitialParameterRevision() != commands->ParameterRevision()) return false;
         Packet* free = nullptr;
         for (auto& p : packets)
         {
-            if (p.state != PacketState::Empty && p.ticket == ticket) return false;
+            if (p.state == PacketState::Reserved && p.compute && p.ticket == ticket) return false;
             if (p.state == PacketState::Empty && !free) free = &p;
         }
         if (!free) return false;
@@ -1054,14 +1962,38 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         {
             const auto& change = lease->Aliases()[n]; const auto id = change.resource;
             if (id >= aliases.size()) return false;
-            const auto& before = aliasStamp[id] == stamp ? aliasScratch[id] : aliases[id];
-            if (!Same(before.value.binding, change.previous.value.binding)) return false;
-            aliasScratch[id] = change.next; aliasStamp[id] = stamp;
+            const auto& before = aliasStamp[id] == stamp ? aliasScratch[id] : aliases[id].value.binding;
+            if (!Same(before, change.previous.value.binding)) return false;
+            aliasScratch[id] = change.next.value.binding; aliasStamp[id] = stamp;
         }
+        if (sourceChain && lease->RetainsSwapChainBuffer()) free->presentBufferSource = sourceChain;
         free->compute = std::move(lease); free->ticket = ticket;
         free->state = PacketState::Reserved;
         presentNeeded.store(true, std::memory_order_release);
         return true;
+    }
+    bool AdmitNativeGpuPair() noexcept
+    {
+        // PRE and GPU POST can each retain a packet. No other MI submission
+        // may enter between paired phases while nativePresentTicket is open.
+        if (FreePacketCount() < 2) ServicePackets();
+        if (quarantined) return false;
+        const auto available = FreePacketCount();
+        if (available >= 2) { nativeCapacityDeferred = false; return true; }
+        if (!std::exchange(nativeCapacityDeferred, true))
+        {
+            unsigned raster = 0, rasterBatches = 0, compute = 0, bufferReads = 0;
+            for (const auto& packet : packets) if (packet.state != PacketState::Empty)
+            {
+                raster += packet.rasterBatch || bool(packet.lease);
+                rasterBatches += packet.rasterBatch;
+                compute += bool(packet.compute);
+                bufferReads += bool(packet.bufferRead);
+            }
+            LOG_INFO("MI native Present deferred: GPU packets awaiting retirement pid={} session={} frame={} available={} fenceCompleted={} fenceIssued={} raster={} rasterBatches={} compute={} bufferRead={}",
+                GetCurrentProcessId(), generation, meshFrame, available, fence->GetCompletedValue(), signal, raster, rasterBatches, compute, bufferReads);
+        }
+        return false;
     }
     bool FinishCompute(std::uint64_t ticket, bool submitted, bool gpuIssued) noexcept
     {
@@ -1085,10 +2017,15 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
                 const auto& target = p.compute->Clears()[n].ownedTexture;
                 target->ordered = true; target->identity.gpuOrdered = true;
             }
-            if (p.compute->ParameterCommit()) parameterState = p.compute->FinalParameters();
-            if (gpuIssued) p.state = PacketState::Unsealed;
+            if (gpuIssued)
+            {
+                p.state = PacketState::Unsealed;
+                // The original Present flushes this signal even if it is the
+                // final frame before a resize on the window thread.
+                if (p.presentBufferSource) SealPackets();
+            }
             else { p.compute->Retire(); p = {}; } // legal null text branch, no GPU operation
-            return true;
+            return !quarantined;
         }
             Quarantine("Quarantine: native text reservation owner lost");
         return false;
@@ -1100,83 +2037,848 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         Quarantine("Quarantine: native text cancellation owner lost");
     }
     bool EnterInternal(ID3D11DeviceContext* c, std::uint64_t& token) noexcept override
-    { return capture->hooks.enter && capture->hooks.enter(c, token); }
+    {
+        // GPU effects (including implicit unbinds) may change a later Check in
+        // an ordered continuation. Only the untouched ingress can be reused.
+        reuseRasterTextures = false;
+        return capture->hooks.enter && capture->hooks.enter(c, token);
+    }
     bool InternalActive(ID3D11DeviceContext* c) const noexcept override
     { return capture->hooks.internal && capture->hooks.internal(c); }
     void LeaveInternal(ID3D11DeviceContext* c, std::uint64_t token) noexcept override
     { capture->hooks.leave(c, token); }
-    bool BeforeRaster(ID3D11DeviceContext* c, UINT n, UINT first, INT base, bool original) noexcept override
-    { return capture->hooks.before && capture->hooks.before(c, n, first, base, original); }
-    bool AfterRaster(ID3D11DeviceContext* c, UINT n, UINT first, INT base, bool original) noexcept override
-    { return capture->hooks.after && capture->hooks.after(c, n, first, base, original); }
+    Dx11RasterResult SubmitRaster(ID3D11DeviceContext* c, const Dx11RasterCommand& command) noexcept override
+    {
+        if (!capture->hooks.submitRaster) return {};
+        if (!command.action || meshRule == InvalidId || !srmiTiming.Samples(meshFrame))
+            return capture->hooks.submitRaster(c, command);
+        auto sampled = command;
+        sampled.observer = this;
+        sampled.observeAndInvoke = [](void* owner, ID3D11DeviceContext* context, const Dx11RasterCommand& draw) noexcept {
+            auto& session = *static_cast<Session*>(owner);
+            session.ReportSrmiDraw(context, draw);
+            Dx11FrameTiming::Scope gpu(session.srmiTiming, context, session.meshFrame, Dx11FrameTiming::Work::Draw);
+            draw.InvokeOriginal(context);
+        };
+        return capture->hooks.submitRaster(c, sampled);
+    }
+    void UpdateSrmiTiming(ID3D11Device* device, ID3D11DeviceContext* context, std::uint64_t rendered,
+                          std::uint64_t next) noexcept
+    {
+        srmiTiming.CloseFrame(context, rendered);
+        Dx11FrameTiming::Result result;
+        if (srmiTiming.Read(context, result))
+        {
+            constexpr std::array<const char*, Dx11FrameTiming::WorkCount> names{"originalDispatch", "skinning", "vertexCopy", "draw"};
+            LARGE_INTEGER qpcFrequency{};
+            QueryPerformanceFrequency(&qpcFrequency);
+            for (std::size_t work = 0; work < names.size(); ++work)
+            {
+                const auto& row = result.rows[work];
+                if (!row.spans) continue;
+                LOG_INFO("SRMI GPU timing: pid={} session={} meshFrame={} beginQpc={} endQpc={} qpcHz={} work={} valid={} ms={:.4f} spans={} bytes={} dropped={}",
+                    GetCurrentProcessId(), generation, result.frame, result.beginQpc, result.endQpc, qpcFrequency.QuadPart,
+                    names[work], result.valid, row.gpuMs, row.spans, row.bytes, row.dropped);
+            }
+        }
+        srmiColorTraces = srmiDepthTraces = srmiFallbackTraces = 0;
+        srmiTiming.Arm(device, next);
+    }
+    std::string_view SrmiStaticAsset(ID3D11Buffer* buffer, ID3D11ShaderResourceView* srv) const noexcept
+    {
+        for (Id id = 0; id < plan->Resources().size(); ++id)
+        {
+            Dx11LeaseView view;
+            if (statics->Get(id, view) && ((buffer && view.buffer == buffer) || (srv && view.srv == srv)))
+                return plan->Resources()[id].name;
+        }
+        return "untracked";
+    }
+    static DXGI_FORMAT SrmiTextureFormat(ID3D11ShaderResourceView* srv, const GameResource* known) noexcept
+    {
+        if (known) return known->textureDesc.Format;
+        if (!srv) return DXGI_FORMAT_UNKNOWN;
+        ComPtr<ID3D11Resource> resource;
+        ComPtr<ID3D11Texture2D> texture;
+        srv->GetResource(&resource);
+        if (!resource || FAILED(resource.As(&texture))) return DXGI_FORMAT_UNKNOWN;
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        return desc.Format;
+    }
+    void ReportSrmiDraw(ID3D11DeviceContext* context, const Dx11RasterCommand& draw) noexcept
+    {
+        constexpr UINT depthLimit = 12;
+        if (srmiTracedColorDraw == invocation ||
+            (srmiDepthTraces == depthLimit && srmiColorTraces == srmiColorPasses.size())) return;
+        constexpr UINT targetSlots = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+        ID3D11RenderTargetView* targets[targetSlots]{};
+        ComPtr<ID3D11DepthStencilView> depth;
+        context->OMGetRenderTargets(targetSlots, targets, &depth);
+        ComPtr<ID3D11RenderTargetView> color;
+        UINT colorSlot = UINT_MAX, colorMask = 0;
+        for (UINT i = 0; i < targetSlots; ++i)
+        {
+            if (!targets[i]) continue;
+            colorMask |= 1u << i;
+            if (!color) { color.Attach(targets[i]); colorSlot = i; }
+            else targets[i]->Release();
+        }
+        D3D11_RENDER_TARGET_VIEW_DESC colorDesc{};
+        if (color)
+        {
+            srmiTracedColorDraw = invocation;
+            if (srmiColorTraces == srmiColorPasses.size()) return;
+            color->GetDesc(&colorDesc);
+            // Repeated child draws of one mesh must leave room for other parts and passes.
+            const SrmiRenderPassKey key{meshRule, snapshot.draw.firstIndex, snapshot.pixelShader.hash, colorDesc.Format};
+            const auto end = srmiColorPasses.begin() + srmiColorTraces;
+            if (std::find(srmiColorPasses.begin(), end, key) != end) return;
+            *end = key;
+            ++srmiColorTraces;
+        }
+        else
+        {
+            if (srmiDepthTraces == depthLimit) return;
+            ++srmiDepthTraces;
+        }
+        ComPtr<ID3D11VertexShader> vs;
+        ComPtr<ID3D11PixelShader> ps;
+        context->VSGetShader(&vs, nullptr, nullptr);
+        context->PSGetShader(&ps, nullptr, nullptr);
+        const auto vertex = FindGameShader(vs.Get(), capture->generation);
+        const auto pixel = FindGameShader(ps.Get(), capture->generation);
+        const auto colorOwner = capture->outputViews.Find(Pointer(color.Get()));
+        const auto depthOwner = capture->outputViews.Find(Pointer(depth.Get()));
+        ComPtr<ID3D11Buffer> uv;
+        UINT stride = 0, offset = 0;
+        context->IAGetVertexBuffers(1, 1, &uv, &stride, &offset);
+        const auto uvOwner = FindGameResource(uv.Get(), capture->generation);
+        LOG_INFO("SRMI physical draw: pid={} session={} meshFrame={} draw={} rule={} program={} command={} phase={} sourceFirst={} sourceCount={} first={} count={} base={} "
+                 "ingressVS={:016X} ingressPS={:016X} vs={:016X} ps={:016X} vsTracked={} psTracked={} "
+                 "rtv={} rtFormat={} rtSlot={} rtMask={:02X} dsv={} uv={} uvAsset={} uvStride={} uvOffset={}",
+            GetCurrentProcessId(), generation, meshFrame, invocation, plan->Programs()[meshRule].name, draw.action->program,
+            draw.action->command, unsigned(draw.action->phase), snapshot.draw.firstIndex, snapshot.draw.indexCount, draw.first, draw.count, draw.base,
+            snapshot.vertexShader.hash, snapshot.pixelShader.hash, vertex ? vertex->identity.hash : 0, pixel ? pixel->identity.hash : 0,
+            bool(vertex), bool(pixel), colorOwner ? colorOwner->binding.view : Pointer(color.Get()), unsigned(colorDesc.Format),
+            colorSlot, colorMask, depthOwner ? depthOwner->binding.view : Pointer(depth.Get()), uvOwner ? uvOwner->readObject : Pointer(uv.Get()),
+            !uv ? "null" : uvOwner ? "game" : SrmiStaticAsset(uv.Get(), nullptr), stride, offset);
+        for (UINT i = 0; i < draw.poseReads.size(); ++i)
+        {
+            const auto& read = draw.poseReads[i];
+            if (!read.binding) continue;
+            const auto* ref = FindGameReference(read.binding->value.binding);
+            const auto* owner = ref ? ref->metadata.get() : nullptr;
+            const auto* writer = owner ? &owner->dispatchWrite : nullptr;
+            LOG_INFO("SRMI physical pose: session={} meshFrame={} draw={} command={} slot={} object={} revision={} writerFrame={} writerRevision={} "
+                     "read={}:{} written={} historyPrimary={}",
+                generation, meshFrame, invocation, draw.action->command, i ? DispatchHistoryVertexSlot : 0,
+                read.binding->value.binding.object, read.binding->value.identity.contentGeneration, writer ? writer->frame : 0,
+                writer ? writer->revision : 0, read.begin, read.end, read.binding->dispatchWriteEnd, read.binding->dispatchHistoryPrimary);
+        }
+
+        if (!color) return;
+        constexpr UINT materialSlots = 11; // SRMI Core checks ps-t0 through ps-t10.
+        ID3D11ShaderResourceView* views[materialSlots]{};
+        context->PSGetShaderResources(0, materialSlots, views);
+        for (UINT slot = 0; slot < materialSlots; ++slot)
+        {
+            ComPtr<ID3D11ShaderResourceView> srv;
+            srv.Attach(views[slot]);
+            const auto* ingress = pixelTextures.Find(slot);
+            if (!srv && (!ingress || !ingress->srv)) continue;
+            const auto* ingressOwner = ingress && ingress->view ? ingress->view->resource.get() : nullptr;
+            const auto ingressIdentity = ingressOwner ? GameIdentity(*ingressOwner) : ResourceIdentity{};
+            const auto finalView = FindGameView(srv.Get(), capture->generation);
+            const auto* finalOwner = finalView ? finalView->resource.get() : nullptr;
+            const auto finalIdentity = finalOwner ? GameIdentity(*finalOwner) : ResourceIdentity{};
+            std::string_view candidateRule = "none";
+            unsigned ruleCount = 0;
+            if (ingressIdentity.hashKnown)
+            {
+                const auto [rules, count] = plan->Candidates(ingressIdentity.upstreamHash, false);
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    if (!rules[i].MatchesDraw(snapshot.draw.drawIndexed, snapshot.draw.firstIndex, snapshot.draw.indexCount)) continue;
+                    candidateRule = ++ruleCount == 1 ? plan->Programs()[rules[i].program].name : "multiple";
+                }
+            }
+            D3D11_SHADER_RESOURCE_VIEW_DESC finalDesc{};
+            if (srv) srv->GetDesc(&finalDesc);
+            LOG_INFO("SRMI physical material: session={} meshFrame={} draw={} command={} psSlot={} ingressView={} "
+                     "ingressResourceFormat={} ingressViewFormat={} ingressContent={} ingressCreation={:08X}/{} ingressCurrent={:08X}/{} "
+                     "candidateRule={} candidateCount={} explicitSlot={} finalView={} finalResourceFormat={} finalViewFormat={} finalCreation={:08X}/{} finalCurrent={:08X}/{} asset={}",
+                generation, meshFrame, invocation, draw.action->command, slot,
+                ingress && ingress->view ? ingress->view->id : ingress ? Pointer(ingress->srv.Get()) : 0,
+                unsigned(SrmiTextureFormat(ingress ? ingress->srv.Get() : nullptr, ingressOwner)),
+                ingress && ingress->view ? unsigned(ingress->view->format) : 0u,
+                ingressOwner ? ingressOwner->initialContent : !ingress ? "unobserved" : ingress->srv ? "untracked" : "null",
+                ingressIdentity.creationHash, ingressIdentity.creationHashKnown, ingressIdentity.upstreamHash, ingressIdentity.hashKnown,
+                candidateRule, ruleCount, (draw.explicitPixelSlots[0] & (1ull << slot)) != 0,
+                finalView ? finalView->id : Pointer(srv.Get()), unsigned(SrmiTextureFormat(srv.Get(), finalOwner)), unsigned(finalDesc.Format),
+                finalIdentity.creationHash, finalIdentity.creationHashKnown, finalIdentity.upstreamHash, finalIdentity.hashKnown,
+                !srv ? "null" : finalView ? "game" : SrmiStaticAsset(nullptr, srv.Get()));
+        }
+    }
+    bool SrmiFallback(const char* stage, UINT error = 0, UINT slot = UINT_MAX,
+                      const char* reason = nullptr, UINT detail = 0) noexcept
+    {
+        constexpr UINT sampleLimit = 12;
+        if (meshRule != InvalidId && srmiFallbackTraces < sampleLimit && srmiTiming.AdmitFallback(meshFrame))
+        {
+            ++srmiFallbackTraces;
+            LOG_INFO("SRMI draw fallback: pid={} session={} meshFrame={} draw={} rule={} vs={:016X} ps={:016X} first={} count={} stage={} error={} slot={} reason={} detail={}",
+                GetCurrentProcessId(), generation, meshFrame, invocation, plan->Programs()[meshRule].name,
+                snapshot.vertexShader.hash, snapshot.pixelShader.hash, snapshot.draw.firstIndex, snapshot.draw.indexCount,
+                stage, error, slot, reason ? reason : "-", detail);
+        }
+        return false;
+    }
     bool SupportsIndexedInstanced() const noexcept override
-    { return capture->hooks.drawIndexedInstanced && capture->hooks.beforeIndexedInstanced && capture->hooks.afterIndexedInstanced; }
-    bool BeforeIndexedInstanced(ID3D11DeviceContext* c, UINT n, UINT instances, UINT first, INT base, UINT firstInstance, bool original) noexcept override
-    { return capture->hooks.beforeIndexedInstanced && capture->hooks.beforeIndexedInstanced(c, n, instances, first, base, firstInstance, original); }
-    bool AfterIndexedInstanced(ID3D11DeviceContext* c, UINT n, UINT instances, UINT first, INT base, UINT firstInstance, bool original) noexcept override
-    { return capture->hooks.afterIndexedInstanced && capture->hooks.afterIndexedInstanced(c, n, instances, first, base, firstInstance, original); }
+    { return capture->hooks.drawIndexedInstanced && capture->hooks.submitRaster; }
     bool SupportsRaster(bool indexed) const noexcept override
-    { return indexed ? (capture->hooks.before && capture->hooks.after) :
-        (capture->hooks.beforeDraw && capture->hooks.afterDraw); }
-    bool BeforeDraw(ID3D11DeviceContext* c, UINT count, UINT first, bool original) noexcept override
-    { return capture->hooks.beforeDraw && capture->hooks.beforeDraw(c, count, first, original); }
-    bool AfterDraw(ID3D11DeviceContext* c, UINT count, UINT first, bool original) noexcept override
-    { return capture->hooks.afterDraw && capture->hooks.afterDraw(c, count, first, original); }
+    { return capture->hooks.submitRaster && (indexed ? capture->hooks.drawIndexed != nullptr : capture->hooks.draw != nullptr); }
+    std::shared_ptr<const Dx11PackageStream> AcquirePackageStream(const Dx11StreamOutputTarget& target,
+                                                                  UINT requiredBytes) noexcept override
+    {
+        const auto game = capture->streamTargets[0];
+        if (!game || game.get() != target.owner.get() || !target.buffer || !requiredBytes || requiredBytes % 4 ||
+            game->packageProducerSession != generation || target.contentGeneration != game->gpuRevision ||
+            !(game->bufferDesc.BindFlags & D3D11_BIND_VERTEX_BUFFER) || game->bufferDesc.MiscFlags ||
+            (game->bufferDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) return {};
+        if (game->packageStream && game->packageStream->byteWidth >= requiredBytes) return game->packageStream;
+        auto* context = capture->context.Get();
+        std::uint64_t token = 0;
+        if (!EnterInternal(context, token)) return {};
+        auto stream = AllocatePackageVertexBuffer(*capture, requiredBytes, D3D11_BIND_STREAM_OUTPUT);
+        LeaveInternal(context, token);
+        return stream;
+    }
+    void ReportMeshBindings(Id rule, Id program, UINT command) const noexcept
+    {
+        constexpr UINT sampledSlots = 8;
+        ID3D11ShaderResourceView* pixel[sampledSlots]{};
+        ComPtr<ID3D11Buffer> vertex;
+        UINT stride = 0, offset = 0;
+        capture->context->IAGetVertexBuffers(1, 1, &vertex, &stride, &offset);
+        capture->context->PSGetShaderResources(0, sampledSlots, pixel);
+        std::string_view vertexName = vertex ? "other" : "null";
+        std::array<std::string_view, sampledSlots> material{};
+        for (UINT slot = 0; slot < sampledSlots; ++slot) material[slot] = pixel[slot] ? "other" : "null";
+        for (Id index = 0; index < plan->Resources().size(); ++index)
+        {
+            Dx11LeaseView view;
+            if (!statics->Get(index, view)) continue;
+            if (view.buffer && view.buffer == vertex.Get()) vertexName = plan->Resources()[index].name;
+            if (view.srv) for (UINT slot = 0; slot < sampledSlots; ++slot)
+                if (view.srv == pixel[slot]) material[slot] = plan->Resources()[index].name;
+        }
+        for (auto* view : pixel) if (view) view->Release();
+        LOG_INFO("MI mesh bindings: session={} frame={} draw={} rule={} program={} command={} vb1={} stride={} offset={} ps0={} ps1={} ps2={} ps3={} ps4={} ps5={} ps6={} ps7={}",
+            generation, meshFrame, invocation, plan->Programs()[rule].name, program, command, vertexName, stride, offset,
+            material[0], material[1], material[2], material[3], material[4], material[5], material[6], material[7]);
+    }
+    void ReportBindingFailure(const Dx11ExecutionResult& result, bool indexed, UINT first, UINT count)
+    {
+        const auto& detail = result.prepared;
+        const auto target = detail.failedBinding;
+        const bool depth = target.kind == TargetKind::DepthTarget;
+        const bool output = depth || target.kind == TargetKind::RenderTarget;
+        const std::string_view reason = output && outputFailure.reason ? outputFailure.reason :
+            result.bindingReadFailure ? result.bindingReadFailure : "command";
+        if (!bindingFailures.Admit({meshRule, detail.program, detail.command, detail.phase, target, reason, result.consumed})) return;
+        const auto* source = ExecutionSource(*plan, detail);
+        const auto programName = [&](Id id) -> std::string_view {
+            return id < plan->Programs().size() ? std::string_view(plan->Programs()[id].name) : "unknown";
+        };
+        constexpr std::array<std::string_view, 11> slotNames{
+            "null", "resource", "vb", "ib", "ps-t", "this", "vs", "ps", "o", "od", "vs-t"};
+        const auto kind = static_cast<unsigned>(target.kind);
+        const auto slot = kind < slotNames.size() ? slotNames[kind] : "unknown";
+        const auto outputSlot = depth ? 8 : target.index;
+        const auto binding = output && outputSlot < outputBindings.size() && outputKnown[outputSlot] ? outputBindings[outputSlot] : Binding{};
+        const auto view = capture->outputViewIds.Find(binding.view);
+        const auto descriptor = view ? view->descriptor : outputFailure.view;
+        const auto texture = view ? view->resource->descriptor.Snapshot().texture : outputFailure.texture;
+        const auto alias = output && outputFailure.alias < plan->Resources().size() ?
+            std::string_view(plan->Resources()[outputFailure.alias].name) : "none";
+        LOG_WARN("MI selected binding refused: pid={} capture={} session={} frame={} draw={} rule={} vs={:016X} ps={:016X} indexed={} first={} count={} consumed={} program={} phase={} command={} slot={}{} reason={} source={}:{} outputObject={} outputView={} textureFormat={} extent={}x{} mips={} array={} samples={} bind={:X} viewFormat={} viewDimension={} viewMip={} viewSlices={}:{} alias={} suppressed={}",
+            GetCurrentProcessId(), capture->generation, generation, meshFrame, invocation, programName(meshRule),
+            snapshot.vertexShader.hash, snapshot.pixelShader.hash, indexed, first, count, result.consumed,
+            programName(detail.program), detail.phase == Phase::Pre ? "pre" : "post", detail.command, slot, target.index, reason,
+            source ? PathUtf8(source->file) : "unknown", source ? source->line : 0,
+            binding.object, binding.view, unsigned(texture.Format), texture.Width, texture.Height, texture.MipLevels, texture.ArraySize,
+            texture.SampleDesc.Count, texture.BindFlags, unsigned(descriptor.format), descriptor.dimension,
+            descriptor.mip, descriptor.firstSlice, descriptor.sliceCount, alias, std::exchange(bindingFailures.suppressed, 0));
+        if (reason == "check-metadata-provider" && target.index < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT &&
+            (target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture))
+        {
+            ComPtr<ID3D11ShaderResourceView> srv;
+            if (target.kind == TargetKind::PixelTexture) capture->context->PSGetShaderResources(target.index, 1, &srv);
+            else capture->context->VSGetShaderResources(target.index, 1, &srv);
+            if (!srv) return;
+            D3D11_SHADER_RESOURCE_VIEW_DESC bound{}; srv->GetDesc(&bound);
+            ComPtr<ID3D11Resource> resource; srv->GetResource(&resource);
+            D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+            if (resource) resource->GetType(&dimension);
+            const auto owner = FindGameTag<GameResource>(resource.Get(), ResourceTag);
+            const auto viewOwner = FindGameTag<GameView>(srv.Get(), ViewTag);
+            const auto identity = owner ? owner->record.Snapshot() : ResourceIdentity{};
+            LOG_WARN("MI shader resource check refused: pid={} capture={} session={} frame={} draw={} slot={}{} dimension={} srvDimension={} srvFormat={} ownerGeneration={} object={} view={} mapped={} coverageUnknown={} creationHashKnown={} creationHash={:08X}",
+                GetCurrentProcessId(), capture->generation, generation, meshFrame, invocation, slot, target.index,
+                unsigned(dimension), unsigned(bound.ViewDimension), unsigned(bound.Format), owner ? owner->readGeneration : 0,
+                owner ? owner->readObject : 0, viewOwner ? viewOwner->id : 0, owner && owner->Mapped(),
+                owner && owner->CoverageUnknown(), identity.creationHashKnown, identity.creationHash);
+        }
+    }
+    std::size_t MeshPoseSlot(const GameResource::MeshWriter& writer) const noexcept
+    {
+        return Bucket(writer.pose.nativePosition ^ (writer.pose.nativeBlend * 0x9e3779b97f4a7c15ULL) ^ writer.rule, meshPoses.size());
+    }
+    void WitnessMeshPosition(const GameResource& game) noexcept
+    {
+        const auto& writer = game.meshWriter;
+        if (meshPresentOpen || !writer.pose) return;
+        auto& history = meshPoses[MeshPoseSlot(writer)];
+        if (history.rule != writer.rule || history.pose != writer.pose) history = {writer.rule, writer.pose, {}, {}};
+        history.pending = {game.readObject, writer.revision, writer.frame};
+        meshPositionPending = true;
+    }
+    void CompleteMeshPresent(std::uint64_t rendered, bool presented) noexcept
+    {
+        previousPresentedMeshFrame = presented ? rendered : 0;
+        if (!presented) meshPoses = {};
+        else if (meshPositionPending)
+            for (auto& history : meshPoses) if (history.pending.frame)
+            {
+                if (history.pending.frame == rendered) history.presented = history.pending;
+                history.pending = {};
+            }
+        meshPositionPending = false;
+    }
+    bool PreviousPackagePose(const GameResource& game) const noexcept
+    {
+        const auto& writer = game.meshWriter;
+        if (!writer.frame || !writer.pose || meshPresentOpen) return false;
+        const auto source = meshSource.lock();
+        if (!source || !source->live.load(std::memory_order_acquire)) return false;
+        if (writer.frame == previousPresentedMeshFrame) return true;
+        const auto& history = meshPoses[MeshPoseSlot(writer)];
+        return history.rule == writer.rule && history.pose == writer.pose &&
+            history.presented == MeshPositionVersion{game.readObject, writer.revision, writer.frame};
+    }
+    const char* PackageMeshReadRefusal(const Dx11RetainedBinding& retained, UINT begin, UINT end,
+                                      const Dx11RetainedBinding* currentPosition) const noexcept override
+    {
+        const auto* ref = FindGameReference(retained.value.binding);
+        if (!ref || !ref->metadata) return "missing-stream-owner";
+        const auto& game = *ref->metadata;
+        if (game.packageProducerSession != generation) return nullptr;
+        const auto& writer = game.meshWriter;
+        if (!writer.Covers(generation, retained.value.identity.contentGeneration, begin, end)) return "writer-version-or-range";
+        if (meshFrame && writer.frame == meshFrame)
+            return retained.packageStream && retained.packageStream == game.packageStream ? nullptr : "missing-current-stream";
+        if (!currentPosition) return "needs-current-primary";
+        if (!retained.packageStream || retained.packageStream != game.packageStream || !PreviousPackagePose(game))
+            return "not-last-presented-position";
+        if (retained.value.binding.stride != currentPosition->value.binding.stride ||
+            retained.value.binding.offset != currentPosition->value.binding.offset) return "history-layout-mismatch";
+        const auto* current = FindGameReference(currentPosition->value.binding);
+        if (!current || !current->metadata || current->metadata.get() == &game) return "missing-distinct-primary";
+        const auto& position = current->metadata->meshWriter;
+        return position.session == generation && position.frame == meshFrame &&
+            position.revision == currentPosition->value.identity.contentGeneration &&
+            position.rule == writer.rule && position.pose == writer.pose ? nullptr : "history-producer-mismatch";
+    }
+    void ObserveMeshRead(const Dx11RetainedBinding& retained, UINT slot, UINT begin, UINT end, const Action& action,
+                         bool replacement, Dx11MeshReadOutcome outcome, Dx11MeshReadRange primary, const char* refusal) noexcept override
+    {
+        if (meshRule == InvalidId) return;
+        const auto* ref = FindGameReference(retained.value.binding);
+        if (!ref || !ref->metadata) return;
+        auto& resource = *ref->metadata;
+        auto& writer = resource.meshWriter;
+        const auto& attempt = resource.meshAttempt;
+        const bool hasWriter = writer.session == generation && writer.rule < meshSamples.size();
+        const bool hasAttempt = attempt.session == generation && attempt.rule < meshSamples.size();
+        const bool linked = hasWriter &&
+            writer.Covers(generation, retained.value.identity.contentGeneration, begin, end);
+        const bool sameFrame = linked && meshFrame && meshFrame == writer.frame;
+        const auto program = action.program;
+        const Id rule = program < selectionPrograms.size() && (selectionPrograms[program] & SelectPackageCheck) ? program : meshRule;
+        if (rule >= meshSamples.size()) return;
+        auto& sample = meshSamples[rule];
+        const bool submitted = outcome == Dx11MeshReadOutcome::Submitted;
+        const bool compute = retained.dispatchWriteEnd != 0;
+        const bool previousPose = !compute && submitted && replacement && linked && !sameFrame;
+        if (!compute && submitted && replacement && sameFrame && slot == 0) WitnessMeshPosition(resource);
+        if (submitted && slot == 0) ++sample.meshDraws;
+        if (submitted)
+        {
+            const auto segment = std::find_if(sample.segments.begin(), sample.segments.end(), [&](const auto& entry) {
+                return entry.program == InvalidId || (entry.program == program && entry.command == action.command && entry.phase == action.phase);
+            });
+            if (segment == sample.segments.end()) return;
+            if (segment->program == InvalidId) *segment = {program, action.command, action.phase};
+            const auto bit = 1u << slot;
+            const auto sampleKind = compute ? 4u : previousPose ? (writer.frame == previousPresentedMeshFrame ? 2u : 3u) : sameFrame ? 1u : 0u;
+            auto& mask = segment->streamSamples[sampleKind];
+            if (std::exchange(mask, mask | bit) & bit) return;
+        }
+        else if (!meshReadFailures.Admit({rule, program, action.command, action.phase, {TargetKind::VertexBuffer, slot}, refusal, false})) return;
+        if (compute)
+        {
+            const auto& write = resource.dispatchWrite;
+            LOG_INFO("MI compute mesh read: pid={} capture={} session={} frame={} draw={} rule={} slot={} object={} revision={} bytes={}:{} written={} writerFrame={} isolated={} submitted={} reason={} historyPrimary={}",
+                GetCurrentProcessId(), capture->generation, generation, meshFrame, invocation, plan->Programs()[rule].name,
+                slot, retained.value.binding.object, write.revision, begin, end, retained.dispatchWriteEnd, write.frame,
+                replacement, submitted, refusal ? refusal : "none", retained.dispatchHistoryPrimary);
+            if (submitted && slot == 0) ReportMeshBindings(rule, program, action.command);
+            return;
+        }
+        const auto reason = submitted ? "submitted" : outcome == Dx11MeshReadOutcome::OutsideWrite ? "outside-write" : "unproven-writer";
+        const auto* primaryRef = primary.stream ? FindGameReference(primary.stream->value.binding) : nullptr;
+        const auto* primaryWriter = primaryRef && primaryRef->metadata && primaryRef->metadata->meshWriter.session == generation ?
+            &primaryRef->metadata->meshWriter : nullptr;
+        const auto suppressed = submitted ? 0 : std::exchange(meshReadFailures.suppressed, 0);
+        LOG_INFO("MI mesh read: pid={} capture={} session={} frame={} draw={} rule={} commandProgram={} command={} issued={} object={} rev={} bytes={}:{} published={}:{} writer={} writerFrame={} writerDraw={} sameFrame={} indexFirst={} indexCount={} baseVertex={} slot={} stream={} result={} lastWriter={} lastWriterFrame={} lastWriterDraw={} lastWriterRev={} lastWriterBytes={}:{} attemptRule={} attemptFrame={} attemptDraw={} attemptStage={} previousPose={} previousSource={} refusal={} poseSource={} primaryObject={} primaryRev={} primaryBytes={}:{} primaryWriterFrame={} primaryWriterDraw={} primaryWriterRev={} primaryWriterBytes={}:{} suppressed={}",
+            GetCurrentProcessId(), capture->generation, generation, meshFrame, invocation, plan->Programs()[rule].name,
+            program, action.command, submitted, retained.value.binding.object, retained.value.identity.contentGeneration,
+            begin, end, replacement ? retained.packageWriteBegin : retained.streamWriteBegin,
+            replacement ? retained.packageWriteEnd : retained.streamWriteEnd, linked ? plan->Programs()[writer.rule].name : "unknown",
+            linked ? writer.frame : 0, linked ? writer.draw : 0, sameFrame, action.first, action.count, action.baseVertex,
+            slot, replacement ? "replacement" : "original", reason, hasWriter ? plan->Programs()[writer.rule].name : "unknown",
+            hasWriter ? writer.frame : 0, hasWriter ? writer.draw : 0, hasWriter ? writer.revision : 0,
+            hasWriter ? writer.begin : 0, hasWriter ? writer.end : 0, hasAttempt ? plan->Programs()[attempt.rule].name : "unknown",
+            hasAttempt ? attempt.frame : 0, hasAttempt ? attempt.draw : 0, hasAttempt ? attempt.stage : "unknown",
+            previousPose, previousPresentedMeshFrame, refusal ? refusal : "none", previousPose ? writer.frame : 0,
+            primary.stream ? primary.stream->value.binding.object : 0,
+            primary.stream ? primary.stream->value.identity.contentGeneration : 0, primary.begin, primary.end,
+            primaryWriter ? primaryWriter->frame : 0, primaryWriter ? primaryWriter->draw : 0,
+            primaryWriter ? primaryWriter->revision : 0, primaryWriter ? primaryWriter->begin : 0,
+            primaryWriter ? primaryWriter->end : 0, suppressed);
+        if (submitted && slot == 0) ReportMeshBindings(rule, program, action.command);
+    }
     bool StableForInvocation(const Dx11PipelineBinding& pipeline) const noexcept override
     { return capture->coverage && capture->creations && Current(capture->device.Get(), capture->context.Get(), pipeline.epochs); }
 
     bool RetainStreamOutput(Dx11StreamOutputBinding& out) const noexcept override
     {
         out = {};
-        if (!capture->streamCoverage || !Current(capture->device.Get(), capture->context.Get(), snapshot.epochs)) return false;
+        if (!capture->streamCoverage || drawStreamGap != capture->streamBindingGap ||
+            !Current(capture->device.Get(), capture->context.Get(), snapshot.epochs)) return false;
         out.revision = capture->streamRevision;
         for (UINT slot = 0; slot < capture->streamTargets.size(); ++slot)
         {
             const auto& game = capture->streamTargets[slot];
             if (!game) continue;
-            if (!game->gpuBuffer || !game->soCursorKnown || game->mapped ||
+            if (!game->gpuBuffer || game->soGap != drawStreamGap || !game->soCursorKnown || game->Unavailable() ||
                 game->readGeneration != capture->generation || game->soCursorUpper > game->bufferDesc.ByteWidth) return false;
             out.mask |= 1u << slot;
-            out.targets[slot] = {game, game->buffer.Get(), game->bufferDesc, game->readObject,
-                game->readGeneration, game->soCursorUpper, game->gpuRevision};
+            const auto& native = capture->streamBuffers[slot];
+            out.targets[slot] = {game, native.Get(), game->bufferDesc, game->readObject,
+                game->readGeneration, game->soCursorUpper, game->gpuRevision, capture->streamOffsets[slot], native};
         }
         return true;
     }
     bool RetainVertexRead(ID3D11Resource* resource, ID3D11ShaderResourceView* view,
                           Dx11VertexReadLease& out) const noexcept override
     {
+        return RetainReader(resource, view, nullptr, out);
+    }
+    bool RetainRasterConstant(ID3D11Buffer* buffer, Dx11VertexReadLease& out) const noexcept override
+    {
+        return RetainReader(buffer, nullptr, buffer, out);
+    }
+    bool RetainReader(ID3D11Resource* resource, ID3D11ShaderResourceView* view, ID3D11Buffer* boundConstant,
+                      Dx11VertexReadLease& out) const noexcept
+    {
         out = {};
-        if (!resource || !Current(capture->device.Get(), capture->context.Get(), snapshot.epochs)) return false;
-        const auto game = capture->resources.Find(Pointer(resource));
-        if (!game || game->resource.Get() != resource || !(game->vertexReadOnly || (game->gpuBuffer && GameIdentity(*game).gpuOrdered && capture->streamCoverage)) || game->mapped ||
-            !game->readObject || game->readGeneration != capture->generation) return false;
-        for (const auto& output : capture->streamTargets) if (output == game) return false;
-        out.resource = game->resource.Get(); out.buffer = game->buffer.Get(); out.texture = game->texture.Get();
+        vertexReaderRefusal = nullptr;
+        vertexReaderObject = 0;
+        const auto refuse = [&](const char* reason) noexcept { vertexReaderRefusal = reason; return false; };
+        if (!resource || !Current(capture->device.Get(), capture->context.Get(), snapshot.epochs))
+            return refuse("capture or draw epoch is no longer current");
+        auto game = FindGameTag<GameResource>(resource, ResourceTag);
+        if (!game)
+        {
+            if (!boundConstant) return refuse("resource has no creation tag");
+            D3D11_BUFFER_DESC desc{};
+            boundConstant->GetDesc(&desc);
+            if (!PureConstantBuffer(desc)) return refuse("untagged binding is not a pure constant buffer");
+            try
+            {
+                // GPU reads retain the actual binding. This tag records write
+                // coverage from now on and carries no CPU image or hash.
+                game = std::make_shared<GameResource>();
+                game->buffer = game->vertexReadOnly = true;
+                game->bufferDesc = desc;
+                game->readObject = Ids();
+                game->readGeneration = capture->generation;
+                game->boundConstant = true;
+                game->dynamicConstant = desc.Usage == D3D11_USAGE_DYNAMIC;
+                if (!AttachGameTag(boundConstant, ResourceTag, game))
+                    return refuse("could not register the bound constant for write observation");
+            }
+            catch (...) { return refuse("could not allocate the bound constant owner"); }
+        }
+        if (game->readGeneration != capture->generation || !game->readObject) return refuse("resource tag has stale generation or invalid owner");
+        vertexReaderObject = game->readObject;
+        if (game->boundConstant && !boundConstant)
+            return refuse("resource was qualified only for its original raster constant binding");
+        if (game->Mapped()) return refuse("resource is still mapped");
+        if (game->CoverageUnknown()) return refuse("resource write coverage is unknown");
+        if (game->UsesDynamicMap() && !game->dynamicMap.Readable())
+            return refuse("dynamic buffer has not completed a covered Map/Unmap");
+        if (!(game->vertexReadOnly || (game->gpuBuffer && GameIdentity(*game).gpuOrdered && capture->streamCoverage)))
+            return refuse("creation or GPU write ordering did not qualify the resource for reading");
+        for (const auto& output : capture->streamTargets) if (output == game) return refuse("resource is an active stream output");
+        out.nativeResource = resource;
+        out.resource = resource;
+        if (game->buffer) out.buffer = static_cast<ID3D11Buffer*>(resource);
+        else out.texture = static_cast<ID3D11Texture2D*>(resource);
         out.object = game->readObject; out.generation = game->readGeneration; out.gpuOrdered = game->gpuBuffer && GameIdentity(*game).gpuOrdered;
         out.bufferDesc = game->bufferDesc; out.textureDesc = game->textureDesc;
         if (view)
         {
-            const auto actual = capture->views.Find(Pointer(view));
-            if (!actual || actual->srv.Get() != view || actual->resource != game) return false;
-            out.srv = actual->srv.Get(); out.owner = actual;
+            const auto actual = FindGameView(view, capture->generation);
+            if (!actual || actual->resource != game) return refuse("view tag does not own the bound resource");
+            out.nativeView = view; out.srv = view; out.owner = actual;
         }
         else out.owner = game;
         return true;
     }
-    bool ResourceBinding(ID3D11Resource* resource, Binding& out) const noexcept
+    void ReportAdmission()
+    {
+        auto& a=admission;
+        auto& ib = indexAdmission;
+        const bool stopped = !accepting && !std::exchange(a.reportedStop, !accepting);
+        ++a.presents;
+        const bool reportIndex = ib.last != IndexAdmission::Count && (!ib.reported || a.presents%600==0);
+        if (!stopped && (!invocation || !accepting || (a.reported && a.presents%600!=0 && !reportIndex))) return;
+        a.reported=true;
+        LOG_INFO("MI admission: pid={} capture={} session={} thread={} draws={} probes={} null={} hashes={} misses={} candidates={} pipelineMissing={} failures(view,resource,unavailable,content,hash,identity)={},{},{},{},{},{} lastFailure={} expected={:08X} lastMiss={:08X} lastHashKnown={} lastContentKnown={} lastCaptured={} usage={} mips={} array={} bind={} misc={} format={} extent={}x{} initialContent={} indexBytes={} captureExhausted={} captureOpaque={} accepting={} quarantined={} timeKnown={} matched={} executed={} rejectedCreationHits={} lastRejectedCreationHit={:08X}",
+            GetCurrentProcessId(),capture->generation,generation,thread,invocation,
+            a.probes,a.nulls,a.hashes,a.misses,a.candidates,a.pipelineMissing,
+            a.failures[0],a.failures[1],a.failures[2],a.failures[3],a.failures[4],a.failures[5],a.lastFailure,
+            a.expectedHash,a.lastMissHash,a.lastIdentity.hashKnown,a.lastIdentity.contentKnown,a.capturedInput,
+            unsigned(a.lastTexture.Usage),a.lastTexture.MipLevels,a.lastTexture.ArraySize,a.lastTexture.BindFlags,
+            a.lastTexture.MiscFlags,unsigned(a.lastTexture.Format),a.lastTexture.Width,a.lastTexture.Height,
+            a.initialContent,capture->gameBudget->indexBytes.load(),capture->exhausted,capture->opaque,accepting,quarantined,
+            drawFrameTimeKnown,root.observation.matched,root.observation.executed,
+            a.rejectedCreationHits,a.lastRejectedCreationHit);
+        LOG_INFO("MI pipeline cache: pid={} capture={} session={} ready={} replacements={} refusals={}",
+            GetCurrentProcessId(), capture->generation, generation,
+            std::count_if(pipelines.entries.begin(), pipelines.entries.end(), [](const auto& pair) { return bool(pair.second.pipeline); }),
+            pipelines.replacements, pipelines.refusals);
+        if (selectedRaster.candidates)
+            LOG_INFO("MI selected raster totals: pid={} capture={} session={} candidates={} submitted={} pipelineMiss={} pipelineRefused={} executorRefused={} lastError={} lastPrepare={} lastVS={:016X} lastPS={:016X}",
+                GetCurrentProcessId(), capture->generation, generation, selectedRaster.candidates, selectedRaster.submitted,
+                selectedRaster.pipelineMiss, selectedRaster.pipelineRefused, selectedRaster.executorRefused,
+                selectedRaster.lastError, selectedRaster.lastPrepare, selectedRaster.lastVs, selectedRaster.lastPs);
+        for (Id rule = 0; rule < meshSamples.size(); ++rule)
+        {
+            const auto& sample = meshSamples[rule];
+            if (!sample.matched && !sample.meshDraws) continue;
+            LOG_INFO("MI mesh totals: pid={} session={} rule={} matched={} submitted={} meshDraws={} skipOnly={} packetBusy={} pipelineMiss={} executionRefused={} lastExecutionError={}",
+                GetCurrentProcessId(), generation, plan->Programs()[rule].name, sample.matched, sample.submitted,
+                sample.meshDraws, sample.skipped, sample.busy, sample.pipelineMiss, sample.refused, unsigned(sample.failure));
+        }
+        if (stopped)
+            LOG_WARN("MI session stopped accepting: pid={} capture={} session={}: {}",
+                GetCurrentProcessId(), capture->generation, generation, root.observation.message);
+        if (reportIndex)
+        {
+            ib.reported = true;
+            LOG_INFO("MI index admission: pid={} capture={} session={} counts(null,untagged,old-generation,invalid-identity,retention,invalid-binding,no-hash,miss,hit)={},{},{},{},{},{},{},{},{} last={} first={} count={} expected={:08X} actual={:08X} ownerGeneration={} bytes={} usage={} bind={} cpu={} misc={} format={} offset={} creation={} contentKnown={}",
+                GetCurrentProcessId(),capture->generation,generation,ib.counts[0],ib.counts[1],ib.counts[2],ib.counts[3],
+                ib.counts[4],ib.counts[5],ib.counts[6],ib.counts[7],ib.counts[8],unsigned(ib.last),ib.first,ib.count,
+                ib.expected,ib.actual,ib.ownerGeneration,ib.desc.ByteWidth,unsigned(ib.desc.Usage),ib.desc.BindFlags,
+                ib.desc.CPUAccessFlags,ib.desc.MiscFlags,ib.format,ib.offset,ib.creation,ib.contentKnown);
+            const auto& desc = ib.firstUntagged;
+            if (desc.ByteWidth)
+                LOG_INFO("MI first untagged index descriptor: pid={} capture={} session={} bytes={} usage={} bind={} cpu={} misc={} stride={}",
+                    GetCurrentProcessId(),capture->generation,generation,desc.ByteWidth,unsigned(desc.Usage),desc.BindFlags,
+                    desc.CPUAccessFlags,desc.MiscFlags,desc.StructureByteStride);
+        }
+    }
+    void BindingFailure(unsigned reason, const GameResource* owner = nullptr) const noexcept
+    {
+        ++admission.failures[reason]; admission.lastFailure = reason;
+        admission.lastIdentity = owner ? GameIdentity(*owner) : ResourceIdentity{};
+        admission.lastTexture = owner ? owner->textureDesc : D3D11_TEXTURE2D_DESC{};
+        admission.capturedInput = owner && owner->capturedInput;
+        admission.initialContent = owner ? owner->initialContent : "none";
+    }
+    bool DescribeCapturedInput(const GameResource& owner, ResourceIdentity& identity, bool diagnose) const noexcept
+    {
+        if (owner.Unavailable()) { if (diagnose) BindingFailure(2, &owner); return false; }
+        identity = GameIdentity(owner);
+        if ((!owner.capturedInput || !identity.contentKnown) &&
+            !(identity.gpuOrdered && capture->streamCoverage) && !owner.HasDispatchWrite(generation, meshFrame))
+        { if (diagnose) BindingFailure(3, &owner); return false; }
+        if (!identity.hashKnown) { if (diagnose) BindingFailure(4, &owner); return false; }
+        return true;
+    }
+    bool ResourceBinding(const std::shared_ptr<GameResource>& owner, Binding& out, bool diagnose = false) const noexcept
     {
         out = {};
-        if (!resource) return true;
-        const auto owner = capture->resources.Find(Pointer(resource));
-        if (!owner || owner->mapped) return false; // missed creation/pending map stays UNKNOWN
-        const auto r = GameIdentity(*owner);
-        if ((!owner->capturedInput || !r.contentKnown) && !(r.gpuOrdered && capture->streamCoverage)) return false;
-        if (!r.hashKnown) return false;
+        if (!owner) { if (diagnose) BindingFailure(1); return false; }
+        ResourceIdentity r;
+        if (!DescribeCapturedInput(*owner, r, diagnose)) return false;
         out.object = r.object; out.generation = r.deviceGeneration;
         if (r.kind == IdentityKind::Buffer) out.byteSize = r.buffer.ByteWidth;
         return true;
     }
+    bool PreviousDispatchVertex(const GameResource& previous, Binding& out, UINT stride, UINT offset) const noexcept
+    {
+        if (CurrentGame() != Game::StarRail || !packageSelection || !snapshot.drawIndexed || meshPresentOpen ||
+            !meshFrame || previousPresentedMeshFrame == meshFrame || !previous.HasDispatchWrite(generation, previousPresentedMeshFrame) ||
+            !previous.dispatchWrite.isolated || !previous.dispatchStream || stride != previous.dispatchWrite.stride)
+            return false;
+        const auto source = meshSource.lock();
+        if (!source || !source->live.load(std::memory_order_acquire)) return false;
+        const auto identity = GameIdentity(previous);
+        if (!identity.hashKnown || identity.deviceGeneration != capture->generation || offset > identity.buffer.ByteWidth) return false;
+        Binding current;
+        if (!ReadBinding({TargetKind::VertexBuffer, 0}, current, false) || current.object == previous.readObject ||
+            stride != current.stride || offset != current.offset) return false;
+        const auto* primary = FindGameReference(current);
+        if (!primary || !primary->metadata->HasDispatchWrite(generation, meshFrame) || !primary->metadata->dispatchWrite.isolated ||
+            !primary->metadata->dispatchStream || primary->metadata->dispatchWrite.meshInputs != previous.dispatchWrite.meshInputs)
+            return false;
+        out = {identity.object, 0, identity.deviceGeneration, stride, offset, 0, identity.buffer.ByteWidth};
+        previousDispatchVertex = out;
+        dispatchHistoryPrimary = current.object;
+        return true;
+    }
+    bool CurrentMetadataBinding(Target target, Binding& out) const noexcept override
+    { return MetadataForDraw(target, out, nullptr); }
+    bool CurrentCheckBinding(Target target, Binding& out, bool& noCandidates) const noexcept override
+    { noCandidates = false; return MetadataForDraw(target, out, &noCandidates); }
+    bool CheckUnregistered(ID3D11Resource* resource, bool* noCandidates) const noexcept
+    {
+        // A Check sees the candidate registry for an actual operand. Missing
+        // registration is distinct from an existing but invalid/stale tag.
+        if (!noCandidates || !resource || FindGameTag<GameResource>(resource, ResourceTag)) return false;
+        ComPtr<ID3D11Device> device;
+        resource->GetDevice(&device);
+        if (device.Get() != capture->device.Get()) return false;
+        *noCandidates = true;
+        return true;
+    }
+    RasterTextures::Slot GetRasterTexture(Target target) const noexcept
+    {
+        const bool vertex = target.kind == TargetKind::VertexTexture;
+        if (reuseRasterTextures)
+            if (const auto* original = (vertex ? vertexTextures : pixelTextures).Find(target.index)) return *original;
+        RasterTextures::Slot actual;
+        if (vertex) capture->context->VSGetShaderResources(target.index, 1, actual.srv.GetAddressOf());
+        else capture->context->PSGetShaderResources(target.index, 1, actual.srv.GetAddressOf());
+        actual.view = FindGameTag<GameView>(actual.srv.Get(), ViewTag);
+        return actual;
+    }
+    void CapturePackageTextures(const PackageDrawInputs& inputs) noexcept
+    {
+        RasterTextures::Mask pixels{}, vertices{};
+        for (unsigned i = 0; i < ingressCount; ++i)
+        {
+            const auto target = ingresses[i];
+            if ((target.kind != TargetKind::PixelTexture && target.kind != TargetKind::VertexTexture) || !inputs.Uses(target)) continue;
+            auto& mask = target.kind == TargetKind::VertexTexture ? vertices : pixels;
+            mask[target.index / 64] |= 1ull << (target.index % 64);
+        }
+        pixelTextures.Capture(capture->context.Get(), false, pixels);
+        vertexTextures.Capture(capture->context.Get(), true, vertices);
+        reuseRasterTextures = true;
+    }
+    bool PackageIngressHash(Target target, std::uint32_t& hash) const noexcept
+    {
+        ResourceIdentity identity;
+        if (target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture)
+        {
+            const auto* input = (target.kind == TargetKind::PixelTexture ? pixelTextures : vertexTextures).Find(target.index);
+            if (!input) return false;
+            if (!input->srv) { ++admission.nulls; return false; }
+            if (!input->view || input->view->resource->readGeneration != capture->generation)
+            { ++admission.probes; BindingFailure(0); return false; }
+            const auto& game = *input->view->resource;
+            // An SRV is retained by the invocation snapshot. A miss does not
+            // need GetResource or a bindable lease. Buffer views still need the
+            // full read checks for their byte range and outstanding writers.
+            if (!game.buffer)
+            {
+                ++admission.probes;
+                if (game.Unavailable()) { BindingFailure(2, &game); return false; }
+                identity = GameIdentity(game);
+                if (!game.capturedInput || (!identity.contentKnown && !identity.stableTextureCreationHash))
+                { BindingFailure(3, &game); return false; }
+                if (!identity.hashKnown) { BindingFailure(4, &game); return false; }
+                if (identity.kind != IdentityKind::Texture2D ||
+                    identity.knowledge != Knowledge::Known || identity.origin != ResourceOrigin::Game ||
+                    identity.object != game.readObject || identity.deviceGeneration != capture->generation) return false;
+                hash = identity.upstreamHash;
+                return true;
+            }
+        }
+        Binding binding;
+        if (!ReadBinding(target, binding, false) || !binding.object ||
+            !Identity(const_cast<Session*>(this), binding, identity) || identity.knowledge != Knowledge::Known ||
+            !identity.hashKnown || identity.origin != ResourceOrigin::Game) return false;
+        hash = identity.upstreamHash;
+        return true;
+    }
+    bool MetadataForDraw(Target target, Binding& out, bool* noCandidates) const noexcept
+    {
+        out={};
+        if (!Current(capture->device.Get(),capture->context.Get(),snapshot.epochs)) return false;
+        if (target.kind==TargetKind::VertexBuffer && target.index<GimiVertexSlots)
+        {
+            ComPtr<ID3D11Buffer> buffer; UINT stride=0,offset=0;
+            capture->context->IAGetVertexBuffers(target.index,1,&buffer,&stride,&offset);
+            if (!buffer) return true;
+            const auto game=FindGameTag<GameResource>(buffer.Get(), ResourceTag);
+            if (!game) return CheckUnregistered(buffer.Get(), noCandidates);
+            if (game->readGeneration != capture->generation || !game->buffer || game->Unavailable() || !game->readObject ||
+                !(game->bufferDesc.BindFlags&D3D11_BIND_VERTEX_BUFFER) || offset>game->bufferDesc.ByteWidth) return false;
+            out={game->readObject,0,game->readGeneration,stride,offset,0,game->bufferDesc.ByteWidth};
+            return PinGameResource(buffer.Get(), game, out);
+        }
+        if ((target.kind==TargetKind::PixelTexture || target.kind==TargetKind::VertexTexture) && target.index<128)
+        {
+            const auto actual = GetRasterTexture(target);
+            const auto& [srv, view] = actual;
+            if (!srv) return true;
+            if (!view)
+            {
+                if (!noCandidates) return false;
+                ComPtr<ID3D11Device> viewDevice;
+                srv->GetDevice(&viewDevice);
+                if (viewDevice.Get() != capture->device.Get()) return false;
+                ComPtr<ID3D11Resource> resource;
+                srv->GetResource(&resource);
+                if (!resource) return false;
+                const auto game = FindGameTag<GameResource>(resource.Get(), ResourceTag);
+                if (!game) { *noCandidates = true; return true; }
+                if (game->buffer || game->readGeneration != capture->generation || game->Unavailable() || !game->readObject)
+                    return false;
+                out = {game->readObject, 0, game->readGeneration};
+                return PinGameResource(resource.Get(), game, out);
+            }
+            if (view->resource->readGeneration != capture->generation || view->resource->Unavailable()) return false;
+            const auto& game=*view->resource;
+            out={game.readObject,view->id,game.readGeneration,0,0,static_cast<std::uint32_t>(view->format),game.buffer ? game.bufferDesc.ByteWidth : 0};
+            return PinGameView(srv.Get(), view, out);
+        }
+        return CurrentBinding(target,out);
+    }
+    bool DescribeProperty(Target target, Binding binding, ResourceProperty property, float& value) const noexcept override
+    {
+        if (!Current(capture->device.Get(),capture->context.Get(),snapshot.epochs) || !binding.object || binding.generation!=capture->generation) return false;
+        GameReference retained;
+        const auto* ref = GetGameReference(binding, retained);
+        if (!ref || ref->metadata->Unavailable()) return false;
+        const auto& game = ref->metadata;
+        if (property==ResourceProperty::Stride)
+        {
+            if (target.kind!=TargetKind::VertexBuffer || !binding.stride) return false;
+            if (!game->buffer || game->bufferDesc.ByteWidth!=binding.byteSize) return false;
+            value=static_cast<float>(binding.stride); return true;
+        }
+        const auto& view = ref->view;
+        if (game->buffer || !view || view->format!=binding.format) return false;
+        const auto& desc=game->textureDesc;
+        switch (property)
+        {
+        case ResourceProperty::Width: value=static_cast<float>(desc.Width); return true;
+        case ResourceProperty::Height: value=static_cast<float>(desc.Height); return true;
+        case ResourceProperty::Format: value=static_cast<float>(view->format==DXGI_FORMAT_UNKNOWN ? desc.Format : view->format); return true;
+        case ResourceProperty::Mips: value=static_cast<float>(desc.MipLevels); return true;
+        default:return false;
+        }
+    }
+    bool PrepareBufferClear(Binding binding, Dx11LeaseView& view) const noexcept override
+    { return buffers && buffers->CanClear(binding,view); }
+    std::shared_ptr<Dx11BufferCompute> BufferComputeOwner() const noexcept override { return buffers; }
+    bool ReadBufferScalar(Binding binding, Id scalar, float& value) noexcept override
+    {
+        if (!buffers || !accepting || quarantined || GetCurrentThreadId()!=thread || !capture->coverage || capture->opaque || capture->exhausted) return false;
+        Packet* packet=nullptr;
+        for (auto& candidate:packets) if (candidate.state==PacketState::Empty) { packet=&candidate; break; }
+        if (!packet) return false; // no GPU copy without a retained failure owner
+        try
+        {
+            const auto invocation=Ids();
+            std::uint64_t nesting=0;
+            if (!EnterInternal(capture->context.Get(),nesting)) return false;
+            struct LeaveRead { Session& s; std::uint64_t n; ~LeaveRead() { s.LeaveInternal(s.capture->context.Get(),n); } } leave{*this,nesting};
+            if (!InternalActive(capture->context.Get())) return false;
+            packet->bufferRead=buffers; packet->ticket=invocation; packet->state=PacketState::Reserved;
+            const auto read=buffers->ReadScalar(capture->context.Get(),binding,scalar,invocation,value);
+            if (read.ready || !read.issued) *packet={}; // successful Map proves this exact copy complete
+            else { packet->state=PacketState::Unsealed; presentNeeded.store(true,std::memory_order_release); }
+            return read.ready;
+        }
+        catch (...) { if (packet->state!=PacketState::Empty) packet->state=PacketState::Quarantine; return false; }
+    }
+    static bool NativeStore(void* raw, Binding binding, Id scalar, float& value) noexcept
+    { return static_cast<Session*>(raw)->ReadBufferScalar(binding,scalar,value); }
     bool CurrentBinding(Target target, Binding& out) const noexcept override
+    { return ReadBinding(target, out, false); }
+    std::shared_ptr<OutputView> RetainOutputView(const ComPtr<ID3D11RenderTargetView>& rtv,
+                                                const ComPtr<ID3D11DepthStencilView>& dsv) const noexcept
+    {
+        const auto key = dsv ? Pointer(dsv.Get()) : Pointer(rtv.Get());
+        if (auto known = capture->outputViews.Find(key)) return known;
+        ComPtr<ID3D11Resource> resource;
+        ComPtr<ID3D11Device> device;
+        if (dsv) { dsv->GetResource(&resource); dsv->GetDevice(&device); }
+        else { rtv->GetResource(&resource); rtv->GetDevice(&device); }
+        outputFailure.reason = "output-view-device";
+        if (!resource || device.Get() != capture->device.Get()) return {};
+        ComPtr<ID3D11Texture2D> texture;
+        outputFailure.reason = "output-view-not-texture2d";
+        if (FAILED(resource.As(&texture)) || !texture) return {};
+        device.Reset(); texture->GetDevice(&device);
+        if (device.Get() != capture->device.Get()) { outputFailure.reason = "output-texture-device"; return {}; }
+        auto& actual = outputFailure.texture;
+        auto& descriptor = outputFailure.view;
+        texture->GetDesc(&actual);
+        outputFailure.reason = "output-view-description";
+        if (dsv)
+        {
+            D3D11_DEPTH_STENCIL_VIEW_DESC desc{}; dsv->GetDesc(&desc);
+            if (!DescribeOutputView(actual, desc, descriptor)) return {};
+        }
+        else
+        {
+            D3D11_RENDER_TARGET_VIEW_DESC desc{}; rtv->GetDesc(&desc);
+            if (!DescribeOutputView(actual, desc, descriptor)) return {};
+        }
+        try
+        {
+            outputFailure.reason = "output-view-registry";
+            auto retained = capture->outputResources.Find(Pointer(texture.Get()));
+            if (!retained)
+            {
+                retained = std::make_shared<OutputResource>(); retained->texture = texture;
+                if (!retained->descriptor.CreateTexture2DDescriptor(Ids(), capture->generation, actual) ||
+                    !capture->Register(capture->outputResources, Pointer(texture.Get()), retained, "output-resources")) return {};
+            }
+            const auto identity = retained->descriptor.Snapshot();
+            auto view = std::make_shared<OutputView>(); view->resource = retained;
+            view->rtv = rtv; view->dsv = dsv;
+            view->descriptor = descriptor;
+            view->descriptor.view = view->descriptor.generation = Ids();
+            view->binding.object = identity.object; view->binding.view = view->descriptor.view;
+            view->binding.generation = capture->generation; view->binding.format = view->descriptor.format;
+            if (!capture->Register(capture->outputViews, key, view, "output-views") ||
+                !capture->Register(capture->outputViewIds, view->binding.view, view, "output-view-ids")) return {};
+            return view;
+        }
+        catch (...) { outputFailure.reason = "output-view-allocation"; return {}; }
+    }
+    bool ReadBinding(Target target, Binding& out, bool diagnoseIndex) const noexcept
     {
         out = {};
         switch (target.kind)
@@ -1189,7 +2891,13 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             {
                 ComPtr<ID3D11Buffer> vb; UINT stride = 0, offset = 0;
                 capture->context->IAGetVertexBuffers(target.index, 1, &vb, &stride, &offset);
-                if (!ResourceBinding(vb.Get(), out)) return false;
+                if (vb)
+                {
+                    const auto owner = FindGameResource(vb.Get(), capture->generation);
+                    if (!ResourceBinding(owner, out) &&
+                        (target.index != DispatchHistoryVertexSlot || !owner || !PreviousDispatchVertex(*owner, out, stride, offset))) return false;
+                    if (!PinGameResource(vb.Get(), owner, out)) return false;
+                }
                 out.stride = stride; out.offset = offset;
                 auto& self = *const_cast<Session*>(this);
                 Dx11RetainedBinding lease;
@@ -1207,22 +2915,53 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             {
                 ComPtr<ID3D11Buffer> ib; DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; UINT offset = 0;
                 capture->context->IAGetIndexBuffer(&ib, &format, &offset);
+                auto& diagnostic = indexAdmission;
+                const auto fail = [&](IndexAdmission reason) noexcept {
+                    if (diagnoseIndex)
+                    {
+                        diagnostic.last = reason;
+                        ++diagnostic.counts[static_cast<unsigned>(reason)];
+                    }
+                    return false;
+                };
+                if (diagnoseIndex)
+                {
+                    diagnostic.desc = {}; diagnostic.ownerGeneration = 0;
+                    diagnostic.actual = 0; diagnostic.contentKnown = false;
+                    diagnostic.creation = "none";
+                    diagnostic.format = unsigned(format); diagnostic.offset = offset;
+                }
                 // Metadata admission is separate from ResolveGame's strict
                 // content/read lease. Always use this invocation's real getter.
                 if (ib)
                 {
-                    const auto owner = capture->resources.Find(Pointer(ib.Get()));
-                    if (!owner || owner->buffer.Get() != ib.Get()) return false;
+                    const auto owner = FindGameTag<GameResource>(ib.Get(), ResourceTag);
+                    if (diagnoseIndex)
+                    {
+                        // Only untracked eligible IBs need GetDesc, and only
+                        // for the first occurrence of this diagnostic class.
+                        if (owner)
+                        {
+                            diagnostic.desc = owner->bufferDesc; diagnostic.ownerGeneration = owner->readGeneration;
+                            diagnostic.creation = owner->initialContent;
+                        }
+                        else if (!diagnostic.counts[static_cast<unsigned>(IndexAdmission::Untagged)])
+                            ib->GetDesc(&diagnostic.firstUntagged);
+                    }
+                    if (!owner) return fail(IndexAdmission::Untagged);
+                    if (owner->readGeneration != capture->generation) return fail(IndexAdmission::OldGeneration);
+                    if (!owner->buffer) return fail(IndexAdmission::InvalidIdentity);
                     const auto identity = GameIdentity(*owner);
                     if (identity.knowledge != Knowledge::Known || identity.kind != IdentityKind::Buffer ||
                         !identity.object || !identity.descriptorGeneration || identity.deviceGeneration != capture->generation)
-                        return false; // a real non-null unknown IB must not become KnownNull
+                        return fail(IndexAdmission::InvalidIdentity); // a non-null unknown IB must not become KnownNull
                     out.object = identity.object; out.generation = identity.deviceGeneration;
                     out.byteSize = identity.buffer.ByteWidth;
+                    if (!PinGameResource(ib.Get(), owner, out)) return fail(IndexAdmission::Retention);
                 }
                 out.format = format; out.offset = offset;
                 Dx11RetainedBinding lease;
-                if (!DescribeGameIndex(out, lease)) return false;
+                if (!DescribeGameIndex(out, lease)) return fail(IndexAdmission::InvalidBinding);
                 auto& self = *const_cast<Session*>(this);
                 self.snapshot.indexBinding = out; self.snapshot.indexIdentity = lease.value.identity;
                 self.indexKnown = true;
@@ -1239,10 +2978,12 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         case TargetKind::RenderTarget:
         case TargetKind::DepthTarget:
         {
+            outputFailure = {};
             const bool depth = target.kind == TargetKind::DepthTarget;
             if (depth ? target.index != 0 : target.index >= 8) return false;
             const auto slot = depth ? 8 : target.index;
-            if (!Current(capture->device.Get(), capture->context.Get(), snapshot.epochs)) return false;
+            if (!Current(capture->device.Get(), capture->context.Get(), snapshot.epochs))
+            { outputFailure.reason = "output-view-epoch"; return false; }
             if (outputKnown[slot]) { out = outputBindings[slot]; return true; }
             ComPtr<ID3D11RenderTargetView> rtv;
             ComPtr<ID3D11DepthStencilView> dsv;
@@ -1255,18 +2996,13 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
                 rtv.Attach(actual[target.index]);
                 for (UINT i = 0; i < target.index; ++i) if (actual[i]) actual[i]->Release();
             }
-            const auto key = depth ? Pointer(dsv.Get()) : Pointer(rtv.Get());
-            if (!key) { outputBindings[slot] = {}; outputKnown[slot] = true; return true; }
-            const auto view = capture->outputViews.Find(key);
-            if (!view)
-            {
-                auto& pending = outputJobs[Bucket(key, outputJobs.size())];
-                const auto prior = pending.dsv ? Pointer(pending.dsv.Get()) : Pointer(pending.rtv.Get());
-                if (!prior || prior == key) { pending.rtv = rtv; pending.dsv = dsv; }
-                return false; // non-null unprepared, never KnownNull or a guessed descriptor
-            }
+            if (!dsv && !rtv) { outputBindings[slot] = {}; outputKnown[slot] = true; return true; }
+            const auto view = RetainOutputView(rtv, dsv);
+            if (!view) return false;
             if (view->rtv.Get() != rtv.Get() || view->dsv.Get() != dsv.Get() ||
-                view->descriptor.depth != depth || view->binding.generation != capture->generation) return false;
+                view->descriptor.depth != depth || view->binding.generation != capture->generation)
+            { outputFailure.reason = "output-view-identity"; return false; }
+            outputFailure = {};
             out = view->binding; outputBindings[slot] = out; outputKnown[slot] = true; return true;
         }
         case TargetKind::PixelTexture: case TargetKind::VertexTexture:
@@ -1278,15 +3014,35 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             if (target.index >= known.size()) return false;
             if (known[target.index]) { out = bindings[target.index]; return true; }
             // At most once per queried stage/slot, no 128-slot resource scan.
-            ComPtr<ID3D11ShaderResourceView> actual;
-            if (vertex) capture->context->VSGetShaderResources(target.index, 1, &actual);
-            else capture->context->PSGetShaderResources(target.index, 1, &actual);
-            if (actual)
+            const auto actual = GetRasterTexture(target);
+            if (actual.srv)
             {
-                const auto view = capture->views.Find(Pointer(actual.Get()));
-                if (!view || !ResourceBinding(view->resource->resource.Get(), out)) return false;
+                const auto& view = actual.view;
+                const bool diagnose=std::any_of(ingresses.begin(),ingresses.begin()+ingressCount,
+                    [&](Target ingress){return ingress.kind==target.kind && ingress.index==target.index;});
+                if (diagnose) ++admission.probes;
+                if (!view || view->resource->readGeneration != capture->generation)
+                { if (diagnose) BindingFailure(0); return false; }
+                if (!ResourceBinding(view->resource, out, diagnose))
+                {
+                    const auto& identity = admission.lastIdentity;
+                    if (diagnose && identity.kind == IdentityKind::Texture2D && identity.creationHashKnown &&
+                        std::any_of(selectedOverrides.begin(),selectedOverrides.begin()+selectedCount,[&](const SelectedOverride& entry) {
+                            const auto ingress = ingresses[entry.ingress];
+                            return ingress.kind == target.kind && ingress.index == target.index &&
+                                entry.spec->hash == identity.creationHash;
+                        }))
+                    {
+                        ++admission.rejectedCreationHits;
+                        admission.lastRejectedCreationHit = identity.creationHash;
+                    }
+                    return false;
+                }
                 out.view = view->id; out.format = view->format;
+                if (!PinGameView(actual.srv.Get(), view, out)) return false;
             }
+            else if (std::any_of(ingresses.begin(),ingresses.begin()+ingressCount,
+                [&](Target ingress){return ingress.kind==target.kind && ingress.index==target.index;})) ++admission.nulls;
             bindings[target.index] = out; known[target.index] = true; return true;
         }
         default: return false; // resource aliases belong to CommandState, not this provider
@@ -1298,22 +3054,44 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         if (!binding.object) { out.value.identity = ResourceIdentity::KnownNull(); return !binding.view; }
         if (Current(capture->device.Get(), capture->context.Get(), snapshot.epochs) &&
             ResolvePrivateTexture(binding, out)) return true;
-        const auto owner = capture->resourceIds.Find(binding.object);
-        if (!owner || owner->mapped) return false;
-        const auto identity = GameIdentity(*owner);
-        if (((!owner->capturedInput || !identity.contentKnown) && !(identity.gpuOrdered && capture->streamCoverage && !binding.view)) ||
+        GameReference retained;
+        const auto* ref = GetGameReference(binding, retained);
+        if (!ref || ref->metadata->Unavailable()) return false;
+        const auto& owner = ref->metadata;
+        if (!owner->buffer && !binding.view) return false;
+        auto identity = GameIdentity(*owner);
+        const bool history = dispatchHistoryPrimary && binding == previousDispatchVertex;
+        const auto writeFrame = history ? previousPresentedMeshFrame : meshFrame;
+        const bool nativeWrite = !binding.view && binding.stride == owner->dispatchWrite.stride && owner->HasDispatchWrite(generation, writeFrame);
+        if (nativeWrite) identity.gpuOrdered = true;
+        if (((!owner->capturedInput || !identity.contentKnown) && !(identity.gpuOrdered && !binding.view && (capture->streamCoverage || nativeWrite))) ||
             !identity.hashKnown || binding.generation != capture->generation ||
             identity.deviceGeneration != capture->generation || identity.object != binding.object) return false;
+        if (owner->buffer && IsObservedIndexUav(owner->bufferDesc) &&
+            (binding.view || binding.stride || !HasObservedIndexContent(identity, binding.format))) return false;
         for (const auto& output : capture->streamTargets) if (output == owner) return false;
-        out.value = {owner->resource.Get(), owner->buffer.Get(), nullptr, binding, identity};
-        if (binding.view)
-        {
-            const auto view = capture->viewIds.Find(binding.view);
-            if (!view || view->resource != owner || binding.format != view->format) return false;
-            out.value.srv = view->srv.Get(); out.game = view;
-        }
-        else out.game = owner;
+        if (binding.view && (!ref->view || binding.format != ref->view->format)) return false;
         if (identity.kind == IdentityKind::Buffer && (binding.byteSize != identity.buffer.ByteWidth || binding.offset > binding.byteSize)) return false;
+        ref->Describe(binding, identity, out);
+        if (nativeWrite)
+        {
+            out.dispatchWriteEnd = owner->dispatchWrite.bytes;
+            if (history) out.dispatchHistoryPrimary = dispatchHistoryPrimary;
+            if (owner->dispatchWrite.isolated) out.dispatchStream = owner->dispatchStream;
+        }
+        if (identity.gpuOrdered && (identity.buffer.BindFlags & D3D11_BIND_STREAM_OUTPUT))
+        {
+            out.streamWriteBegin = owner->soWriteBegin;
+            out.streamWriteEnd = owner->soWriteEnd;
+            const auto& writer = owner->meshWriter;
+            if (owner->packageStream && writer.session == generation && writer.revision == identity.contentGeneration &&
+                ((meshFrame && writer.frame == meshFrame) || PreviousPackagePose(*owner)))
+            {
+                out.packageStream = owner->packageStream;
+                out.packageWriteBegin = writer.begin;
+                out.packageWriteEnd = writer.end;
+            }
+        }
         out.stableReadOnly = true; return true;
     }
     bool DescribeGameIndex(Binding binding, Dx11RetainedBinding& out) const noexcept override
@@ -1322,8 +3100,9 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         if (!Current(capture->device.Get(), capture->context.Get(), snapshot.epochs)) return false;
         if (!binding.object)
         { out.value.identity = ResourceIdentity::KnownNull(); out.value.binding = binding; return !binding.view; }
-        const auto owner = capture->resourceIds.Find(binding.object);
-        if (!owner || !owner->buffer || owner->resource.Get() != owner->buffer.Get()) return false;
+        const auto* ref = FindGameReference(binding);
+        if (!ref || !ref->Buffer()) return false;
+        const auto& owner = ref->metadata;
         const auto identity = GameIdentity(*owner);
         if (identity.knowledge != Knowledge::Known || identity.kind != IdentityKind::Buffer ||
             identity.origin != ResourceOrigin::Game || !identity.descriptorGeneration ||
@@ -1332,8 +3111,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             binding.view || binding.stride || binding.byteSize != owner->bufferDesc.ByteWidth ||
             binding.byteSize != identity.buffer.ByteWidth || binding.offset > binding.byteSize ||
             !(identity.buffer.BindFlags & D3D11_BIND_INDEX_BUFFER)) return false;
-        out.value = {owner->resource.Get(), owner->buffer.Get(), nullptr, binding, identity};
-        out.game = owner; // description-only, intentionally no stableReadOnly
+        ref->Describe(binding, identity, out); // description-only, intentionally no stableReadOnly
         return true;
     }
     bool DescribeGameOutput(Target target, Binding binding, Dx11OutputBinding& out) const noexcept override
@@ -1398,235 +3176,170 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         out.value.sampleableFloat2D = true;
         out.game = target; out.ownedTexture = target; out.stableReadOnly = true; return true;
     }
+    static bool PrivateTextureMatches(const Dx11OwnedTextureLease& target, OwnedTexturePurpose purpose, Id alias,
+                                      const PrivateTextureShape& shape) noexcept
+    {
+        return target.purpose == purpose && target.alias == alias && target.shape == shape;
+    }
+    const char* AllocatePrivateTexture(OwnedTexturePurpose purpose, Id alias, const PrivateTextureShape& shape, unsigned index) noexcept
+    {
+        const auto bytes = std::uint64_t(shape.texture.Width) * shape.texture.Height * shape.texelBytes;
+        if (!bytes || bytes > PrivateTextureBudget / 2 || bytes > PrivateTextureBudget - privateTextureBytes)
+            return "private-target-budget";
+        auto& slot = privateTextures[index];
+        if (slot && slot.use_count() != 1) return "private-target-retained";
+        auto* device = capture->device.Get();
+        UINT support = 0;
+        constexpr UINT sampleSupport = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE;
+        if (FAILED(device->CheckFormatSupport(shape.srv.Format, &support)) || (support & sampleSupport) != sampleSupport)
+            return "private-target-srv-format";
+        const auto outputFormat = shape.rtv.Format != DXGI_FORMAT_UNKNOWN ? shape.rtv.Format : shape.dsv.Format;
+        if (outputFormat != DXGI_FORMAT_UNKNOWN)
+        {
+            const UINT required = shape.rtv.Format != DXGI_FORMAT_UNKNOWN ? D3D11_FORMAT_SUPPORT_RENDER_TARGET : D3D11_FORMAT_SUPPORT_DEPTH_STENCIL;
+            if (FAILED(device->CheckFormatSupport(outputFormat, &support)) || !(support & required)) return "private-target-output-format";
+        }
+        try
+        {
+            auto target = std::make_shared<Dx11OwnedTextureLease>();
+            target->shape = shape; target->purpose = purpose; target->alias = alias; target->bytes = bytes;
+            if (FAILED(device->CreateTexture2D(&shape.texture, nullptr, &target->texture)) ||
+                FAILED(device->CreateShaderResourceView(target->texture.Get(), &shape.srv, &target->srv)) ||
+                (shape.rtv.Format != DXGI_FORMAT_UNKNOWN && FAILED(device->CreateRenderTargetView(target->texture.Get(), &shape.rtv, &target->rtv))) ||
+                (shape.dsv.Format != DXGI_FORMAT_UNKNOWN && FAILED(device->CreateDepthStencilView(target->texture.Get(), &shape.dsv, &target->dsv))))
+                return "private-target-create";
+            target->binding.object = Ids(); target->binding.view = Ids();
+            target->binding.generation = capture->generation; target->binding.format = shape.srv.Format;
+            if (target->rtv || target->dsv)
+            {
+                target->outputBinding = target->binding;
+                target->outputBinding.view = Ids(); target->outputBinding.format = outputFormat;
+            }
+            auto& identity = target->identity;
+            identity.knowledge = Knowledge::Known; identity.kind = IdentityKind::Texture2D;
+            identity.origin = ResourceOrigin::Custom; identity.object = target->binding.object;
+            identity.deviceGeneration = capture->generation;
+            identity.descriptorGeneration = identity.contentGeneration = Ids();
+            identity.texture = shape.texture;
+            privateTextureBytes = privateTextureBytes - (slot ? slot->bytes : 0) + bytes;
+            slot = std::move(target);
+            privateTextureIndexCount = 0;
+            for (unsigned i = 0; i < privateTextures.size(); ++i)
+                if (const auto& resident = privateTextures[i])
+                    privateTextureIndex[privateTextureIndexCount++] = {resident->binding.object, i};
+            std::sort(privateTextureIndex.begin(), privateTextureIndex.begin() + privateTextureIndexCount);
+            return nullptr;
+        }
+        catch (...) { return "private-target-allocation"; }
+    }
     bool AcquirePrivateTexture(const Dx11OutputBinding& source, OwnedTexturePurpose purpose,
-                               Id alias, Dx11RetainedBinding& out) const noexcept
+                               Id alias, Dx11RetainedBinding& out) noexcept
     {
         out = {};
+        outputFailure = {"private-target-source", source.binding, source.identity.texture, source.view, alias};
         if (!source.binding.object || !Current(capture->device.Get(), capture->context.Get(), snapshot.epochs) ||
-            (purpose == OwnedTexturePurpose::DepthCopy ? !plan->Touches().depthCopy :
-                (!plan->Touches().outputDescription || alias >= aliases.size() || plan->Resources()[alias].kind != ResourceKind::Alias)))
+            alias >= aliases.size() || plan->Resources()[alias].kind != ResourceKind::Alias ||
+            !(purpose == OwnedTexturePurpose::DepthCopy ? plan->Touches().depthCopy : plan->Touches().outputDescription))
             return false;
-        auto matches = [&](const Dx11OwnedTextureLease& target) {
-            return target.purpose == purpose && target.alias == alias && target.source.owner == source.owner &&
-                Same(target.source.binding, source.binding) && target.source.view == source.view;
-        };
-        // A repeated copy_desc to the same alias/description retains the original
-        // storage and contents, like XXMI's destination custom-resource cache.
-        if (purpose == OwnedTexturePurpose::OutputDescription)
+        PrivateTextureShape shape;
+        if (!DescribePrivateTexture(source, purpose, shape))
+        { outputFailure.reason = "private-target-shape"; return false; }
+        const auto matches = [&](const auto& target) { return PrivateTextureMatches(target, purpose, alias, shape); };
+        const auto& current = aliases[alias].ownedTexture;
+        if (current && matches(*current))
         {
-            const auto& current = aliases[alias].ownedTexture;
-            if (current && matches(*current)) return ResolvePrivateTexture(current->binding, out);
+            if (!ResolvePrivateTexture(current->binding, out)) { outputFailure.reason = "private-target-alias"; return false; }
+            outputFailure = {}; return true;
         }
         const auto seat = purpose == OwnedTexturePurpose::OutputDescription ? plan->Resources()[alias].outputSlot : InvalidId;
-        if (purpose == OwnedTexturePurpose::OutputDescription && seat >= OutputAliasCapacity) return false;
+        if (purpose == OwnedTexturePurpose::OutputDescription && seat >= OutputAliasCapacity)
+        { outputFailure.reason = "private-target-alias-seat"; return false; }
         const unsigned first = purpose == OwnedTexturePurpose::OutputDescription ? seat * OutputAliasGenerations : OutputTextureCapacity;
         const unsigned count = purpose == OwnedTexturePurpose::OutputDescription ? OutputAliasGenerations : DepthCopyCapacity;
-        for (unsigned i = first; i < first + count; ++i)
-        {
-            const auto& target = privateTextures[i];
-            // Availability follows real fence/alias ownership, never CPU return.
-            if (!target || target.use_count() != 1 || !matches(*target)) continue;
+        bool held = false;
+        const auto retain = [&](const auto& target) noexcept {
             target->ordered = false; target->identity.gpuOrdered = false;
             out.value = {target->texture.Get(), nullptr, target->srv.Get(), target->binding, target->identity};
             out.value.sampleableFloat2D = true;
-            out.game = target; out.ownedTexture = target; out.stableReadOnly = true; return true;
+            out.game = target; out.ownedTexture = target; out.stableReadOnly = true;
+            outputFailure = {};
+            return true;
+        };
+        const auto acquire = [&]() noexcept {
+            for (unsigned i = first; i < first + count; ++i)
+            {
+                const auto& target = privateTextures[i];
+                if (!target) continue;
+                if (target.use_count() != 1) { held = true; continue; }
+                if (matches(*target)) return retain(target);
+            }
+            return false;
+        };
+        if (acquire()) return true;
+        if (held)
+        {
+            PollPacketCompletion();
+            if (quarantined) { outputFailure.reason = "private-target-fence-failed"; return false; }
+            if (acquire()) return true;
         }
-        const auto key = source.binding.view ^ (std::uint64_t(alias) << 1) ^ static_cast<unsigned>(purpose);
-        // Output aliases have distinct immutable seats, including Fakeo1/o6.
-        // Depth retains its original bounded direct-map demand behavior.
-        const auto jobIndex = purpose == OwnedTexturePurpose::OutputDescription ? first :
-            OutputTextureCapacity + Bucket(key, DepthCopyCapacity);
-        auto& job = privateTextureJobs[jobIndex];
-        if (!job.source.owner || (job.source.owner == source.owner && job.purpose == purpose && job.alias == alias))
-            job = {source, purpose, alias};
-        presentNeeded.store(true, std::memory_order_release);
-        return false; // bounded demand only; no draw-time texture/view creation
-    }
-    bool AcquireDepthCopy(const Dx11OutputBinding& source, Dx11RetainedBinding& out) const noexcept override
-    { return AcquirePrivateTexture(source, OwnedTexturePurpose::DepthCopy, InvalidId, out); }
-    bool AcquireOutputDescription(const Dx11OutputBinding& source, Id alias, Dx11RetainedBinding& out) const noexcept override
-    { return AcquirePrivateTexture(source, OwnedTexturePurpose::OutputDescription, alias, out); }
-    void PreparePrivateTextures()
-    {
-        if ((!plan->Touches().depthCopy && !plan->Touches().outputDescription) || quarantined || !accepting ||
-            GetCurrentThreadId() != thread || !capture->hooks.enter || !capture->hooks.leave || !capture->hooks.internal) return;
+        auto index = first;
+        for (; index < first + count; ++index) if (!privateTextures[index]) break;
+        if (index == first + count)
+            for (index = first; index < first + count; ++index) if (privateTextures[index].use_count() == 1) break;
+        if (index == first + count) { outputFailure.reason = "private-target-retained"; return false; }
+        auto* context = capture->context.Get();
         std::uint64_t nesting = 0;
-        if (!EnterInternal(capture->context.Get(), nesting)) return;
-        struct Leave { Session& s; std::uint64_t n; ~Leave() { s.LeaveInternal(s.capture->context.Get(), n); } } leave{*this, nesting};
-        if (!InternalActive(capture->context.Get())) return;
-        std::uint64_t used = 0;
-        for (const auto& target : privateTextures) if (target) used += target->bytes;
-        // One shared 256MiB budget, including both generations and creation's
-        // temporary peak. Fixed seats prevent prewarm eviction/starvation.
-        // A third live generation or exhausted depth seats remains fail-closed.
-        for (auto& pending : privateTextureJobs)
-        {
-            auto job = std::exchange(pending, {}); const auto& source = job.source;
-            if (!source.owner || source.binding.generation != capture->generation) continue;
-            PrivateTextureShape shape;
-            if (!DescribePrivateTexture(source, job.purpose, shape)) continue;
-            const auto bytes = std::uint64_t(shape.texture.Width) * shape.texture.Height * shape.texelBytes;
-            if (!bytes || bytes > PrivateTextureBudget / 2) continue;
-            UINT support = 0;
-            if (FAILED(capture->device->CheckFormatSupport(shape.srv.Format, &support)) ||
-                (support & (D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) !=
-                (D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) continue;
-            const auto outputFormat = shape.rtv.Format != DXGI_FORMAT_UNKNOWN ? shape.rtv.Format : shape.dsv.Format;
-            if (outputFormat != DXGI_FORMAT_UNKNOWN)
-            {
-                const UINT required = shape.rtv.Format != DXGI_FORMAT_UNKNOWN ? D3D11_FORMAT_SUPPORT_RENDER_TARGET : D3D11_FORMAT_SUPPORT_DEPTH_STENCIL;
-                if (FAILED(capture->device->CheckFormatSupport(outputFormat, &support)) || !(support & required)) continue;
-            }
-            auto matches = [&](const Dx11OwnedTextureLease& target) {
-                return target.purpose == job.purpose && target.alias == job.alias && target.source.owner == source.owner &&
-                    Same(target.source.binding, source.binding) && target.source.view == source.view;
-            };
-            const auto seat = job.purpose == OwnedTexturePurpose::OutputDescription && job.alias < plan->Resources().size() ?
-                plan->Resources()[job.alias].outputSlot : InvalidId;
-            if (job.purpose == OwnedTexturePurpose::OutputDescription && seat >= OutputAliasCapacity) continue;
-            const unsigned first = job.purpose == OwnedTexturePurpose::OutputDescription ? seat * OutputAliasGenerations : OutputTextureCapacity;
-            const unsigned count = job.purpose == OwnedTexturePurpose::OutputDescription ? OutputAliasGenerations : DepthCopyCapacity;
-            unsigned ready = 0;
-            for (unsigned i = first; i < first + count; ++i)
-                if (const auto& target = privateTextures[i]; target && target.use_count() == 1 && matches(*target)) ++ready;
-            const unsigned wanted = job.purpose == OwnedTexturePurpose::DepthCopy ? 2u : 1u;
-            // Prefer empty seats. Only an exclusively held old generation of
-            // THIS alias (or a legacy depth seat) can then be replaced.
-            for (unsigned pass = 0; pass < 2 && ready < wanted; ++pass)
-            for (unsigned i = first; i < first + count; ++i)
-            {
-                auto& slot = privateTextures[i];
-                if (ready >= wanted) break;
-                if ((!pass && slot) || (slot && (slot.use_count() != 1 || matches(*slot)))) continue;
-                const auto previous = slot ? slot->bytes : 0;
-                if (used > PrivateTextureBudget || bytes > PrivateTextureBudget - used) continue;
-                auto target = std::make_shared<Dx11OwnedTextureLease>();
-                target->source = source; target->purpose = job.purpose; target->alias = job.alias; target->bytes = bytes;
-                if (FAILED(capture->device->CreateTexture2D(&shape.texture, nullptr, &target->texture)) ||
-                    FAILED(capture->device->CreateShaderResourceView(target->texture.Get(), &shape.srv, &target->srv))) continue;
-                if (shape.rtv.Format != DXGI_FORMAT_UNKNOWN &&
-                    FAILED(capture->device->CreateRenderTargetView(target->texture.Get(), &shape.rtv, &target->rtv))) continue;
-                if (shape.dsv.Format != DXGI_FORMAT_UNKNOWN &&
-                    FAILED(capture->device->CreateDepthStencilView(target->texture.Get(), &shape.dsv, &target->dsv))) continue;
-                target->binding.object = Ids(); target->binding.view = Ids();
-                target->binding.generation = capture->generation; target->binding.format = shape.srv.Format;
-                if (target->rtv || target->dsv)
-                {
-                    target->outputBinding = target->binding;
-                    target->outputBinding.view = Ids(); target->outputBinding.format = outputFormat;
-                }
-                auto& identity = target->identity;
-                identity.knowledge = Knowledge::Known; identity.kind = IdentityKind::Texture2D;
-                identity.origin = ResourceOrigin::Custom; identity.object = target->binding.object;
-                identity.deviceGeneration = capture->generation;
-                identity.descriptorGeneration = identity.contentGeneration = Ids();
-                identity.texture = shape.texture; // creation grants no initialized content
-                used = used - previous + bytes; slot = std::move(target); ++ready;
-            }
-        }
-        privateTextureIndexCount = 0;
-        for (unsigned i = 0; i < privateTextures.size(); ++i)
-            if (const auto& target = privateTextures[i])
-                privateTextureIndex[privateTextureIndexCount++] = {target->binding.object, i};
-        std::sort(privateTextureIndex.begin(), privateTextureIndex.begin() + privateTextureIndexCount);
+        const bool alreadyInternal = InternalActive(context);
+        if (!alreadyInternal && !EnterInternal(context, nesting)) { outputFailure.reason = "private-target-owner"; return false; }
+        const auto* failure = InternalActive(context) ? AllocatePrivateTexture(purpose, alias, shape, index) : "private-target-owner";
+        if (!alreadyInternal) LeaveInternal(context, nesting);
+        if (failure) { outputFailure.reason = failure; return false; }
+        return retain(privateTextures[index]);
     }
-    void PrepareOutputDescriptors()
-    {
-        // Sole allocation/descriptor candidate scan: existing serial Present.
-        if (!plan->Touches().outputMetadata) return;
-        for (auto& pending : outputJobs)
-        {
-            auto job = std::move(pending); pending = {};
-            const auto key = job.dsv ? Pointer(job.dsv.Get()) : Pointer(job.rtv.Get());
-            if (!key || capture->outputViews.Find(key)) continue;
-            ComPtr<ID3D11Resource> resource;
-            ComPtr<ID3D11Device> device;
-            if (job.dsv) { job.dsv->GetResource(&resource); job.dsv->GetDevice(&device); }
-            else { job.rtv->GetResource(&resource); job.rtv->GetDevice(&device); }
-            if (!resource || device.Get() != capture->device.Get()) continue;
-            ComPtr<ID3D11Texture2D> texture;
-            if (FAILED(resource.As(&texture)) || !texture) continue; // Buffer/3D OM views stay unsupported
-            device.Reset(); texture->GetDevice(&device);
-            if (device.Get() != capture->device.Get()) continue;
-            D3D11_TEXTURE2D_DESC actual{}; texture->GetDesc(&actual);
-            auto retained = capture->outputResources.Find(Pointer(texture.Get()));
-            if (!retained)
-            {
-                retained = std::make_shared<OutputResource>(); retained->texture = texture;
-                if (!retained->descriptor.CreateTexture2DDescriptor(Ids(), capture->generation, actual)) continue;
-                if (!capture->outputResources.Add(Pointer(texture.Get()), retained)) { capture->exhausted = true; return; }
-            }
-            const auto identity = retained->descriptor.Snapshot();
-            auto view = std::make_shared<OutputView>(); view->resource = retained;
-            view->rtv = job.rtv; view->dsv = job.dsv;
-            view->descriptor.view = view->descriptor.generation = Ids();
-            if (job.dsv)
-            {
-                D3D11_DEPTH_STENCIL_VIEW_DESC desc{}; job.dsv->GetDesc(&desc);
-                if (!DescribeOutputView(actual, desc, view->descriptor)) continue;
-            }
-            else
-            {
-                D3D11_RENDER_TARGET_VIEW_DESC desc{}; job.rtv->GetDesc(&desc);
-                if (!DescribeOutputView(actual, desc, view->descriptor)) continue;
-            }
-            view->binding.object = identity.object; view->binding.view = view->descriptor.view;
-            view->binding.generation = capture->generation; view->binding.format = view->descriptor.format;
-            if (!capture->outputViews.Add(key, view) || !capture->outputViewIds.Add(view->binding.view, view))
-            { capture->exhausted = true; return; }
-        }
-        for (const auto& slot : capture->outputViews.slots)
-        {
-            const auto& view = slot.value;
-            if (!view) continue;
-            const auto identity = view->resource->descriptor.Snapshot();
-            auto& cached = view->matches;
-            if (cached.ready && cached.planGeneration == generation && cached.object == identity.object &&
-                cached.deviceGeneration == identity.deviceGeneration && cached.descriptorGeneration == identity.descriptorGeneration &&
-                cached.output == view->descriptor) continue;
-            cached = PrepareTextureDescriptorMatches(*plan, generation, identity, view->descriptor);
-        }
-    }
+    bool AcquireDepthCopy(const Dx11OutputBinding& source, Id alias, Dx11RetainedBinding& out) noexcept override
+    { return AcquirePrivateTexture(source, OwnedTexturePurpose::DepthCopy, alias, out); }
+    bool AcquireOutputDescription(const Dx11OutputBinding& source, Id alias, Dx11RetainedBinding& out) noexcept override
+    { return AcquirePrivateTexture(source, OwnedTexturePurpose::OutputDescription, alias, out); }
     void PrepareDescriptors()
     {
-        PrepareOutputDescriptors();
-        PreparePrivateTextures();
-        // Existing serial Present preparation, fixed retained-owner registry.
-        // No resource/INI table is scanned by the draw/query callbacks.
-        if (!plan->BufferDescriptorCandidates().second) return;
-        for (const auto& slot : capture->resourceIds.slots)
+        if (buffers)
         {
-            const auto& owner = slot.value;
-            if (!owner || !owner->buffer) continue;
-            const auto identity = GameIdentity(*owner);
-            auto& cached = owner->descriptorMatches;
-            if (cached.ready && cached.planGeneration == generation && cached.object == identity.object &&
-                cached.deviceGeneration == identity.deviceGeneration &&
-                cached.descriptorGeneration == identity.descriptorGeneration) continue;
-            cached = PrepareBufferDescriptorMatches(*plan, generation, identity);
+            std::uint64_t nesting=0;
+            if (EnterInternal(capture->context.Get(),nesting))
+            {
+                struct LeaveBuffers { Session& s; std::uint64_t n; ~LeaveBuffers() { s.LeaveInternal(s.capture->context.Get(),n); } } leave{*this,nesting};
+                if (InternalActive(capture->context.Get())) buffers->PrepareInputs();
+            }
         }
     }
-    static const DescriptorMatches* Descriptors(void* self, Binding binding) noexcept
+    static const DescriptorMatches* OutputDescriptors(void* self, Binding binding) noexcept
     {
         const auto& s = *static_cast<Session*>(self);
-        if (!s.Current(s.capture->device.Get(), s.capture->context.Get(), s.snapshot.epochs)) return nullptr;
-        if (binding.view)
-        {
-            const auto view = s.capture->outputViewIds.Find(binding.view);
-            return view && Same(view->binding, binding) ? &view->matches : nullptr;
-        }
-        const auto owner = s.capture->resourceIds.Find(binding.object);
-        if (!owner || !owner->buffer || binding.generation != s.capture->generation) return nullptr;
-        return &owner->descriptorMatches;
+        if (!binding.view || !s.Current(s.capture->device.Get(), s.capture->context.Get(), s.snapshot.epochs)) return nullptr;
+        const auto view = s.capture->outputViewIds.Find(binding.view);
+        if (!view || !Same(view->binding, binding)) return nullptr;
+        if (!view->matches.ready || view->matches.planGeneration != s.generation)
+            view->matches = PrepareTextureDescriptorMatches(*s.plan, s.generation, view->resource->descriptor.Snapshot(), view->descriptor);
+        return &view->matches;
     }
     bool Indices(const Dx11LeaseView& view, DXGI_FORMAT format, UINT offset, UINT first, UINT count, IndexWindow& out) const noexcept override
     {
         out = {};
-        WindowJob key{true, view, format, offset, first, count};
+        if (view.identity.origin == ResourceOrigin::Custom)
+            return statics && statics->Indices(view, format, offset, first, count, out);
+        WindowJob key{true, view.identity, format, offset, first, count};
         const auto at = Bucket(view.identity.object ^ (std::uint64_t(first) << 20) ^ count ^ offset ^ format, WindowCapacity);
         if (SameWindow(windows[at].key, key)) { out = windows[at].window; return out.known; }
         for (UINT i = 0; i < jobsCount; ++i) if (SameWindow(jobs[i], key)) return false;
-        if (jobsCount < jobs.size()) jobs[jobsCount++] = key;
+        if (jobsCount < jobs.size())
+        {
+            // The calling preflight owns this exact operand through its
+            // current getter or retained packet/alias.
+            const auto resource = FindGameResource(view.resource, capture->generation);
+            if (!resource || resource->readObject != view.identity.object) return false;
+            windowResources[jobsCount] = resource;
+            jobs[jobsCount++] = key;
+        }
         // Range capture is numeric only. Bytes are read/scanned at Present.
         return false;
     }
@@ -1634,25 +3347,12 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     {
         for (UINT i = 0; i < jobsCount; ++i)
         {
-            const auto& job = jobs[i]; CpuImage cpu;
-            ResourceIdentity identity;
-            if (job.value.identity.origin == ResourceOrigin::Game)
-            {
-                const auto game = capture->resourceIds.Find(job.value.identity.object);
-                if (!game) continue;
-                identity = game->record.Snapshot(); cpu = {game->cpu.data(), game->cpu.size(), 0};
-                if (identity.contentGeneration != job.value.identity.contentGeneration || !game->capturedInput) continue;
-            }
-            else
-            {
-                const auto& files = statics->Files()->Resources();
-                for (Id id = 0; id < files.size(); ++id)
-                {
-                    Dx11LeaseView v;
-                    if (statics->Get(id, v) && v.binding.object == job.value.identity.object)
-                    { identity = v.identity; cpu = {files[id].bytes.data(), files[id].bytes.size(), 0}; break; }
-                }
-            }
+            const auto& job = jobs[i];
+            const auto game = std::exchange(windowResources[i], {}).lock();
+            if (!game || game->Unavailable()) continue;
+            const auto identity = game->record.Snapshot();
+            if (identity.contentGeneration != job.identity.contentGeneration || !game->capturedInput) continue;
+            const CpuImage cpu{game->indexBytes.data(), game->indexBytes.size(), 0};
             const auto at = Bucket(identity.object ^ (std::uint64_t(job.first) << 20) ^ job.count ^ job.offset ^ job.format, WindowCapacity);
             IndexWindow window;
             if (CompileIndexWindow(identity, cpu, job.format, job.offset, job.first, job.count, window))
@@ -1660,97 +3360,102 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         }
         jobsCount = 0;
     }
+    std::shared_ptr<Pipeline> BuildPipeline(const Witness& request)
+    {
+        if (!request.layout || !request.vs || request.layout->failure || !request.vs->inputs.qualified ||
+            (request.ps && !request.ps->plain) || (request.gs && (!request.gs->stream.qualified || !request.gs->inputs.qualified)))
+        { root.Message("Unsupported: selected component requires unknown layout or unsupported original VS read-input contract"); return {}; }
+        if (request.gs)
+        {
+            // A metadata-only hash entry does not schedule commands. In
+            // particular, passthrough SO can share the exact VS bytecode hash.
+            const auto [entries, count] = plan->Candidates(request.gs->identity.hash, true);
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const auto& program = plan->Programs()[entries[i].program];
+                if (!program.commands[0].empty() || !program.commands[1].empty())
+                { root.Message("Unsupported: bound GS has an executable shader entry; automatic GS scheduling is not implemented"); return {}; }
+            }
+        }
+        LayoutRequest layout;
+        layout.contract = Ids(); layout.source = plan->Programs()[selected].source;
+        layout.vertexShaderHash = request.vs->identity.hash;
+        const auto vertexSlots = ReadVertexSlots(*request.layout, request.vs.get());
+        for (const auto& element : request.layout->elements)
+            if (vertexSlots & (1u << element.slot)) layout.elements.push_back(element);
+        std::vector<D3D11_INPUT_ELEMENT_DESC> actual;
+        for (const auto& element : request.layout->elements) if (vertexSlots & (1u << element.slot))
+            actual.push_back({element.semantic.c_str(), element.semanticIndex, element.format, element.slot, element.offset,
+                D3D11_INPUT_PER_VERTEX_DATA, 0});
+        layout.strides = request.strides;
+        auto compiled = CompileLayout(std::move(layout));
+        if (!compiled) { root.DiagnosticMessage(compiled.diagnostics); return {}; }
+        auto qualified = compiled.layout->Qualify(request.layout->id, capture->generation, actual.data(),
+            static_cast<UINT>(actual.size()), request.vs->identity);
+        if (qualified.knowledge != Knowledge::Known)
+        { root.Message("Unsupported: exact layout could not be qualified"); return {}; }
+
+        // Prepare on the owner Present using the exact witnessed shader leases.
+        auto vertexEntry = shaderTools->PrepareVertex(request.vs->source, request.vs->identity,
+            request.vs->model, capture->device.Get(), request.originalVertex.Get(), generation, Ids());
+        ShaderIdentity pixelIdentity; pixelIdentity.knowledge = Knowledge::Null;
+        if (request.ps) pixelIdentity = request.ps->identity;
+        auto pixelEntry = shaderTools->Prepare(request.ps ? request.ps->source : nullptr, pixelIdentity,
+            request.ps ? request.ps->model : ShaderModel::Unknown, capture->device.Get(), request.originalPixel.Get(), generation, Ids(),
+            request.gs ? nullptr : request.vs->source.get());
+        if (!vertexEntry || !pixelEntry)
+        { root.DiagnosticMessage(!vertexEntry ? vertexEntry.diagnostics : pixelEntry.diagnostics); return {}; }
+
+        auto pipeline = std::make_shared<Pipeline>();
+        const auto total = vertexEntry.link.count + pixelEntry.link.count;
+        if (total > pipeline->programs.size() || total > plan->Limits().matchesPerCheck)
+        { root.Message("Unsupported: complete VS/PS entry exceeds fixed invocation capacity"); return {}; }
+        auto cache = CreateDrawCache(plan, compiled.layout, bufferDescriptors, request.topology, generation,
+            PipelineCache::MatchSlots);
+        if (!cache) { root.DiagnosticMessage(cache.diagnostics); return {}; }
+        pipeline->rangeContext = capture->rangeContext;
+        pipeline->contract = std::move(compiled.layout);
+        pipeline->qualified = qualified;
+        pipeline->cache = std::move(cache.cache);
+        pipeline->vertexEntry = std::move(vertexEntry.link);
+        pipeline->pixelEntry = std::move(pixelEntry.link);
+        pipeline->pixelReplacement = std::move(pixelEntry.replacement);
+        pipeline->vertexReplacement = std::move(vertexEntry.replacement);
+        std::copy_n(pipeline->vertexEntry.programs.data(), pipeline->vertexEntry.count, pipeline->programs.data());
+        std::copy_n(pipeline->pixelEntry.programs.data(), pipeline->pixelEntry.count,
+            pipeline->programs.data() + pipeline->vertexEntry.count);
+        pipeline->programCount = total;
+        return pipeline;
+    }
     void PreparePipeline()
     {
-        if (!witness.pending) return;
+        if (!witness.originalVertex) return;
         auto request = std::exchange(witness, {});
-        struct ObserverRefusal
+        if (!pipelines.CanPrepare(request.use)) return;
+        std::uint64_t nesting = 0;
+        if (!shaderTools || !capture->hooks.enter || !capture->hooks.leave || !capture->hooks.internal ||
+            !EnterInternal(capture->context.Get(), nesting))
+        { root.Message("Unsupported: pipeline preparation tools or internal suppression unavailable"); return; }
+        struct Leave { Session& s; std::uint64_t n; ~Leave() { s.LeaveInternal(s.capture->context.Get(), n); } } leave{*this, nesting};
+        if (!InternalActive(capture->context.Get()))
+        { root.Message("Unsupported: pipeline preparation suppression is inactive"); return; }
+        auto pipeline = BuildPipeline(request);
+        if (!pipeline)
         {
-            Session& self; const Witness& request; bool prepared = false;
-            ~ObserverRefusal()
-            {
-                if (!prepared && request.observerOnly && self.observerRefusalCount < self.observerRefusals.size())
-                    self.observerRefusals[self.observerRefusalCount++] = request;
-            }
-        } observerRefusal{*this, request};
-        if (!request.layout || !request.vs || !request.layout->exact || !request.vs->inputs.qualified ||
-            (request.ps && !request.ps->plain) || (request.gs && (!request.gs->stream.qualified || !request.gs->inputs.qualified)))
-        { if (!request.observerOnly) accepting = false; root.Message("Unsupported: selected component requires unknown layout or unsupported original VS read-input contract"); return; }
-        for (auto& slot : pipelines) if (!slot)
-        {
-            auto pipeline = std::make_shared<Pipeline>(); pipeline->input = request.layout;
-            pipeline->vs = request.vs; pipeline->ps = request.ps; pipeline->gs = request.gs; pipeline->strides = request.strides;
-            pipeline->topology = request.topology;
-            pipeline->rangeContext = capture->rangeContext;
-            // Prepare once for the exact original shader leases. The existing
-            // Present caller holds ownerMutex: never call AcquireShaderSource
-            // (which takes that lock again) or run tools from a draw.
-            // Never prepend PS commands before an explicit draw inside VS PRE.
-            PreparedVertexShader vertexEntry;
-            ShaderIdentity pixelIdentity; pixelIdentity.knowledge = Knowledge::Null;
-            if (request.ps) pixelIdentity = request.ps->identity;
-            PreparedPixelShader pixelEntry;
-            {
-                ComPtr<ID3D11PixelShader> originalPixel;
-                ComPtr<ID3D11VertexShader> originalVertex;
-                if (!shaderTools || FAILED(request.vs->shader.As(&originalVertex)) ||
-                    (request.ps && FAILED(request.ps->shader.As(&originalPixel))))
-                { if (!request.observerOnly) accepting = false; root.Message("Unsupported: original VS/PS shader/toolchain owner missing"); return; }
-                std::uint64_t nesting = 0;
-                if (!capture->hooks.enter || !capture->hooks.leave || !capture->hooks.internal ||
-                    !EnterInternal(capture->context.Get(), nesting))
-                { if (!request.observerOnly) accepting = false; root.Message("Unsupported: shader preparation requires existing internal suppression"); return; }
-                struct Leave { Session& s; std::uint64_t n; ~Leave() { s.LeaveInternal(s.capture->context.Get(), n); } } leave{*this, nesting};
-                if (!InternalActive(capture->context.Get()))
-                { if (!request.observerOnly) accepting = false; root.Message("Unsupported: shader preparation suppression is inactive"); return; }
-                vertexEntry = shaderTools->PrepareVertex(request.vs->source, request.vs->identity,
-                    request.vs->model, capture->device.Get(), originalVertex.Get(), generation, Ids());
-                pixelEntry = shaderTools->Prepare(request.ps ? request.ps->source : nullptr, pixelIdentity,
-                    request.ps ? request.ps->model : ShaderModel::Unknown, capture->device.Get(), originalPixel.Get(), generation, Ids());
-            }
-            if (!vertexEntry || !pixelEntry)
-            {
-                if (!request.observerOnly) accepting = false;
-                root.DiagnosticMessage(!vertexEntry ? vertexEntry.diagnostics : pixelEntry.diagnostics); return;
-            }
-            // Existing proven GS/SO passthrough remains available only with no
-            // required GS override. HS/DS and unknown GS are refused at Raster.
-            if (request.gs && plan->Candidates(request.gs->identity.hash, true).second)
-            { if (!request.observerOnly) accepting = false; root.Message("Unsupported: bound GS has a required shader entry; automatic GS scheduling is not implemented"); return; }
-            const auto total = vertexEntry.link.count + pixelEntry.link.count;
-            if (total > pipeline->programs.size() || total > plan->Limits().matchesPerCheck)
-            { if (!request.observerOnly) accepting = false; root.Message("Unsupported: complete VS/PS entry exceeds fixed invocation capacity"); return; }
-            pipeline->vertexEntry = std::move(vertexEntry.link);
-            pipeline->pixelEntry = std::move(pixelEntry.link);
-            pipeline->pixelReplacement = std::move(pixelEntry.replacement);
-            pipeline->vertexReplacement = std::move(vertexEntry.replacement);
-            std::copy_n(pipeline->vertexEntry.programs.data(), pipeline->vertexEntry.count, pipeline->programs.data());
-            std::copy_n(pipeline->pixelEntry.programs.data(), pipeline->pixelEntry.count,
-                pipeline->programs.data() + pipeline->vertexEntry.count);
-            pipeline->programCount = total;
-            LayoutRequest layout;
-            layout.contract = Ids(); layout.source = plan->Programs()[selected].source;
-            layout.vertexShaderHash = request.vs->identity.hash;
-            layout.elements = request.layout->elements; layout.strides = request.strides;
-            auto compiled = CompileLayout(std::move(layout));
-            if (!compiled) { if (!request.observerOnly) accepting = false; root.DiagnosticMessage(compiled.diagnostics); return; }
-            std::vector<D3D11_INPUT_ELEMENT_DESC> actual;
-            for (const auto& e : request.layout->elements)
-                actual.push_back({e.semantic.c_str(), e.semanticIndex, e.format, e.slot, e.offset, D3D11_INPUT_PER_VERTEX_DATA, 0});
-            pipeline->contract = std::move(compiled.layout);
-            pipeline->qualified = pipeline->contract->Qualify(request.layout->id, capture->generation, actual.data(),
-                static_cast<UINT>(actual.size()), request.vs->identity);
-            auto cache = CreateDrawCache(plan, pipeline->contract, request.topology, generation);
-            if (!cache || pipeline->qualified.knowledge != Knowledge::Known)
-            { if (!request.observerOnly) accepting = false; root.DiagnosticMessage(cache.diagnostics); return; }
-            pipeline->cache = std::move(cache.cache);
-            const bool hasReplacement = bool(pipeline->pixelReplacement) || bool(pipeline->vertexReplacement);
-            slot = std::move(pipeline); observerRefusal.prepared = true;
-            root.Message(hasReplacement ?
-                "Prepared typed VS/PS5.0 IniParams consumers; original input layout/signatures preserved; render acceptance pending" :
-                "Ready for exact Draw/DrawIndexed with original VS inputs; full MOD/render/performance acceptance pending"); return;
+            // Preparation did not submit any work. Refuse only this exact key.
+            pipelines.Publish(request, {}, request.use, invocation);
+            if (request.use != PipelineUse::Observer &&
+                (request.use == PipelineUse::StreamProducer || pipelines.refusals <= 20 || pipelines.refusals % 256 == 0))
+                LOG_WARN("MI pipeline preparation refused: pid={} capture={} session={} vs={:016X} ps={:016X} gs={:016X}: {}",
+                    GetCurrentProcessId(), capture->generation, generation, request.vs ? request.vs->identity.hash : 0,
+                    request.ps ? request.ps->identity.hash : 0, request.gs ? request.gs->identity.hash : 0, root.observation.message);
+            return;
         }
-        if (!request.observerOnly) accepting = false; root.Message("Unsupported: selected component exceeds fixed exact-pipeline capacity");
+        const bool hasReplacement = bool(pipeline->pixelReplacement) || bool(pipeline->vertexReplacement);
+        pipelines.Publish(request, std::move(pipeline), request.use, invocation);
+        root.Message(hasReplacement ?
+            "Prepared typed VS/PS5.0 IniParams consumers; original input layout/signatures preserved; render acceptance pending" :
+            "Ready for exact Draw/DrawIndexed with original VS inputs; full MOD/render/performance acceptance pending");
     }
     static bool Read(void* self, Target t, Binding& b) noexcept
     { return static_cast<Session*>(self)->CurrentBinding(t, b); }
@@ -1763,6 +3468,33 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         // These IDs remain absent from any bindable/stable-read capability.
         if (s.indexKnown && Same(b, s.snapshot.indexBinding) && s.DescribeGameIndex(b, g))
         { r = g.value.identity; return true; }
+        // Only references authenticated by the current draw's getters may
+        // contribute descriptor matches when no content lease is available.
+        if (const auto* ref = s.FindGameReference(b); ref && !ref->metadata->Unavailable() &&
+            s.Current(s.capture->device.Get(), s.capture->context.Get(), s.snapshot.epochs))
+        {
+            const auto& owner = *ref->metadata;
+            r = GameIdentity(owner);
+            if (!b.view && !owner.buffer && r.knowledge == Knowledge::Known) return true;
+            if (r.knowledge != Knowledge::Known)
+            {
+                r = {};
+                r.knowledge = Knowledge::Known; r.origin = ResourceOrigin::Game;
+                r.kind = owner.buffer ? IdentityKind::Buffer : IdentityKind::Texture2D;
+                r.object = owner.readObject; r.deviceGeneration = owner.readGeneration;
+                r.descriptorGeneration = 1; // the creation object's descriptor is immutable
+                r.buffer = owner.bufferDesc; r.texture = owner.textureDesc;
+            }
+            // Preserve an authenticated creation/current hash for metadata
+            // predicates. This is deliberately not a read lease: content and
+            // GPU ordering remain unknown, so ResolveGame still refuses any
+            // operation that would sample or replace the resource. A tracked
+            // texture update already revokes hashKnown in IdentityRecord, and
+            // descriptor-only registrations have creationHashKnown=false.
+            r.hashKnown = r.hashKnown && r.creationHashKnown;
+            r.contentKnown = r.gpuOrdered = false;
+            return true;
+        }
         if (b.view && s.Current(s.capture->device.Get(), s.capture->context.Get(), s.snapshot.epochs))
         {
             const auto view = s.capture->outputViewIds.Find(b.view);
@@ -1812,17 +3544,14 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         const auto misc = identity.kind == IdentityKind::Buffer ? identity.buffer.MiscFlags : identity.texture.MiscFlags;
         if ((binds & writes) || (misc & shared) || identity.kind == IdentityKind::Unknown) return false;
         const auto candidates = p.Candidates(identity.upstreamHash, false);
-        const DescriptorMatches* descriptors = nullptr;
+        const DescriptorPrograms* descriptors = nullptr;
         // Existing texture descriptor rules apply only to OM output views;
         // this narrow observer admits IB/VB/VS-SRV/PS-SRV metadata, never OM.
-        const bool descriptorRules = identity.kind == IdentityKind::Buffer && p.BufferDescriptorCandidates().second != 0;
+        const bool descriptorRules = identity.kind == IdentityKind::Buffer && self.bufferDescriptors.Active();
         if (descriptorRules)
         {
-            descriptors = Descriptors(&self, query.binding);
-            if (!descriptors || !descriptors->ready || descriptors->overflow ||
-                descriptors->planGeneration != self.generation || descriptors->object != identity.object ||
-                descriptors->deviceGeneration != identity.deviceGeneration ||
-                descriptors->descriptorGeneration != identity.descriptorGeneration) return false;
+            descriptors = self.bufferDescriptors.Find(identity);
+            if (!descriptors || descriptors->overflow) return false;
         }
         const auto append = [&](const OverrideSpec& spec) noexcept {
             if (!query.draw->drawIndexed && (spec.hasFirstIndex || spec.hasIndexCount)) return false;
@@ -1851,8 +3580,9 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         return self.CurrentBinding(target, binding);
     }
     enum class ObserverIngress { None, CpuPending, Packet };
-    ObserverIngress ObserveUnselected(const std::shared_ptr<Shader>& vertex,
-                                     const std::shared_ptr<Shader>& pixel, RasterReturnScope* returned) noexcept
+    ObserverIngress ObserveUnselected(const std::shared_ptr<const Shader>& vertex,
+                                     const std::shared_ptr<const Shader>& pixel, RasterReturnScope* returned,
+                                     bool& privateCompute) noexcept
     {
         struct Probe { Target target; bool known = false, candidate = false; };
         std::array<Probe, RasterObservers::TargetCapacity> probes{};
@@ -1889,7 +3619,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             return probe.candidate;
         };
         std::array<ProgramInvocation, GimiCachedMatches> roots{};
-        unsigned rootCount = 0; bool packet = false, overflow = false;
+        unsigned rootCount = 0; bool packet = false, overflow = false, privateOnly = true, computes = false;
         if (root.loaded != contractRevision.load(std::memory_order_acquire)) return ObserverIngress::None;
         const auto append = [&](const RasterObservers::Root& root, bool exact) noexcept {
             bool hit = exact;
@@ -1899,6 +3629,8 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             if (spec && !spec->MatchesDraw(snapshot.drawIndexed, snapshot.draw.firstIndex, snapshot.draw.indexCount)) return;
             if (rootCount == roots.size() || rootCount == plan->Limits().matchesPerCheck) { overflow = true; return; }
             roots[rootCount++] = {root.program, {}}; packet |= root.packet;
+            privateOnly &= exact && root.privateOnly;
+            computes |= root.computes;
         };
         // The same physical stage order as the original automatic link. Only
         // subscriptions actually triggered by an exact shader/resource run.
@@ -1907,7 +3639,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             if (!shader || shader->identity.knowledge != Knowledge::Known || !shader->plain ||
                 shader->identity.generation != capture->generation || shader->model == ShaderModel::Unknown) continue;
             const auto routes = observers.For(shader->identity.hash, shader->model);
-            if (routes.exact) append(*routes.exact, true);
+            if (routes.exact) for (const auto& root : *routes.exact) append(root, true);
             if (routes.model) for (const auto& root : *routes.model) append(root, false);
         }
         if (overflow || requirementOverflow) { ++root.observation.unknown; root.Message("Unsupported: complete independent observation exceeds original root capacity"); return ObserverIngress::None; }
@@ -1915,7 +3647,11 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         observerRequiredRoot = roots[0].program;
         std::sort(observerRequirements.begin(), observerRequirements.begin() + observerRequirementCount,
             [&](const auto& a, const auto& b) { return plan->OverrideForProgram(a.program) < plan->OverrideForProgram(b.program); });
-        if (packet) return ObserverIngress::Packet; // real reader/tape preflight below, never CPU-skip GPU commands
+        if (packet)
+        {
+            privateCompute = privateOnly && computes && buffers;
+            return ObserverIngress::Packet;
+        }
         if (!returned || !commands->CanInitialize() || !Current(capture->device.Get(), capture->context.Get(), snapshot.epochs))
             return ObserverIngress::None;
         CommandQueries queries; queries.context = this; queries.readBinding = &ObservationBinding;
@@ -1947,6 +3683,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         // It commits this journal only after its own original actually returns.
         return ObserverIngress::CpuPending;
     }
+    bool Dispatch(ID3D11DeviceContext*, UINT, UINT, UINT, Dx11OriginalDispatch);
     bool Raster(ID3D11DeviceContext* c, UINT count, UINT first, INT base, bool indexed,
                 Dx11OriginalDrawIndexed original, Dx11OriginalDraw originalDraw, bool instanced = false,
                 UINT instances = 1, UINT firstInstance = 0, Dx11OriginalDrawIndexedInstanced originalInstanced = nullptr,
@@ -1959,16 +3696,19 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         { root.Message("UNKNOWN: authentic indexed-instanced trampoline/typed observer bridge unavailable; original call preserved"); return false; }
         if (!accepting || !commands || !executor || (instanced ? !originalInstanced : indexed ? !original : !originalDraw) ||
             c != capture->context.Get() || GetCurrentThreadId() != thread) return false;
-        if (!selectedCount) return false;
+        HookCpuTiming::Scope timing(HookCpuTiming::Stage::MiRaster);
+        if (!selectedCount && !packageSelection) return false;
         const bool shaderTarget = shaderSelection;
         const auto eligible = [&](const SelectedOverride& entry) noexcept {
             return entry.spec->MatchesDraw(indexed, first, count);
         };
         const auto selectionEnd = selectedOverrides.begin() + selectedCount;
-        const bool selectionRange = std::any_of(selectedOverrides.begin(), selectionEnd, eligible);
+        const bool selectionRange = packageSelection || std::any_of(selectedOverrides.begin(), selectionEnd, eligible);
         if (!selectionRange && !observers.Active()) return false;
         if (!count || invocation >= UINT64_MAX - 1) return false;
         ++invocation;
+        meshRule = InvalidId;
+        GameReferenceScope gameScope{*this};
         snapshot = {}; snapshot.immediate = true; snapshot.drawIndexed = indexed; snapshot.draw.drawIndexed = indexed;
         snapshot.draw.instanced = instanced; snapshot.draw.instanceCount = instances; snapshot.draw.firstInstance = firstInstance;
         // Stamp the authentic outer boundary once. Nested run/check/replacement
@@ -1978,6 +3718,8 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         if (indexed) { snapshot.draw.firstIndex = first; snapshot.draw.indexCount = count; snapshot.draw.baseVertex = base; }
         else { snapshot.draw.firstVertex = first; snapshot.draw.vertexCount = count; }
         snapshot.draw.thisTarget = ingresses[0]; // automatic programs supply their own stage target
+        drawResourceGap = captureRouting.ResourceGapEpoch(capture->routeSlot);
+        drawStreamGap = captureRouting.StreamGapEpoch(capture->routeSlot);
         drawInvalidation = capture->invalidation;
         drawVertexReadRevision = capture->vertexReadRevision;
         // Cache keys include the actual complete qualified IA/shader/resource
@@ -1985,15 +3727,56 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         // on every invocation (which would defeat positive/negative caching).
         snapshot.epochs = {generation, consumer, capture->generation, capture->generation, drawInvalidation};
         pixelKnown.fill(false); vertexTextureKnown.fill(false); vertexKnown.fill(false); indexKnown = false; outputKnown.fill(false);
+        outputFailure = {};
+        ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps; ComPtr<ID3D11InputLayout> layout;
+        ComPtr<ID3D11GeometryShader> gs;
+        ComPtr<ID3D11HullShader> hs; ComPtr<ID3D11DomainShader> ds;
+        c->VSGetShader(&vs, nullptr, nullptr); c->PSGetShader(&ps, nullptr, nullptr);
+        const auto vertex = FindGameShader(vs.Get(), capture->generation);
+        const auto pixel = FindGameShader(ps.Get(), capture->generation);
+        if (vertex) snapshot.vertexShader = vertex->identity;
+        if (pixel) snapshot.pixelShader = pixel->identity;
+        else if (!ps) snapshot.pixelShader.knowledge = Knowledge::Null;
+        std::shared_ptr<const Layout> gameLayout;
+        if (packageSelection)
+        {
+            c->IAGetInputLayout(&layout);
+            gameLayout = FindGameLayout(layout.Get(), capture->generation);
+        }
+        const PackageDrawInputs packageInputs{gameLayout && !gameLayout->failure ? ReadVertexSlots(*gameLayout, vertex.get()) : 0,
+            vertex.get(), pixel.get(), indexed};
         struct IngressSnapshot
         {
             MatchSubject subject;
             bool captured = false, candidate = false;
         };
-        std::array<IngressSnapshot, MaxOverrideRequirements> inputs{};
+        std::optional<std::array<IngressSnapshot, MaxOverrideRequirements>> selectedInputs;
+        if (!packageSelection) selectedInputs.emplace();
         bool hasCandidate = shaderTarget && selectionRange;
         bool selectionUnknown = false;
-        if (!shaderTarget && selectionRange)
+        if (packageSelection)
+        {
+            CapturePackageTextures(packageInputs);
+            // An unqualified binding cannot seed a candidate. Actual Check still
+            // authenticates every binding it reaches, including non-candidates.
+            for (unsigned i = 0; i < ingressCount; ++i)
+            {
+                const auto target = ingresses[i];
+                std::uint32_t hash = 0;
+                if (!packageInputs.Uses(target) || !PackageIngressHash(target, hash)) continue;
+                const auto [rules, size] = plan->Candidates(hash, false);
+                for (std::size_t n = 0; n < size; ++n)
+                    if ((selectionPrograms[rules[n].program] & SelectPackageCheck) && rules[n].MatchesDraw(indexed, first, count))
+                    {
+                        hasCandidate = true; ++admission.candidates;
+                        const bool meshIngress = indexed ? target.kind == TargetKind::IndexBuffer :
+                            target.kind == TargetKind::VertexBuffer && target.index == 0;
+                        if (meshIngress) meshRule = rules[n].program;
+                        break;
+                    }
+            }
+        }
+        else if (!shaderTarget && selectionRange)
         {
             // Read only requested targets with a range-eligible selection.
             // Unknown ingress cannot be silently dropped to run a partial tape;
@@ -2002,112 +3785,236 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             for (auto it = selectedOverrides.begin(); it != selectionEnd; ++it)
             {
                 if (!eligible(*it)) continue;
-                auto& input = inputs[it->ingress];
+                admission.expectedHash=it->spec->hash;
+                auto& input = (*selectedInputs)[it->ingress];
+                const bool index = ingresses[it->ingress].kind == TargetKind::IndexBuffer;
+                if (index)
+                {
+                    indexAdmission.first = first; indexAdmission.count = count;
+                    indexAdmission.expected = it->spec->hash;
+                }
                 if (!input.captured)
                 {
                     input.subject.target = ingresses[it->ingress];
-                    if (!CurrentBinding(input.subject.target, input.subject.binding) ||
-                        !Identity(this, input.subject.binding, input.subject.resource))
+                    if (!ReadBinding(input.subject.target, input.subject.binding, index))
                     { ++root.observation.unknown; selectionUnknown = true; continue; }
-                    if (input.subject.resource.kind == IdentityKind::Buffer)
-                        input.subject.descriptors = Descriptors(this, input.subject.binding);
+                    if (!Identity(this, input.subject.binding, input.subject.resource))
+                    {
+                        if (index)
+                        {
+                            indexAdmission.last = IndexAdmission::InvalidIdentity;
+                            ++indexAdmission.counts[static_cast<unsigned>(indexAdmission.last)];
+                        }
+                        else BindingFailure(5);
+                        ++root.observation.unknown; selectionUnknown = true; continue;
+                    }
                     input.captured = true;
                 }
                 const auto& identity = input.subject.resource;
+                if (index)
+                {
+                    indexAdmission.actual = identity.hashKnown ? identity.upstreamHash : 0;
+                    indexAdmission.contentKnown = identity.contentKnown;
+                    indexAdmission.last = identity.knowledge == Knowledge::Null ? IndexAdmission::Null :
+                        !identity.hashKnown ? IndexAdmission::NoHash :
+                        identity.upstreamHash == it->spec->hash ? IndexAdmission::Hit : IndexAdmission::Miss;
+                    ++indexAdmission.counts[static_cast<unsigned>(indexAdmission.last)];
+                }
+                if (identity.knowledge == Knowledge::Known && identity.hashKnown)
+                {
+                    ++admission.hashes;
+                    if (identity.upstreamHash != it->spec->hash)
+                    { ++admission.misses; admission.lastMissHash=identity.upstreamHash; }
+                }
                 if (identity.knowledge == Knowledge::Known && identity.hashKnown &&
                     identity.origin == ResourceOrigin::Game && identity.upstreamHash == it->spec->hash)
-                    input.candidate = hasCandidate = true;
+                { input.candidate = hasCandidate = true; ++admission.candidates; }
             }
         }
-        ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps; ComPtr<ID3D11InputLayout> layout;
-        ComPtr<ID3D11GeometryShader> gs;
-        ComPtr<ID3D11HullShader> hs; ComPtr<ID3D11DomainShader> ds;
-        c->VSGetShader(&vs, nullptr, nullptr); c->PSGetShader(&ps, nullptr, nullptr);
-        const auto vertex = capture->shaders.Find(Pointer(vs.Get()));
-        const auto pixel = capture->shaders.Find(Pointer(ps.Get()));
-        if (vertex) snapshot.vertexShader = vertex->identity;
-        if (pixel) snapshot.pixelShader = pixel->identity;
-        else if (!ps) snapshot.pixelShader.knowledge = Knowledge::Null;
         if (shaderTarget && hasCandidate)
         {
-            auto& subject = inputs[0].subject; subject.target = ingresses[0];
+            auto& input = (*selectedInputs)[0];
+            auto& subject = input.subject; subject.target = ingresses[0];
             hasCandidate = CurrentBinding(subject.target, subject.binding) &&
                 ShaderQuery(this, subject.target, subject.binding, subject.shader) &&
                 subject.shader.hash == selectedOverrides[0].spec->hash;
-            inputs[0].captured = inputs[0].candidate = hasCandidate;
+            input.captured = input.candidate = hasCandidate;
         }
         // Preserve the original all-ingress rejection for a selected tape.
         // A known nonselected observation can still be independent of unknown
         // unrelated selection metadata, guarded against all replacement effects.
+        if (hasCandidate) ++selectedRaster.candidates;
         if (hasCandidate && selectionUnknown) return false;
+        auto* mesh = meshRule < meshSamples.size() ? &meshSamples[meshRule] : nullptr;
+        if (mesh) ++mesh->matched;
         const bool observing = !hasCandidate;
-        if (observing && ObserveUnselected(vertex, pixel, returned) != ObserverIngress::Packet) return false;
+        bool streamProbe = false;
+        if (!indexed && !ps && vertex)
+        {
+            c->GSGetShader(&gs, nullptr, nullptr);
+            if (gs)
+            {
+                c->IAGetPrimitiveTopology(&snapshot.topology);
+                streamProbe = snapshot.topology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
+            }
+        }
+        bool trackMeshAttempt = false;
+        const auto noteStream = [&](StreamAdmission step, const Dx11ExecutionResult* result = nullptr) {
+            if (!streamProbe) return;
+            constexpr std::array<std::string_view, static_cast<unsigned>(StreamAdmission::Count)> stages{
+                "no-candidate", "stage-contract", "missing-identity", "input-contract", "vertex-binding",
+                "pipeline-pending", "pipeline-refused", "no-commands", "packet-busy", "execute", "submitted"};
+            const auto stage = static_cast<unsigned>(step);
+            if (trackMeshAttempt)
+                for (const auto& output : capture->streamTargets) if (output)
+                    output->meshAttempt = {generation, meshFrame, invocation, meshRule, stages[stage]};
+            const bool firstStage = ++streamAdmission[stage] == 1;
+            if (meshRule != InvalidId ? !FirstMeshSample(meshRule, stage) : !firstStage) return;
+            const auto geom = FindGameShader(gs.Get(), capture->generation);
+            const auto& position = snapshot.vertexIdentities[0];
+            const auto& blend = snapshot.vertexIdentities[1];
+            LOG_INFO("MI stream producer: pid={} session={} vs={:016X} gs={:016X} first={} count={} vb0={:08X}/{} vb1={:08X}/{} stage={} execution={} prepare={} reason={} slot={} detail={} reader={} readerObject={} frame={} draw={} rule={}",
+                GetCurrentProcessId(), generation, vertex->identity.hash, geom ? geom->identity.hash : 0,
+                first, count, position.upstreamHash, position.hashKnown, blend.upstreamHash, blend.hashKnown,
+                stages[stage], result ? static_cast<unsigned>(result->error) : 0,
+                result ? static_cast<unsigned>(result->prepared.error) : 0,
+                result && result->failureReason ? result->failureReason : "none",
+                result ? result->failureSlot : UINT_MAX, result ? result->failureDetail : 0,
+                result && vertexReaderRefusal ? vertexReaderRefusal : "none", result && vertexReaderRefusal ? vertexReaderObject : 0,
+                meshFrame, invocation,
+                meshRule != InvalidId ? plan->Programs()[meshRule].name : "unknown");
+        };
+        bool privateCompute = false;
+        if (observing)
+        {
+            noteStream(StreamAdmission::NoCandidate);
+            if (ObserveUnselected(vertex, pixel, returned, privateCompute) != ObserverIngress::Packet) return false;
+            streamProbe = false; // observation is not a replacement attempt
+        }
         // Only an actual resource observation that needs GPU-visible parameter
         // effects reaches the existing whole pipeline/reader/packet path.
-        if (indexed)
+        if (indexed && !privateCompute)
         {
             Binding binding;
-            if (!CurrentBinding({TargetKind::IndexBuffer, 0}, binding)) { ++root.observation.unknown; return false; }
+            if (!CurrentBinding({TargetKind::IndexBuffer, 0}, binding))
+            { ++root.observation.unknown; return SrmiFallback("index-binding"); }
         }
-        c->IAGetInputLayout(&layout);
+        if (!packageSelection)
+        {
+            c->IAGetInputLayout(&layout);
+            gameLayout = FindGameLayout(layout.Get(), capture->generation);
+        }
         c->HSGetShader(&hs, nullptr, nullptr); c->DSGetShader(&ds, nullptr, nullptr);
-        c->GSGetShader(&gs, nullptr, nullptr);
+        if (!gs) c->GSGetShader(&gs, nullptr, nullptr);
         if (hs || ds)
-        { ++root.observation.unknown; root.Message("Unsupported: bound HS/DS has no authenticated automatic-stage contract"); return false; }
-        const auto input = capture->layouts.Find(Pointer(layout.Get()));
-        const auto geometry = capture->shaders.Find(Pointer(gs.Get()));
+        { noteStream(StreamAdmission::StageContract); ++root.observation.unknown; root.Message("Unsupported: bound HS/DS has no authenticated automatic-stage contract"); return SrmiFallback("tessellation"); }
+        const auto geometry = FindGameShader(gs.Get(), capture->generation);
         if (gs && (!geometry || !geometry->stream.qualified || !capture->streamCoverage))
-        { ++root.observation.unknown; root.Message("Unsupported: unknown GS/SO automatic-stage contract"); return false; }
-        if (!vertex || (ps && !pixel) || !input) { ++root.observation.unknown; return false; }
+        { noteStream(StreamAdmission::StageContract); ++root.observation.unknown; root.Message("Unsupported: unknown GS/SO automatic-stage contract"); return SrmiFallback("geometry-stage"); }
+        trackMeshAttempt = streamProbe && meshRule != InvalidId && geometry && drawStreamGap == capture->streamBindingGap;
+        if (trackMeshAttempt)
+            for (const auto& output : capture->streamTargets) if (output)
+                output->packageProducerSession = generation;
+        if (!vertex || (ps && !pixel) || !gameLayout)
+        { noteStream(StreamAdmission::MissingPipelineIdentity); ++admission.pipelineMissing; ++root.observation.unknown; return SrmiFallback("pipeline-identity"); }
         snapshot.vertexShader = vertex->identity;
         if (pixel) snapshot.pixelShader = pixel->identity;
         else snapshot.pixelShader.knowledge = Knowledge::Null;
         ++root.observation.matched;
         c->IAGetPrimitiveTopology(&snapshot.topology);
-        if ((snapshot.topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && snapshot.topology != D3D11_PRIMITIVE_TOPOLOGY_POINTLIST) ||
-            !vertex->inputs.qualified || (pixel && !pixel->plain) || !input->exact)
-        { if (!observing) accepting = false; root.Message("Unsupported: matched component has unqualified original VS inputs, layout or topology"); return false; }
+        const bool supportedTopology = snapshot.topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+            snapshot.topology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
+        const unsigned rejected = (supportedTopology ? 0u : 1u) | (vertex->inputs.qualified ? 0u : 2u) |
+            (!pixel || pixel->plain ? 0u : 4u) | (gameLayout->failure ? 8u : 0u);
+        if (rejected)
+        {
+            noteStream(StreamAdmission::InputContract);
+            ++root.observation.unknown;
+            if (!observing)
+            {
+                char detail[160]{};
+                std::snprintf(detail, sizeof(detail), "Unsupported draw: topology=%u VS=%s PS=%s layout=%s",
+                    unsigned(snapshot.topology), vertex->inputs.qualified ? "ok" : vertex->vertexInputFailure,
+                    pixel && !pixel->plain ? pixel->pixelInputFailure : "ok", gameLayout->failure ? gameLayout->failure : "ok");
+                root.Message(detail);
+                if (rejected & ~loggedRasterRejections)
+                {
+                    loggedRasterRejections |= rejected;
+                    LOG_WARN("MI draw rejected: pid={} capture={} session={} draw={} vs={:016X} ps={:016X} layoutId={} reason={} "
+                        "VS(linkage={},reflect=0x{:08X},desc=0x{:08X},version=0x{:X},interfaces={}) "
+                        "PS(linkage={},reflect=0x{:08X},desc=0x{:08X},version=0x{:X},interfaces={})",
+                        GetCurrentProcessId(), capture->generation, generation, invocation, vertex->identity.hash,
+                        pixel ? pixel->identity.hash : 0, gameLayout->id, detail,
+                        vertex->creationLinkage, unsigned(vertex->reflectResult), unsigned(vertex->descResult),
+                        vertex->reflectedVersion, vertex->interfaceSlots,
+                        pixel && pixel->creationLinkage, pixel ? unsigned(pixel->reflectResult) : 0u,
+                        pixel ? unsigned(pixel->descResult) : 0u, pixel ? pixel->reflectedVersion : 0u,
+                        pixel ? pixel->interfaceSlots : 0u);
+                }
+            }
+            return SrmiFallback("input-contract", rejected);
+        }
         std::array<UINT, GimiVertexSlots> strides{};
-        for (UINT slot = 0; slot < GimiVertexSlots; ++slot) if (input->slots & (1u << slot))
+        const auto vertexSlots = ReadVertexSlots(*gameLayout, vertex.get());
+        for (UINT slot = 0; slot < GimiVertexSlots; ++slot) if (vertexSlots & (1u << slot))
         {
             Binding binding;
-            if (!CurrentBinding({TargetKind::VertexBuffer, slot}, binding)) { ++root.observation.unknown; return false; }
+            const Target target{TargetKind::VertexBuffer, slot};
+            if (!(privateCompute ? CurrentMetadataBinding(target, binding) : CurrentBinding(target, binding)))
+            {
+                noteStream(StreamAdmission::VertexBinding);
+                if (indexed && mesh && FirstMeshSample(meshRule, static_cast<unsigned>(StreamAdmission::Count) + 1))
+                {
+                    ComPtr<ID3D11Buffer> buffer; UINT stride = 0, offset = 0;
+                    c->IAGetVertexBuffers(slot, 1, &buffer, &stride, &offset);
+                    const auto owner = FindGameResource(buffer.Get(), capture->generation);
+                    LOG_INFO("MI indexed vertex read refused: session={} frame={} draw={} rule={} first={} count={} slot={} stride={} offset={} tracked={} object={} revision={} writerFrame={} writerRevision={} currentWrite={} unavailable={} missedWrite={}",
+                        generation, meshFrame, invocation, plan->Programs()[meshRule].name, first, count, slot, stride, offset,
+                        bool(owner), owner ? owner->readObject : 0, owner ? owner->gpuRevision : 0,
+                        owner ? owner->dispatchWrite.frame : 0, owner ? owner->dispatchWrite.revision : 0,
+                        owner && owner->HasDispatchWrite(generation, meshFrame), owner && owner->Unavailable(),
+                        owner && owner->dispatchWriteMissed.load(std::memory_order_acquire));
+                }
+                ++root.observation.unknown; return SrmiFallback("vertex-binding", 0, slot);
+            }
             strides[slot] = binding.stride;
         }
-        currentPipeline.reset();
-        for (const auto& p : pipelines)
-            if (p && p->input == input && p->vs == vertex && p->ps == pixel && p->strides == strides &&
-                p->topology == snapshot.topology && p->gs == geometry) { currentPipeline = p; break; }
-        if (!currentPipeline)
+        const PipelineKey key{gameLayout, vertex, pixel, strides, snapshot.topology, geometry};
+        const auto use = observing ? PipelineUse::Observer :
+            streamProbe ? PipelineUse::StreamProducer : PipelineUse::Replacement;
+        const auto* entry = pipelines.Find(key, use, invocation);
+        if (!entry)
         {
-            if (observing)
+            noteStream(StreamAdmission::PipelinePending);
+            if (!observing) ++selectedRaster.pipelineMiss;
+            if (mesh) ++mesh->pipelineMiss;
+            if (!witness.originalVertex || witness.use < use)
             {
-                for (unsigned i = 0; i < observerRefusalCount; ++i)
-                {
-                    const auto& refused = observerRefusals[i];
-                    if (refused.layout == input && refused.vs == vertex && refused.ps == pixel &&
-                        refused.strides == strides && refused.topology == snapshot.topology && refused.gs == geometry) return false;
-                }
-                if (observerRefusalCount == observerRefusals.size()) return false;
+                witness = {key, vs, ps, use};
+                root.Message("UNKNOWN: exact pipeline queued for Present preparation");
             }
-            if (!witness.pending) witness = {true, input, vertex, pixel, strides, snapshot.topology, geometry, observing};
-            root.Message("UNKNOWN: exact pipeline queued for Present preparation"); return false;
+            return SrmiFallback("pipeline-pending");
         }
+        currentPipeline = entry->pipeline;
+        if (!currentPipeline)
+        { noteStream(StreamAdmission::PipelineRefused); if (!observing) ++selectedRaster.pipelineRefused; return SrmiFallback("pipeline-refused"); }
         snapshot.layout = currentPipeline->qualified;
-        if (indexed)
+        if (indexed && !privateCompute)
         {
             Dx11RetainedBinding index;
             if (!ResolveGame(snapshot.indexBinding, index) || !Indices(index.value,
                 static_cast<DXGI_FORMAT>(snapshot.indexBinding.format), snapshot.indexBinding.offset,
-                first, count, snapshot.indices)) return false;
+                first, count, snapshot.indices)) return SrmiFallback("index-window");
         }
         // The cache is direct-mapped. Validate each entry against its complete
         // sibling result before the next ingress can evict the slot. Retain only
         // fixed numeric requirements, not references into that mutable cache.
         std::array<bool, MaxComponentSelections> selectedMatches{};
-        for (std::uint32_t i = 0; !observing && i < ingressCount; ++i) if (inputs[i].candidate)
+        std::array<OverrideRequirement, MaxOverrideRequirements> required{};
+        std::uint32_t requiredCount = 0;
+        for (std::uint32_t i = 0; !observing && selectedInputs && i < ingressCount; ++i) if ((*selectedInputs)[i].candidate)
         {
-            const auto& subject = inputs[i].subject;
+            const auto& subject = (*selectedInputs)[i].subject;
             const auto& matches = currentPipeline->cache->Lookup(true, snapshot, subject);
             if (matches.status != MatchStatus::Matched)
             { ++root.observation.unknown; return false; }
@@ -2124,8 +4031,6 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         // Compact in original Plan order, independently of ingress ordering.
         // CommandState rejects duplicate/out-of-order programs and requires all
         // of these exact bindings to reach real PRE Check in the SAME tape.
-        std::array<OverrideRequirement, MaxOverrideRequirements> required{};
-        std::uint32_t requiredCount = 0;
         for (std::uint32_t n = 0; n < selectedCount; ++n) if (selectedMatches[n])
         {
             // Keep the original interpreter/tape bound. Never truncate a
@@ -2133,18 +4038,46 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             if (requiredCount == required.size())
             { ++root.observation.unknown; root.Message("Unsupported: more than 32 exact requirements on one draw; complete MOD tape refused"); return false; }
             const auto& entry = selectedOverrides[n];
-            const auto& subject = inputs[entry.ingress].subject;
+            const auto& subject = (*selectedInputs)[entry.ingress].subject;
             required[requiredCount++] = {entry.spec->program, subject.target, subject.binding};
         }
-        if (!observing && !requiredCount) return false;
+        if (!observing && !packageSelection && !requiredCount) return false;
         if (!currentPipeline->programCount)
-        { ++root.observation.unknown; root.Message("Unsupported: selected resource has no matched automatic VS/PS entry; TextureOverride is check-only"); return false; }
+        { noteStream(StreamAdmission::NoCommands); ++root.observation.unknown; root.Message("Unsupported: selected resource has no matched automatic VS/PS entry; TextureOverride is check-only"); return SrmiFallback("no-commands"); }
+        const bool rasterSlot = AdmitRasterPacket();
+        const bool useRasterBatch = packageSelection && !observing && !quarantined;
+        const auto packetBusy = [&] {
+            noteStream(StreamAdmission::PacketBusy);
+            if (mesh)
+            {
+                ++mesh->busy;
+                if (indexed && FirstMeshSample(meshRule, static_cast<unsigned>(StreamAdmission::Count)))
+                    LOG_INFO("MI mesh packet busy: pid={} session={} frame={} draw={} rule={} vs={:016X} ps={:016X} first={} count={} batchEligible={}",
+                        GetCurrentProcessId(), generation, meshFrame, invocation, plan->Programs()[meshRule].name,
+                        snapshot.vertexShader.hash, snapshot.pixelShader.hash, first, count, useRasterBatch);
+            }
+            ++root.observation.busy;
+            if (!observing)
+            {
+                ++selectedRaster.executorRefused;
+                selectedRaster.lastError = static_cast<unsigned>(Dx11ExecutionError::Busy);
+                selectedRaster.lastPrepare = 0;
+                selectedRaster.lastVs = snapshot.vertexShader.hash;
+                selectedRaster.lastPs = snapshot.pixelShader.hash;
+            }
+            return SrmiFallback("packet-busy");
+        };
+        const bool skipOnlyUnderPressure = !rasterSlot && useRasterBatch && indexed && mesh;
+        if (!rasterSlot && !useRasterBatch) return packetBusy();
+        const auto packageScope = packageSelection && !observing
+            ? PackageTextureCheckScope{&packageInputs, &PackageDrawInputs::UsesInput, selectionPrograms.data()}
+            : PackageTextureCheckScope{};
         DrawQueryAdapter queries(*currentPipeline->cache, *plan, snapshot,
-            {this, &Read, &Identity, &ShaderQuery, &ShaderFilter, &Descriptors, &ReadConstant, &DrawNativeValue}, true);
+            {this, &Read, &Identity, &ShaderQuery, &ShaderFilter, &OutputDescriptors, &ReadConstant, &DrawNativeValue}, true, packageScope);
         // Resource Lookup above is eligibility only. Actual TextureOverride
         // commands run solely when the ordered shader entry reaches Check.
         // The prepared fixed list gives VS PRE -> PS PRE -> original/skip ->
-        // VS POST -> PS POST through the existing single PrepareDraw tape.
+        // VS POST -> PS POST through the same ordered VM invocation.
         Dx11ExecutionRequest request;
         request.enabled = true; request.device = capture->device.Get(); request.context = c;
         request.commands = commands.get(); request.programs = currentPipeline->programs.data();
@@ -2155,10 +4088,16 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             request.requiredOverrides = observerRequirements.data(); request.requiredOverrideCount = observerRequirementCount;
         }
         else if (shaderTarget) request.requiredProgram = selected; // existing single ShaderOverride contract
+        else if (packageSelection) request.requirePackageCheck = true;
         else { request.requiredOverrides = required.data(); request.requiredOverrideCount = requiredCount; }
         if (!observing) request.selectionPrograms = selectionPrograms.data();
         request.draw = snapshot.draw; request.queries = queries.Commands(); request.statics = statics;
-        request.parameterState = parameterState;
+        request.bufferCompute=buffers;
+        request.privateComputeObservation=privateCompute;
+        request.isolatePackageStream = packageSelection && streamProbe && meshRule != InvalidId;
+        request.skipOnlyUnderPressure = skipOnlyUnderPressure;
+        request.useRasterBatch = useRasterBatch;
+        if (buffers) presentNeeded.store(true,std::memory_order_release);
         request.pipeline = {currentPipeline, currentPipeline->contract, layout.Get(), vs.Get(), ps.Get(),
             currentPipeline->qualified, snapshot.vertexShader, snapshot.pixelShader, snapshot.epochs, snapshot.topology};
         request.pipeline.iniParameterSlotUnused = vertex->iniParameterSlotUnused && (!pixel || pixel->iniParameterSlotUnused);
@@ -2173,21 +4112,103 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             request.pipeline.geometryInputs = &geometry->inputs; request.pipeline.streamContract = &geometry->stream;
         }
         request.resources = this; request.owner = this; request.original = original; request.originalDraw = originalDraw; request.originalInstanced = originalInstanced;
+        vertexReaderRefusal = nullptr;
         const auto result = executor->Execute(request);
+        if (!rasterSlot && (result.error == Dx11ExecutionError::Busy || result.error == Dx11ExecutionError::Retention) &&
+            !result.consumed) return packetBusy();
+        if (mesh)
+        {
+            if (result && result.rasterCalls) ++mesh->submitted;
+            else if (result && result.originalSkipped) ++mesh->skipped;
+            else if (!result) { ++mesh->refused; mesh->failure = result.error; }
+        }
+        if (!observing)
+        {
+            if (result && result.consumed && result.rasterCalls)
+            { noteStream(StreamAdmission::Submitted); ++selectedRaster.submitted; }
+            else if (!result)
+            {
+                noteStream(StreamAdmission::Execute, &result);
+                if (result.error == Dx11ExecutionError::VertexBounds && result.failureReason &&
+                    std::find(reportedVertexBounds.begin(), reportedVertexBounds.end(), result.failureReason) == reportedVertexBounds.end())
+                {
+                    const auto free = std::find(reportedVertexBounds.begin(), reportedVertexBounds.end(), nullptr);
+                    if (free != reportedVertexBounds.end())
+                    {
+                        *free = result.failureReason;
+                        LOG_INFO("MI vertex bounds refused: pid={} session={} vs={:016X} ps={:016X} indexed={} first={} count={} reason={} slot={} detail={} frame={} draw={} action={} program={} command={} phase={} consumed={}",
+                            GetCurrentProcessId(), generation, snapshot.vertexShader.hash, snapshot.pixelShader.hash,
+                            indexed, first, count, result.failureReason, result.failureSlot, result.failureDetail,
+                            meshFrame, invocation, result.action, result.prepared.program, result.prepared.command,
+                            static_cast<unsigned>(result.prepared.phase), result.consumed);
+                    }
+                }
+                ++selectedRaster.executorRefused;
+                selectedRaster.lastError = static_cast<unsigned>(result.error);
+                selectedRaster.lastPrepare = static_cast<unsigned>(result.prepared.error);
+                selectedRaster.lastVs = snapshot.vertexShader.hash;
+                selectedRaster.lastPs = snapshot.pixelShader.hash;
+                const auto& failure = result.prepared;
+                if (result.error == Dx11ExecutionError::Prepare && failure.error == ExecutionError::UnknownBinding)
+                    ReportBindingFailure(result, indexed, first, count);
+            }
+        }
+        if (!observing && result && result.consumed && result.rasterCalls && !currentPipeline->reportedSelectedSubmission)
+        {
+            currentPipeline->reportedSelectedSubmission = true;
+            if (packageSelection)
+                LOG_INFO("MI package raster submitted: pid={} capture={} session={} vs={:016X} ps={:016X} gs={:016X} indexed={} first={} count={} calls={}",
+                    GetCurrentProcessId(), capture->generation, generation, snapshot.vertexShader.hash,
+                    snapshot.pixelShader.hash, geometry ? geometry->identity.hash : 0, indexed, first, count, result.rasterCalls);
+            for (std::uint32_t n = 0; n < selectedCount; ++n) if (selectedMatches[n])
+                LOG_INFO("MI selected raster submitted: pid={} capture={} session={} target={:016X} vs={:016X} ps={:016X} indexed={} first={} count={} calls={} pixelReplacement={} vertexReplacement={}",
+                    GetCurrentProcessId(), capture->generation, generation, selectedOverrides[n].spec->hash,
+                    snapshot.vertexShader.hash, snapshot.pixelShader.hash, indexed, first, count, result.rasterCalls,
+                    bool(currentPipeline->pixelReplacement), bool(currentPipeline->vertexReplacement));
+        }
+        const bool recovered=result && (root.observation.executed==0 || root.observation.lastExecution!=0);
+        root.observation.lastExecution=static_cast<std::uint32_t>(result.error);
+        root.observation.lastAction=result.action;root.observation.lastRasterCalls=result.rasterCalls;
+        root.observation.lastPrepare=static_cast<std::uint32_t>(result.prepared.error);
+        if(recovered)root.Message("MI scene transaction submitted; physical raster diagnostics available; game acceptance pending");
         if (result.consumed) ++root.observation.executed;
         if (!result && !result.quarantined)
         {
+            std::snprintf(root.observation.message,sizeof(root.observation.message),
+                "MI raster rejected before submission: execution=%u action=%u prepare=%u program=%u",
+                static_cast<unsigned>(result.error),result.action,static_cast<unsigned>(result.prepared.error),result.prepared.program);
             if (result.error == Dx11ExecutionError::Busy || result.error == Dx11ExecutionError::Retention) ++root.observation.busy;
             else ++root.observation.unknown;
-            if (result.error == Dx11ExecutionError::VertexConstant && currentPipeline->vertexReplacement &&
+            if (result.consumed)
+            {
+                std::snprintf(root.observation.message,sizeof(root.observation.message),
+                    "MI continuation stopped: execution=%u action=%u prepare=%u program=%u; submitted prefix retained, original not replayed",
+                    static_cast<unsigned>(result.error),result.action,static_cast<unsigned>(result.prepared.error),result.prepared.program);
+            }
+            else if (result.error == Dx11ExecutionError::VertexConstant && currentPipeline->vertexReplacement &&
                 result.vertexConstantSlot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
             {
                 const auto& replacement = *currentPipeline->vertexReplacement;
                 const auto slot = result.vertexConstantSlot;
+                const auto* reason = vertexReaderRefusal ? vertexReaderRefusal : result.vertexConstantReason;
+                const auto& source = replacement.RequiredConstantBytes()[slot] ?
+                    replacement.ConstantLabel(slot) : replacement.SourceLabel();
                 std::snprintf(root.observation.message, sizeof(root.observation.message),
                     "Unsupported: %s VS cb%u relative bytes[0..%u): %s; full tape discarded",
-                    replacement.ConstantLabel(slot).c_str(), slot, replacement.RequiredConstantBytes()[slot],
-                    result.vertexConstantReason ? result.vertexConstantReason : "unknown exact reader owner/range");
+                    source.c_str(), slot, result.vertexConstantRequired,
+                    reason ? reason : "unknown exact reader owner/range");
+                const auto slotBit = std::uint32_t{1} << slot;
+                if (!(currentPipeline->reportedConstantSlots & slotBit))
+                {
+                    currentPipeline->reportedConstantSlots |= slotBit;
+                    const auto& desc = result.vertexConstantDesc;
+                    LOG_WARN("MI VS constant refused: pid={} capture={} session={} selected={} vs={:016X} ps={:016X} indexed={} first={} count={} cb={} requiredBytes={} bufferBytes={} usage={} cpu={} bind={} misc={} stride={} firstConstant={} constantCount={} source={} reason={}",
+                        GetCurrentProcessId(), capture->generation, generation, !observing, snapshot.vertexShader.hash,
+                        snapshot.pixelShader.hash, indexed, first, count, slot, result.vertexConstantRequired,
+                        desc.ByteWidth, unsigned(desc.Usage), desc.CPUAccessFlags, desc.BindFlags, desc.MiscFlags,
+                        desc.StructureByteStride, result.vertexConstantFirst, result.vertexConstantCount,
+                        source, reason ? reason : "unknown");
+                }
             }
             else if (result.error == Dx11ExecutionError::VertexShader && currentPipeline->vertexReplacement)
                 std::snprintf(root.observation.message, sizeof(root.observation.message),
@@ -2196,7 +4217,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             else if (result.error == Dx11ExecutionError::Unsupported)
                 root.Message("Unsupported: original VS input shape or raster state; draw not replaced");
             else if (result.error == Dx11ExecutionError::UnsupportedParameter)
-                root.Message("Unsupported: IniParams immutable page/domain or reserved t120 contract; shader consumer ABI not inferred");
+                root.Message("Unsupported: IniParams reader version/capacity or reserved t120 contract; shader consumer ABI not inferred");
             else if (result.error == Dx11ExecutionError::Raster && !SupportsIndexedInstanced())
                 root.Message("Unsupported: tape requires an authentic indexed-instanced bridge; no command submitted");
             else if (result.error == Dx11ExecutionError::OutlineMaterial)
@@ -2221,120 +4242,114 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
                 root.Message("Unsupported: automatic tape missed required shader entry or exact original-binding PRE Check; complete tape discarded");
         }
         // Important: no fallback after an actual boundary or partial command.
-        return result.consumed;
+        if (result.consumed) return true;
+        return SrmiFallback("executor", unsigned(result.error), result.failureSlot, result.failureReason, result.failureDetail);
     }
 };
 
-Target ParseTrigger(std::string text)
+struct LoadReport
 {
-    text = LowerAscii(Trim(text));
-    if (text == "ib") return {TargetKind::IndexBuffer, 0};
-    if (text == "vs") return {TargetKind::VertexShader, 0};
-    if (text == "ps") return {TargetKind::PixelShader, 0};
-    const auto parse = [&](std::string_view prefix, UINT maximum, TargetKind kind) -> Target {
-        if (!text.starts_with(prefix)) return {};
-        const auto suffix = std::string_view(text).substr(prefix.size());
-        if (suffix.empty() || suffix.size() > 3) return {};
-        UINT value = 0;
-        for (const auto ch : suffix) { if (ch < '0' || ch > '9') return {}; value = value * 10 + ch - '0'; }
-        return value < maximum ? Target{kind, value} : Target{};
+    char message[768]{};
+    std::string stateFile, hostRoot;
+    void Message(const char* text) noexcept { std::snprintf(message, sizeof(message), "%s", text); }
+    void DiagnosticMessage(const std::vector<Diagnostic>& diagnostics)
+    {
+        if (diagnostics.empty()) { Message("Unsupported: component preparation failed"); return; }
+        const auto& d = diagnostics.front();
+        std::snprintf(message, sizeof(message), "%s:%u: %s", PathUtf8(d.source.file).c_str(), d.source.line, d.message.c_str());
+    }
+};
+bool CaptureReady(const std::shared_ptr<Capture>& capture, LoadReport& report)
+{
+    const auto blocked = [&](const char* reason) {
+        report.Message(reason);
+        LOG_WARN("MI session refused: pid={} generation={} contextCovered={} creationCovered={} opaque={} exhausted={} firstLoss={} routeSlot={}; {}",
+            GetCurrentProcessId(), capture ? capture->generation : 0,
+            capture && capture->coverage, capture && capture->creations,
+            capture && capture->opaque, capture && capture->exhausted,
+            CaptureLossName(capture ? captureRouting.FirstLoss(RouteOf(*capture)) : CaptureLoss::None),
+            capture ? static_cast<int>(capture->routeSlot) : -1, reason);
     };
-    auto target = parse("vb", GimiVertexSlots, TargetKind::VertexBuffer);
-    if (target.kind != TargetKind::Null) return target;
-    target = parse("ps-t", 128, TargetKind::PixelTexture);
-    if (target.kind != TargetKind::Null) return target;
-    return parse("vs-t", 128, TargetKind::VertexTexture);
-}
-std::shared_ptr<Session> Load(State& state, const Selection& selection)
-{
-    auto capture = state.capture;
     if (capture && capture->creationAttempt && capture->creationResult != NO_ERROR)
     {
-        std::snprintf(state.observation.message, sizeof(state.observation.message),
+        char reason[128];
+        std::snprintf(reason, sizeof(reason),
             "UNKNOWN: creation hook install failed (%ld); no automatic retry for this device/request",
             capture->creationResult);
-        return {};
+        blocked(reason);
+        return false;
     }
     if (!capture || !capture->coverage || !capture->creations || capture->opaque || capture->exhausted)
-    { state.Message("UNKNOWN: waiting for complete authentic device/creation/write coverage; restart may be required"); return {}; }
-    // Resolve one bounded declaration. Qualified tokens travel through the
-    // existing Component config field; structured callers need no serialization.
-    std::vector<ComponentSelection> choices;
-    const auto append = [&](std::string_view component, std::string_view trigger) {
-        ComponentSelection choice{LowerAscii(Trim(component)), LowerAscii(Trim(trigger))};
-        if (choice.component.empty() || choice.component.size() > 255 ||
-            choices.size() >= MaxComponentSelections || ParseTrigger(choice.trigger).kind == TargetKind::Null ||
-            std::any_of(choices.begin(), choices.end(), [&](const auto& old) { return old.component == choice.component; }))
-            return false;
-        choices.push_back(std::move(choice)); return true;
+    {
+        blocked(!capture ? "UNKNOWN: no captured DX11 device"
+            : capture->opaque ? "UNKNOWN: DX11 capture coverage was lost; restart required"
+            : capture->exhausted ? "UNKNOWN: DX11 capture registry or revision budget exhausted"
+            : !capture->coverage ? "UNKNOWN: DX11 context or write hooks are not fully covered"
+            : "UNKNOWN: DX11 resource creation hooks are not fully covered");
+        return false;
+    }
+    return true;
+}
+struct PreparedSelection
+{
+    std::shared_ptr<const Plan> plan;
+    std::shared_ptr<const ResourceFiles> files;
+    std::shared_ptr<const ShaderRegexLibrary> shaderTools;
+    std::vector<SelectedComponent> choices;
+    std::vector<BufferResizeRule> resizeRules;
+    std::vector<ProgramInvocation> presentPrograms;
+    PresentValueRequirements presentValues{};
+    bool shaderTarget = false, presentCompute = false;
+    std::vector<Target> packageTargets;
+};
+struct SelectionLoad
+{
+    Selection selection;
+    LoadReport report;
+    PreparedSelection prepared;
+};
+std::vector<Target> PackageCheckTargets(const Plan& plan)
+{
+    std::vector<Target> targets;
+    std::vector<bool> visited(plan.Programs().size());
+    const auto visit = [&](auto&& self, Id id) -> void {
+        if (visited[id]) return;
+        visited[id] = true;
+        for (const auto& command : plan.Programs()[id].commands[0])
+        {
+            if (command.op == CommandOp::Run) { self(self, command.index); continue; }
+            if (command.op != CommandOp::Check) continue;
+            const auto t = command.sourceTarget;
+            if ((t.kind == TargetKind::IndexBuffer || (t.kind == TargetKind::VertexBuffer && t.index < GimiVertexSlots) ||
+                t.kind == TargetKind::VertexTexture || t.kind == TargetKind::PixelTexture) &&
+                std::find(targets.begin(), targets.end(), t) == targets.end()) targets.push_back(t);
+        }
     };
-    if (!selection.entries.empty())
+    for (Id id = 0; id < plan.Programs().size(); ++id)
     {
-        if (!selection.component.empty() || selection.entries.size() > MaxComponentSelections)
-        { state.Message("Unsupported: use either Components or 1..64 structured entries, never both"); return {}; }
-        for (const auto& choice : selection.entries)
-            if (!append(choice.component, choice.trigger))
-            { state.Message("Unsupported: entries need distinct exact names and explicit resource targets (or one shader)"); return {}; }
+        const auto kind = plan.Programs()[id].kind;
+        // Check dispatches to resource callbacks dynamically. Include their
+        // potential PRE target slots without speculating which callback runs.
+        if (kind == ProgramKind::ShaderOverride || kind == ProgramKind::ShaderRegex ||
+            kind == ProgramKind::TextureOverride) visit(visit, id);
     }
-    else
-    {
-        const bool qualified = selection.component.find('@') != std::string::npos;
-        if (selection.component.empty() || selection.component.size() > (qualified ? 8192u : 255u))
-        { state.Message("Unsupported: Components exceeds its bounded legacy/qualified field or is empty"); return {}; }
-        for (std::size_t begin = 0;;)
-        {
-            const auto end = selection.component.find('|', begin);
-            const auto token = std::string_view(selection.component).substr(begin,
-                end == std::string::npos ? std::string::npos : end - begin);
-            const auto at = token.find('@');
-            if ((qualified && (at == std::string_view::npos || token.find('@', at + 1) != std::string_view::npos)) ||
-                !append(qualified ? token.substr(at + 1) : token,
-                        qualified ? token.substr(0, at) : std::string_view(selection.trigger)))
-            { state.Message("Unsupported: use 1..64 distinct exact names, all plain or all target@name, separated by |"); return {}; }
-            if (end == std::string::npos) break;
-            begin = end + 1;
-        }
-    }
-    const auto target = ParseTrigger(choices.front().trigger);
-    if (Trim(selection.ini).empty() || selection.ini.size() > 32768 || selection.namespaceRoot.size() > 32768 ||
-        selection.hostRoot.size() > 32768 || selection.importRoot.size() > 32768)
-    { state.Message("Unsupported: select a nonempty bounded GIMI INI or MOD directory path"); return {}; }
-    const auto path = std::filesystem::absolute(std::filesystem::u8path(selection.ini));
+    return targets;
+}
+PreparedSelection PrepareSelection(const Selection& selection, LoadReport& state)
+{
+    auto components = ParseComponents(selection);
+    if (components.error != ComponentError::None)
+    { state.Message(ComponentErrorMessage(components.error)); return {}; }
+    auto& choices = components.entries;
+    const bool package = choices.empty();
+    const auto target = package ? Target{} : choices.front().target;
     LoadRequest input;
-    if (std::filesystem::is_directory(path))
-    {
-        // Only the explicitly selected subtree, never its parent Mods/core.
-        // The Loader supplies deterministic traversal, existing budgets and
-        // full required declarations; exact component eligibility is unchanged.
-        input.root = path; input.recursiveRoot = true;
-    }
-    else { input.root = path.parent_path(); input.files.push_back(path.filename()); }
-    if (!selection.namespaceRoot.empty()) input.namespaceRoot = std::filesystem::u8path(selection.namespaceRoot);
-    if (!selection.hostRoot.empty()) input.hostRoot = std::filesystem::u8path(selection.hostRoot);
-    // Explicit dependency files only; never discover libraries or map namespace
-    // strings to guessed files. Windows filenames cannot contain '|'.
-    if (!selection.libraries.empty())
-    {
-        if (selection.libraries.size() > 32768)
-        { state.Message("Unsupported: GIMI Libraries exceeds the bounded path-list size"); return {}; }
-        std::size_t begin = 0;
-        for (;;)
-        {
-            const auto end = selection.libraries.find('|', begin);
-            const auto name = Trim(std::string_view(selection.libraries).substr(begin,
-                end == std::string::npos ? std::string::npos : end - begin));
-            if (name.empty() || input.libraries.size() >= 16)
-            { state.Message("Unsupported: Libraries requires 1..16 nonempty explicit absolute INI paths separated by |"); return {}; }
-            const auto dependency = std::filesystem::u8path(name);
-            if (!dependency.is_absolute())
-            { state.Message("Unsupported: each GIMI library INI path must be absolute"); return {}; }
-            input.libraries.push_back(dependency);
-            if (end == std::string::npos) break;
-            begin = end + 1;
-        }
-    }
+    if (const char* error = MakeSelectionLoadRequest(selection, HostGraphicsApi::Dx11, input))
+    { state.Message(error); return {}; }
     auto config = LoadConfig(input);
     if (!config) { state.DiagnosticMessage(config.diagnostics); return {}; }
+    if (!config.config->host.AcceptsGame(CurrentGame()))
+    { state.Message("Unsupported: original HostRoot target does not match the actual MI game"); return {}; }
     if (!config.config->host.rootIni.empty() && !selection.importRoot.empty())
     {
         const auto original = std::filesystem::u8path(selection.importRoot);
@@ -2344,18 +4359,13 @@ std::shared_ptr<Session> Load(State& state, const Selection& selection)
     }
     // Arming creation prerequisites does not authorize a partial executable MOD.
     auto resize = CompileBufferResizeRules(*config.config);
-    capture->resizeRules.clear(); capture->resizeRevision = 0;
     if (!resize) { state.DiagnosticMessage(resize.diagnostics); return {}; }
     if (!config.config->host.allowBufferResize && !resize.rules.empty())
     { state.Message("Unsupported: original Rendering.allow_buffer_resize disables required MOD creation-time resize; no rules armed"); return {}; }
-    capture->resizeRules = std::move(resize.rules);
-    capture->resizeRevision = state.loaded;
-    CompileRequest compile; compile.config = config.config;
+    CompileRequest compile; compile.config = config.config; compile.package = package;
     for (const auto& choice : choices) compile.entries.push_back(choice.component);
     auto plan = CompilePlan(compile);
     if (!plan) { state.DiagnosticMessage(plan.diagnostics); return {}; }
-    const auto selected = plan.plan->Entries().front();
-    const auto* selectedOverride = plan.plan->OverrideForProgram(selected);
     const bool shaderTarget = target.kind == TargetKind::VertexShader || target.kind == TargetKind::PixelShader;
     for (const auto entry : plan.plan->Entries())
     {
@@ -2364,7 +4374,7 @@ std::shared_ptr<Session> Load(State& state, const Selection& selection)
             [&](const auto& value) { return value.component == program.name; });
         if (choice == choices.end())
         { state.Message("Unsupported: selected entry lost its exact declared target"); return {}; }
-        const auto entryTarget = ParseTrigger(choice->trigger);
+        const auto entryTarget = choice->target;
         const bool entryShader = entryTarget.kind == TargetKind::VertexShader || entryTarget.kind == TargetKind::PixelShader;
         const auto* spec = plan.plan->OverrideForProgram(entry);
         if (!spec || spec->matchKind != OverrideMatchKind::Hash || spec->shader != entryShader || entryShader != shaderTarget ||
@@ -2416,22 +4426,39 @@ std::shared_ptr<Session> Load(State& state, const Selection& selection)
     }
     if (!hasAutomaticEntry)
     {
-        const auto source = PathUtf8(selectedOverride->source.file);
-        std::snprintf(state.observation.message, sizeof(state.observation.message),
-            "%s:%u: Unsupported: explicitly load the real supported ShaderOverride/ShaderRegex entry; TextureOverride cannot execute automatically",
-            source.c_str(), selectedOverride->source.line);
+        state.Message("Unsupported: the admitted INIs have no automatic ShaderOverride/ShaderRegex entry");
         return {};
     }
-    if (!plan.plan->KeyCycles().empty() && plan.plan->KeyCycles().size() != 4)
-    { state.Message("Unsupported: only the complete fixed four GIMIv8 key cycles are implemented"); return {}; }
+    auto packageTargets = package ? PackageCheckTargets(*plan.plan) : std::vector<Target>{};
+    if (package && (packageTargets.empty() || packageTargets.size() > MaxOverrideRequirements))
+    { state.Message("Unsupported: package needs 1..32 eligible resource checks declared by automatic shader entries"); return {}; }
     auto files = PreloadResources(plan.plan);
     if (!files) { state.DiagnosticMessage(files.diagnostics); return {}; }
+    for (const auto& resource : plan.plan->Resources())
+        if (resource.absentFile)
+            LOG_WARN("MI package texture absent; using null: {}:{} [{}] {}", PathUtf8(resource.source.file),
+                resource.source.line, resource.name, PathUtf8(resource.filename));
+    std::vector<Diagnostic> shaderDiagnostics;
+    auto shaderTools = ShaderRegexLibrary::Compile(plan.plan, shaderDiagnostics);
+    if (!shaderTools) { state.DiagnosticMessage(shaderDiagnostics); return {}; }
+    return {std::move(plan.plan), std::move(files.files), std::move(shaderTools), std::move(choices), std::move(resize.rules),
+        std::move(presentPrograms), presentValues, shaderTarget, presentCompute, std::move(packageTargets)};
+}
+std::shared_ptr<Session> BuildSession(State& root, const Selection& selection, PreparedSelection& prepared, LoadReport& state)
+{
+    auto capture = root.capture;
+    const auto& choices = prepared.choices;
     ComPtr<ID3D11Device5> device5; ComPtr<ID3D11DeviceContext4> context4;
     if (FAILED(capture->device.As(&device5)) || FAILED(capture->context.As(&context4)))
     { state.Message("Unsupported: real D3D11 fence retirement unavailable; no MOD GPU commands issued"); return {}; }
-    auto session = std::make_shared<Session>(state, capture);
+    auto session = std::make_shared<Session>(root, capture, prepared.plan);
     session->generation = Ids(); session->consumer = Ids(); session->thread = GetCurrentThreadId();
-    session->plan = std::move(plan.plan); session->selected = selected; session->shaderSelection = shaderTarget;
+    session->packageSelection = !prepared.packageTargets.empty();
+    if (session->packageSelection) session->meshSamples.resize(prepared.plan->Programs().size());
+    session->selected = session->packageSelection ? InvalidId : prepared.plan->Entries().front();
+    session->shaderSelection = prepared.shaderTarget;
+    session->ingressCount = static_cast<unsigned>(prepared.packageTargets.size());
+    std::copy(prepared.packageTargets.begin(), prepared.packageTargets.end(), session->ingresses.begin());
     // Capture exact plan-owned metadata once in upstream hash/priority/name
     // order. Never parse names or scan the full override graph in a draw.
     for (const auto& spec : session->plan->Overrides())
@@ -2440,7 +4467,7 @@ std::shared_ptr<Session> Load(State& state, const Selection& selection)
             return value.component == session->plan->Programs()[spec.program].name;
         });
         if (choice == choices.end()) continue;
-        const auto entryTarget = ParseTrigger(choice->trigger);
+        const auto entryTarget = choice->target;
         auto ingress = std::find(session->ingresses.begin(), session->ingresses.begin() + session->ingressCount, entryTarget);
         if (ingress == session->ingresses.begin() + session->ingressCount)
         {
@@ -2459,20 +4486,31 @@ std::shared_ptr<Session> Load(State& state, const Selection& selection)
     session->selectionPrograms.resize(session->plan->Programs().size());
     session->selectionLabels.resize(session->selectionPrograms.size());
     const auto& configuration = *session->plan->Configuration();
-    const auto selectedRoot = LowerAscii(PathUtf8(configuration.root));
     for (Id id = 0; id < session->plan->Programs().size(); ++id)
     {
         const auto& program = session->plan->Programs()[id];
         const auto* origin = configuration.RootFor(program.source.file);
         if (!origin)
         { state.Message("Unsupported: executable program has no admitted source root"); return {}; }
-        const bool selectedPackage = LowerAscii(PathUtf8(*origin)) == selectedRoot;
+        const bool selectedPackage = configuration.IsSelectedPackage(*origin);
         const bool callback = program.kind == ProgramKind::TextureOverride ||
             program.kind == ProgramKind::ShaderOverride || program.kind == ProgramKind::ShaderRegex;
         auto& admission = session->selectionPrograms[id];
         if (selectedPackage && callback)
             session->selectionLabels[id] = PathUtf8(program.source.file) + ":" + std::to_string(program.source.line);
         if (!selectedPackage || !callback) admission = SelectDependency;
+        else if (session->packageSelection)
+        {
+            if (program.commands[0].empty() && program.commands[1].empty()) admission = SelectPassive;
+            else
+            {
+                const auto* rule = session->plan->OverrideForProgram(id);
+                if (program.kind != ProgramKind::TextureOverride || !rule || rule->matchKind != OverrideMatchKind::Hash)
+                { state.DiagnosticMessage({{DiagnosticCode::Unsupported, program.source, "Package mode needs exact-hash resource callbacks; use explicit entries for package-authored shader effects"}}); return {}; }
+                admission = SelectPackageCheck;
+                if (session->selected == InvalidId) session->selected = id; // diagnostic source for pipeline qualification
+            }
+        }
         else if (std::find(session->plan->Entries().begin(), session->plan->Entries().end(), id) != session->plan->Entries().end())
             admission = SelectExplicit;
         else if (program.kind != ProgramKind::ShaderRegex && program.commands[0].empty() && program.commands[1].empty())
@@ -2482,24 +4520,15 @@ std::shared_ptr<Session> Load(State& state, const Selection& selection)
                 [](const Command& command) { return command.op == CommandOp::Skip; }))
             admission = SelectSkipCompanion; // still requires this draw's selected hash/target/binding
     }
+    if (session->selected == InvalidId)
+    { state.Message("Unsupported: package has no executable exact-hash resource overrides"); return {}; }
     Diagnostic observerFailure;
     if (!session->observers.Compile(*session->plan, observerFailure))
     { state.DiagnosticMessage({observerFailure}); return {}; }
     session->rootInputDisabled = !session->plan->Configuration()->host.inputEnabled;
-    session->presentPrograms = std::move(presentPrograms); session->presentValues = presentValues;
-    session->presentCompute = presentCompute;
-    for (unsigned i = 0; i < session->plan->KeyCycles().size(); ++i)
-    {
-        const auto& chord = session->plan->KeyCycles()[i].chord;
-        if (chord == "no_modifiers f6") session->cycleChords[i] = 0;
-        else if (chord == "no_modifiers f12") session->cycleChords[i] = 1;
-        else if (chord == "ctrl f12") session->cycleChords[i] = 2;
-        else if (chord == "no_modifiers f10") session->cycleChords[i] = 3;
-        else { state.Message("Unsupported: unknown GIMI cycle chord"); return {}; }
-    }
-    std::vector<Diagnostic> shaderDiagnostics;
-    session->shaderTools = ShaderRegexLibrary::Compile(session->plan, shaderDiagnostics);
-    if (!session->shaderTools) { state.DiagnosticMessage(shaderDiagnostics); return {}; }
+    session->presentPrograms = std::move(prepared.presentPrograms); session->presentValues = prepared.presentValues;
+    session->presentCompute = prepared.presentCompute;
+    session->shaderTools = std::move(prepared.shaderTools);
     if (FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&session->fence))))
     { state.Message("Unsupported: MOD fence creation failed"); return {}; }
     session->submit = std::move(context4);
@@ -2507,14 +4536,27 @@ std::shared_ptr<Session> Load(State& state, const Selection& selection)
     if (!capture->hooks.enter || !capture->hooks.enter(capture->context.Get(), nesting))
     { state.Message("Unsupported: existing internal suppression unavailable"); return {}; }
     struct Leave { Capture& c; std::uint64_t n; ~Leave() { c.hooks.leave(c.context.Get(), n); } } leave{*capture, nesting};
-    const auto first = Ids(files.files->Resources().size());
-    auto resources = CreateDx11Resources(files.files, capture->device.Get(), capture->generation, first, capture->hashPolicy);
+    const auto first = Ids(prepared.files->Resources().size());
+    auto resources = CreateDx11Resources(prepared.files, capture->device.Get(), capture->generation, first,
+                                      TextureHashPolicy(root, *capture));
     if (!resources) { state.DiagnosticMessage(resources.diagnostics); return {}; }
     session->statics = std::move(resources.resources);
-    session->parameterState = files.files->Parameters().initial;
+    if (!session->plan->Computes().empty() || std::any_of(session->plan->Resources().begin(),session->plan->Resources().end(),
+        [](const auto& r) { return r.kind==ResourceKind::WritableStructuredBuffer; }))
+    {
+        std::vector<Diagnostic> diagnostics;
+        const auto library=CreateBufferComputeLibrary(session->plan,capture->device.Get(),diagnostics);
+        if (!library) { state.DiagnosticMessage(diagnostics); return {}; }
+        if (session->plan->Touches().nativeDispatch) session->dispatchShaders = library;
+        session->buffers=std::make_shared<Dx11BufferCompute>(capture->device.Get(),session->statics,library);
+    }
     session->commands = std::make_unique<CommandState>(session->plan);
     if (!session->statics->Initialize(*session->commands)) throw std::runtime_error("Static resource initialization failed");
-    session->executor = std::make_unique<Dx11Executor>(session->plan->Limits().actions, Flights);
+    const auto actions = session->plan->Limits().actions;
+    const auto parameterFlights = prepared.files->Parameters().required || session->presentCompute
+        ? std::make_shared<const Dx11ParameterFlights>(capture->device.Get(), session->statics, actions, Flights) : nullptr;
+    if (session->dispatchShaders) session->parameterFlights = parameterFlights;
+    session->executor = std::make_unique<Dx11Executor>(actions, Flights, capture->device.Get(), session->statics, parameterFlights);
     if (session->presentCompute)
     {
         std::vector<Diagnostic> diagnostics;
@@ -2522,8 +4564,8 @@ std::shared_ptr<Session> Load(State& state, const Selection& selection)
         if (!session->formatText) { state.DiagnosticMessage(diagnostics); return {}; }
         session->textRender = CreateNativeTextShaderLibrary(session->plan, capture->device.Get(), diagnostics);
         if (!session->textRender) { state.DiagnosticMessage(diagnostics); return {}; }
-        session->compute = std::make_unique<NativeComputeExecutor>(session->plan->Limits().actions,
-            Flights, capture->device.Get(), session->statics, session->formatText, session->textRender);
+        session->compute = std::make_unique<NativeComputeExecutor>(actions,
+            Flights, capture->device.Get(), session->statics, session->formatText, session->textRender, parameterFlights);
     }
     session->aliases.resize(session->plan->Resources().size());
     session->aliasScratch.resize(session->aliases.size()); session->aliasStamp.resize(session->aliases.size());
@@ -2543,15 +4585,23 @@ std::shared_ptr<Session> Load(State& state, const Selection& selection)
     const auto& importedHost = session->plan->Configuration()->host;
     const auto importRoot = selection.importRoot.empty() && !importedHost.rootIni.empty()
         ? PathUtf8(importedHost.rootIni) : selection.importRoot;
-    if (!session->userState.Load(*session->commands, importRoot, stateError, session->plan->Configuration().get()))
+    const auto sidecar = ProductUserStatePath(CurrentGame(), stateError);
+    if (sidecar.empty() || !session->userState.Load(*session->commands, sidecar, importRoot,
+        stateError, session->plan->Configuration().get()))
     { state.Message(stateError.c_str()); return {}; }
     session->lastStateSaveAttempt = NativeTicks();
-    const auto statePath = PathUtf8(session->userState.Path());
-    std::snprintf(state.observation.stateFile, sizeof(state.observation.stateFile), "%s", statePath.c_str());
+    state.stateFile = PathUtf8(session->userState.Path());
+    state.hostRoot = PathUtf8(importedHost.rootIni);
+    return session;
+}
+void PublishSessionState(State& state, Session& session, const LoadReport& report) noexcept
+{
+    const auto& importedHost = session.plan->Configuration()->host;
+    std::snprintf(state.observation.stateFile, sizeof(state.observation.stateFile), "%s", report.stateFile.c_str());
+    std::snprintf(state.observation.hostRoot, sizeof(state.observation.hostRoot), "%s", report.hostRoot.c_str());
+    state.observation.hostNativeSettings = state.observation.hostSourceSettings = state.observation.hostInactiveSettings = 0;
     if (!importedHost.rootIni.empty())
     {
-        const auto originalRoot = PathUtf8(importedHost.rootIni);
-        std::snprintf(state.observation.hostRoot, sizeof(state.observation.hostRoot), "%s", originalRoot.c_str());
         for (const auto& setting : importedHost.settings)
             switch (setting.kind)
             {
@@ -2560,14 +4610,20 @@ std::shared_ptr<Session> Load(State& state, const Selection& selection)
             case HostSettingKind::Inactive: ++state.observation.hostInactiveSettings; break;
             }
     }
-    session->PublishUserState();
+    session.PublishUserState();
+    if (session.packageSelection)
+    {
+        std::snprintf(state.observation.message, sizeof(state.observation.message),
+            "Loaded package with %u declared Check targets; waiting for verified draws", session.ingressCount);
+        return;
+    }
     std::snprintf(state.observation.message, sizeof(state.observation.message),
         "Loaded %u exact component(s) at %u ingress(es): waiting for real Check/draw/layout; full MOD/LOD/skeleton not qualified",
-        session->selectedCount, session->ingressCount);
-    return session;
+        session.selectedCount, session.ingressCount);
 }
 void Park(State& state) noexcept
 {
+    dispatchCaptureLive.store(false, std::memory_order_release);
     if (!state.active) return;
     state.active->accepting = false;
     // Park is also called by device creation: never do disk IO there. Present
@@ -2578,99 +4634,327 @@ void Park(State& state) noexcept
         presentNeeded.store(true, std::memory_order_release);
         state.Message("F6 state pending: old semantic owner retained until safe Present save"); return;
     }
-    if (!state.active->HasPackets()) { state.active.reset(); return; }
-    for (auto& slot : state.retired) if (!slot) { slot = std::move(state.active); return; }
+    if (!state.active->HasPackets())
+    { captureRouting.SetImmediateThread(RouteOf(*state.active->capture), 0); state.active.reset(); return; }
+    for (auto& slot : state.retired) if (!slot)
+    { captureRouting.SetImmediateThread(RouteOf(*state.active->capture), 0); slot = std::move(state.active); return; }
     // Never drop an owner to make room. Keep current active object as a closed
     // retirement-only owner and refuse plan replacement until capacity returns.
     state.Message("Retirement capacity full: old owners retained; new plan refused");
 }
+auto LostCoverage(State& state) noexcept -> void;
+void ApplySelection(State& s, Selection& choice, std::uint64_t revision,
+                    const NativePresentSourcePtr& source, InputRoot inputRoot)
+{
+    // A live update waits for room before doing work or closing the old owner.
+    if (s.active && (!s.active->commands->CanInitialize() || s.active->thread != GetCurrentThreadId() ||
+        (s.active->HasPackets() && std::all_of(s.retired.begin(), s.retired.end(), [](const auto& slot) { return bool(slot); }))))
+        return;
+    const auto capture = s.capture;
+    LoadReport report;
+    PreparedSelection prepared;
+    std::shared_ptr<Session> candidate;
+    if (CaptureReady(capture, report))
+    {
+        if (!s.preparing)
+        {
+            if (ModuleLifetime::detaching.load() || ModuleLifetime::processExitRequested.load()) return;
+            s.preparing = s.prepareLane.Submit([selection = choice, game = CurrentGame()]() mutable {
+                SelectionLoad result;
+                result.selection = std::move(selection);
+                RepairSelectionPaths(result.selection, game);
+                result.prepared = PrepareSelection(result.selection, result.report);
+                return result;
+            });
+            if (s.preparing)
+            {
+                s.preparingRevision = revision;
+                s.Message("Preparing MOD package on worker");
+            }
+            return;
+        }
+        if (!s.preparing->Ready()) return;
+        auto task = std::exchange(s.preparing, {});
+        if (s.preparingRevision != revision || ModuleLifetime::detaching.load() || ModuleLifetime::processExitRequested.load()) return;
+        try
+        {
+            auto result = task->Take();
+            choice = std::move(result.selection);
+            report = result.report;
+            prepared = std::move(result.prepared);
+        }
+        catch (const std::exception& e) { report.Message(e.what()); }
+        catch (...) { report.Message("Unsupported: MOD CPU preparation failed"); }
+        if (s.capture != capture || !source->live.load(std::memory_order_acquire) ||
+            s.nativePresentTicket || s.observedRasterTicket) return;
+        {
+            std::lock_guard request(s.requestMutex);
+            if (s.revision != revision || !Enabled()) return;
+        }
+        if (captureRouting.Lost()) { LostCoverage(s); return; }
+        if (prepared.plan && CaptureReady(capture, report))
+        {
+            // Pending PRE/POST must finish, and the old sidecar must be saved
+            // before the new session reads shared persistent variables.
+            if (s.active && !s.active->SaveUserState(true, revision)) return;
+            try { candidate = BuildSession(s, choice, prepared, report); }
+            catch (const std::exception& e) { report.Message(e.what()); }
+            catch (...) { report.Message("Unsupported: MOD device preparation failed"); }
+        }
+    }
+    std::lock_guard request(s.requestMutex);
+    if (s.revision != revision || !Enabled() || !source->live.load(std::memory_order_acquire)) return;
+    if (captureRouting.Lost()) { LostCoverage(s); return; }
+    s.attempted = revision;
+    if (!candidate)
+    {
+        s.Message(report.message);
+        LOG_WARN("MI request {} refused; applied={} reason={}", revision, s.loaded, report.message);
+        return;
+    }
+    Park(s);
+    if (s.active) { s.attempted = 0; return; }
+    s.active = std::move(candidate);
+    dispatchCaptureLive.store(bool(s.active->dispatchShaders), std::memory_order_release);
+    s.loaded = revision;
+    capture->resizeRules = std::move(prepared.resizeRules);
+    capture->resizeRevision = revision;
+    capture->creationPolicyPublished = true;
+    captureRouting.SetImmediateThread(RouteOf(*capture), s.active->thread);
+    s.active->SetInputOwner(inputRoot, source);
+    PublishSessionState(s, *s.active, report);
+    contractRevision.store(revision, std::memory_order_release);
+    LOG_INFO("MI request {} applied: captureGeneration={} sessionGeneration={}", revision, capture->generation, s.active->generation);
+}
 void LostCoverage(State& state) noexcept
 {
     if (state.capture) state.capture->opaque = true;
-    if (state.active)
+    if (!state.active) return;
+    auto& session = *state.active;
+    if (state.observedRasterTicket) { session.commands->Discard(); state.observedRasterTicket = 0; }
+    // Partial submission may already have quarantined the session for a
+    // different reason. Report the capture boundary independently, once.
+    if (session.captureLossReported)
     {
-        if (state.observedRasterTicket) { state.active->commands->Discard(); state.observedRasterTicket = 0; }
-        state.active->Quarantine("Quarantine: concurrent/opaque MOD coverage lost; submitted owners retained");
+        session.Quarantine(nullptr);
+        return;
     }
+    session.captureLossReported = true;
+    const auto route = RouteOf(*session.capture);
+    const auto* firstLoss = CaptureLossName(captureRouting.FirstLoss(route));
+    char message[192];
+    std::snprintf(message, sizeof(message), "Quarantine: MOD coverage lost (%s); submitted owners retained", firstLoss);
+    session.Quarantine(message);
+    LOG_WARN("MI session quarantined: pid={} captureGeneration={} sessionGeneration={} routeSlot={} firstLoss={} detectingThread={} sessionThread={} matched={} executed={}",
+        GetCurrentProcessId(), route.generation, session.generation, route.slot, firstLoss,
+        GetCurrentThreadId(), session.thread, state.observation.matched, state.observation.executed);
 }
 void CreationCoverageLocked(State& state, Capture& capture, bool complete) noexcept
 {
     if (capture.creations == complete) return;
     capture.creations = complete;
     RefreshCaptureFlags(state);
-    if (complete) state.loaded = 0; // a real transition only; never clears lost/opaque history
-    else captureRouting.Lose(RouteOf(capture));
+    if (complete) state.attempted = 0; // retry only on a real transition; never clears lost/opaque history
+    else if (capture.creationPolicyPublished) captureRouting.Lose(RouteOf(capture), CaptureLoss::CreationHooks);
 }
 } // namespace
 
 void Configure(Selection selection, bool reload)
 {
     auto& state = Store();
-    const bool want = selection.enabled && GenshinProcess();
+    const bool want = selection.enabled && CurrentGame() != Game::Unknown;
     {
         std::lock_guard lock(state.requestMutex);
-        if (!reload && state.selection.enabled == selection.enabled && state.selection.ini == selection.ini &&
-            state.selection.component == selection.component && state.selection.trigger == selection.trigger &&
-            state.selection.libraries == selection.libraries && state.selection.importRoot == selection.importRoot &&
-            state.selection.entries == selection.entries && state.selection.namespaceRoot == selection.namespaceRoot &&
-            state.selection.hostRoot == selection.hostRoot) return;
+        if (!reload && state.selection == selection) return;
+        if (CurrentGame() == Game::ZenlessZoneZero) zzmi::Configure(selection);
         state.selection = std::move(selection); ++state.revision;
-        contractRevision.store(state.revision, std::memory_order_release);
+        if (!want) contractRevision.store(0, std::memory_order_release);
         enabled.store(want, std::memory_order_release);
+        // A stopped observation interval cannot be recovered by a fast re-enable.
+        if (!want && !mi::textures::Enabled() && mapCaptureLive.exchange(false, std::memory_order_acq_rel))
+            captureRouting.LoseAll(CaptureLoss::TrackingDisabled);
     }
     OptiInput::ReleaseGameCursor(); // only a real changed selection; outside MOD/request locks
-    // Once observation is disabled, a missed Map interval cannot be guessed
-    // away on a fast re-enable. Submitted ownership is still retired normally.
-    if (!want && mapCaptureLive.exchange(false, std::memory_order_acq_rel))
-        captureRouting.LoseAll();
     // A disabled request still needs one Present to detach/drain the old plan.
     presentNeeded.store(true, std::memory_order_release);
 }
 void InputFrame(const OptiInput::KeyboardFrame& frame, bool accepting) noexcept
 {
     if (!Enabled()) return;
-    // User32 calls outside the interpreter lock. Reject external-overlay HWNDs.
-    DWORD process = 0;
-    if (!frame.valid || !frame.owner || !GetWindowThreadProcessId(frame.owner, &process) ||
-        process != GetCurrentProcessId()) return;
+    // Resolve before the interpreter lock. No external-overlay root can join.
+    if (!frame.valid || frame.thread != GetCurrentThreadId()) return;
+    if (zzmi::requested.load(std::memory_order_relaxed)) zzmi::InputFrame(frame, accepting);
+    const auto owner = FindInputRoot(frame.owner);
+    if (!owner.window) return;
+    CaptureRoute faultRoute;
     try
     {
         auto& s = Store(); std::lock_guard lock(s.ownerMutex);
         if (!Enabled() || !s.active || s.loaded != contractRevision.load(std::memory_order_acquire)) return;
-        s.active->QueueInput(frame, accepting);
+        faultRoute = captureRouting.Read();
+        s.active->QueueInput(frame, owner, accepting);
         // No disk IO or GPU call here, even if a native PRE/POST spans the menu.
         s.active->ConsumeInput();
     }
-    catch (...) { captureRouting.Lose(); }
+    catch (...) { captureRouting.Lose(faultRoute, CaptureLoss::InputException); }
 }
 Selection Selected() { auto& s = Store(); std::lock_guard lock(s.requestMutex); return s.selection; }
+void ConfigureTextures(mi::textures::Selection selection)
+{
+    const bool wasEnabled = mi::textures::Enabled();
+    mi::textures::Configure(std::move(selection));
+    if (wasEnabled && !mi::textures::Enabled() && !Enabled())
+    {
+        if (mapCaptureLive.exchange(false, std::memory_order_acq_rel)) captureRouting.LoseAll(CaptureLoss::TrackingDisabled);
+        presentNeeded.store(true, std::memory_order_release);
+    }
+}
 bool Enabled() noexcept { return enabled.load(std::memory_order_acquire); }
-bool NeedsPresent() noexcept { return presentNeeded.load(std::memory_order_acquire); }
+bool CaptureEnabled() noexcept { return Enabled() || mi::textures::Enabled(); }
+bool NeedsPresent() noexcept { return presentNeeded.load(std::memory_order_acquire) || mi::textures::NeedsBoundary(); }
 void StopAccepting() noexcept
 {
+    mi::textures::Stop();
     OptiInput::ReleaseGameCursor();
-    enabled.store(false, std::memory_order_release);
-    if (mapCaptureLive.exchange(false, std::memory_order_acq_rel)) captureRouting.LoseAll();
-    try { auto& s = Store(); std::lock_guard request(s.requestMutex); ++s.revision; }
+    try {
+        auto& s = Store(); std::lock_guard request(s.requestMutex); ++s.revision;
+        if (zzmi::requested.load()) zzmi::Configure({});
+        contractRevision.store(0, std::memory_order_release);
+        enabled.store(false, std::memory_order_release);
+        if (mapCaptureLive.exchange(false, std::memory_order_acq_rel)) captureRouting.LoseAll(CaptureLoss::TrackingDisabled);
+    }
     catch (...) {}
     presentNeeded.store(true, std::memory_order_release);
 }
 
-bool SelectPresentSource(IDXGISwapChain* chain,ID3D11Device* device,ID3D11DeviceContext* context) noexcept {
-    if (!chain || !device || !context) return false;
-    try { auto& s=Store(); std::lock_guard lock(s.ownerMutex); s.presentSources.Select(chain,device,context); return true; }
+bool SelectPresentSource(IDXGISwapChain* chain,ID3D11Device* device,ID3D11DeviceContext* context,HWND window) noexcept {
+    if (!chain || !device || !context || !window) return false;
+    const auto size = ReadSwapChainSize(chain);
+    try { auto& s=Store(); std::lock_guard lock(s.ownerMutex); s.presentSources.Select(chain,device,context,window,size); return true; }
     catch (...) { return false; }
 }
 NativePresentSourcePtr AcquirePresentSource(IDXGISwapChain* chain) noexcept {
     try { auto& s=Store(); std::lock_guard lock(s.ownerMutex); return s.presentSources.Acquire(chain); }
     catch (...) { return {}; }
 }
+PresentSourceResize::PresentSourceResize(IDXGISwapChain* chain) noexcept
+{
+    if (!chain) return;
+    result_ = DXGI_ERROR_WAS_STILL_DRAWING;
+    try
+    {
+        auto& s = Store();
+        std::unique_lock lock(s.ownerMutex);
+        if (s.resizingPresentSource) return;
+        struct Pending { ComPtr<ID3D11Fence> fence; UINT64 value = 0; };
+        std::array<Pending, RetiredCapacity + 1> pending{};
+        std::size_t count = 0;
+        const auto collect = [&](const std::shared_ptr<Session>& session)
+        {
+            if (!session) return true;
+            if (session->meshPresentOpen)
+            {
+                const auto source = session->meshSource.lock();
+                if (source && source->chain.Get() == chain) return false;
+            }
+            const auto value = session->PresentBufferFence(chain);
+            if (value == UINT64_MAX) return false;
+            if (value) pending[count++] = {session->fence, value};
+            return true;
+        };
+        if (!collect(s.active) || !std::all_of(s.retired.begin(), s.retired.end(), collect)) return;
+        s.resizingPresentSource = chain_ = chain;
+
+        // Keep the source reserved and let the runtime service other work
+        // while the signaled immediate-context queue reaches these packets.
+        lock.unlock();
+        constexpr ULONGLONG waitBudgetMs = 50;
+        const auto deadline = GetTickCount64() + waitBudgetMs;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const auto& packet = pending[i];
+            for (;;)
+            {
+                const auto completed = packet.fence->GetCompletedValue();
+                if (completed == UINT64_MAX) { result_ = DXGI_ERROR_DEVICE_REMOVED; return; }
+                if (completed >= packet.value) break;
+                if (GetTickCount64() >= deadline) return;
+                Sleep(1);
+            }
+        }
+        lock.lock();
+        const auto retire = [chain](const std::shared_ptr<Session>& session)
+        {
+            if (!session) return true;
+            const auto value = session->PresentBufferFence(chain);
+            if (!value) return true;
+            if (value == UINT64_MAX) return false;
+            session->PollPacketCompletion();
+            return !session->PresentBufferFence(chain);
+        };
+        if (retire(s.active) && std::all_of(s.retired.begin(), s.retired.end(), retire)) result_ = S_OK;
+    }
+    catch (...) {}
+}
+PresentSourceResize::~PresentSourceResize()
+{
+    if (!chain_) return;
+    auto& s = Store();
+    std::lock_guard lock(s.ownerMutex);
+    s.resizingPresentSource = nullptr;
+}
+void RefreshPresentSourceSize(IDXGISwapChain* chain) noexcept {
+    try
+    {
+        // Keep successful resize observations ordered without holding the runtime mutex in DXGI.
+        static std::mutex resizeSizeMutex;
+        const std::lock_guard resizeLock(resizeSizeMutex);
+        const auto size = ReadSwapChainSize(chain);
+        if (!size.Known()) return;
+        auto& s = Store();
+        const std::lock_guard lock(s.ownerMutex);
+        s.presentSources.ObserveSize(chain, size);
+    }
+    catch (...) {}
+}
 void ForgetPresentSource(IDXGISwapChain* chain) noexcept {
     try { auto& s=Store(); std::lock_guard lock(s.ownerMutex); s.presentSources.Forget(chain); } catch (...) {}
 }
+bool AuthorizeTextures(ID3D11DeviceContext* context) noexcept
+{
+    const auto route = captureRouting.Read();
+    return route && route.context == Pointer(context) && captureRouting.Current(route) && !captureRouting.Lost(route);
+}
+mi::textures::Gate TextureGate(ID3D11DeviceContext* context) noexcept
+{
+    if (!mi::textures::Enabled() || !AuthorizeTextures(context)) return {};
+    auto& s = Store();
+    std::unique_lock lock(s.ownerMutex, std::try_to_lock);
+    if (!lock || !s.captureConfirmed || !s.capture || s.capture->context.Get() != context) return {};
+    const auto& capture = *s.capture;
+    const auto size = s.presentSources.SizeFor(capture.device.Get(), context);
+    return {capture.coverage && capture.creations && !capture.opaque && !capture.exhausted && size.Known(),
+        size.width, size.height};
+}
+mi::textures::Source IdentifyTexture(ID3D11DeviceContext* context, ID3D11ShaderResourceView* view, unsigned width, unsigned height) noexcept
+{
+    const auto route = captureRouting.Read();
+    if (!route || route.context != Pointer(context) || captureRouting.Lost(route)) return {};
+    const auto tag = FindGameView(view, route.generation);
+    if (!tag || !tag->streamFullTexture || !tag->resource->streamTextureValid.load(std::memory_order_acquire) ||
+        tag->resource->CoverageUnknown()) return {};
+    const auto& resource = *tag->resource;
+    HashPolicy policy;
+    policy.resolutionKnown = true;
+    policy.screenWidth = width;
+    policy.screenHeight = height;
+    return {{tag->resource, &resource.streamTextureValid},
+        AppendTextureDescriptor(resource.streamTextureDataHash, resource.textureDesc, policy), tag->format};
+}
 void DeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, HookServices hooks, bool coverage, CaptureSource source, const NativePresentSourcePtr& nativeSource) noexcept
 {
-    if (!Enabled() || !device || !context) return;
+    if (!CaptureEnabled() || !device || !context) return;
+    CaptureRoute faultRoute;
     try
     {
         auto& s = Store(); std::lock_guard lock(s.ownerMutex);
@@ -2679,8 +4963,8 @@ void DeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, HookServi
         if (source==CaptureSource::PresentOwner && (!nativeSource || !nativeSource->generation ||
             !nativeSource->live.load(std::memory_order_acquire) || nativeSource->device.Get()!=device ||
             nativeSource->context.Get()!=context)) return;
-        const auto event = DeviceEvent(device);
-        auto next = Captured(s, event);
+        faultRoute = DeviceEvent(device);
+        auto next = Captured(s, faultRoute);
         if (next && next->context.Get() != context) return;
         if (s.captureConfirmed && source != CaptureSource::PresentOwner && next != s.capture) return;
         if (!next)
@@ -2694,11 +4978,15 @@ void DeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, HookServi
             if (slot == CaptureRouting::Capacity)
             { s.Message("UNKNOWN: provisional device capture capacity exhausted; no creation history invented"); return; }
             next = std::make_shared<Capture>();
+            next->firstSource = source;
             next->device = device; next->context = context; next->generation = Ids(); next->routeSlot = slot;
+            if (!next->generation || next->generation > CaptureRouting::MaxGeneration)
+            { s.Message("UNKNOWN: device capture generation budget exhausted"); return; }
             next->context.As(&next->rangeContext);
             s.candidates[slot] = next;
-            captureRouting.Publish(RouteOf(*next));
-            if (!s.capture) { s.capture = next; captureRouting.Nominate(RouteOf(*next)); s.loaded = 0; }
+            faultRoute = RouteOf(*next);
+            captureRouting.Publish(faultRoute);
+            if (!s.capture) { s.capture = next; captureRouting.Nominate(RouteOf(*next)); s.attempted = 0; }
         }
         if (source == CaptureSource::PresentOwner)
         {
@@ -2718,45 +5006,49 @@ void DeviceCreated(ID3D11Device* device, ID3D11DeviceContext* context, HookServi
                 if (captureRouting.Lost()) LostCoverage(s);
                 Park(s);
                 if (s.active) return; // original native/CPU/packet ownership still blocks replacement
-                s.capture = next; s.loaded = 0;
+                s.capture = next; s.loaded = s.attempted = 0;
+                contractRevision.store(0, std::memory_order_release);
             }
             // Promote the existing creation observations, including their own
             // write/loss history. Do not reassign their generation or failure slot.
             captureRouting.Select(RouteOf(*next));
             s.candidates = {}; s.captureConfirmed = true;
         }
-        if (next->coverage && !coverage) captureRouting.Lose(RouteOf(*next));
+        if (next->coverage && !coverage) captureRouting.Lose(RouteOf(*next), CaptureLoss::ContextHooks);
         next->coverage = coverage; next->hooks = hooks;
         RefreshCaptureFlags(s);
     }
-    catch (...) { captureRouting.Lose(DeviceEvent(device)); }
+    catch (...) { captureRouting.Lose(faultRoute, CaptureLoss::DeviceException); }
 }
 void CreationCoverage(ID3D11Device* device, bool complete) noexcept
 {
-    if (!Enabled()) return;
+    if (!CaptureEnabled()) return;
     const auto event = DeviceEvent(device); if (!event) return;
     auto& s = Store(); std::lock_guard lock(s.ownerMutex);
     const auto captured = Captured(s, event); if (!captured) return;
     if (s.capture && captured->device.Get() == device)
         CreationCoverageLocked(s, *captured, complete);
 }
-CreationHookRequest ClaimCreationHooks(ID3D11Device* device, ID3D11DeviceContext* context) noexcept
+CreationHookRequest ClaimCreationHooks(ID3D11Device* device, ID3D11DeviceContext* context, bool presentOwner) noexcept
 {
-    if (!Enabled() || !device || !context) return {};
+    if (!CaptureEnabled() || !device || !context) return {};
     const auto event = DeviceEvent(device); if (!event) return {};
     try
     {
         auto& s = Store(); std::lock_guard owner(s.ownerMutex);
         const auto captured = Captured(s, event); if (!captured) return {};
         std::lock_guard request(s.requestMutex);
-        if (!Enabled() || !s.selection.enabled || captured->device.Get() != device ||
-            captured->context.Get() != context || captured->creationAttempt == s.revision) return {};
         auto& c = *captured;
+        if (!CaptureEnabled() || c.device.Get() != device || c.context.Get() != context ||
+            c.creationResult == ERROR_IO_PENDING) return {};
+        if (c.creationAttempt == s.revision && (!presentOwner || c.creationPresentAttempt == s.revision ||
+            c.creationResult != NO_ERROR)) return {};
+        if (presentOwner) c.creationPresentAttempt = s.revision;
         c.creationAttempt = s.revision;
         c.creationResult = ERROR_IO_PENDING; // claim before any install attempt, including a busy refusal
         return {s.revision, c.generation};
     }
-    catch (...) { captureRouting.Lose(event); return {}; }
+    catch (...) { captureRouting.Lose(event, CaptureLoss::CreationException); return {}; }
 }
 void CompleteCreationHooks(ID3D11Device* device, ID3D11DeviceContext* context,
                            CreationHookRequest request, LONG result) noexcept
@@ -2777,7 +5069,7 @@ void CompleteCreationHooks(ID3D11Device* device, ID3D11DeviceContext* context,
         // Success observes future creations only. It does not replace the
         // capture, clear coverageLost/opaque, or recover unobserved old resources.
     }
-    catch (...) { captureRouting.Lose(event); }
+    catch (...) { captureRouting.Lose(event, CaptureLoss::CreationException); }
 }
 void StreamOutputCoverage(ID3D11Device* device, ID3D11DeviceContext* context, bool complete) noexcept
 {
@@ -2787,7 +5079,7 @@ void StreamOutputCoverage(ID3D11Device* device, ID3D11DeviceContext* context, bo
     const auto captured = Captured(state, event); if (!captured) return;
     if (captured->device.Get() != device || captured->context.Get() != context) return;
     auto& c = *captured;
-    if (c.streamCoverage && !complete) captureRouting.Lose(event);
+    if (c.streamCoverage && !complete) captureRouting.Lose(event, CaptureLoss::StreamOutputHooks);
     c.streamCoverage = complete;
 }
 void StreamOutputTargets(ID3D11DeviceContext* context, UINT count, ID3D11Buffer* const* targets, const UINT* offsets) noexcept
@@ -2795,31 +5087,50 @@ void StreamOutputTargets(ID3D11DeviceContext* context, UINT count, ID3D11Buffer*
     if (!Enabled()) return;
     const auto event = ContextEvent(context); if (!event) return;
     auto& state = Store(); std::unique_lock lock(state.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(event); return; }
+    if (!lock.owns_lock())
+    { captureRouting.NoteStreamGap(event, Pointer(context), GetCurrentThreadId(), CaptureLoss::StreamBindingContention); return; }
     const auto captured = Captured(state, event); if (!captured) return;
     auto& c = *captured;
     if (context != c.context.Get() || (state.active && state.active->thread != GetCurrentThreadId()))
-    { captureRouting.Lose(event); return; }
+    { captureRouting.Lose(event, CaptureLoss::StreamOwner); return; }
     if (c.hooks.internal && c.hooks.internal(context)) return;
     if (c.streamRevision == UINT64_MAX || count > c.streamTargets.size() || (count && !targets))
-    { captureRouting.Lose(event); return; }
+    { captureRouting.Lose(event, CaptureLoss::StreamBinding); return; }
     ++c.streamRevision;
     c.streamTargets = {};
+    c.streamBuffers = {};
+    c.streamOffsets.fill(UINT(-1));
+    c.streamBindingGap = captureRouting.StreamGapEpoch(c.routeSlot);
     ID3D11Buffer* actual[D3D11_SO_BUFFER_SLOT_COUNT]{};
     context->SOGetTargets(D3D11_SO_BUFFER_SLOT_COUNT, actual);
     for (UINT slot = 0; slot < c.streamTargets.size(); ++slot)
     {
         auto* target = slot < count ? targets[slot] : nullptr;
-        if (actual[slot] != target) { captureRouting.Lose(event); }
-        if (actual[slot]) actual[slot]->Release();
-        if (!target) continue;
-        const auto game = c.resources.Find(Pointer(target));
+        ComPtr<ID3D11Buffer> buffer;
+        buffer.Attach(actual[slot]);
+        if (buffer.Get() != target) { captureRouting.Lose(event, CaptureLoss::StreamBinding); continue; }
+        if (!buffer) continue;
+        const auto game = FindGameResource(buffer.Get(), c.generation);
         if (!game || !game->gpuBuffer || !(game->bufferDesc.BindFlags & D3D11_BIND_STREAM_OUTPUT)) continue;
         c.streamTargets[slot] = game;
+        c.streamBuffers[slot] = std::move(buffer);
+        // Keep the actual binding recorded, but never certify a poisoned slot.
+        if (game->Unavailable()) continue;
+        if (game->soGap != c.streamBindingGap)
+        {
+            // An authentic bind restores the slots, not the old append cursor
+            // or the provenance of bytes possibly written during the gap.
+            game->soGap = c.streamBindingGap;
+            game->soCursorKnown = game->gpuOrdered = false;
+        }
         const auto offset = offsets ? offsets[slot] : UINT(-1);
+        c.streamOffsets[slot] = offset;
         if (!offsets) game->soCursorKnown = false;
         else if (offset != UINT(-1))
-        { game->soCursorKnown = offset % 4 == 0 && offset <= game->bufferDesc.ByteWidth; game->soCursorUpper = offset; }
+        {
+            game->soCursorKnown = offset % 4 == 0 && offset <= game->bufferDesc.ByteWidth;
+            game->soSequenceBegin = game->soCursorUpper = offset;
+        }
         // UINT(-1) preserves ONLY a previously observed conservative bound.
         for (UINT earlier = 0; earlier < slot; ++earlier) if (c.streamTargets[earlier] == game)
             game->soCursorKnown = false;
@@ -2829,31 +5140,32 @@ void StreamOutputTargets(ID3D11DeviceContext* context, UINT count, ID3D11Buffer*
 static void AdvanceStreamOutputs(Capture& c, UINT count, UINT instances, bool known) noexcept
 {
     if (known && (!count || !instances)) return; // authentic zero-work draw writes nothing
+    if (c.streamBindingGap != captureRouting.StreamGapEpoch(c.routeSlot)) return;
     ComPtr<ID3D11GeometryShader> gs; D3D11_PRIMITIVE_TOPOLOGY topology{};
     if (known)
     {
         c.context->GSGetShader(&gs, nullptr, nullptr); c.context->IAGetPrimitiveTopology(&topology);
     }
-    const auto shader = known ? c.shaders.Find(Pointer(gs.Get())) : nullptr;
+    const auto shader = known ? FindGameShader(gs.Get(), c.generation) : nullptr;
     known = known && shader && shader->stream.qualified && topology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST && instances;
     // Multiplication is bounded before combining UINT count/instance domains.
     const auto perInput = known ? std::uint64_t(shader->stream.maxVertices) * shader->stream.instances : 0;
     for (UINT slot = 0; slot < c.streamTargets.size(); ++slot)
     {
-        const auto& game = c.streamTargets[slot]; if (!game) continue;
+        const auto& game = c.streamTargets[slot]; if (!game || game->Unavailable()) continue;
         const auto stride = known ? shader->stream.strides[slot] : 0;
         const auto bytesPerInstance = perInput * stride;
         const auto inputCount = std::uint64_t(count) * instances;
         const bool fits = known && stride && game->soCursorKnown && game->soCursorUpper <= game->bufferDesc.ByteWidth &&
             (!bytesPerInstance || inputCount <= (game->bufferDesc.ByteWidth - game->soCursorUpper) / bytesPerInstance);
-        if (fits) game->soCursorUpper += inputCount * bytesPerInstance;
+        if (fits) game->PublishStreamWrite(game->soCursorUpper + inputCount * bytesPerInstance);
         else game->soCursorKnown = false;
         // A qualified shader with an unknown/overflowed cursor does not prove
         // a bounded producer. Never turn such output into an IA/SRV reader.
         game->gpuOrdered = c.streamCoverage && fits;
-        if (game->gpuRevision == UINT64_MAX) c.exhausted = true; else ++game->gpuRevision;
+        if (game->gpuRevision == UINT64_MAX) c.Stop("gpu-resource-revision"); else ++game->gpuRevision;
     }
-    if (c.invalidation == UINT64_MAX || c.vertexReadRevision == UINT64_MAX) c.exhausted = true;
+    if (c.invalidation == UINT64_MAX || c.vertexReadRevision == UINT64_MAX) c.Stop("stream-write-revision");
     else { ++c.invalidation; ++c.vertexReadRevision; }
 }
 void StreamOutputDrawn(ID3D11DeviceContext* context, UINT count, UINT instances) noexcept
@@ -2861,11 +5173,12 @@ void StreamOutputDrawn(ID3D11DeviceContext* context, UINT count, UINT instances)
     if (!Enabled() || !streamCaptureLive.load(std::memory_order_acquire)) return;
     const auto event = ContextEvent(context); if (!event) return;
     auto& state = Store(); std::unique_lock lock(state.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(event); return; }
+    if (!lock.owns_lock())
+    { captureRouting.NoteStreamGap(event, Pointer(context), GetCurrentThreadId(), CaptureLoss::StreamDrawContention); return; }
     const auto captured = Captured(state, event); if (!captured) return;
     auto& c = *captured;
     if (context != c.context.Get() || (state.active && state.active->thread != GetCurrentThreadId()))
-    { captureRouting.Lose(event); return; }
+    { captureRouting.Lose(event, CaptureLoss::StreamOwner); return; }
     if (c.hooks.internal && c.hooks.internal(context)) return; // executor journals physical calls in its packet
     AdvanceStreamOutputs(c, count, instances, true);
 }
@@ -2874,26 +5187,31 @@ void StreamOutputUnknownDraw(ID3D11DeviceContext* context) noexcept
     if (!Enabled() || !streamCaptureLive.load(std::memory_order_acquire)) return;
     const auto event = ContextEvent(context); if (!event) return;
     auto& state = Store(); std::unique_lock lock(state.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(event); return; }
+    if (!lock.owns_lock())
+    { captureRouting.NoteStreamGap(event, Pointer(context), GetCurrentThreadId(), CaptureLoss::StreamDrawContention); return; }
     const auto captured = Captured(state, event); if (!captured) return;
     if (context != captured->context.Get() || (state.active && state.active->thread != GetCurrentThreadId()))
-    { captureRouting.Lose(event); return; }
+    { captureRouting.Lose(event, CaptureLoss::StreamOwner); return; }
     if (captured->hooks.internal && captured->hooks.internal(context)) return;
     AdvanceStreamOutputs(*captured, 0, 0, false);
 }
 void StreamOutputCleared(ID3D11DeviceContext* context) noexcept
 {
     if (!Enabled()) return;
-    const auto event = ContextEvent(context); if (!event) return;
+    // Only the bindings of this exact context were cleared. A same-device
+    // deferred context has no authority over the captured immediate slots.
+    const auto event = captureRouting.Context(Pointer(context)); if (!event) return;
     auto& state = Store(); std::unique_lock lock(state.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(event); return; }
+    if (!lock.owns_lock())
+    { captureRouting.NoteStreamGap(event, Pointer(context), GetCurrentThreadId(), CaptureLoss::StreamClearContention); return; }
     const auto captured = Captured(state, event); if (!captured) return;
     if (!captured || captured->generation != event.generation || context != captured->context.Get()) return;
     if (captured->hooks.internal && captured->hooks.internal(context)) return;
     if (state.active && state.active->thread != GetCurrentThreadId())
-    { captureRouting.Lose(event); return; }
-    auto& c = *captured; c.streamTargets = {};
-    if (c.streamRevision == UINT64_MAX) c.exhausted = true; else ++c.streamRevision;
+    { captureRouting.Lose(event, CaptureLoss::StreamOwner); return; }
+    auto& c = *captured; c.streamTargets = {}; c.streamBuffers = {};
+    c.streamBindingGap = captureRouting.StreamGapEpoch(c.routeSlot);
+    if (c.streamRevision == UINT64_MAX) c.Stop("stream-binding-revision"); else ++c.streamRevision;
     RefreshCaptureFlags(state);
 }
 void PrepareBufferCreation(ID3D11Device* device, const D3D11_BUFFER_DESC* desc,
@@ -2923,7 +5241,7 @@ void PrepareBufferCreation(ID3D11Device* device, const D3D11_BUFFER_DESC* desc,
             (!(desc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) ||
                 (desc->StructureByteStride && width % desc->StructureByteStride == 0));
         if (!shape || width > CpuBudget)
-        { c.exhausted = true; state.Message("Unsupported: matching resize buffer descriptor; original creation preserved, MOD closed"); return; }
+        { c.Stop("resize-buffer-contract"); state.Message("Unsupported: matching resize buffer descriptor; original creation preserved, MOD closed"); return; }
         edit.original = edit.effective = *desc; edit.effective.ByteWidth = width; edit.rule = *rule;
         edit.deviceGeneration = c.generation; edit.revision = c.resizeRevision; edit.creationHash = hash;
         if (data) edit.initial = *data;
@@ -2934,7 +5252,7 @@ void PrepareBufferCreation(ID3D11Device* device, const D3D11_BUFFER_DESC* desc,
         }
         edit.changed = width != desc->ByteWidth; edit.qualified = true;
     }
-    catch (...) { edit.changed = edit.qualified = false; captureRouting.Lose(event); }
+    catch (...) { edit.changed = edit.qualified = false; captureRouting.Lose(event, CaptureLoss::CreationException); }
 }
 bool PrepareUnorderedView(ID3D11Device* device, ID3D11Resource* resource,
                           const D3D11_UNORDERED_ACCESS_VIEW_DESC* original,
@@ -2950,10 +5268,10 @@ bool PrepareUnorderedView(ID3D11Device* device, ID3D11Resource* resource,
         if (captured->device.Get() != device) return true;
         auto& c = *captured;
         if (c.hooks.internal && c.hooks.internal(c.context.Get())) return true;
-        const auto game = c.resources.Find(Pointer(resource));
+        const auto game = FindGameResource(resource, c.generation);
         if (!game || !game->resize.byteWidth) return true;
         const auto& rule = game->resize;
-        const auto bad = [&] { c.exhausted = true; state.Message("Unsupported: resized buffer UAV range; original view creation preserved, MOD closed"); return false; };
+        const auto bad = [&] { c.Stop("resize-uav-contract"); state.Message("Unsupported: resized buffer UAV range; original view creation preserved, MOD closed"); return false; };
         D3D11_UNORDERED_ACCESS_VIEW_DESC inferred{};
         const bool inferredView = original == nullptr;
         if (inferredView)
@@ -2996,26 +5314,7 @@ bool PrepareUnorderedView(ID3D11Device* device, ID3D11Resource* resource,
         changed = inferredView || effective.Buffer.NumElements != original->Buffer.NumElements;
         return true;
     }
-    catch (...) { captureRouting.Lose(event); return false; }
-}
-void UnorderedViewCreated(ID3D11Device* device, ID3D11Resource* resource, ID3D11UnorderedAccessView* view) noexcept
-{
-    if (!Enabled() || !device || !resource || !view) return;
-    const auto event = DeviceEvent(device); if (!event) return;
-    try
-    {
-        auto& state = Store(); std::lock_guard lock(state.ownerMutex);
-        const auto captured = Captured(state, event); if (!captured) return;
-        if (captured->device.Get() != device) return;
-        auto& c = *captured;
-        if (c.hooks.internal && c.hooks.internal(c.context.Get())) return;
-        const auto game = c.resources.Find(Pointer(resource));
-        if (!game || !game->gpuBuffer || c.unorderedViews.Find(Pointer(view))) return;
-        auto owner = std::make_shared<GameUnorderedView>(); owner->resource = game; owner->view = view;
-        view->GetDesc(&owner->descriptor);
-        if (!c.unorderedViews.Add(Pointer(view), owner)) c.exhausted = true;
-    }
-    catch (...) { captureRouting.Lose(event); }
+    catch (...) { captureRouting.Lose(event, CaptureLoss::CreationException); return false; }
 }
 void BufferCreated(ID3D11Device* device, ID3D11Buffer* buffer, const D3D11_BUFFER_DESC* desc,
                    const D3D11_SUBRESOURCE_DATA* data, const BufferCreationEdit* edit) noexcept
@@ -3028,26 +5327,37 @@ void BufferCreated(ID3D11Device* device, ID3D11Buffer* buffer, const D3D11_BUFFE
         const auto captured = Captured(s, event); if (!captured) return;
         if (captured->device.Get() != device) return;
         auto& c = *captured;
-        if (c.hooks.internal && c.hooks.internal(c.context.Get())) return;
-        if (c.resources.Find(Pointer(buffer))) return;
+        if (c.exhausted || (c.hooks.internal && c.hooks.internal(c.context.Get()))) return;
+        if (FindGameResource(buffer, c.generation)) return;
         const bool immutable = desc->Usage == D3D11_USAGE_IMMUTABLE && !desc->CPUAccessFlags &&
             !(desc->BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)) &&
             !(desc->MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE));
         const bool vertexRead = c.coverage && c.creations && desc->ByteWidth &&
             (desc->Usage == D3D11_USAGE_DEFAULT || desc->Usage == D3D11_USAGE_DYNAMIC || immutable) &&
             !(desc->CPUAccessFlags & ~D3D11_CPU_ACCESS_WRITE) &&
-            (desc->BindFlags & (D3D11_BIND_CONSTANT_BUFFER | D3D11_BIND_SHADER_RESOURCE)) &&
+            (desc->BindFlags & (D3D11_BIND_CONSTANT_BUFFER | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_VERTEX_BUFFER)) &&
             !(desc->BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)) &&
             !(desc->MiscFlags & ~D3D11_RESOURCE_MISC_BUFFER_STRUCTURED);
+        const bool needsIndexBytes = (desc->BindFlags & D3D11_BIND_INDEX_BUFFER) != 0;
         // DEFAULT IA buffers with actual initial bytes are static until a
         // covered write proves otherwise. Do not confuse them with GPU-written
         // SO/UAV storage, dynamic maps, external/shared owners or guessed bytes.
-        const bool staticInput = immutable || (c.coverage && c.creations &&
-            desc->Usage == D3D11_USAGE_DEFAULT && !desc->CPUAccessFlags &&
+        const bool observedDefault = c.coverage && c.creations &&
+            desc->Usage == D3D11_USAGE_DEFAULT && !desc->CPUAccessFlags;
+        const bool staticIa = observedDefault &&
             (desc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)) &&
             !(desc->BindFlags & ~(D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_SHADER_RESOURCE)) &&
-            !(desc->MiscFlags & ~D3D11_RESOURCE_MISC_BUFFER_STRUCTURED));
-        const bool matchable = staticInput && data && data->pSysMem && desc->ByteWidth && desc->ByteWidth <= CpuBudget - c.cpuBytes;
+            !(desc->MiscFlags & ~D3D11_RESOURCE_MISC_BUFFER_STRUCTURED);
+        const bool staticStructured = observedDefault && desc->BindFlags == D3D11_BIND_SHADER_RESOURCE &&
+            desc->MiscFlags == D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        // An IB can be created with writable views enabled even if none is
+        // bound. Its CPU image is usable only until the first writable bind
+        // or direct write. No SO, shared resources or other write roles.
+        const bool observedIndexUav = observedDefault && IsObservedIndexUav(*desc);
+        const bool acceptsInitial = immutable || staticIa || staticStructured || observedIndexUav;
+        const bool hasInitial = data && data->pSysMem;
+        const bool matchable = acceptsInitial && hasInitial && desc->ByteWidth &&
+            desc->ByteWidth <= (needsIndexBytes ? CpuBudget - c.gameBudget->indexBytes.load() : CpuBudget);
         const bool gpuBuffer = c.coverage && c.creations && desc->ByteWidth &&
             desc->Usage == D3D11_USAGE_DEFAULT && !desc->CPUAccessFlags &&
             (desc->BindFlags & (D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_UNORDERED_ACCESS)) &&
@@ -3059,33 +5369,43 @@ void BufferCreated(ID3D11Device* device, ID3D11Buffer* buffer, const D3D11_BUFFE
         const bool descriptorIndex = desc->ByteWidth && desc->Usage == D3D11_USAGE_DEFAULT &&
             (desc->BindFlags & D3D11_BIND_INDEX_BUFFER);
         if (!matchable && !vertexRead && !gpuBuffer && !descriptorIndex) return;
-        auto lease = std::make_shared<GameResource>(); lease->resource = buffer; lease->buffer = buffer;
-        lease->gpuBuffer = gpuBuffer; lease->originalBufferDesc = *desc;
+        auto lease = std::make_shared<GameResource>(); lease->buffer = true;
+        lease->gpuBuffer = gpuBuffer; lease->soRouteSlot = c.routeSlot; lease->originalBufferDesc = *desc;
         if (edit && edit->qualified && edit->deviceGeneration == c.generation)
         { lease->originalBufferDesc = edit->original; lease->resize = edit->rule; }
         lease->capturedInput = matchable; lease->vertexReadOnly = vertexRead;
-        lease->bufferDesc = *desc; lease->readObject = Ids(); lease->readGeneration = c.generation;
+        lease->dynamicConstant = vertexRead && desc->Usage == D3D11_USAGE_DYNAMIC && PureConstantBuffer(*desc);
+        lease->bufferDesc = *desc;
+        if (lease->UsesDynamicMap()) lease->dynamicMap.Init(true);
+        if (needsIndexBytes)
+            lease->initialContent = !hasInitial ? "no-initial-data" : !acceptsInitial ? "usage-or-coverage" :
+                matchable ? "captured" : "cpu-budget";
+        lease->readObject = Ids(); lease->readGeneration = c.generation;
         // Pure CBs cannot be UAV/SO/RT/shared/external writes. Larger 11.1
         // allocations and unknown descriptors remain unreadable, never clipped.
-        const bool constant = c.coverage && c.creations && desc->BindFlags == D3D11_BIND_CONSTANT_BUFFER &&
-            !desc->MiscFlags && !desc->StructureByteStride && desc->ByteWidth && !(desc->ByteWidth % 16) &&
-            desc->ByteWidth <= ConstantByteLimit &&
-            ((desc->Usage == D3D11_USAGE_DEFAULT && !desc->CPUAccessFlags) ||
-             (desc->Usage == D3D11_USAGE_DYNAMIC && desc->CPUAccessFlags == D3D11_CPU_ACCESS_WRITE) || immutable);
-        if (constant && 2ull * desc->ByteWidth <= ConstantCpuBudget - c.constantCpuBytes)
+        const bool constant = c.coverage && c.creations && PureConstantBuffer(*desc) &&
+            desc->ByteWidth <= ConstantByteLimit;
+        if (constant && 2ull * desc->ByteWidth <= ConstantCpuBudget - c.gameBudget->constantBytes.load())
         {
             (void)ConstantMapStore(); // reserve fixed map owner off-draw at creation
             lease->constant = std::make_unique<ConstantContent>(); auto& cb = *lease->constant;
             cb.bytes.resize(desc->ByteWidth / 16); cb.staging.resize(desc->ByteWidth / 16);
-            cb.generation = c.generation; cb.context = c.context.Get(); c.constantCpuBytes += 2ull * desc->ByteWidth;
+            cb.generation = c.generation; cb.context = c.context.Get();
+            lease->charge.budget = c.gameBudget;
+            lease->charge.constantBytes = 2ull * desc->ByteWidth;
+            c.gameBudget->constantBytes.fetch_add(lease->charge.constantBytes);
             if (data && data->pSysMem && CopyConstantCpu(cb.Data(), data->pSysMem, desc->ByteWidth))
             { cb.begin = 0; cb.end = desc->ByteWidth; cb.published = cb.revision; }
         }
-        CpuImage initial;
-        if (lease->capturedInput && data && data->pSysMem && desc->ByteWidth && desc->ByteWidth <= CpuBudget - c.cpuBytes)
+        CpuImage initial = matchable ? CpuImage{data->pSysMem, desc->ByteWidth, 0} : CpuImage{};
+        if (matchable && needsIndexBytes)
         {
-            lease->cpu.resize(desc->ByteWidth); std::memcpy(lease->cpu.data(), data->pSysMem, desc->ByteWidth);
-            initial = {lease->cpu.data(), lease->cpu.size(), 0}; c.cpuBytes += lease->cpu.size();
+            lease->indexBytes.resize(desc->ByteWidth);
+            std::memcpy(lease->indexBytes.data(), initial.data, initial.bytes);
+            initial.data = lease->indexBytes.data();
+            lease->charge.budget = c.gameBudget;
+            lease->charge.indexBytes = lease->indexBytes.size();
+            c.gameBudget->indexBytes.fetch_add(lease->charge.indexBytes);
         }
         const auto id = lease->readObject;
         if (matchable) lease->record.CreateBuffer(id, c.generation, *desc, initial);
@@ -3094,63 +5414,109 @@ void BufferCreated(ID3D11Device* device, ID3D11Buffer* buffer, const D3D11_BUFFE
             const auto& original = lease->originalBufferDesc;
             CpuImage bytes{data ? data->pSysMem : nullptr, data && data->pSysMem ? original.ByteWidth : 0, 0};
             lease->record.CreateBuffer(id, c.generation, original, bytes);
+            if (lease->DispatchVertexBuffer()) buffer->GetDesc(&lease->bufferDesc);
         }
         else if (descriptorIndex) lease->record.CreateBufferDescriptor(id, c.generation, *desc);
-        if (!c.resources.Add(Pointer(buffer), lease) || ((matchable || gpuBuffer || descriptorIndex) && !c.resourceIds.Add(id, lease)) ||
-            !RegisterMapResource(buffer, c.generation)) c.exhausted = true;
+        if (!AttachGameTag(buffer, ResourceTag, lease)) c.Stop("resource-private-data");
     }
-    catch (...) { captureRouting.Lose(event); }
+    catch (...) { captureRouting.Lose(event, CaptureLoss::CreationException); }
 }
 void TextureCreated(ID3D11Device* device, ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC* desc,
                     const D3D11_SUBRESOURCE_DATA* data) noexcept
 {
-    if (!Enabled() || !texture || !desc) return;
+    if (!CaptureEnabled() || !texture || !desc) return;
+    const bool outfit = Enabled();
+    if (!outfit && (!data || !data->pSysMem)) return;
     const auto event = DeviceEvent(device); if (!event) return;
     try
     {
-        auto& s = Store(); std::lock_guard lock(s.ownerMutex);
+        auto& s = Store(); std::unique_lock lock(s.ownerMutex);
         const auto captured = Captured(s, event); if (!captured) return;
         if (captured->device.Get() != device) return;
         auto& c = *captured;
-        if (c.hooks.internal && c.hooks.internal(c.context.Get())) return;
-        if (c.resources.Find(Pointer(texture))) return;
-        const bool immutable = desc->Usage == D3D11_USAGE_IMMUTABLE && !desc->CPUAccessFlags && desc->ArraySize == 1 &&
-            desc->MipLevels == 1 && desc->SampleDesc.Count == 1 && desc->BindFlags == D3D11_BIND_SHADER_RESOURCE && !desc->MiscFlags;
-        const bool vertexRead = c.coverage && c.creations && desc->Width && desc->Height && desc->ArraySize == 1 && desc->MipLevels == 1 &&
+        if (c.exhausted || (c.hooks.internal && c.hooks.internal(c.context.Get()))) return;
+        if (FindGameResource(texture, c.generation)) return;
+        const bool inputSurface = desc->Width && desc->Height && !desc->CPUAccessFlags && desc->ArraySize == 1 &&
+            desc->MipLevels && desc->MipLevels <= 15 && desc->SampleDesc.Count == 1 && !desc->SampleDesc.Quality &&
+            desc->BindFlags == D3D11_BIND_SHADER_RESOURCE && !desc->MiscFlags;
+        const bool immutable = inputSurface && desc->Usage == D3D11_USAGE_IMMUTABLE;
+        // DEFAULT initialization is just as authentic as immutable creation.
+        // It needs complete write coverage: every later mutation revokes this
+        // CPU identity through InvalidateReadWrite, including cached matches.
+        const bool staticInput = immutable || (inputSurface && desc->Usage == D3D11_USAGE_DEFAULT && c.coverage && c.creations);
+        const bool vertexRead = outfit && c.coverage && c.creations && desc->Width && desc->Height && desc->ArraySize == 1 && desc->MipLevels == 1 &&
             desc->SampleDesc.Count == 1 && !desc->SampleDesc.Quality && desc->BindFlags == D3D11_BIND_SHADER_RESOURCE &&
             !desc->MiscFlags && (desc->Usage == D3D11_USAGE_DEFAULT || desc->Usage == D3D11_USAGE_DYNAMIC || immutable) &&
             !(desc->CPUAccessFlags & ~D3D11_CPU_ACCESS_WRITE) && FormatElementBytes(desc->Format);
-        const bool matchable = immutable && data && data->pSysMem && c.hashPolicy.resolutionKnown;
-        if (!matchable && !vertexRead) return;
-        auto lease = std::make_shared<GameResource>(); lease->resource = texture; lease->texture = texture;
-        lease->capturedInput = matchable; lease->vertexReadOnly = vertexRead;
-        lease->textureDesc = *desc; lease->readObject = Ids(); lease->readGeneration = c.generation;
+        const bool stream = mi::textures::Enabled() && staticInput && data && data->pSysMem;
+        const auto hashPolicy = TextureHashPolicy(s, c);
+        const auto generation = c.generation;
+        const bool matchable = outfit && staticInput;
+        // Owners without known content still identify the actual bound SRV.
+        // A real no-data creation can also supply its original descriptor hash.
+        const bool textureMetadata = outfit && c.coverage && c.creations && desc->Width && desc->Height && desc->ArraySize == 1 &&
+            desc->SampleDesc.Count == 1 && (desc->BindFlags & D3D11_BIND_SHADER_RESOURCE) && !desc->MiscFlags;
+        if (!matchable && !stream && !vertexRead && !textureMetadata) return;
+        lock.unlock();
+        auto lease = std::make_shared<GameResource>();
+        lease->vertexReadOnly = vertexRead;
+        lease->initialContent = !inputSurface ? "unsupported-shape" : !staticInput ? "usage-or-coverage" :
+            (!data || !data->pSysMem) ? "no-initial-data" : "format-or-pitch";
+        lease->textureDesc = *desc; lease->readObject = Ids(); lease->readGeneration = generation;
         CpuImage initial;
         // CPU pitch/size bounds use the resource module's typed format rules.
         SurfaceLayout surface;
-        if (lease->capturedInput && data && data->pSysMem && FormatSurface(desc->Format, desc->Width, desc->Height, surface) &&
+        const auto layout = TextureHashLayout(desc->Format);
+        if ((matchable || stream) && data && data->pSysMem && FormatSurface(layout, desc->Width, desc->Height, surface) &&
             data->SysMemPitch >= surface.rowBytes)
         {
             const auto bytes = std::uint64_t(surface.rows - 1) * data->SysMemPitch + surface.rowBytes;
-            if (bytes && bytes <= CpuBudget - c.cpuBytes)
+            lease->initialContent = "surface-size";
+            if (bytes && bytes <= CpuBudget)
             {
-                lease->cpu.resize(static_cast<std::size_t>(bytes)); std::memcpy(lease->cpu.data(), data->pSysMem, lease->cpu.size());
-                initial = {lease->cpu.data(), lease->cpu.size(), data->SysMemPitch};
-                c.cpuBytes += lease->cpu.size();
+                initial = {data->pSysMem, static_cast<std::size_t>(bytes), data->SysMemPitch};
+                lease->initialContent = "captured";
             }
         }
-        lease->capturedInput = matchable && initial.data;
-        if (!lease->capturedInput && !vertexRead) return;
-        const auto id = lease->readObject;
-        if (lease->capturedInput) lease->record.CreateTexture2D(id, c.generation, *desc, initial, c.hashPolicy);
-        if (!c.resources.Add(Pointer(texture), lease) || (lease->capturedInput && !c.resourceIds.Add(id, lease)) ||
-            !RegisterMapResource(texture, c.generation)) c.exhausted = true;
+        // The hash uses mip zero; content qualification covers every sampled mip.
+        for (UINT mip = 1; initial.data && mip < desc->MipLevels; ++mip)
+        {
+            const auto width = (std::max)(1u, desc->Width >> mip), height = (std::max)(1u, desc->Height >> mip);
+            if (!data[mip].pSysMem || !FormatSurface(layout, width, height, surface) ||
+                data[mip].SysMemPitch < surface.rowBytes)
+            {
+                initial = {};
+                lease->initialContent = "incomplete-mip-data";
+            }
+        }
+        if (matchable && (initial.data || !data))
+        {
+            const bool hashed = lease->record.CreateTexture2D(lease->readObject, generation, *desc, initial, hashPolicy);
+            if (hashed && initial.data)
+            {
+                lease->streamTextureDataHash = lease->record.Snapshot().dataHash;
+                lease->streamTextureValid.store(true, std::memory_order_release);
+            }
+            lease->capturedInput = hashed && initial.data;
+            if (initial.data && !hashed) lease->initialContent = "hash-unavailable";
+        }
+        else if (stream && initial.data)
+        {
+            auto policy = hashPolicy;
+            policy.normalizeResolution = false;
+            std::uint32_t ignored{};
+            lease->streamTextureValid.store(HashTexture2D(*desc, initial, policy, lease->streamTextureDataHash, ignored), std::memory_order_release);
+        }
+        if (!lease->capturedInput && !lease->streamTextureValid.load(std::memory_order_relaxed) && !vertexRead && !textureMetadata) return;
+        lock.lock();
+        if (!CaptureEnabled() || Captured(s, event) != captured || c.exhausted || FindGameResource(texture, generation)) return;
+        if (!AttachGameTag(texture, ResourceTag, lease)) c.Stop("resource-private-data");
     }
-    catch (...) { captureRouting.Lose(event); }
+    catch (...) { captureRouting.Lose(event, CaptureLoss::CreationException); }
 }
 void ViewCreated(ID3D11Device* device, ID3D11Resource* resource, ID3D11ShaderResourceView* view) noexcept
 {
-    if (!Enabled() || !resource || !view) return;
+    if (!CaptureEnabled() || !resource || !view) return;
     const auto event = DeviceEvent(device); if (!event) return;
     try
     {
@@ -3158,17 +5524,20 @@ void ViewCreated(ID3D11Device* device, ID3D11Resource* resource, ID3D11ShaderRes
         const auto captured = Captured(s, event); if (!captured) return;
         if (captured->device.Get() != device) return;
         auto& c = *captured;
-        if (c.hooks.internal && c.hooks.internal(c.context.Get())) return;
-        if (c.views.Find(Pointer(view))) return;
-        auto owner = c.resources.Find(Pointer(resource));
+        if (c.exhausted || (c.hooks.internal && c.hooks.internal(c.context.Get()))) return;
+        if (FindGameView(view, c.generation)) return;
+        auto owner = FindGameResource(resource, c.generation);
         if (!owner) return;
-        auto lease = std::make_shared<GameView>(); lease->resource = std::move(owner); lease->srv = view; lease->id = Ids();
         D3D11_SHADER_RESOURCE_VIEW_DESC desc; view->GetDesc(&desc);
         if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D && desc.ViewDimension != D3D11_SRV_DIMENSION_BUFFER) return;
+        auto lease = std::make_shared<GameView>(); lease->resource = std::move(owner); lease->id = Ids();
         lease->format = desc.Format;
-        if (!c.views.Add(Pointer(view), lease) || !c.viewIds.Add(lease->id, lease)) c.exhausted = true;
+        lease->streamFullTexture = desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D &&
+            !desc.Texture2D.MostDetailedMip && (desc.Texture2D.MipLevels == UINT(-1) ||
+                desc.Texture2D.MipLevels == lease->resource->textureDesc.MipLevels);
+        if (!AttachGameTag(view, ViewTag, lease)) c.Stop("view-private-data");
     }
-    catch (...) { captureRouting.Lose(event); }
+    catch (...) { captureRouting.Lose(event, CaptureLoss::CreationException); }
 }
 // Slot ownership is determined from complete creation reflection, never from
 // a previously empty binding or a shader name. Original t120 use stays
@@ -3186,41 +5555,55 @@ static bool IniParameterSlotUnused(ID3D11ShaderReflection& reflection, const D3D
     }
     return true;
 }
-static Dx11VertexInputs ReflectVertexInputs(ID3D11ShaderReflection& reflection, const D3D11_SHADER_DESC& desc, bool vertex = true) noexcept
+static Dx11VertexInputs ReflectVertexInputs(ID3D11ShaderReflection& reflection, const D3D11_SHADER_DESC& desc,
+                                          const char*& failure, bool vertex = true) noexcept
 {
     Dx11VertexInputs out;
     constexpr UINT cbSlots = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
     constexpr UINT srvSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
     constexpr UINT samplerSlots = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
+    failure = "reflection-limit";
     if (desc.BoundResources > cbSlots + srvSlots + samplerSlots ||
         desc.InputParameters > D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT) return out;
     // BLEND/BONE semantics are ordinary qualified per-vertex values. Keep their
     // original VS computation; do not infer a bone ABI from their names.
+    failure = "input-signature";
     for (UINT i = 0; vertex && i < desc.InputParameters; ++i)
     {
         D3D11_SIGNATURE_PARAMETER_DESC input{};
-        if (FAILED(reflection.GetInputParameterDesc(i, &input)) || input.SystemValueType != D3D_NAME_UNDEFINED) return out;
+        if (FAILED(reflection.GetInputParameterDesc(i, &input))) return out;
+        if (input.SystemValueType == D3D_NAME_VERTEX_ID || input.SystemValueType == D3D_NAME_INSTANCE_ID)
+        {
+            if (input.ComponentType != D3D_REGISTER_COMPONENT_UINT32 || input.Mask != 1) return out;
+        }
+        else if (input.SystemValueType != D3D_NAME_UNDEFINED) return out;
     }
+    failure = "resource-signature";
     for (UINT i = 0; i < desc.BoundResources; ++i)
     {
         D3D11_SHADER_INPUT_BIND_DESC input{};
+        failure = "resource-reflection";
         if (FAILED(reflection.GetResourceBindingDesc(i, &input)) || !input.BindCount) return out;
         if (input.Type == D3D_SIT_CBUFFER)
         {
+            failure = "constant-register";
             if (input.BindCount != 1 || input.BindPoint >= cbSlots || out.constantBytes[input.BindPoint] || !input.Name) return out;
             auto* cb = reflection.GetConstantBufferByName(input.Name); D3D11_SHADER_BUFFER_DESC buffer{};
+            failure = "constant-description";
             if (!cb || FAILED(cb->GetDesc(&buffer)) || buffer.Type != D3D_CT_CBUFFER || !buffer.Size ||
                 buffer.Size > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u) return out;
             out.constantBytes[input.BindPoint] = buffer.Size;
         }
         else if (input.Type == D3D_SIT_SAMPLER)
         {
+            failure = "sampler-register";
             if (input.BindPoint >= samplerSlots || input.BindCount > samplerSlots - input.BindPoint) return out;
             for (UINT slot = input.BindPoint; slot < input.BindPoint + input.BindCount; ++slot)
             { if (out.samplers & (1u << slot)) return out; out.samplers |= 1u << slot; }
         }
         else
         {
+            failure = "srv-register";
             Dx11VertexReadKind kind = Dx11VertexReadKind::None;
             if (input.Type == D3D_SIT_STRUCTURED && input.Dimension == D3D_SRV_DIMENSION_BUFFER)
                 kind = Dx11VertexReadKind::StructuredBuffer;
@@ -3228,12 +5611,32 @@ static Dx11VertexInputs ReflectVertexInputs(ID3D11ShaderReflection& reflection, 
                 kind = Dx11VertexReadKind::TypedBuffer;
             else if (input.Type == D3D_SIT_TEXTURE && input.Dimension == D3D_SRV_DIMENSION_TEXTURE2D)
                 kind = Dx11VertexReadKind::Texture2D;
-            // Raw/byte-address, tbuffer, UAV, interfaces, arrays/MS textures and
-            // all unmodelled resource shapes stay explicitly Unsupported.
-            if (kind == Dx11VertexReadKind::None || input.BindPoint >= srvSlots || input.BindCount > srvSlots - input.BindPoint) return out;
-            if (kind != Dx11VertexReadKind::StructuredBuffer && input.ReturnType != D3D_RETURN_TYPE_FLOAT &&
+            else if (input.Type == D3D_SIT_TBUFFER)
+            {
+                failure = "srv-texture-buffer-description";
+                if (input.BindCount != 1 || !input.Name ||
+                    (input.Dimension != D3D_SRV_DIMENSION_UNKNOWN && input.Dimension != D3D_SRV_DIMENSION_BUFFER)) return out;
+                auto* tbuffer = reflection.GetConstantBufferByName(input.Name);
+                D3D11_SHADER_BUFFER_DESC buffer{};
+                if (!tbuffer || FAILED(tbuffer->GetDesc(&buffer)) || buffer.Type != D3D_CT_TBUFFER || !buffer.Size) return out;
+                kind = Dx11VertexReadKind::TextureBuffer;
+            }
+            // Raw/byte-address, UAV, interfaces, arrays/MS textures and other
+            // unmodelled resource shapes stay explicitly Unsupported.
+            if (kind == Dx11VertexReadKind::None)
+            {
+                failure = input.Type == D3D_SIT_BYTEADDRESS ? "srv-byte-address" :
+                    input.Type == D3D_SIT_TEXTURE ? "srv-texture-dimension" : "srv-kind";
+                return out;
+            }
+            failure = "srv-register";
+            if (input.BindPoint >= srvSlots || input.BindCount > srvSlots - input.BindPoint) return out;
+            failure = "srv-return-type";
+            if (kind != Dx11VertexReadKind::StructuredBuffer && kind != Dx11VertexReadKind::TextureBuffer &&
+                input.ReturnType != D3D_RETURN_TYPE_FLOAT &&
                 input.ReturnType != D3D_RETURN_TYPE_UNORM && input.ReturnType != D3D_RETURN_TYPE_SNORM &&
                 input.ReturnType != D3D_RETURN_TYPE_UINT && input.ReturnType != D3D_RETURN_TYPE_SINT) return out;
+            failure = "srv-overlap";
             for (UINT slot = input.BindPoint; slot < input.BindPoint + input.BindCount; ++slot)
             {
                 if (out.resources[slot].kind != Dx11VertexReadKind::None) return out;
@@ -3242,40 +5645,7 @@ static Dx11VertexInputs ReflectVertexInputs(ID3D11ShaderReflection& reflection, 
         }
     }
     out.qualified = true;
-    return out;
-}
-Dx11PixelInputs ReflectPixelInputs(ID3D11ShaderReflection& reflection, const D3D11_SHADER_DESC& desc) noexcept
-{
-    Dx11PixelInputs out;
-    constexpr UINT srvSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
-    constexpr UINT samplerSlots = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
-    if (desc.BoundResources > srvSlots + samplerSlots + D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) return out;
-    for (UINT n = 0; n < desc.BoundResources; ++n)
-    {
-        D3D11_SHADER_INPUT_BIND_DESC input{};
-        if (FAILED(reflection.GetResourceBindingDesc(n, &input)) || !input.BindCount) return out;
-        if (input.Type == D3D_SIT_CBUFFER) continue; // unchanged, no new cbuffer ABI
-        if (input.Type == D3D_SIT_SAMPLER)
-        {
-            if (input.BindPoint >= samplerSlots || input.BindCount > samplerSlots - input.BindPoint) return out;
-            for (UINT slot = input.BindPoint; slot < input.BindPoint + input.BindCount; ++slot)
-            {
-                if (out.samplers & (1u << slot)) return out;
-                out.samplers |= 1u << slot;
-                if (input.uFlags & D3D_SIF_COMPARISON_SAMPLER) out.comparisonSamplers |= 1u << slot;
-            }
-            continue;
-        }
-        if ((input.Type != D3D_SIT_TEXTURE && input.Type != D3D_SIT_STRUCTURED && input.Type != D3D_SIT_BYTEADDRESS) ||
-            input.BindPoint >= srvSlots || input.BindCount > srvSlots - input.BindPoint) return out;
-        for (UINT slot = input.BindPoint; slot < input.BindPoint + input.BindCount; ++slot)
-        {
-            auto& shape = out.resources[slot];
-            if (shape.declared) return out;
-            shape = {true, input.Type, input.Dimension, input.ReturnType};
-        }
-    }
-    out.qualified = true;
+    failure = nullptr;
     return out;
 }
 void GeometryShaderCreated(ID3D11Device* device, ID3D11GeometryShader* shader, const void* bytes, SIZE_T size,
@@ -3290,16 +5660,16 @@ void GeometryShaderCreated(ID3D11Device* device, ID3D11GeometryShader* shader, c
         const auto captured = Captured(state, event); if (!captured) return;
         if (captured->device.Get() != device) return;
         auto& c = *captured;
-        if ((c.hooks.internal && c.hooks.internal(c.context.Get())) || c.shaders.Find(Pointer(shader))) return;
-        auto owner = std::make_shared<Shader>(); owner->shader = shader;
+        if (c.exhausted || (c.hooks.internal && c.hooks.internal(c.context.Get())) || FindGameShader(shader, c.generation)) return;
+        auto owner = std::make_shared<Shader>();
         std::uint64_t hash = 0;
         for (SIZE_T i = 0; i < size; ++i) hash = hash * 1099511628211ULL ^ static_cast<const std::uint8_t*>(bytes)[i];
         owner->identity = {Knowledge::Known, hash, Ids(), c.generation};
         // Retain real creation even if reflection/shape is Unsupported. An
         // existing GS pointer or a successful API is not skinning qualification.
         ComPtr<ID3D11ShaderReflection> reflection; D3D11_SHADER_DESC desc{};
-        if (!linkage && SUCCEEDED(D3DReflect(bytes, size, IID_PPV_ARGS(&reflection))) &&
-            SUCCEEDED(reflection->GetDesc(&desc)) && !reflection->GetNumInterfaceSlots())
+        if (!linkage && SUCCEEDED(D3DReflect(bytes, size, IID_PPV_ARGS(&reflection))) && reflection &&
+            SUCCEEDED(reflection->GetDesc(&desc)) && dxbc::InspectLinkage(bytes, size, desc.Version) == dxbc::Linkage::Static)
         {
             auto& so = owner->stream;
             const auto kind = D3D11_SHVER_GET_TYPE(desc.Version);
@@ -3308,7 +5678,7 @@ void GeometryShaderCreated(ID3D11Device* device, ID3D11GeometryShader* shader, c
             if (so.vertexPassthrough) { owner->inputs.qualified = true; so.maxVertices = so.instances = 1; }
             else if (kind == D3D11_SHVER_GEOMETRY_SHADER)
             {
-                owner->inputs = ReflectVertexInputs(*reflection.Get(), desc, false);
+                owner->inputs = ReflectVertexInputs(*reflection.Get(), desc, owner->vertexInputFailure, false);
                 so.maxVertices = desc.GSMaxOutputVertexCount;
                 so.instances = (std::max)(1u, desc.cGSInstanceCount);
             }
@@ -3351,9 +5721,9 @@ void GeometryShaderCreated(ID3D11Device* device, ID3D11GeometryShader* shader, c
             }
             so.qualified = valid;
         }
-        if (!c.shaders.Add(Pointer(shader), owner)) c.exhausted = true;
+        if (!AttachGameTag<const Shader>(shader, ShaderTag, std::move(owner))) c.Stop("shader-private-data");
     }
-    catch (...) { captureRouting.Lose(event); }
+    catch (...) { captureRouting.Lose(event, CaptureLoss::CreationException); }
 }
 
 void ShaderCreated(ID3D11Device* device, ID3D11DeviceChild* shader, const void* bytes, SIZE_T size,
@@ -3363,45 +5733,134 @@ void ShaderCreated(ID3D11Device* device, ID3D11DeviceChild* shader, const void* 
     const auto event = DeviceEvent(device); if (!event) return;
     try
     {
-        auto& s = Store(); std::lock_guard lock(s.ownerMutex);
+        auto& s = Store(); std::unique_lock lock(s.ownerMutex);
         const auto captured = Captured(s, event); if (!captured) return;
         if (captured->device.Get() != device) return;
         auto& c = *captured;
-        if (c.hooks.internal && c.hooks.internal(c.context.Get())) return;
-        if (c.shaders.Find(Pointer(shader))) return;
+        if (c.exhausted || (c.hooks.internal && c.hooks.internal(c.context.Get()))) return;
+        const auto generation = c.generation;
+        if (FindGameShader(shader, generation)) return;
+        lock.unlock();
         // GIMI d3dx.ini: shader_hash=3dmigoto, unseeded FNV-1. This is
         // creation bytecode identity, unrelated to the SR classifier's hash.
-        std::uint64_t hash = 0;
-        for (SIZE_T i = 0; i < size; ++i) hash = (hash * 1099511628211ULL) ^ static_cast<const std::uint8_t*>(bytes)[i];
-        auto owner = std::make_shared<Shader>(); owner->shader = shader; owner->vertex = vertex;
-        owner->identity = {Knowledge::Known, hash, Ids(), c.generation};
-        owner->sourceStatus = hasLinkage ? ShaderSourceStatus::UnsupportedModel : ShaderSourceStatus::ReflectionUnavailable;
-        if (!hasLinkage)
+        auto owner = std::make_shared<Shader>();
+        owner->identity = {Knowledge::Known, OriginalShaderHash(bytes, size), Ids(), generation};
+        std::shared_ptr<const ShaderSource> payload;
+        owner->sourceStatus = ShaderSourceStatus::ReflectionUnavailable;
+        owner->creationLinkage = hasLinkage;
+        auto& failure = vertex ? owner->vertexInputFailure : owner->pixelInputFailure;
+        ComPtr<ID3D11ShaderReflection> reflection; D3D11_SHADER_DESC desc{};
+        owner->reflectResult = D3DReflect(bytes, size, IID_PPV_ARGS(&reflection));
+        if (SUCCEEDED(owner->reflectResult) && reflection)
+            owner->descResult = reflection->GetDesc(&desc);
+        if (FAILED(owner->reflectResult) || !reflection) failure = "reflection-unavailable";
+        else if (FAILED(owner->descResult)) failure = "reflection-descriptor";
+        else
         {
-            ComPtr<ID3D11ShaderReflection> reflection; D3D11_SHADER_DESC desc{};
-            if (SUCCEEDED(D3DReflect(bytes, size, IID_PPV_ARGS(&reflection))) && SUCCEEDED(reflection->GetDesc(&desc)) &&
-                D3D11_SHVER_GET_TYPE(desc.Version) == (vertex ? D3D11_SHVER_VERTEX_SHADER : D3D11_SHVER_PIXEL_SHADER) &&
-                !reflection->GetNumInterfaceSlots())
+            owner->reflectedVersion = desc.Version;
+            owner->interfaceSlots = reflection->GetNumInterfaceSlots();
+            const auto executableLinkage = vertex ? dxbc::InspectLinkage(bytes, size, desc.Version) :
+                dxbc::InspectPixelBindings(bytes, size, desc.Version, owner->pixelInputs);
+            if (D3D11_SHVER_GET_TYPE(desc.Version) != (vertex ? D3D11_SHVER_VERTEX_SHADER : D3D11_SHVER_PIXEL_SHADER))
+                failure = "shader-stage";
+            else if (executableLinkage != dxbc::Linkage::Static)
             {
+                owner->sourceStatus = ShaderSourceStatus::UnsupportedModel;
+                failure = executableLinkage == dxbc::Linkage::Dynamic ? "dynamic-interfaces" : "unknown-dxbc-linkage";
+            }
+            else
+            {
+                // An optional linkage object can be supplied for a static
+                // shader. The actual interface slots, and the live class
+                // binding check in the executor, decide whether it is plain.
                 owner->plain = true;
+                failure = nullptr;
                 const auto major = D3D11_SHVER_GET_MAJOR(desc.Version), minor = D3D11_SHVER_GET_MINOR(desc.Version);
                 if (major == 4 && minor == 0) owner->model = vertex ? ShaderModel::VS40 : ShaderModel::PS40;
                 else if (major == 4 && minor == 1) owner->model = vertex ? ShaderModel::VS41 : ShaderModel::PS41;
                 else if (major == 5 && minor == 0) owner->model = vertex ? ShaderModel::VS50 : ShaderModel::PS50;
                 else if (major == 5 && minor == 1) owner->model = vertex ? ShaderModel::VS51 : ShaderModel::PS51;
-                owner->iniParameterSlotUnused = IniParameterSlotUnused(*reflection.Get(), desc);
-                if (vertex) owner->inputs = ReflectVertexInputs(*reflection.Get(), desc);
-                else owner->pixelInputs = ReflectPixelInputs(*reflection.Get(), desc);
-                const auto available = c.shaderSourceBytes <= GimiShaderSourceBudget ?
-                    GimiShaderSourceBudget - c.shaderSourceBytes : 0;
+                if (vertex)
+                {
+                    owner->iniParameterSlotUnused = IniParameterSlotUnused(*reflection.Get(), desc);
+                    owner->inputs = ReflectVertexInputs(*reflection.Get(), desc, owner->vertexInputFailure);
+                }
+                else
+                    owner->iniParameterSlotUnused = owner->pixelInputs.qualified &&
+                        !owner->pixelInputs.DeclaresResource(IniParameterRegister);
+                const auto available = GimiShaderSourceBudget - shaderSourceBytes.load(std::memory_order_relaxed);
                 auto source = CaptureShaderSource(owner->identity, owner->model, bytes, size, *reflection.Get(), desc, available);
-                owner->sourceStatus = source.status; owner->source = std::move(source.source);
+                owner->sourceStatus = source.status;
+                payload = std::move(source.source);
             }
         }
-        if (!c.shaders.Add(Pointer(shader), owner)) c.exhausted = true;
-        else if (owner->source) c.shaderSourceBytes += owner->source->PayloadBytes();
+        lock.lock();
+        if (!Enabled() || Captured(s, event) != captured || c.exhausted || FindGameShader(shader, generation)) return;
+        if (payload)
+        {
+            if (payload->PayloadBytes() <= GimiShaderSourceBudget - shaderSourceBytes.load(std::memory_order_relaxed))
+            {
+                auto lease = std::make_shared<ShaderSourceLease>(std::move(payload));
+                const auto* source = lease->source.get();
+                owner->source = std::shared_ptr<const ShaderSource>(std::move(lease), source);
+            }
+            else owner->sourceStatus = ShaderSourceStatus::BudgetLimit;
+        }
+        if (!AttachGameTag<const Shader>(shader, ShaderTag, std::move(owner))) c.Stop("shader-private-data");
     }
-    catch (...) { captureRouting.Lose(event); }
+    catch (...) { captureRouting.Lose(event, CaptureLoss::CreationException); }
+}
+void ComputeShaderCreated(ID3D11Device* device, ID3D11ComputeShader* shader, const void* bytes, SIZE_T size,
+                          bool hasLinkage) noexcept
+{
+    if (!Enabled() || !shader || !bytes || !size || size > 16u * 1024u * 1024u) return;
+    const auto event = DeviceEvent(device); if (!event) return;
+    try
+    {
+        auto& state = Store(); std::unique_lock lock(state.ownerMutex);
+        const auto capture = Captured(state, event);
+        if (!capture || capture->device.Get() != device || capture->exhausted || FindGameShader(shader, capture->generation) ||
+            (capture->hooks.internal && capture->hooks.internal(capture->context.Get()))) return;
+        const auto generation = capture->generation;
+        lock.unlock();
+        ComPtr<ID3D11ShaderReflection> reflection;
+        D3D11_SHADER_DESC desc{};
+        if (FAILED(D3DReflect(bytes, size, IID_PPV_ARGS(&reflection))) || FAILED(reflection->GetDesc(&desc)) ||
+            D3D11_SHVER_GET_TYPE(desc.Version) != D3D11_SHVER_COMPUTE_SHADER || desc.BoundResources > 256) return;
+        auto owner = std::make_shared<Shader>();
+        if (desc.Version == 0x00050050)
+        {
+            dxbc::ComputeBindings bindings;
+            if (dxbc::InspectLinkage(bytes, size, desc.Version, &bindings) != dxbc::Linkage::Static) return;
+            owner->computeOutputs = bindings.outputs;
+            owner->computeConstant0Bytes = bindings.constant0Bytes;
+            owner->plain = !hasLinkage;
+        }
+        else
+        {
+            if (!desc.BoundResources) return;
+            for (UINT index = 0; index < desc.BoundResources; ++index)
+            {
+                D3D11_SHADER_INPUT_BIND_DESC bind{};
+                if (FAILED(reflection->GetResourceBindingDesc(index, &bind))) return;
+                switch (bind.Type)
+                {
+                case D3D_SIT_UAV_RWTYPED: case D3D_SIT_UAV_RWSTRUCTURED: case D3D_SIT_UAV_RWBYTEADDRESS:
+                case D3D_SIT_UAV_APPEND_STRUCTURED: case D3D_SIT_UAV_CONSUME_STRUCTURED: case D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER:
+                    if (!bind.BindCount || bind.BindPoint >= 64 || bind.BindCount > 64 - bind.BindPoint) return;
+                    for (UINT slot = 0; slot < bind.BindCount; ++slot) owner->computeOutputs |= 1ull << (bind.BindPoint + slot);
+                    break;
+                default: break;
+                }
+            }
+            owner->plain = !hasLinkage && !reflection->GetNumInterfaceSlots();
+        }
+        owner->identity = {Knowledge::Known, OriginalShaderHash(bytes, size), Ids(), generation};
+        lock.lock();
+        if (!Enabled() || Captured(state, event) != capture || capture->exhausted || FindGameShader(shader, generation)) return;
+        if (!AttachGameTag<const Shader>(shader, ShaderTag, std::move(owner))) capture->Stop("compute-shader-private-data");
+    }
+    catch (...) { captureRouting.Lose(event, CaptureLoss::CreationException); }
 }
 ShaderSourceResult AcquireShaderSource(ID3D11Device* device, ID3D11DeviceChild* shader, ShaderIdentity original) noexcept
 {
@@ -3415,7 +5874,7 @@ ShaderSourceResult AcquireShaderSource(ID3D11Device* device, ID3D11DeviceChild* 
         const auto captured = Captured(state, event); if (!captured) return {};
         if (captured->device.Get() != device || captured->generation != original.generation)
             return {{}, ShaderSourceStatus::InvalidIdentity};
-        const auto owner = captured->shaders.Find(Pointer(shader));
+        const auto owner = FindGameShader(shader, captured->generation);
         if (!owner || owner->identity.knowledge != Knowledge::Known || owner->identity.object != original.object ||
             owner->identity.generation != original.generation || owner->identity.hash != original.hash)
             return {{}, ShaderSourceStatus::InvalidIdentity};
@@ -3423,7 +5882,8 @@ ShaderSourceResult AcquireShaderSource(ID3D11Device* device, ID3D11DeviceChild* 
     }
     catch (...) { return {{}, ShaderSourceStatus::Unknown}; }
 }
-void LayoutCreated(ID3D11Device* device, ID3D11InputLayout* layout, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count) noexcept
+void LayoutCreated(ID3D11Device* device, ID3D11InputLayout* layout, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count,
+                   const void* vertexBytecode, SIZE_T bytecodeSize) noexcept
 {
     if (!Enabled() || !layout || !elements || !count) return;
     const auto event = DeviceEvent(device); if (!event) return;
@@ -3433,61 +5893,637 @@ void LayoutCreated(ID3D11Device* device, ID3D11InputLayout* layout, const D3D11_
         const auto captured = Captured(s, event); if (!captured) return;
         if (captured->device.Get() != device) return;
         auto& c = *captured;
-        if (c.hooks.internal && c.hooks.internal(c.context.Get())) return;
-        if (c.layouts.Find(Pointer(layout))) return;
-        auto owner = std::make_shared<Layout>(); owner->layout = layout; owner->id = Ids(); owner->exact = count <= 32;
-        if (owner->exact) for (UINT i = 0; i < count; ++i)
+        if (c.exhausted || (c.hooks.internal && c.hooks.internal(c.context.Get()))) return;
+        // Preserve the first observation when nested creation hooks report the same object.
+        if (FindGameLayout(layout, c.generation)) return;
+        auto owner = std::make_shared<Layout>();
+        owner->id = Ids(); owner->generation = c.generation;
+        if (count > D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT) owner->failure = "element-count";
+        std::array<std::uint64_t, GimiVertexSlots> previousEnd{};
+        for (UINT i = 0; !owner->failure && i < count; ++i)
         {
             const auto& e = elements[i];
-            if (!e.SemanticName || strlen(e.SemanticName) > 64 || e.InputSlot >= GimiVertexSlots ||
-                e.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT || e.InputSlotClass != D3D11_INPUT_PER_VERTEX_DATA || e.InstanceDataStepRate)
-            { owner->exact = false; break; }
-            // Semantic spelling is not a private skeleton ABI. Preserve the
-            // original qualified VS computation and validate exact descriptors;
-            // no replacement shader/guessed blend decoding is introduced.
-            owner->elements.push_back({e.SemanticName, e.SemanticIndex, e.InputSlot, e.AlignedByteOffset, e.Format});
+            if (!e.SemanticName || !*e.SemanticName || strnlen_s(e.SemanticName, 65) > 64)
+            { owner->failure = "semantic"; break; }
+            if (e.InputSlot >= GimiVertexSlots) { owner->failure = "vertex-slot"; break; }
+            if (e.InputSlotClass != D3D11_INPUT_PER_VERTEX_DATA || e.InstanceDataStepRate)
+            { owner->failure = "instance-layout"; break; }
+            const auto bytes = FormatElementBytes(e.Format);
+            if (!bytes) { owner->failure = "format"; break; }
+            // Use the previous declaration in this slot, not its largest end.
+            // Require natural alignment rather than assuming implicit padding.
+            const std::uint64_t alignment = bytes >= 3 ? 4 : bytes;
+            const auto offset = e.AlignedByteOffset != D3D11_APPEND_ALIGNED_ELEMENT ?
+                e.AlignedByteOffset : previousEnd[e.InputSlot];
+            if ((e.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT && offset % alignment) ||
+                offset + bytes > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
+            { owner->failure = "element-offset"; break; }
+            previousEnd[e.InputSlot] = offset + bytes;
+            owner->elements.push_back({e.SemanticName, e.SemanticIndex, e.InputSlot, static_cast<UINT>(offset), e.Format});
             owner->slots |= 1u << e.InputSlot;
         }
-        if (!c.layouts.Add(Pointer(layout), owner)) c.exhausted = true;
+        CaptureLayoutRegisters(*owner, vertexBytecode, bytecodeSize);
+        if (!AttachGameTag<const Layout>(layout, LayoutTag, std::move(owner))) c.Stop("layout-private-data");
     }
-    catch (...) { captureRouting.Lose(event); }
+    catch (...) { captureRouting.Lose(event, CaptureLoss::CreationException); }
 }
 static void InvalidateReadWrite(Capture& capture, GameResource& resource, bool constantWrite = true) noexcept
 {
+    if (!resource.buffer) resource.streamTextureValid.store(false, std::memory_order_release);
     if (constantWrite && resource.constant) resource.constant->Revoke();
     // Mutable pass-through values are not content-match/cache identities.
     // Revoke the current invocation without invalidating static match caches.
     if (resource.capturedInput)
     {
         resource.record.OpaqueWrite();
-        if (capture.invalidation == UINT64_MAX) capture.exhausted = true; else ++capture.invalidation;
+        if (capture.invalidation == UINT64_MAX) capture.Stop("resource-invalidation-revision"); else ++capture.invalidation;
     }
     if (resource.gpuBuffer)
     {
         resource.gpuOrdered = false; resource.soCursorKnown = false;
-        if (resource.gpuRevision == UINT64_MAX) capture.exhausted = true; else ++resource.gpuRevision;
-        if (capture.invalidation == UINT64_MAX) capture.exhausted = true; else ++capture.invalidation;
+        resource.dispatchWrite = {};
+        if (resource.gpuRevision == UINT64_MAX) capture.Stop("gpu-resource-revision"); else ++resource.gpuRevision;
+        if (capture.invalidation == UINT64_MAX) capture.Stop("resource-invalidation-revision"); else ++capture.invalidation;
     }
     if (resource.vertexReadOnly || resource.gpuBuffer)
     {
-        if (capture.vertexReadRevision == UINT64_MAX) capture.exhausted = true;
+        if (capture.vertexReadRevision == UINT64_MAX) capture.Stop("vertex-read-revision");
         else ++capture.vertexReadRevision;
     }
+}
+
+namespace
+{
+struct DispatchQueries
+{
+    const Capture& capture;
+    DispatchPacket& packet;
+
+    void CaptureInputs(UINT first, UINT count) const noexcept
+    {
+        ID3D11ShaderResourceView* views[DispatchPacket::PoseInputCount];
+        capture.context->CSGetShaderResources(first, count, views);
+        for (UINT index = 0; index < count; ++index)
+        {
+            const auto slot = first + index;
+            packet.inputCaptured[slot] = true;
+            packet.inputs[slot].Attach(views[index]);
+            const auto view = FindGameView(views[index], capture.generation);
+            if (!view || view->resource->Unavailable()) continue;
+            const auto& game = *view->resource;
+            packet.inputBindings[slot] = {game.readObject, view->id, game.readGeneration, 0, 0, UINT(view->format),
+                game.buffer ? game.bufferDesc.ByteWidth : 0};
+        }
+    }
+
+    static bool Read(void* state, Target target, Binding& binding) noexcept
+    {
+        const auto& self = *static_cast<DispatchQueries*>(state);
+        binding = {};
+        if (target.kind == TargetKind::ComputeTexture && target.index < self.packet.inputBindings.size())
+        {
+            if (!self.packet.inputCaptured[target.index]) self.CaptureInputs(target.index, 1);
+            binding = self.packet.inputBindings[target.index];
+            return binding.object || !self.packet.inputs[target.index];
+        }
+        if (target.kind == TargetKind::ComputeOutput && target.index < self.packet.outputBindings.size())
+        {
+            binding = self.packet.outputBindings[target.index];
+            return binding.object || !self.packet.outputs[target.index];
+        }
+        return target.kind == TargetKind::Null;
+    }
+    static bool ReadCheck(void* state, Target target, Binding& binding, bool& noCandidates) noexcept
+    {
+        noCandidates = false;
+        if (Read(state, target, binding)) return true;
+        const auto& self = *static_cast<DispatchQueries*>(state);
+        ComPtr<ID3D11Resource> resource;
+        if (target.kind == TargetKind::ComputeTexture && target.index < self.packet.inputs.size() && self.packet.inputs[target.index])
+            self.packet.inputs[target.index]->GetResource(&resource);
+        else if (target.kind == TargetKind::ComputeOutput && target.index < self.packet.outputBindings.size() && self.packet.outputs[target.index])
+            self.packet.outputs[target.index]->GetResource(&resource);
+        if (!resource || FindGameTag<GameResource>(resource.Get(), ResourceTag)) return false;
+        noCandidates = true; return true;
+    }
+    static bool Matches(void* state, const Plan& plan, const MatchQuery& query, Id* ids, UINT capacity, UINT& count) noexcept
+    {
+        const auto& self = *static_cast<DispatchQueries*>(state);
+        count = 0;
+        if (!query.draw || query.draw->physicalCall != PhysicalDrawCall::Dispatch || !IsComputeBinding(query.target)) return false;
+        if (query.binding.generation != self.capture.generation) return false;
+        std::shared_ptr<GameResource> game;
+        if (query.target.kind == TargetKind::ComputeOutput && query.target.index < self.packet.outputBindings.size() &&
+            Same(query.binding, self.packet.outputBindings[query.target.index])) game = self.packet.targets[query.target.index];
+        else if (query.target.kind == TargetKind::ComputeTexture && query.target.index < self.packet.inputBindings.size() &&
+                 Same(query.binding, self.packet.inputBindings[query.target.index]))
+        {
+            const auto view = FindGameView(self.packet.inputs[query.target.index].Get(), self.capture.generation);
+            if (view) game = view->resource;
+        }
+        if (!game || game->Unavailable()) return false;
+        const auto identity = GameIdentity(*game);
+        if (!identity.hashKnown || !identity.creationHashKnown) return true;
+        const auto [rules, size] = plan.Candidates(identity.upstreamHash, false);
+        for (std::size_t index = 0; index < size; ++index)
+            if (rules[index].MatchesDraw(false, 0, 0))
+            {
+                if (count == capacity) return false;
+                ids[count++] = rules[index].program;
+            }
+        return true;
+    }
+};
+
+bool StructuredSrv(ID3D11ShaderResourceView* view, UINT stride, UINT elements) noexcept
+{
+    if (!view) return false;
+    ComPtr<ID3D11Resource> resource; view->GetResource(&resource);
+    ComPtr<ID3D11Buffer> buffer;
+    if (!resource || FAILED(resource.As(&buffer))) return false;
+    D3D11_BUFFER_DESC desc{}; buffer->GetDesc(&desc);
+    D3D11_SHADER_RESOURCE_VIEW_DESC bound{}; view->GetDesc(&bound);
+    return bound.ViewDimension == D3D11_SRV_DIMENSION_BUFFER && bound.Format == DXGI_FORMAT_UNKNOWN &&
+        desc.MiscFlags == D3D11_RESOURCE_MISC_BUFFER_STRUCTURED && desc.StructureByteStride == stride &&
+        bound.Buffer.NumElements >= elements && (std::uint64_t(bound.Buffer.FirstElement) + bound.Buffer.NumElements) * stride <= desc.ByteWidth;
+}
+
+bool PrepareDispatchOutput(Capture& capture, DispatchPacket::Call& call, UINT stride,
+                          std::vector<std::shared_ptr<const DispatchPacket::Scratch>>& pool, UINT& allocated)
+{
+    if (!call.output) return false;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC view{}; call.output->GetDesc(&view);
+    ComPtr<ID3D11Resource> resource; call.output->GetResource(&resource);
+    ComPtr<ID3D11Buffer> buffer;
+    if (!resource || FAILED(resource.As(&buffer))) return false;
+    D3D11_BUFFER_DESC desc{}; buffer->GetDesc(&desc);
+    if (view.ViewDimension != D3D11_UAV_DIMENSION_BUFFER || view.Buffer.FirstElement ||
+        desc.Usage != D3D11_USAGE_DEFAULT || desc.CPUAccessFlags || call.bytes % stride) return false;
+    const bool structured = desc.MiscFlags == D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    if (structured && (view.Format != DXGI_FORMAT_UNKNOWN || view.Buffer.Flags || desc.StructureByteStride != stride))
+        return false;
+    if (!structured && ((desc.MiscFlags & ~D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS) ||
+        (view.Buffer.Flags && (view.Buffer.Flags != D3D11_BUFFER_UAV_FLAG_RAW || view.Format != DXGI_FORMAT_R32_TYPELESS))))
+        return false;
+    const UINT element = structured ? stride : view.Buffer.Flags ? 4u : FormatElementBytes(view.Format);
+    const auto viewBytes = std::uint64_t(view.Buffer.NumElements) * element;
+    if (!element || !viewBytes || viewBytes > desc.ByteWidth) return false;
+    if (!call.target) return structured && viewBytes >= call.bytes;
+    if (!(desc.BindFlags & D3D11_BIND_VERTEX_BUFFER)) return false;
+    if (viewBytes < call.bytes)
+    {
+        const auto& target = *call.target;
+        if (structured || !target.DispatchVertexBuffer() || viewBytes != desc.ByteWidth) return false;
+        const auto identity = GameIdentity(target);
+        const auto rule = std::find_if(capture.resizeRules.begin(), capture.resizeRules.end(), [&](const auto& candidate) {
+            return identity.creationHashKnown && candidate.hash == identity.creationHash && candidate.byteWidth >= call.bytes &&
+                candidate.byteStride == call.stride && (candidate.uavStride ? candidate.uavStride : candidate.byteStride) == element;
+        });
+        if (rule == capture.resizeRules.end()) return false;
+    }
+    call.isolated = call.target->dispatchStream;
+    if (!call.isolated || call.isolated->byteWidth < call.bytes)
+        call.isolated = AllocatePackageVertexBuffer(capture, call.bytes);
+    if (!call.isolated) return false;
+    for (const auto& existing : pool)
+        if (existing->bytes >= call.bytes && existing->stride == stride &&
+            (!call.scratch || existing->bytes < call.scratch->bytes)) call.scratch = existing;
+    if (!call.scratch)
+    {
+        if (pool.size() == 32 || call.bytes > PackageStreamBudget - allocated) return false;
+        auto scratch = std::make_shared<DispatchPacket::Scratch>();
+        const D3D11_BUFFER_DESC scratchDesc{call.bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+            D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, stride};
+        D3D11_UNORDERED_ACCESS_VIEW_DESC viewDesc{};
+        viewDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; viewDesc.Buffer.NumElements = call.bytes / stride;
+        if (FAILED(capture.device->CreateBuffer(&scratchDesc, nullptr, &scratch->buffer)) ||
+            FAILED(capture.device->CreateUnorderedAccessView(scratch->buffer.Get(), &viewDesc, &scratch->view))) return false;
+        scratch->bytes = call.bytes; scratch->stride = stride;
+        pool.push_back(scratch); allocated += call.bytes; call.scratch = std::move(scratch);
+    }
+    call.destination = call.isolated->buffer;
+    call.output = call.scratch->view.Get();
+    return true;
+}
+
+void RevokeDispatchTargets(Capture& capture, const DispatchPacket& packet) noexcept
+{
+    for (UINT slot = 0; slot < packet.outputCount; ++slot)
+        if ((packet.originalWrites & (1ull << slot)) && packet.targets[slot]) InvalidateReadWrite(capture, *packet.targets[slot]);
+}
+
+bool Session::Dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z, Dx11OriginalDispatch original)
+{
+    if (!dispatchShaders || !parameterFlights || !commands || !accepting || quarantined ||
+        !packageSelection || !meshFrame || !x || !y || !z || !original || !commands->CanInitialize() ||
+        root.loaded != contractRevision.load(std::memory_order_acquire)) return false;
+    HookCpuTiming::Scope timing(HookCpuTiming::Stage::MiDispatch);
+    ComPtr<ID3D11ComputeShader> shader;
+    UINT classes = 0; context->CSGetShader(&shader, nullptr, &classes);
+    const auto owner = FindGameShader(shader.Get(), capture->generation);
+    if (!owner || !owner->plain || classes || !owner->computeOutputs) return false;
+    const auto [overrides, overrideCount] = plan->Candidates(owner->identity.hash, true);
+    if (!overrideCount || overrideCount > plan->Limits().matchesPerCheck) return false;
+    ComPtr<ID3D11Predicate> predicate; BOOL expected = FALSE;
+    context->GetPredication(&predicate, &expected);
+    if (predicate) return false;
+    std::array<ProgramInvocation, GimiCachedMatches> entries{};
+    if (overrideCount > entries.size()) return false;
+    for (std::size_t index = 0; index < overrideCount; ++index) entries[index] = {overrides[index].program, {}};
+
+    auto packet = std::make_shared<DispatchPacket>();
+    packet->library = dispatchShaders; packet->statics = statics; packet->original = std::move(shader);
+    packet->originalWrites = owner->computeOutputs;
+    if (capture->device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1) packet->outputCount = D3D11_1_UAV_SLOT_COUNT;
+    std::array<ID3D11UnorderedAccessView*, D3D11_1_UAV_SLOT_COUNT> outputs{};
+    // Snapshot the slots this path temporarily changes. Other inputs are
+    // captured on first use by the command tape, before any GPU submission.
+    DispatchQueries state{*capture, *packet};
+    state.CaptureInputs(DispatchPacket::PoseInputSlot, DispatchPacket::PoseInputCount);
+    state.CaptureInputs(IniParameterRegister, 1);
+    context->CSGetUnorderedAccessViews(0, packet->outputCount, outputs.data());
+    for (UINT slot = 0; slot < packet->outputCount; ++slot) if (outputs[slot])
+    {
+        packet->outputs[slot].Attach(outputs[slot]);
+        ComPtr<ID3D11Resource> resource; outputs[slot]->GetResource(&resource);
+        auto game = FindGameResource(resource.Get(), capture->generation);
+        if (game && game->buffer && !game->Unavailable() && slot < packet->outputBindings.size())
+            packet->outputBindings[slot] = {game->readObject, slot + 1ull, game->readGeneration, 0, 0, 0, game->bufferDesc.ByteWidth};
+        packet->targets[slot] = std::move(game);
+    }
+    UINT firstConstant = 0, numConstants = 0;
+    if (capture->rangeContext)
+        capture->rangeContext->CSGetConstantBuffers1(0, 1, &packet->constants, &firstConstant, &numConstants);
+    else context->CSGetConstantBuffers(0, 1, &packet->constants);
+    D3D11_BUFFER_DESC constantDesc{};
+    UINT readableConstantBytes = 0, constantBytes = 0;
+    std::uint64_t constantObject = 0;
+    const char* constantState = "unbound";
+    if (packet->constants)
+    {
+        packet->constants->GetDesc(&constantDesc);
+        if (capture->rangeContext)
+        {
+            const auto offset = std::uint64_t(firstConstant) * 16;
+            if (offset < constantDesc.ByteWidth)
+                readableConstantBytes = static_cast<UINT>((std::min)(std::uint64_t(numConstants) * 16, constantDesc.ByteWidth - offset));
+        }
+        else
+        {
+            numConstants = constantDesc.ByteWidth / 16;
+            readableConstantBytes = constantDesc.ByteWidth;
+        }
+        const auto game = FindGameResource(packet->constants.Get(), capture->generation);
+        if (game) constantObject = game->readObject;
+        if (!game) constantState = "untracked";
+        else if (game->Unavailable()) constantState = "unavailable";
+        else { constantState = "tracked"; constantBytes = readableConstantBytes; }
+    }
+
+    DrawContext draw; draw.drawIndexed = false; draw.physicalCall = PhysicalDrawCall::Dispatch; draw.groups = {x, y, z};
+    CommandQueries queries; queries.context = &state; queries.readBinding = &DispatchQueries::Read;
+    queries.readMetadataBinding = &DispatchQueries::Read; queries.readCheckBinding = &DispatchQueries::ReadCheck;
+    queries.textureMatches = &DispatchQueries::Matches;
+    const auto gap = captureRouting.ResourceGapEpoch(capture->routeSlot);
+    const auto prepared = commands->PrepareDraw(entries.data(), UINT(overrideCount), draw, queries, InvalidId,
+        nullptr, 0, nullptr, selectionPrograms.data(), true);
+    if (!prepared)
+    {
+        if (prepared.error != ExecutionError::RequiredProgramMissing && root.observation.lastPrepare != UINT(prepared.error))
+        {
+            root.observation.lastPrepare = UINT(prepared.error);
+            if (const auto* source = ExecutionSource(*plan, prepared))
+                LOG_INFO("MI Dispatch prepare refused: {}:{} error={} target={}/{}", PathUtf8(source->file), source->line,
+                    UINT(prepared.error), UINT(prepared.failedBinding.kind), prepared.failedBinding.index);
+        }
+        return false;
+    }
+    struct Journal { CommandState& commands; ~Journal() { commands.Discard(); } } journal{*commands};
+    const auto refuse = [&](const char* reason) {
+        if (dispatchFailure != reason)
+        {
+            dispatchFailure = reason;
+            LOG_INFO("MI Dispatch preflight refused: capture={} session={} frame={} cs={:016X} reason={}",
+                capture->generation, generation, meshFrame, owner->identity.hash, reason);
+        }
+        return false;
+    };
+    const auto refusePose = [&](std::string_view reason, const Action& action, const BufferComputeShader& compiled,
+                                float vertices, float pose) {
+        const auto hash = owner->identity.hash;
+        const auto sample = std::find_if(dispatchPoseRefusals.begin(), dispatchPoseRefusals.end(), [&](const auto& entry) {
+            return entry.reason.empty() || (entry.shader == hash && entry.compute == action.compute && entry.reason == reason);
+        });
+        if (sample != dispatchPoseRefusals.end())
+        {
+            if (sample->reason.empty()) *sample = {hash, 0, action.compute, reason};
+            const auto count = ++sample->count;
+            if (!(count & (count - 1)))
+            {
+                const auto& layout = compiled.native;
+                const int slot = layout.batched && pose >= float(layout.firstPose) && pose <= float(layout.lastPose) &&
+                    std::trunc(pose) == pose ? static_cast<int>(static_cast<UINT>(pose) % 10) : -1;
+                const auto* target = slot >= 0 && UINT(slot) < packet->outputCount ? packet->targets[slot].get() : nullptr;
+                LOG_INFO("MI Dispatch pose refused: capture={} session={} frame={} cs={:016X} compute={} program={} command={} "
+                    "reason={} occurrences={} callerUav={} targetObject={} "
+                    "b0Object={} b0State={} b0First={} b0Count={} b0BufferBytes={} b0ReadableBytes={} b0TrustedBytes={} "
+                    "callerBytes={} requiredBytes={} vertices={} pose={} poseRange={}:{} callerGroups={}/{}/{} groups={}/{}/{} threads={}",
+                    capture->generation, generation, meshFrame, hash, action.compute, action.program, action.command, reason, count,
+                    slot, target ? target->readObject : 0,
+                    constantObject, constantState, firstConstant, numConstants, constantDesc.ByteWidth, readableConstantBytes,
+                    constantBytes, owner->computeConstant0Bytes, compiled.constantBytes[0], vertices, pose, layout.firstPose,
+                    layout.lastPose, x, y, z, action.count, action.first, action.instances, layout.threads);
+            }
+        }
+        return false;
+    };
+    if (!AdmitRasterPacket()) return refuse("retirement capacity");
+    const auto flight = std::find_if(packets.begin(), packets.end(), [](const auto& value) { return value.state == PacketState::Empty; });
+    if (flight == packets.end() || !(packet->pages = parameterFlights->Acquire())) return refuse("parameter flight");
+    packet->pages->Reset(commands->Parameters());
+    std::uint64_t nesting = 0;
+    if (!EnterInternal(context, nesting)) return refuse("immediate context owner");
+    struct Leave { Session& session; ID3D11DeviceContext* context; std::uint64_t token; ~Leave() { session.LeaveInternal(context, token); } } leave{*this, context, nesting};
+    packet->calls.reserve((std::min)(prepared.batch.count, Dx11ParameterPages::ReaderCapacity + 1));
+    auto nativeInputs = packet->inputBindings;
+    auto nativeOutputs = packet->outputBindings;
+    const auto resolveInput = [&](Binding binding) -> ID3D11ShaderResourceView* {
+        Dx11LeaseView custom;
+        if (statics->Resolve(binding, custom)) return custom.srv;
+        const auto found = std::find_if(packet->inputBindings.begin(), packet->inputBindings.end(),
+            [&](Binding candidate) { return candidate.object && Same(binding, candidate); });
+        return found == packet->inputBindings.end() ? nullptr : packet->inputs[found - packet->inputBindings.begin()].Get();
+    };
+    bool originalCalled = false;
+    UINT customCount = 0;
+    const auto appendOriginal = [&] {
+        if (originalCalled || customCount || nativeInputs != packet->inputBindings || nativeOutputs != packet->outputBindings) return false;
+        DispatchPacket::Call call; call.x = x; call.y = y; call.z = z;
+        packet->calls.push_back(call); originalCalled = true; return true;
+    };
+    for (UINT index = 0; index < prepared.batch.count; ++index)
+    {
+        const auto& action = prepared.batch.actions[index];
+        switch (action.op)
+        {
+        case ActionOp::SetParameter:
+            if (!packet->pages->Write(action.parameter, action.value)) return refuse("parameter write");
+            break;
+        case ActionOp::SetResource:
+            if (action.destination.kind != TargetKind::Resource || action.destination.index >= plan->Resources().size() ||
+                plan->Resources()[action.destination.index].kind != ResourceKind::Alias) return refuse("non-alias compute state");
+            break;
+        case ActionOp::Bind:
+            if (action.destination.kind == TargetKind::ComputeTexture && action.destination.index >= DispatchPacket::PoseInputSlot &&
+                action.destination.index - DispatchPacket::PoseInputSlot < DispatchPacket::PoseInputCount)
+                nativeInputs[action.destination.index] = action.binding;
+            else if (action.destination.kind == TargetKind::ComputeOutput && action.destination.index == 7)
+                nativeOutputs[7] = action.binding;
+            else if (action.destination.kind != TargetKind::VertexBuffer || action.phase != Phase::Pre)
+                return refuse("unsupported dispatch binding");
+            break;
+        case ActionOp::DispatchFromCaller:
+            if (action.count != x || action.first != y || action.instances != z || !appendOriginal()) return refuse("original dispatch order or bindings");
+            break;
+        case ActionOp::OriginalDrawBoundary:
+            if (!action.skipOriginal && !appendOriginal()) return refuse("duplicate or late original dispatch");
+            break;
+        case ActionOp::Compute:
+        {
+            if (action.compute >= dispatchShaders->shaders.size() || !originalCalled || customCount == Dx11ParameterPages::ReaderCapacity)
+                return refuse("custom dispatch order or capacity");
+            const auto& compiled = dispatchShaders->shaders[action.compute];
+            const auto& layout = compiled.native;
+            const auto& image = packet->pages->Working();
+            // A complete caller CB can be shorter than the inherited shader's CB.
+            // D3D11 reads beyond the actual bound window return zero.
+            const float vertexCount = image[0], pose = image[1];
+            const bool completeCallerWindow = constantBytes && constantBytes == owner->computeConstant0Bytes;
+            if (!layout.threads || !compiled.shader)
+                return refusePose("shader-layout", action, compiled, vertexCount, pose);
+            if (compiled.constantBytes[0] > constantBytes && !completeCallerWindow)
+                return refusePose("constant-window", action, compiled, vertexCount, pose);
+            if (vertexCount <= 0 || vertexCount > 16'777'216 || std::trunc(vertexCount) != vertexCount)
+                return refusePose("vertex-count", action, compiled, vertexCount, pose);
+            if (pose < float(layout.firstPose) || pose > float(layout.lastPose) || std::trunc(pose) != pose)
+                return refusePose("pose-id", action, compiled, vertexCount, pose);
+            if (action.first != 1 || action.instances != 1)
+                return refusePose("dispatch-axes", action, compiled, vertexCount, pose);
+            if (std::uint64_t(action.count) * layout.threads < static_cast<UINT>(vertexCount))
+                return refusePose("dispatch-coverage", action, compiled, vertexCount, pose);
+            DispatchPacket::Call call; call.shader = &compiled; call.stride = layout.inputStrides[0];
+            call.x = action.count; call.y = action.first; call.z = action.instances;
+            const UINT vertices = static_cast<UINT>(vertexCount);
+            call.bytes = vertices * call.stride;
+            for (UINT slot = 0; slot < call.inputs.size(); ++slot)
+            {
+                const auto binding = nativeInputs[DispatchPacket::PoseInputSlot + slot];
+                if (slot < 2)
+                {
+                    Dx11LeaseView view;
+                    if (!statics->Resolve(binding, view)) return refuse("pose inputs are not selected immutable resources");
+                    call.meshInputs[slot] = binding.object;
+                }
+                call.inputs[slot] = resolveInput(binding);
+                if (!StructuredSrv(call.inputs[slot], layout.inputStrides[slot], slot < 2 ? vertices : 1)) return refuse("structured pose input view");
+            }
+            call.slot = layout.batched ? static_cast<UINT>(pose) % 10 : 7;
+            if (call.slot >= layout.outputStrides.size() || !layout.outputStrides[call.slot]) return refuse("missing pose output slot");
+            if (layout.batched || Same(nativeOutputs[7], packet->outputBindings[7]))
+            {
+                call.output = packet->outputs[call.slot].Get(); call.target = packet->targets[call.slot].get();
+                if (!call.target || call.target->Unavailable() || !call.target->gpuBuffer || !call.target->buffer ||
+                    !(call.target->bufferDesc.BindFlags & D3D11_BIND_VERTEX_BUFFER) || call.target->gpuRevision >= UINT64_MAX - 2 ||
+                    !GameIdentity(*call.target).hashKnown || (call.target->resize.byteStride && call.target->resize.byteStride != call.stride))
+                    return refuse("missing qualified caller vertex target");
+            }
+            else
+            {
+                Dx11LeaseView output;
+                if (!statics->Resolve(nativeOutputs[7], output)) return refuse("unowned explicit pose output");
+                call.output = output.uav;
+                if (call.output && !NoComputeOutputConflict(context, output.resource)) return refuse("explicit pose output hazard");
+            }
+            const auto stride = layout.outputStrides[call.slot];
+            if (!PrepareDispatchOutput(*capture, call, stride, dispatchScratch, dispatchScratchBytes))
+                return refuse("pose UAV type or range");
+            if (!packet->pages->Reader(call.parameters)) return refuse("pose parameter reader capacity");
+            if (call.target && std::any_of(packet->calls.begin(), packet->calls.end(),
+                [&](const auto& prior) { return prior.target == call.target; })) return refuse("overlapping pose writers");
+            if (call.scratch)
+                for (UINT slot = 0; slot < packet->outputCount; ++slot)
+                    if (slot != call.slot && packet->targets[slot].get() == call.target)
+                        return refuse("pose destination also has another bound UAV");
+            packet->calls.push_back(call); ++customCount;
+            break;
+        }
+        default: return refuse("unsupported dispatch action");
+        }
+    }
+    if (!originalCalled || !customCount) return false;
+    for (UINT index = 0; index < prepared.batch.count; ++index)
+    {
+        const auto& action = prepared.batch.actions[index];
+        if (action.op != ActionOp::SetResource || !action.binding.object) continue;
+        Dx11LeaseView immutable;
+        if (statics->Resolve(action.binding, immutable)) continue;
+        Binding final;
+        if (!commands->PendingResource(action.destination.index, final) || final.object || action.previous.object)
+            return refuse("dispatch reference escapes invocation");
+    }
+    if (captureRouting.ResourceGapEpoch(capture->routeSlot) != gap || captureRouting.Lost(capture->generation, capture->routeSlot) ||
+        root.loaded != contractRevision.load(std::memory_order_acquire)) return refuse("capture changed before dispatch");
+    flight->dispatch = std::move(packet); flight->state = PacketState::Reserved;
+    const auto& work = *flight->dispatch;
+    RevokeDispatchTargets(*capture, work);
+    work.pages->Upload(context);
+    for (const auto& call : work.calls)
+    {
+        if (!call.shader)
+        {
+            Dx11FrameTiming::Scope gpu(srmiTiming, context, meshFrame, Dx11FrameTiming::Work::OriginalDispatch);
+            original(context, x, y, z);
+            continue;
+        }
+        context->CSSetShader(call.shader->shader.Get(), nullptr, 0);
+        context->CSSetShaderResources(DispatchPacket::PoseInputSlot, UINT(call.inputs.size()), call.inputs.data());
+        auto* parameter = work.pages->View(call.parameters);
+        context->CSSetShaderResources(IniParameterRegister, 1, &parameter);
+        const bool outputChanged = work.outputs[call.slot].Get() != call.output;
+        if (outputChanged) context->CSSetUnorderedAccessViews(call.slot, 1, &call.output, nullptr);
+        {
+            Dx11FrameTiming::Scope gpu(srmiTiming, context, meshFrame, Dx11FrameTiming::Work::Skinning, call.bytes);
+            original(context, call.x, call.y, call.z);
+        }
+        if (outputChanged)
+        {
+            if (call.scratch)
+            {
+                ID3D11UnorderedAccessView* empty = nullptr;
+                context->CSSetUnorderedAccessViews(call.slot, 1, &empty, nullptr);
+                const D3D11_BOX written{0, 0, 0, call.bytes, 1, 1};
+                Dx11FrameTiming::Scope gpu(srmiTiming, context, meshFrame, Dx11FrameTiming::Work::VertexCopy, call.bytes);
+                context->CopySubresourceRegion(call.destination.Get(), 0, 0, 0, 0, call.scratch->buffer.Get(), 0, &written);
+            }
+            auto* previous = work.outputs[call.slot].Get();
+            context->CSSetUnorderedAccessViews(call.slot, 1, &previous, nullptr);
+        }
+    }
+    std::array<ID3D11ShaderResourceView*, DispatchPacket::PoseInputCount> restored{};
+    for (UINT index = 0; index < restored.size(); ++index)
+        restored[index] = work.inputs[DispatchPacket::PoseInputSlot + index].Get();
+    context->CSSetShaderResources(DispatchPacket::PoseInputSlot, UINT(restored.size()), restored.data());
+    auto* parameter = work.inputs[IniParameterRegister].Get(); context->CSSetShaderResources(IniParameterRegister, 1, &parameter);
+    context->CSSetShader(work.original.Get(), nullptr, 0);
+    flight->state = PacketState::Unsealed;
+    if (FAILED(capture->device->GetDeviceRemovedReason()) || captureRouting.Lost(capture->generation, capture->routeSlot) ||
+        captureRouting.ResourceGapEpoch(capture->routeSlot) != gap || root.loaded != contractRevision.load(std::memory_order_acquire))
+    {
+        Quarantine("Quarantine: native Dispatch submission lost its device or capture owner"); return true;
+    }
+    for (const auto& call : work.calls) if (call.target)
+    {
+        InvalidateReadWrite(*capture, *call.target);
+        call.target->PublishDispatchWrite(generation, meshFrame, call.bytes, call.stride, bool(call.isolated), call.meshInputs);
+        const bool newIsolated = call.isolated && call.target->dispatchStream != call.isolated;
+        if (call.isolated) call.target->dispatchStream = call.isolated;
+        if (newIsolated || !call.target->dispatchSampled)
+        {
+            call.target->dispatchSampled = true;
+            LOG_INFO("MI Dispatch wrote vertex range: pid={} capture={} session={} frame={} cs={:016X} object={} revision={} slot={} stride={} bytes={} nativeBytes={} isolated={}",
+                GetCurrentProcessId(), capture->generation, generation, meshFrame, owner->identity.hash, call.target->readObject,
+                call.target->gpuRevision, call.slot, call.stride, call.bytes, call.target->bufferDesc.ByteWidth, bool(call.isolated));
+        }
+    }
+    dispatchFailure = nullptr;
+    commands->Accept();
+    return true;
+}
+}
+static bool OwnsDynamicMap(CaptureRoute event, ID3D11DeviceContext* context, UINT sub) noexcept
+{
+    if (captureRouting.Lost(event) || !captureRouting.Current(event)) return false;
+    if (!sub && captureRouting.ImmediateOwner(event, Pointer(context), GetCurrentThreadId())) return true;
+    captureRouting.Lose(event, CaptureLoss::MapOwnership);
+    return false;
+}
+// First binding can arrive long after the only DISCARD/upload. Start tracking
+// pure, previously unseen dynamic CBs at the real map boundary, before the
+// buffer can reach any replacement draw. This creates no CPU image or hash.
+static CaptureRoute AdoptDynamicConstantMap(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT sub,
+                                           D3D11_MAP type, std::shared_ptr<GameResource>& owner) noexcept
+{
+    if (!resource || !context || sub || type != D3D11_MAP_WRITE_DISCARD || !Enabled() ||
+        !mapCaptureLive.load(std::memory_order_acquire)) return {};
+    const auto route = captureRouting.Context(Pointer(context));
+    if (!route || captureRouting.Lost(route) || !captureRouting.ImmediateOwner(route, Pointer(context), GetCurrentThreadId())) return {};
+    D3D11_RESOURCE_DIMENSION dimension{};
+    resource->GetType(&dimension);
+    if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER) return {};
+    D3D11_BUFFER_DESC desc{};
+    static_cast<ID3D11Buffer*>(resource)->GetDesc(&desc);
+    if (desc.Usage != D3D11_USAGE_DYNAMIC || !PureConstantBuffer(desc)) return {};
+    ComPtr<ID3D11Device> device;
+    resource->GetDevice(&device);
+    if (Pointer(device.Get()) != route.device) return {};
+    try
+    {
+        auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return {};
+        const auto capture = Captured(s, route);
+        if (!capture || !capture->coverage || !capture->creations || capture->opaque || capture->exhausted) return {};
+        if (auto existing = FindGameTag<GameResource>(resource, ResourceTag))
+        {
+            if (existing->readGeneration != route.generation || !existing->dynamicConstant) return {};
+            owner = std::move(existing);
+            return route;
+        }
+        auto adopted = std::make_shared<GameResource>();
+        adopted->buffer = adopted->vertexReadOnly = adopted->boundConstant = adopted->dynamicConstant = true;
+        adopted->bufferDesc = desc;
+        adopted->readGeneration = route.generation;
+        adopted->readObject = Ids();
+        if (!AttachGameTag(resource, ResourceTag, adopted)) return {};
+        owner = std::move(adopted);
+        return route;
+    }
+    catch (...) { return {}; }
 }
 std::uint64_t VertexMapStarting(ID3D11DeviceContext* context, ID3D11Resource* resource,
                                UINT sub, D3D11_MAP type) noexcept
 {
-    const auto event = ResourceEvent(context, resource);
+    std::shared_ptr<GameResource> game;
+    auto event = ResourceEvent(context, resource, &game);
+    if (!event) event = AdoptDynamicConstantMap(context, resource, sub, type, game);
     if (!event) return 0;
+    if (game->UsesDynamicMap())
+    {
+        if (!OwnsDynamicMap(event, context, sub) || game->CoverageUnknown()) return 0;
+        if (!game->dynamicMap.Begin()) { captureRouting.Lose(event, CaptureLoss::MapOwnership); return 0; }
+        captureRouting.NoteResourceGap(event, CaptureLoss::MapContention);
+        if (game->constant)
+        {
+            auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
+            if (lock.owns_lock() && Captured(s, event))
+            {
+                auto& cb = *game->constant;
+                cb.Revoke();
+                cb.mapSequence = game->dynamicMap.Sequence();
+                cb.mapRevision = cb.revision;
+                cb.mapContract = contractRevision.load(std::memory_order_acquire);
+                cb.mapThread = GetCurrentThreadId();
+            }
+        }
+        return event.generation;
+    }
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(event); return 0; }
+    if (!lock.owns_lock()) { MissedResourceEvent(event, *game, context, CaptureLoss::MapContention, CaptureLoss::MapOwnership); return 0; }
     const auto captured = Captured(s, event); if (!captured) return 0;
-    const auto game = captured->resources.Find(Pointer(resource));
-    if (!game) return 0;
+    if (!game || game->CoverageUnknown()) return 0;
     if (type != D3D11_MAP_READ) InvalidateReadWrite(*captured, *game);
     if (!game->vertexReadOnly && !game->gpuBuffer && !game->capturedInput) return 0;
     if (context != captured->context.Get() || (s.active && GetCurrentThreadId() != s.active->thread) || sub || game->mapped)
-    { captureRouting.Lose(event); return 0; }
+    { captureRouting.Lose(event, CaptureLoss::MapOwnership); return 0; }
     // Latch BEFORE the real API, including its pending interval. Success stays
     // mapped through all CPU writes until the real Unmap returns.
     if (game->constant)
@@ -3501,52 +6537,108 @@ std::uint64_t VertexMapStarting(ID3D11DeviceContext* context, ID3D11Resource* re
 void VertexMapFailed(ID3D11DeviceContext* context, ID3D11Resource* resource,
                      UINT sub, std::uint64_t generation) noexcept
 {
-    const auto event = ResourceEvent(context, resource);
+    std::shared_ptr<GameResource> game;
+    const auto event = ResourceEvent(context, resource, &game);
     if (!event || event.generation != generation) return;
+    if (game->UsesDynamicMap())
+    {
+        if (OwnsDynamicMap(event, context, sub) && !game->dynamicMap.Finish(false))
+            captureRouting.Lose(event, CaptureLoss::MapOwnership);
+        return;
+    }
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(event); return; }
+    if (!lock.owns_lock()) { MissedResourceEvent(event, *game, context, CaptureLoss::MapContention, CaptureLoss::MapOwnership); return; }
     const auto captured = Captured(s, event); if (!captured) return;
     if (captured->generation != generation) return;
-    const auto game = captured->resources.Find(Pointer(resource));
-    if (!game || (!game->vertexReadOnly && !game->gpuBuffer && !game->capturedInput)) return;
+    if (!game || game->CoverageUnknown() || (!game->vertexReadOnly && !game->gpuBuffer && !game->capturedInput)) return;
     if (context != captured->context.Get() || (s.active && GetCurrentThreadId() != s.active->thread) || sub || !game->mapped)
-    { captureRouting.Lose(event); return; }
+    { captureRouting.Lose(event, CaptureLoss::MapOwnership); return; }
     game->mapped = false;
     if (game->constant) game->constant->Revoke(); // failure never revives the old image
 }
 void VertexUnmapped(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT sub) noexcept
 {
-    const auto event = ResourceEvent(context, resource);
+    std::shared_ptr<GameResource> game;
+    const auto event = ResourceEvent(context, resource, &game);
     if (!event) return;
+    if (game->UsesDynamicMap())
+    {
+        if (OwnsDynamicMap(event, context, sub) &&
+            !game->dynamicMap.Finish(true) && game->dynamicMap.Readable())
+            captureRouting.Lose(event, CaptureLoss::MapOwnership);
+        return;
+    }
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(event); return; }
+    if (!lock.owns_lock()) { MissedResourceEvent(event, *game, context, CaptureLoss::MapContention, CaptureLoss::MapOwnership); return; }
     const auto captured = Captured(s, event); if (!captured) return;
-    const auto game = captured->resources.Find(Pointer(resource));
-    if (!game) return;
+    if (!game || game->CoverageUnknown()) return;
     // CpuContentSubmission::Unmap has independently revoked/frozen this CB;
     // do not revoke its exact pending return receipt a second time.
     InvalidateReadWrite(*captured, *game, false);
     if (!game->vertexReadOnly && !game->gpuBuffer && !game->capturedInput) return;
     if (context != captured->context.Get() || (s.active && GetCurrentThreadId() != s.active->thread) || sub || !game->mapped)
-    { captureRouting.Lose(event); return; }
+    { captureRouting.Lose(event, CaptureLoss::MapOwnership); return; }
     game->mapped = false;
     if (game->constant)
     { auto& cb = *game->constant; cb.mapRevision = cb.mapContract = 0; cb.mapThread = 0; }
 }
+static void ObserveWrite(ID3D11DeviceContext* context, ID3D11Resource* resource, bool indexUavOnly) noexcept
+{
+    std::shared_ptr<GameResource> owner;
+    const auto event = ResourceEvent(context, resource, &owner);
+    if (!event) return;
+    if (indexUavOnly && (!owner->capturedInput || !owner->buffer ||
+        !IsObservedIndexUav(owner->bufferDesc))) return;
+    auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
+    if (!lock.owns_lock()) { MissedResourceEvent(event, *owner, context, CaptureLoss::WriteContention, CaptureLoss::WriteOwnership); return; }
+    const auto captured = Captured(s, event); if (!captured) return;
+    if (!owner->CoverageUnknown())
+    {
+        if ((owner->vertexReadOnly || owner->gpuBuffer || owner->capturedInput || owner->streamTextureValid.load(std::memory_order_acquire)) && (context != captured->context.Get() ||
+            (s.active && GetCurrentThreadId() != s.active->thread)))
+        { captureRouting.Lose(event, CaptureLoss::WriteOwnership); return; }
+        if (!indexUavOnly || owner->record.Snapshot().contentKnown)
+            InvalidateReadWrite(*captured, *owner);
+    }
+}
 void Written(ID3D11DeviceContext* context, ID3D11Resource* resource) noexcept
 {
-    const auto event = ResourceEvent(context, resource);
-    if (!event) return;
-    auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(event); return; }
-    const auto captured = Captured(s, event); if (!captured) return;
-    const auto owner = captured->resources.Find(Pointer(resource));
-    if (owner)
+    ObserveWrite(context, resource, false);
+}
+void DispatchWrites(ID3D11DeviceContext* context) noexcept
+{
+    if (!dispatchCaptureLive.load(std::memory_order_relaxed)) return;
+    const auto route = ContextEvent(context);
+    if (!route) return;
+    if (route.context != Pointer(context)) { captureRouting.Lose(route, CaptureLoss::WriteOwnership); return; }
+    HookCpuTiming::Scope timing(HookCpuTiming::Stage::MiDispatchWrites);
+    ComPtr<ID3D11ComputeShader> shader;
+    context->CSGetShader(&shader, nullptr, nullptr);
+    if (!shader) return;
+    const auto owner = FindGameShader(shader.Get(), route.generation);
+    auto slots = owner ? owner->computeOutputs : UINT64_MAX;
+    constexpr auto standardSlots = (std::uint64_t{1} << D3D11_PS_CS_UAV_REGISTER_COUNT) - 1;
+    if (slots & ~standardSlots)
     {
-        if ((owner->vertexReadOnly || owner->gpuBuffer || owner->capturedInput) && (context != captured->context.Get() ||
-            (s.active && GetCurrentThreadId() != s.active->thread)))
-        { captureRouting.Lose(event); return; }
-        InvalidateReadWrite(*captured, *owner);
+        ComPtr<ID3D11Device> device;
+        context->GetDevice(&device);
+        if (!device || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_1) slots &= standardSlots;
+    }
+    while (slots)
+    {
+        const auto first = static_cast<UINT>(std::countr_zero(slots));
+        const auto count = static_cast<UINT>(std::countr_one(slots >> first));
+        const UINT end = first + count;
+        slots = end == D3D11_1_UAV_SLOT_COUNT ? 0 : (slots & (UINT64_MAX << end));
+        // Read each contiguous range once and revoke exactly the declared writers.
+        ID3D11UnorderedAccessView* outputs[D3D11_1_UAV_SLOT_COUNT]{};
+        context->CSGetUnorderedAccessViews(first, count, outputs);
+        for (UINT slot = 0; slot < count; ++slot)
+        {
+            ComPtr<ID3D11UnorderedAccessView> output;
+            output.Attach(outputs[slot]);
+            if (output) ViewWritten(context, output.Get());
+        }
     }
 }
 // Every factory is allocation-free after resource creation. The existing hook
@@ -3554,6 +6646,9 @@ void Written(ID3D11DeviceContext* context, ID3D11Resource* resource) noexcept
 // a new legal CPU image can be frozen. Void D3D writes have no success HRESULT:
 // publication additionally requires this supported legal descriptor/range and
 // the exact unchanged API return, owner, revision and configuration epoch.
+// These are optional CPU witnesses, not write coverage. If their lock is busy,
+// the preceding write/Map has already revoked the old image (or lost actual
+// coverage). An interrupted receipt must remain unreadable until a new write.
 bool CpuContentSubmission::HasPendingMaps() noexcept { return constantMapCount.load(std::memory_order_acquire) != 0; }
 static bool ConstantUnconditional(ID3D11DeviceContext* context) noexcept
 {
@@ -3565,18 +6660,19 @@ CpuContentSubmission CpuContentSubmission::Update(ID3D11DeviceContext* context, 
     UINT sub, const D3D11_BOX* box, const void* data, UINT flags) noexcept
 {
     CpuContentSubmission out;
-    const auto event = ResourceEvent(context, resource);
+    std::shared_ptr<GameResource> game;
+    const auto event = ResourceEvent(context, resource, &game);
     if (!event) return out;
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(event); return out; }
+    if (!lock.owns_lock()) return out;
     const auto captured = Captured(s, event); if (!captured) return out;
     const auto capture = captured;
-    const auto game = capture->resources.Find(Pointer(resource));
     if (!game || !game->constant) return out;
     auto& cb = *game->constant;
     if (sub || box || flags || !data || context != capture->context.Get() ||
-        (s.active && GetCurrentThreadId() != s.active->thread) || game->mapped || cb.pending || cb.revision == UINT64_MAX ||
-        game->bufferDesc.Usage != D3D11_USAGE_DEFAULT || !capture->coverage || !capture->creations ||
+        (s.active && GetCurrentThreadId() != s.active->thread) || game->Unavailable() || !game->CpuWitnessCurrent() ||
+        cb.pending || cb.revision == UINT64_MAX ||
+        game->bufferDesc.Usage != D3D11_USAGE_DEFAULT || !capture->coverage ||
         captureRouting.Lost(event)) return out;
     if (!ConstantUnconditional(context) || !CopyConstantCpu(cb.Staging(), data, game->bufferDesc.ByteWidth)) return out;
     cb.pending = true; out.capture_ = capture; out.resource_ = game; out.revision_ = cb.revision;
@@ -3589,12 +6685,13 @@ CpuContentSubmission CpuContentSubmission::Copy(ID3D11DeviceContext* context, ID
 {
     CpuContentSubmission out;
     if (!source || source == destination) return out;
-    const auto event = ResourceEvent(context, destination); if (!event) return out;
+    std::shared_ptr<GameResource> target;
+    const auto event = ResourceEvent(context, destination, &target); if (!event) return out;
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(event); return out; }
+    if (!lock.owns_lock()) return out;
     const auto captured = Captured(s, event); if (!captured) return out;
     const auto capture = captured;
-    const auto target = capture->resources.Find(Pointer(destination)), from = capture->resources.Find(Pointer(source));
+    const auto from = FindGameResource(source, capture->generation);
     if (!target || !from || !target->constant || !from->constant) return out;
     auto& cb = *target->constant; const auto& input = *from->constant;
     const auto width = target->bufferDesc.ByteWidth;
@@ -3603,11 +6700,12 @@ CpuContentSubmission CpuContentSubmission::Copy(ID3D11DeviceContext* context, ID
     const bool fullBox = !box || (!box->left && box->right == width && !box->top && box->bottom == 1 && !box->front && box->back == 1);
     if (sub || sourceSub || x || y || z || flags || (!whole && !fullBox) || width != from->bufferDesc.ByteWidth ||
         context != capture->context.Get() || (s.active && GetCurrentThreadId() != s.active->thread) ||
-        target->mapped || from->mapped || cb.pending || input.pending || cb.revision == UINT64_MAX ||
+        target->Unavailable() || from->Unavailable() || !target->CpuWitnessCurrent() || !from->CpuWitnessCurrent() ||
+        cb.pending || input.pending || cb.revision == UINT64_MAX ||
         target->bufferDesc.Usage != D3D11_USAGE_DEFAULT || !input.published || input.published != input.revision ||
         input.revision == UINT64_MAX || input.begin >= input.end || input.end > width ||
         input.context != context || input.generation != capture->generation ||
-        !capture->coverage || !capture->creations || captureRouting.Lost(event)) return out;
+        !capture->coverage || captureRouting.Lost(event)) return out;
     if (!ConstantUnconditional(context) || !CopyConstantCpu(cb.Staging() + input.begin,
         reinterpret_cast<const std::uint8_t*>(input.bytes.data()) + input.begin, input.end - input.begin)) return out;
     cb.pending = true; out.capture_ = capture; out.resource_ = target; out.revision_ = cb.revision;
@@ -3618,14 +6716,14 @@ void ConstantMapped(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT
     D3D11_MAPPED_SUBRESOURCE* mapped, HRESULT result, std::uint64_t generation, bool knownCpuShadow) noexcept
 {
     if (!generation || FAILED(result) || !mapped || !mapped->pData) return;
-    const auto event = ResourceEvent(context, resource);
+    std::shared_ptr<GameResource> game;
+    const auto event = ResourceEvent(context, resource, &game);
     if (!event || event.generation != generation) return;
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(event); return; }
+    if (!lock.owns_lock()) return;
     const auto captured = Captured(s, event); if (!captured) return;
     const auto capture = captured;
     if (!capture || generation != capture->generation) return;
-    const auto game = capture->resources.Find(Pointer(resource));
     if (!game || !game->constant) return;
     auto& cb = *game->constant;
     // NO_OVERWRITE/WRITE with unknown changed bytes is deliberately invalid.
@@ -3633,7 +6731,7 @@ void ConstantMapped(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT
     if (context != capture->context.Get() || (s.active && GetCurrentThreadId() != s.active->thread) || sub ||
         (flags & ~D3D11_MAP_FLAG_DO_NOT_WAIT) || type != D3D11_MAP_WRITE_DISCARD ||
         game->bufferDesc.Usage != D3D11_USAGE_DYNAMIC || game->bufferDesc.CPUAccessFlags != D3D11_CPU_ACCESS_WRITE ||
-        !game->mapped || cb.pending || cb.revision == UINT64_MAX || cb.mapRevision != cb.revision ||
+        game->CoverageUnknown() || !game->Mapped() || !game->CpuWitnessCurrent() || cb.pending || cb.revision == UINT64_MAX || cb.mapRevision != cb.revision ||
         cb.mapThread != GetCurrentThreadId() || cb.mapContract != contractRevision.load(std::memory_order_acquire) ||
         captureRouting.Lost(event)) return;
     auto& maps = ConstantMapStore(); std::lock_guard mapLock(maps.mutex);
@@ -3644,8 +6742,8 @@ void ConstantMapped(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT
         if (!map.resource && !free) free = &map;
     }
     if (!free) return; // leaves the real API pointer untouched, source invalid
-    ConstantMap map; map.capture = capture; map.resource = game; map.context = context;
-    map.routeSlot = capture->routeSlot; map.driver = mapped->pData; map.revision = cb.revision;
+    ConstantMap map; map.capture = capture; map.resource = game; map.mappedResource = resource; map.context = context;
+    map.driver = mapped->pData; map.revision = cb.revision;
     map.contract = cb.mapContract; map.thread = cb.mapThread;
     map.writeback = !knownCpuShadow;
     if (map.writeback)
@@ -3659,31 +6757,41 @@ void ConstantMapped(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT
     *free = std::move(map); cb.pending = true; constantMapCount.fetch_add(1, std::memory_order_release);
     if (free->writeback) mapped->pData = cb.Staging();
 }
+static void UnmapWithoutCpuWitness(ID3D11DeviceContext* context, ID3D11Resource* resource) noexcept
+{
+    std::shared_ptr<GameResource> game;
+    const auto event = ResourceEvent(context, resource, &game);
+    // The dynamic buffer's pre-Map sequence already revoked the reader. Keep
+    // the GPU interval latched until VertexUnmapped sees the actual return.
+    if (event && !game->UsesDynamicMap()) Written(context, resource);
+}
 CpuContentSubmission CpuContentSubmission::Unmap(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT sub, bool observe) noexcept
 {
     CpuContentSubmission out;
     if (!constantMapCount.load(std::memory_order_acquire))
-    { if (observe && Enabled()) Written(context, resource); return out; }
+    { if (observe) UnmapWithoutCpuWitness(context, resource); return out; }
     auto& maps = ConstantMapStore(); ConstantMap map;
     if (constantMapCount.load(std::memory_order_acquire))
     {
         std::lock_guard mapLock(maps.mutex);
         for (auto& candidate : maps.slots)
-            if (!sub && candidate.resource && candidate.resource->resource.Get() == resource && candidate.context.Get() == context)
+            if (!sub && candidate.mappedResource.Get() == resource && candidate.context.Get() == context)
             { map = std::move(candidate); candidate = {}; constantMapCount.fetch_sub(1, std::memory_order_release); break; }
     }
-    if (!map.resource) { if (observe && Enabled()) Written(context, resource); return out; }
+    if (!map.resource) { if (observe) UnmapWithoutCpuWitness(context, resource); return out; }
+    out.unmappedResource_ = std::move(map.mappedResource);
     auto& cb = *map.resource->constant; const auto width = map.resource->bufferDesc.ByteWidth;
     // Mandatory before any metadata lock/check, including wrong-thread/off/loss.
     // Existing shadow owns its own unchanged writeback; we only freeze its bytes.
     if (map.writeback) std::memcpy(map.driver, cb.Staging(), width);
     const bool frozen = map.writeback || CopyConstantCpu(cb.Staging(), map.cpu, width);
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(map.resource->readGeneration, map.routeSlot); return out; }
+    if (!lock.owns_lock()) return out; // writeback completed; the CPU image stays pending/unknown
     const auto capture = map.capture.lock();
     if (!Enabled() || !capture || Captured(s, RouteOf(*capture)) != capture || !frozen || map.thread != GetCurrentThreadId() ||
         map.contract != contractRevision.load(std::memory_order_acquire) || cb.revision != map.revision || !cb.pending ||
-        !map.resource->mapped || cb.mapRevision != map.revision || captureRouting.Lost(RouteOf(*capture))) { cb.Revoke(); return out; }
+        !map.resource->Mapped() || !map.resource->CpuWitnessCurrent() || cb.mapRevision != map.revision ||
+        captureRouting.Lost(RouteOf(*capture))) { cb.Revoke(); return out; }
     out.capture_ = capture; out.resource_ = std::move(map.resource);
     out.revision_ = map.revision; out.contract_ = map.contract; out.thread_ = map.thread; out.end_ = width;
     return out;
@@ -3695,16 +6803,16 @@ void CpuContentSubmission::Returned() noexcept
     const auto source = std::static_pointer_cast<GameResource>(std::move(source_));
     if (!game || !capture || !game->constant) return;
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(RouteOf(*capture)); return; }
+    if (!lock.owns_lock()) return; // only this receipt could publish; next write revokes it
     auto& cb = *game->constant;
     if (cb.revision != revision_) return; // newer exact writer owns its own latch
-    if (source && (!source->constant || source->mapped || source->constant->pending ||
+    if (source && (source->Unavailable() || !source->CpuWitnessCurrent() || source->constant->pending ||
         source->constant->revision != sourceRevision_ || source->constant->published != sourceRevision_))
     { cb.Revoke(); return; }
     // Provisional captures observe real writes before their first Present;
     // a cleared/replaced route must still reject its retained old receipt.
     if (!Enabled() || Captured(s, RouteOf(*capture)) != capture || contract_ != contractRevision.load(std::memory_order_acquire) ||
-        thread_ != GetCurrentThreadId() || game->mapped || !cb.pending || !capture->coverage || !capture->creations ||
+        thread_ != GetCurrentThreadId() || game->Unavailable() || !game->CpuWitnessCurrent() || !cb.pending || !capture->coverage ||
         capture->exhausted || capture->opaque || captureRouting.Lost(RouteOf(*capture)) ||
         begin_ >= end_ || end_ > game->bufferDesc.ByteWidth)
     { cb.Revoke(); return; }
@@ -3725,7 +6833,7 @@ void RasterReturnScope::Complete(bool actual) noexcept
 {
     const auto ticket = std::exchange(ticket_, 0);
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { captureRouting.Lose(generation_, routeSlot_); return; }
+    if (!lock.owns_lock()) { captureRouting.Lose(generation_, routeSlot_, CaptureLoss::RasterContention); return; }
     auto session = s.active;
     if (!session || session->capture->generation != generation_ || s.observedRasterTicket != ticket || context_ != session->capture->context.Get()) return;
     const bool paired = actual && Enabled() && s.capture == session->capture &&
@@ -3739,16 +6847,36 @@ void RasterReturnScope::Complete(bool actual) noexcept
 }
 void ViewWritten(ID3D11DeviceContext* context, ID3D11View* view) noexcept
 {
-    if (!Enabled() || !view) return;
+    if (!CaptureEnabled() || !view) return;
     ComPtr<ID3D11Resource> resource; view->GetResource(&resource); Written(context, resource.Get());
 }
-void OpaqueBoundary(ID3D11DeviceContext* context) noexcept
+void IndexUavBound(ID3D11DeviceContext* context, ID3D11UnorderedAccessView* view) noexcept
 {
-    if (!Enabled()) return;
+    if (!view) return;
+    ComPtr<ID3D11Resource> resource;
+    view->GetResource(&resource);
+    ObserveWrite(context, resource.Get(), true);
+}
+void OpaqueBoundary(ID3D11DeviceContext* context, CaptureLoss boundary) noexcept
+{
+    if (!CaptureEnabled()) return;
     // Same-device opaque/deferred work can write any captured resource. A
     // foreign device has a separate resource domain and cannot revoke this one.
     const auto event = ContextEvent(context);
-    if (event) captureRouting.Lose(event);
+    if (event) captureRouting.Lose(event, boundary);
+}
+bool TryDispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z, Dx11OriginalDispatch original) noexcept
+{
+    if (!Enabled() || !dispatchCaptureLive.load(std::memory_order_relaxed)) return false;
+    const auto event = captureRouting.Read();
+    if (!event || event.context != Pointer(context)) return false;
+    auto& state = Store(); std::unique_lock lock(state.ownerMutex, std::try_to_lock);
+    if (!lock.owns_lock() || !captureRouting.Current(event)) return false;
+    if (captureRouting.Lost(event)) { LostCoverage(state); return false; }
+    if (!state.active || !state.capture || state.capture->opaque || state.capture->exhausted ||
+        state.nativePresentTicket || state.observedRasterTicket || state.active->thread != GetCurrentThreadId()) return false;
+    try { return state.active->Dispatch(context, x, y, z, original); }
+    catch (...) { return false; }
 }
 bool TryDrawIndexed(ID3D11DeviceContext* c, UINT count, UINT first, INT base, Dx11OriginalDrawIndexed original, RasterReturnScope* returned) noexcept
 {
@@ -3763,7 +6891,7 @@ bool TryDrawIndexed(ID3D11DeviceContext* c, UINT count, UINT first, INT base, Dx
     {
         // A different real raster issuer revokes the serial immediate-owner
         // assumption. Do not migrate a mutable interpreter between threads.
-        captureRouting.Lose(event); LostCoverage(s); return false;
+        captureRouting.Lose(event, CaptureLoss::RasterThread); LostCoverage(s); return false;
     }
     if (s.nativePresentTicket || s.observedRasterTicket) return false; // preserve wrong-thread revocation
     return s.active->Raster(c, count, first, base, true, original, nullptr, false, 1, 0, nullptr, returned);
@@ -3779,7 +6907,7 @@ bool TryDrawIndexedInstanced(ID3D11DeviceContext* c, UINT count, UINT instances,
     if (captureRouting.Lost()) { LostCoverage(s); return false; }
     if (!s.active || !s.capture || s.capture->opaque || s.capture->exhausted) return false;
     if (c == s.capture->context.Get() && GetCurrentThreadId() != s.active->thread)
-    { captureRouting.Lose(event); LostCoverage(s); return false; }
+    { captureRouting.Lose(event, CaptureLoss::RasterThread); LostCoverage(s); return false; }
     if (s.nativePresentTicket || s.observedRasterTicket) return false;
     return s.active->Raster(c, count, first, base, true, nullptr, nullptr, true, instances, firstInstance, original, returned);
 }
@@ -3794,17 +6922,20 @@ bool TryDraw(ID3D11DeviceContext* c, UINT count, UINT first, Dx11OriginalDraw or
     if (!s.active || !s.capture || s.capture->opaque || s.capture->exhausted) return false;
     if (c == s.capture->context.Get() && GetCurrentThreadId() != s.active->thread)
     {
-        captureRouting.Lose(event); LostCoverage(s); return false;
+        captureRouting.Lose(event, CaptureLoss::RasterThread); LostCoverage(s); return false;
     }
     if (s.nativePresentTicket || s.observedRasterTicket) return false; // no concurrent interpreter mutation
     return s.active->Raster(c, count, first, 0, false, nullptr, original, false, 1, 0, nullptr, returned);
 }
-void Present(ID3D11Device* device, ID3D11DeviceContext* context, UINT width, UINT height, const NativePresentSourcePtr& nativeSource) noexcept
+void Present(ID3D11Device* device, ID3D11DeviceContext* context, UINT width, UINT height,
+             const NativePresentSourcePtr& nativeSource, HWND outputWindow) noexcept
 {
-    if (!NeedsPresent()) return;
+    if (!NeedsPresent() && !mi::textures::NeedsBoundary()) return;
+    const auto inputRoot = Enabled() ? FindInputRoot(outputWindow) : InputRoot{};
+    CaptureRoute faultRoute;
     try
     {
-        auto& s = Store(); std::lock_guard lock(s.ownerMutex);
+        auto& s = Store(); std::unique_lock lock(s.ownerMutex);
         if (device && (!nativeSource || !nativeSource->live.load(std::memory_order_acquire) ||
             nativeSource->device.Get()!=device || nativeSource->context.Get()!=context)) {
             device=nullptr;context=nullptr; // revoked source may retire, never prepare semantics
@@ -3814,57 +6945,77 @@ void Present(ID3D11Device* device, ID3D11DeviceContext* context, UINT width, UIN
         // device/context/fence, never a newly selected SR backend's queue.
         for (auto& old : s.retired) if (old)
         {
-            old->RetireAtPresent();
+            old->ServicePackets();
             if (!old->HasPackets()) old.reset();
         }
-        if (s.active) s.active->RetireAtPresent();
+        if (s.active) s.active->ServicePackets();
         // Any real Present may drain retained packets with their OWN context
         // and fence. Only the selected capture's Present may advance semantic
         // state, consume a reload revision or publish a new immutable plan.
-        if (Enabled() && (!s.captureConfirmed || !s.capture || device != s.capture->device.Get() || context != s.capture->context.Get())) return;
+        if (CaptureEnabled() && (!s.captureConfirmed || !s.capture || device != s.capture->device.Get() || context != s.capture->context.Get())) return;
+        if (device) faultRoute = DeviceEvent(device);
         // Overlay preparation can reenter here after global PRE. Retirement is
         // still real, but plan/alias/variable preparation cannot cross its pair.
         if (s.observedRasterTicket && captureRouting.Lost()) LostCoverage(s);
         if (s.nativePresentTicket || s.observedRasterTicket) return;
         if (captureRouting.Lost()) LostCoverage(s);
-        if (Enabled() && s.capture && device == s.capture->device.Get() && context == s.capture->context.Get())
-            s.capture->ObserveResolution(width, height);
-        Selection choice; std::uint64_t revision;
-        { std::lock_guard request(s.requestMutex); choice = s.selection; revision = s.revision; }
+        if (s.capture) s.capture->ReportStop();
+        if (device) s.presentSources.ObserveInitialSize(nativeSource->chain.Get(), {width, height});
+        Selection choice; std::uint64_t revision; bool want;
+        {
+            std::lock_guard request(s.requestMutex);
+            revision = s.revision; want = Enabled() && s.selection.enabled;
+            if (want && revision != s.attempted) choice = s.selection;
+        }
         if (s.active && s.active->commands->CanInitialize())
         {
-            // Drain queued real snapshots outside PRE/POST, before saving or
-            // replacing the plan. Configure's new revision stops new delivery;
-            // already observed input is not replayed into a replacement plan.
+            if (device && nativeSource && GetCurrentThreadId() == s.active->thread)
+                s.active->SetInputOwner(inputRoot, nativeSource);
+            // Real snapshots remain with their current session until adoption.
             s.active->ConsumeInput();
-            if (!s.active->SaveUserState(revision != s.loaded, revision)) return;
+            if (!s.active->SaveUserState(!want || (s.active->stateSaveBlocked && revision != s.attempted), revision)) return;
         }
-        if (revision != s.loaded)
+        if (want)
         {
-            Park(s);
-            if (!s.active)
+            if (revision != s.attempted && choice.enabled && s.captureConfirmed && s.capture &&
+                device == s.capture->device.Get() && context == s.capture->context.Get())
+                ApplySelection(s, choice, revision, nativeSource, inputRoot);
+        }
+        else
+        {
+            std::lock_guard request(s.requestMutex);
+            if (s.revision == revision && !Enabled())
             {
-                s.loaded = revision;
-                s.observation.hostRoot[0] = 0;
-                s.observation.hostNativeSettings = s.observation.hostSourceSettings = s.observation.hostInactiveSettings = 0;
-                if (Enabled() && choice.enabled && s.capture && device == s.capture->device.Get() && context == s.capture->context.Get())
+                s.preparing.reset();
+                Park(s);
+                if (!s.active)
                 {
-                    s.capture->hashPolicy.resolutionKnown = width && height;
-                    s.capture->hashPolicy.screenWidth = width; s.capture->hashPolicy.screenHeight = height;
-                    s.active = Load(s, choice);
+                    const bool changed = s.loaded || s.attempted != revision;
+                    s.loaded = 0; s.attempted = revision;
+                    s.observation.hostRoot[0] = 0;
+                    s.observation.hostNativeSettings = s.observation.hostSourceSettings = s.observation.hostInactiveSettings = 0;
+                    if (changed) s.Message("Disabled; submitted packets continue authentic Present retirement");
+                    // Retired sessions still own their capture and all submitted packets.
+                    if (!mi::textures::Enabled())
+                    {
+                        mapCaptureLive.store(false, std::memory_order_release);
+                        streamCaptureLive.store(false, std::memory_order_release);
+                        captureRouting.Clear(); s.capture.reset(); s.candidates = {}; s.captureConfirmed = false;
+                    }
                 }
-                else if (!choice.enabled) s.Message("Disabled; submitted packets continue authentic Present retirement");
-                else s.Message("UNKNOWN: waiting for captured game device; enable before creation/restart");
             }
         }
-        // Old sessions independently own their capture/alias/resource graph.
-        // Dropping this idle root handle cannot drop a submitted packet; it
-        // also avoids pinning all creation observations after MOD is disabled.
-        if (!Enabled() && !s.active)
-        { mapCaptureLive.store(false, std::memory_order_release); streamCaptureLive.store(false, std::memory_order_release); captureRouting.Clear(); s.capture.reset(); s.candidates = {}; s.captureConfirmed = false; }
-        if (s.active && s.active->accepting && Enabled() && device == s.active->capture->device.Get() &&
+        if (s.active && Enabled() && nativeSource && nativeSource->live.load(std::memory_order_acquire) &&
+            device == s.active->capture->device.Get() &&
             context == s.active->capture->context.Get() && GetCurrentThreadId() == s.active->thread)
-        { s.active->PrepareDescriptors(); s.active->PrepareWindows(); s.active->PreparePipeline(); }
+        {
+            if (s.active->accepting)
+            {
+                s.active->PrepareDescriptors(); s.active->PrepareWindows(); s.active->PreparePipeline();
+            }
+            s.active->capture->ReportStop();
+            s.active->ReportAdmission();
+        }
         s.observation.pending = s.observation.quarantined = 0;
         const auto count = [&](const std::shared_ptr<Session>& session) {
             if (!session) return;
@@ -3873,20 +7024,24 @@ void Present(ID3D11Device* device, ID3D11DeviceContext* context, UINT width, UIN
                 else if (p.state != Session::PacketState::Empty) ++s.observation.pending;
         };
         count(s.active); for (const auto& old : s.retired) count(old);
-        presentNeeded.store(Enabled() || s.observation.pending || s.observation.quarantined || s.loaded != revision,
-                            std::memory_order_release);
+        std::lock_guard request(s.requestMutex);
+        presentNeeded.store(Enabled() || s.active || s.observation.pending || s.observation.quarantined ||
+                            s.attempted != s.revision, std::memory_order_release);
     }
     catch (const std::exception& e)
     {
         auto& s = Store(); std::lock_guard lock(s.ownerMutex); s.Message(e.what());
         if (s.active) s.active->accepting = false;
     }
-    catch (...) { captureRouting.Lose(); }
+    catch (...) { captureRouting.Lose(faultRoute, CaptureLoss::PresentException); }
 }
 void NativePresentScope::Begin(const NativePresentSourcePtr& source, IDXGISwapChain* chain, UINT sync, UINT flags, bool present1) noexcept
 {
     if (session_) { Finish(false, nullptr, 0, 0, false, S_OK); return; }
     if (!Enabled() || !chain || !source || !source->live.load(std::memory_order_acquire) || (flags & DXGI_PRESENT_TEST)) return;
+    // The game-facing proxy supplies window and draw facts. The registered
+    // native chain owns the buffer and is the identity used by ResizeBuffers.
+    auto* const bufferSource = source->chain.Get();
     const auto event = captureRouting.Read(); if (!event) return;
     const auto frameTicks = NativeTicks(); // this real PRE; not a timer advanced at POST
     // COM/creation callbacks are allowed to reenter. This guard only suppresses
@@ -3906,6 +7061,8 @@ void NativePresentScope::Begin(const NativePresentSourcePtr& source, IDXGISwapCh
     try
     {
         ComPtr<IDXGISwapChain> retainedChain = chain;
+        HWND sourceWindow = nullptr; DWORD sourceWindowThread = 0;
+        if (!NativeWindowIdentity(chain, sourceWindow, sourceWindowThread) || sourceWindow != source->window) return;
         // The caller resolved the selected source once, including proxy -> native
         // context ownership. Never gather a second, inconsistent proxy pair.
         ComPtr<ID3D11Device> device = source->device;
@@ -3914,11 +7071,12 @@ void NativePresentScope::Begin(const NativePresentSourcePtr& source, IDXGISwapCh
         if (Pointer(device.Get()) != event.device || Pointer(context.Get()) != event.context) return;
         CursorAdmission cursorAdmission;
         auto& s = Store(); std::unique_lock lock(s.ownerMutex);
-        if (!source->live.load(std::memory_order_acquire) || !captureRouting.Current(event)) return;
+        if (s.resizingPresentSource == bufferSource || !source->live.load(std::memory_order_acquire) ||
+            !captureRouting.Current(event)) return;
         auto session = s.active;
         if (!session || !s.capture || session->capture != s.capture ||
             device.Get() != s.capture->device.Get() || context.Get() != s.capture->context.Get()) return;
-        if (s.nativePresentTicket || s.observedRasterTicket)
+        if (session->meshPresentOpen || s.nativePresentTicket || s.observedRasterTicket)
         {
             // No second PRE, even for another swap chain on this same context.
             // Preserve the first token until its owner actually returns/cancels.
@@ -3928,10 +7086,22 @@ void NativePresentScope::Begin(const NativePresentSourcePtr& source, IDXGISwapCh
         if (!Enabled() || !session->accepting || session->quarantined || s.capture->opaque || s.capture->exhausted ||
             !s.capture->coverage || !s.capture->creations || captureRouting.Lost() ||
             GetCurrentThreadId() != session->thread || s.loaded != contractRevision.load(std::memory_order_acquire)) return;
+        const bool sameMeshSource = session->meshSource.lock() == source;
+        renderedMeshFrame_ = sameMeshSource && session->meshFrame != frameTicks ? session->meshFrame : 0;
+        if (session->packageSelection && CurrentGame() == Game::StarRail)
+            session->UpdateSrmiTiming(device.Get(), context.Get(), renderedMeshFrame_, frameTicks);
+        if (!sameMeshSource) session->CompleteMeshPresent(0, false);
+        session->meshSource = source;
+        session->previousPresentedMeshFrame = 0;
+        session->meshPresentOpen = true;
+        session_ = session; source_ = source; swapchain_ = std::move(retainedChain); device_ = std::move(device); context_ = std::move(context);
+        deviceGeneration_ = session->capture->generation; routeSlot_ = session->capture->routeSlot; planGeneration_ = session->generation;
+        revision_ = s.loaded; thread_ = GetCurrentThreadId(); sync_ = sync; flags_ = flags; present1_ = present1;
         // XXMI updates TIME at real RunFrameActions PRE, even if no global
         // command consumes it. Keep that SAME native-frame value for draws;
         // no per-draw clock query or guessed startup time/default is allowed.
         session->drawFrameTimeKnown = false;
+        session->meshFrame = frameTicks;
         if (frameTicks >= nativeLaunchTicks)
         {
             const float seconds = static_cast<float>(frameTicks - nativeLaunchTicks) / 1'000'000.0f;
@@ -3953,8 +7123,8 @@ void NativePresentScope::Begin(const NativePresentSourcePtr& source, IDXGISwapCh
         HWND window = nullptr; DWORD windowThread = 0;
         if ((allValues & NativeWindowValues) || session->presentCompute) NativeWindowIdentity(chain, window, windowThread);
         SampleNativeWindow(window, windowThread, requirements[0], values);
-        SampleNativeRenderTarget(context.Get(), device.Get(), requirements[0], values);
-        SampleNativeResolution(chain, device.Get(), static_cast<std::uint16_t>(requirements[0] |
+        SampleNativeRenderTarget(context_.Get(), device_.Get(), requirements[0], values);
+        SampleNativeResolution(chain, device_.Get(), static_cast<std::uint16_t>(requirements[0] |
             ((requirements[0] & NativeRenderTargetValues) ? NativeResolutionValues : 0)), values);
         OptiInput::GameCursorSnapshot cursor;
         if (requirements[0] & NativeCursorValues)
@@ -3967,6 +7137,8 @@ void NativePresentScope::Begin(const NativePresentSourcePtr& source, IDXGISwapCh
             NativeFact(values, NativeValue::EffectiveDpi, static_cast<float>(cursor.dpi));
             NativeFact(values, NativeValue::CursorWindowX, static_cast<float>(cursor.client.x));
             NativeFact(values, NativeValue::CursorWindowY, static_cast<float>(cursor.client.y));
+            if (cursor.clientRect.right > 0) NativeFact(values, NativeValue::CursorX, static_cast<float>(cursor.client.x) / cursor.clientRect.right);
+            if (cursor.clientRect.bottom > 0) NativeFact(values, NativeValue::CursorY, static_cast<float>(cursor.client.y) / cursor.clientRect.bottom);
             NativeFact(values, NativeValue::CursorHotspotX, static_cast<float>(cursor.shape->hotspot.x));
             NativeFact(values, NativeValue::CursorHotspotY, static_cast<float>(cursor.shape->hotspot.y));
             NativeFact(values, NativeValue::CursorShowing, cursor.showing ? 1.0f : 0.0f);
@@ -3977,15 +7149,21 @@ void NativePresentScope::Begin(const NativePresentSourcePtr& source, IDXGISwapCh
         lock.lock();
         // Config/coverage and the serial owner may change while OS queries run.
         // No phase has committed, and no token has been reserved at this point.
-        if (!source->live.load(std::memory_order_acquire) || !Enabled() || s.active != session || s.capture != session->capture || s.nativePresentTicket || s.observedRasterTicket ||
+        if (s.resizingPresentSource == bufferSource || !source->live.load(std::memory_order_acquire) || !Enabled() ||
+            s.active != session || s.capture != session->capture || s.nativePresentTicket || s.observedRasterTicket ||
             !session->accepting || session->quarantined || session->capture->opaque || session->capture->exhausted ||
             !session->capture->coverage || !session->capture->creations ||
             captureRouting.Lost() || s.loaded != revision ||
             contractRevision.load(std::memory_order_acquire) != revision) return;
         if (session->presentCompute)
         {
-            CommandQueries queries; queries.context = session.get(); queries.readParameter = &Session::NativeParameter;
+            // Skip this PRE/POST pair before opening a journal or touching GPU
+            // state. The next Present retries after the actual fence retires.
+            if (!session->AdmitNativeGpuPair()) return;
+            Session::GameReferenceScope gameScope{*session};
+            CommandQueries queries; queries.context = session.get();
             queries.filterIndex = &Session::NativeFilter; queries.readBinding = &Session::NativeBinding;
+            queries.readBufferScalar=&Session::NativeStore;
             const auto prepared = session->commands->PrepareNativePresent(session->presentPrograms.data(),
                 static_cast<UINT>(session->presentPrograms.size()), values, queries);
             if (!prepared)
@@ -3997,15 +7175,15 @@ void NativePresentScope::Begin(const NativePresentSourcePtr& source, IDXGISwapCh
             // the existing internal suppression active through preparation
             // and submission, but reserve the complete packet before GPU work.
             std::uint64_t nesting = 0;
-            if (!session->EnterInternal(context.Get(), nesting))
+            if (!session->EnterInternal(context_.Get(), nesting))
             {
                 session->commands->DiscardNativePresent();
                 ++s.observation.nativePresent.rejected; session->accepting = false;
                 s.Message("Unsupported: native text internal hook suppression unavailable"); return;
             }
             struct LeaveNative { Session& owner; ID3D11DeviceContext* context; std::uint64_t token;
-                ~LeaveNative() { owner.LeaveInternal(context, token); } } leaveNative{*session, context.Get(), nesting};
-            if (!session->InternalActive(context.Get()))
+                ~LeaveNative() { owner.LeaveInternal(context, token); } } leaveNative{*session, context_.Get(), nesting};
+            if (!session->InternalActive(context_.Get()))
             {
                 session->commands->DiscardNativePresent();
                 ++s.observation.nativePresent.rejected; session->accepting = false;
@@ -4014,21 +7192,21 @@ void NativePresentScope::Begin(const NativePresentSourcePtr& source, IDXGISwapCh
             const char* failure = nullptr;
             std::shared_ptr<NativeComputePacket> packet;
             if (session->compute)
-                packet = session->compute->Prepare(context.Get(), chain, window, prepared.batch, session->parameterState, failure, session.get(), ticket, cursor.nativeEpoch ? &cursor : nullptr);
+                packet = session->compute->Prepare(context_.Get(), chain, window, prepared.batch, *session->commands, failure, session.get(), ticket, cursor.nativeEpoch ? &cursor : nullptr);
             if (!packet)
             {
                 session->commands->DiscardNativePresent();
                 ++s.observation.nativePresent.rejected; session->accepting = false;
                 s.Message(failure ? failure : "Unsupported: native text preflight unavailable"); return;
             }
-            if (!session->ReserveCompute(packet, ticket))
+            if (!session->ReserveCompute(packet, ticket, bufferSource))
             {
                 packet->Retire();
                 session->commands->DiscardNativePresent();
                 ++s.observation.nativePresent.rejected; session->accepting = false;
                 s.Message("Unsupported: native text GPU owner/alias reservation unavailable"); return;
             }
-            const auto submitted = session->compute->Submit(context.Get(), *packet, ticket);
+            const auto submitted = session->compute->Submit(context_.Get(), *packet, ticket);
             if (!submitted.success)
             {
                 session->FinishCompute(ticket, false, submitted.consumed);
@@ -4059,11 +7237,8 @@ void NativePresentScope::Begin(const NativePresentSourcePtr& source, IDXGISwapCh
                 s.Message("Unsupported: native PRE/invariant POST variable preflight failed; no phase committed"); return;
             }
         }
-        session_ = session; source_ = source; swapchain_ = std::move(retainedChain); device_ = std::move(device); context_ = std::move(context);
-        ticket_ = ticket; deviceGeneration_ = session->capture->generation; routeSlot_ = session->capture->routeSlot; planGeneration_ = session->generation;
-        revision_ = revision; thread_ = GetCurrentThreadId();
+        ticket_ = ticket;
         window_ = window; windowThread_ = windowThread; preValues_ = values; valueRequirements_ = requirements;
-        sync_ = sync; flags_ = flags; present1_ = present1;
         s.nativePresentTicket = ticket;
         auto& o = s.observation.nativePresent;
         ++o.pre; o.invocation = ticket; o.deviceGeneration = deviceGeneration_; o.planGeneration = planGeneration_;
@@ -4072,7 +7247,7 @@ void NativePresentScope::Begin(const NativePresentSourcePtr& source, IDXGISwapCh
         o.result = S_OK; // result is explicitly unknown until Returned, never a success receipt
         cursorAdmission.retained = cursor.nativeEpoch != 0;
     }
-    catch (...) { captureRouting.Lose(event); }
+    catch (...) { captureRouting.Lose(event, CaptureLoss::RasterException); }
 }
 void NativePresentScope::Returned(IDXGISwapChain* chain, UINT sync, UINT flags, bool present1, HRESULT result) noexcept
 { Finish(true, chain, sync, flags, present1, result); }
@@ -4083,9 +7258,12 @@ void NativePresentScope::Finish(bool returned, IDXGISwapChain* chain, UINT sync,
 {
     if (!session_) return;
     bool keepCursor = false;
+    const bool hasJournal = ticket_ != 0;
     try
     {
         auto session = std::static_pointer_cast<Session>(session_);
+        const bool realReturn = returned && chain == swapchain_.Get() && sync == sync_ && flags == flags_ &&
+            present1 == present1_ && GetCurrentThreadId() == thread_;
         NativePresentValues postValues;
         // TIME belongs to RunFrameActions PRE, even if Present blocks or fails.
         if (preValues_.Has(NativeTime))
@@ -4094,9 +7272,7 @@ void NativePresentScope::Finish(bool returned, IDXGISwapChain* chain, UINT sync,
                 preValues_.values[static_cast<unsigned>(NativeValue::Time)];
             postValues.known |= NativeTime;
         }
-        const bool realReturn = returned && chain == swapchain_.Get() && sync == sync_ && flags == flags_ &&
-            present1 == present1_ && GetCurrentThreadId() == thread_;
-        if (realReturn)
+        if (hasJournal && realReturn)
         {
             if (valueRequirements_[1] & NativeWindowValues)
             {
@@ -4111,36 +7287,40 @@ void NativePresentScope::Finish(bool returned, IDXGISwapChain* chain, UINT sync,
             SampleNativeResolution(chain, device_.Get(), valueRequirements_[1], postValues);
         }
         auto& s = Store(); std::lock_guard lock(s.ownerMutex);
-        const bool paired = returned && ticket_ && s.nativePresentTicket == ticket_ &&
-            chain == swapchain_.Get() && sync == sync_ && flags == flags_ && present1 == present1_ &&
-            GetCurrentThreadId() == thread_ && session->thread == thread_ &&
+        const bool paired = session->meshPresentOpen && realReturn && session->thread == thread_ &&
             session->capture->device.Get() == device_.Get() && session->capture->context.Get() == context_.Get() &&
             session->capture->generation == deviceGeneration_ && session->generation == planGeneration_;
-        const bool publishPost = paired && realReturn && source_ && source_->live.load(std::memory_order_acquire) && Enabled() && session->accepting && !session->quarantined &&
+        const bool currentSource = paired && source_ && source_->live.load(std::memory_order_acquire) && Enabled() && session->accepting && !session->quarantined &&
             s.active == session && s.capture == session->capture && !session->capture->opaque &&
             !session->capture->exhausted && session->capture->coverage && session->capture->creations &&
             !captureRouting.Lost() &&
             revision_ == contractRevision.load(std::memory_order_acquire) && s.loaded == revision_;
-        // XXMI executes POST after every real original return, including a
-        // non-success HRESULT. A clear is a new GPU submission with its own
-        // retained packet and later real Signal; this return is not completion.
-        const bool completed = publishPost && session->plan->Touches().clearTargets && session->presentCompute ?
-            session->SubmitNativePost(postValues, chain, window_) :
-            session->commands->CompleteVariablePresent(publishPost, postValues);
-        auto& o = s.observation.nativePresent;
-        o.returned = returned; if (returned) o.result = result;
-        keepCursor = publishPost && completed;
-        if (publishPost && completed) ++o.post;
-        else
+        session->CompleteMeshPresent(renderedMeshFrame_, currentSource && result == S_OK && session->meshSource.lock() == source_);
+        session->meshPresentOpen = false;
+        if (hasJournal)
         {
-            ++o.cancelled; session->accepting = false;
-            s.Message("Unsupported: native Present pair/facts/configuration/coverage or POST evaluation failed; PRE retained, POST cancelled");
+            const bool publishPost = currentSource && s.nativePresentTicket == ticket_;
+            // XXMI executes POST after every real original return, including a
+            // non-success HRESULT. A clear is a new GPU submission with its own
+            // retained packet and later real Signal; this return is not completion.
+            const bool completed = publishPost && session->presentCompute ?
+                session->SubmitNativePost(postValues, chain, window_) :
+                session->commands->CompleteVariablePresent(publishPost, postValues);
+            auto& o = s.observation.nativePresent;
+            o.returned = returned; if (returned) o.result = result;
+            keepCursor = publishPost && completed;
+            if (publishPost && completed) ++o.post;
+            else
+            {
+                ++o.cancelled; session->accepting = false;
+                s.Message("Unsupported: native Present pair/facts/configuration/coverage or POST evaluation failed; PRE retained, POST cancelled");
+            }
+            if (s.nativePresentTicket == ticket_) s.nativePresentTicket = 0;
         }
-        if (s.nativePresentTicket == ticket_) s.nativePresentTicket = 0;
     }
-    catch (...) { captureRouting.Lose(deviceGeneration_, routeSlot_); }
-    if (!keepCursor) OptiInput::ReleaseGameCursor(); // outside ownerMutex, including a cancelled POST
-    session_.reset(); swapchain_.Reset(); context_.Reset(); device_.Reset(); ticket_ = 0;
+    catch (...) { captureRouting.Lose(deviceGeneration_, routeSlot_, CaptureLoss::RasterException); }
+    if (hasJournal && !keepCursor) OptiInput::ReleaseGameCursor(); // outside ownerMutex, including a cancelled POST
+    session_.reset(); source_.reset(); swapchain_.Reset(); context_.Reset(); device_.Reset(); ticket_ = 0; renderedMeshFrame_ = 0;
     window_ = nullptr; windowThread_ = 0; preValues_ = {}; valueRequirements_ = {};
 }
 
@@ -4150,4 +7330,53 @@ Observation Observe() noexcept
     if (!lock.owns_lock()) { Observation o; std::snprintf(o.message, sizeof(o.message), "MOD owner busy"); return o; }
     return s.observation;
 }
+bool ReadCaptureAtQuiescentPoint(ID3D11Device* device, ID3D11DeviceChild* shader, ID3D11Buffer* buffer,
+                            CaptureDiagnostics& result) noexcept
+{
+    result = {};
+    result.pid = GetCurrentProcessId(); result.thread = GetCurrentThreadId();
+    result.enabled = Enabled();
+    try
+    {
+        auto& state = Store(); std::unique_lock lock(state.ownerMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        std::snprintf(result.message, sizeof(result.message), "%s", state.observation.message);
+        result.matched=state.observation.matched;result.executed=state.observation.executed;
+        result.unknown=state.observation.unknown;result.busy=state.observation.busy;
+        result.pending=state.observation.pending;result.quarantined=state.observation.quarantined;
+        result.lastExecution=state.observation.lastExecution;result.lastAction=state.observation.lastAction;
+        result.lastRasterCalls=state.observation.lastRasterCalls;result.lastPrepare=state.observation.lastPrepare;
+        const auto route = DeviceEvent(device);
+        const auto capture = Captured(state, route);
+        if (!capture || capture->device.Get() != device) return true;
+        result.captured = 1; result.firstSource = capture->firstSource;
+        result.deviceGeneration = capture->generation;
+        result.contextCoverage = capture->coverage; result.futureCreationCoverage = capture->creations;
+        result.creationRevision = capture->creationAttempt; result.creationResult = capture->creationResult;
+        result.coverageLost = captureRouting.Lost(route); result.opaque = capture->opaque; result.exhausted = capture->exhausted;
+        if (const auto registered = FindGameShader(shader, capture->generation))
+        {
+            result.shaderKnown = registered->identity.knowledge == Knowledge::Known;
+            result.shaderHash = registered->identity.hash; result.shaderObject = registered->identity.object;
+            result.shaderDeviceGeneration = registered->identity.generation;
+        }
+        if (const auto registered = FindGameResource(buffer, capture->generation))
+        {
+            const auto identity = GameIdentity(*registered);
+            result.bufferKnown = identity.knowledge == Knowledge::Known && identity.hashKnown;
+            result.bufferContentKnown = identity.contentKnown;
+            result.bufferHash = identity.upstreamHash; result.bufferDataHash = identity.dataHash;
+            result.bufferObject = identity.object; result.bufferDeviceGeneration = identity.deviceGeneration;
+        }
+        return true;
+    }
+    catch (...) { return false; }
+}
 } // namespace gimi::runtime
+
+extern "C" __declspec(dllexport) BOOL WINAPI F6MiReadCaptureAtQuiescentPointV1(ID3D11Device* device, ID3D11DeviceChild* shader,
+    ID3D11Buffer* buffer, gimi::runtime::CaptureDiagnostics* result) noexcept
+{
+    if (!result || result->size != sizeof(*result) || result->version != 1) return FALSE;
+    return gimi::runtime::ReadCaptureAtQuiescentPoint(device, shader, buffer, *result) ? TRUE : FALSE;
+}

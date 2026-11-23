@@ -1,9 +1,11 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include <hooks/Reflex_Hooks.h>
 #include <native/OpticalFgNrPolicy.h>
 #include <inputs/taa/TaaSourceOutput.h>
 #include <native/NrInputObservation.h>
 #include <dlssnr/PassProfiles.h>
+#include <dlssnr/HistoryThresholds.h>
+#include <dlssnr/NrNvfp4.h>
 #include <dlssnr/ModelScalarPolicy.h>
 #include <runtime/NrPresentationOutput.h>
 #include <runtime/F6InputPolicy.h>
@@ -84,12 +86,15 @@
 #include <algorithm>
 #include <cstring>
 #include "precompile/DlssNr_Shader.h"
+#include "precompile/dlssnr_scene_history_Shader.h"
+#include "precompile/dlssnr_scene_history_in_place_Shader.h"
 #if !defined(DLSSNR_LOOK_SHADER_ABI) || DLSSNR_LOOK_SHADER_ABI != 20261018
 #error Regenerate the NR Look DXIL and SPIR-V headers with the R5 recipe before building.
 #endif
 #include "precompile/dlssnr_finished_color_Shader.h"
 #include "precompile/dlssnr_detail_stats_Shader.h"
 #include "precompile/dlssnr_detail_reuse_Shader.h"
+#include "precompile/dlssnr_reconstruction_Shader.h"
 #include "precompile/dlssnr_spatial_Shader.h"
 #include "precompile/dlssnr_spatial_guides_Shader.h"
 #include "precompile/dlssnr_exposure_adapt_Shader.h"
@@ -1850,6 +1855,7 @@ bool FormatCanHoldLinearHdr(DXGI_FORMAT format)
     case DXGI_FORMAT_R32G32B32A32_TYPELESS:
     case DXGI_FORMAT_R32G32B32_FLOAT:
     case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
         return true;
     default:
         return false;
@@ -2057,54 +2063,72 @@ void CaptureHistoryColour(const DetailReuse::Frame& frame, ID3D12Resource* colou
         DlssNrWatchedLists::Add(frame.cmdList);
 }
 
-// Display-only inspection, kept outside the history module's admission policy.
-// The shared preview owns immutable completed copies and renderer read leases.
-void CaptureHistoryDebug(const DetailReuse::Frame& f, const DlssNrDetailReuseConstants& params,
-                         const DetailHistory::Recording& recording, ID3D12Resource* fresh,
-                         ID3D12Resource* oldResidual, ID3D12Resource* oldContext, DlssNrDetailStabilitySample oldStability)
+template <typename Dispatch>
+void CaptureHistoryImage(const DetailReuse::Frame& f, const DetailHistory::Recording& recording,
+                         unsigned view, unsigned width, unsigned height, bool historyAvailable, Dispatch dispatch)
 {
     auto*& scratch=g_nr.historyDebug;
     auto*& queue=g_nr.historyDebugQueue;
     auto*& device=g_nr.historyDebugDevice;
-    if(!GuideCapture::HistoryDebugView())
+    if(!view)
     {
         if(scratch)ParkNrResource(scratch);
         queue=nullptr;device=nullptr;
         return;
     }
-    if(GuideCapture::HistoryDebugView()==4||GuideCapture::HistoryDebugView()==5)return;
     GuideCapture::SampleToken token;
     if(!GuideCapture::TryBeginSample(GuideCapture::Stream::History,token))return;
     struct Cancel {GuideCapture::SampleToken& token;~Cancel(){GuideCapture::CancelSample(token);}} cancel{token};
-    const auto view=token.historyView;
-    if(!view||view==4||view==5)return;
+    if(token.historyView!=view)return;
     if(!f.info||!f.info->CanRecordPreview())
     {GuideCapture::PreviewUnavailable("History inspector requires an independently owned recording");return;}
-    const auto desc=DetailHistory::ScratchDesc(DXGI_FORMAT_R16G16B16A16_FLOAT,f.workWidth,f.workHeight);
+    const auto desc=DetailHistory::ScratchDesc(DXGI_FORMAT_R16G16B16A16_FLOAT,width,height);
     if(DetailHistory::AllocationBytes(f.device,desc)>64ull*1024*1024)
     {GuideCapture::PreviewUnavailable("History inspector exceeds its 64 MiB scratch budget");return;}
     if(scratch&&(device!=f.device||queue!=f.temporalQueue||
-        scratch->GetDesc().Width!=f.workWidth||scratch->GetDesc().Height!=f.workHeight))ParkNrResource(scratch);
-    if(!scratch)scratch=CreateScratch(f.device,desc.Format,f.workWidth,f.workHeight);
+        scratch->GetDesc().Width!=width||scratch->GetDesc().Height!=height))ParkNrResource(scratch);
+    if(!scratch)scratch=CreateScratch(f.device,desc.Format,width,height);
     if(!scratch||!DlssNrGpuLifetime::Retain(recording.resourceUse,{scratch}))
     {GuideCapture::PreviewUnavailable("History inspector allocation/recording owner unavailable");return;}
     device=f.device;queue=f.temporalQueue;
-    auto inspect=params;inspect.Mode=DlssNrDetailReuse_FeedbackInspect;inspect.DebugView=view;
-    if(!f.pass->DispatchDetailReuse(f.cmdList,inspect,f.workWidth,f.workHeight,
-        f.modelInput,fresh,oldResidual,oldContext,f.motion,scratch,nullptr,f.depth,nullptr,oldStability))
+    if(!dispatch(scratch))
     {GuideCapture::PreviewUnavailable("History inspector shader dispatch unavailable");return;}
     Barrier(f.cmdList,scratch,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     GuideCapture::Inputs input;input.independentRecording=true;input.historyDiagnostic=true;input.historyView=view;
-    input.colour=scratch;input.colourRect={0,0,f.workWidth,f.workHeight};
+    input.colour=scratch;input.colourRect={0,0,width,height};
     auto stamp=DlssNrGuideObservation::Source(*f.info);
     stamp.configuration=f.revision;stamp.owner=f.owner;stamp.feature=reinterpret_cast<uintptr_t>(g_nr.feature);
-    stamp.historySource=DetailHistory::publishedKey.sample.ordinal;
-    stamp.historyAvailable=params.FeedbackHistoryValid!=0;
+    stamp.historySource=historyAvailable?DetailHistory::publishedKey.sample.ordinal:0;
+    stamp.historyAvailable=historyAvailable;
     stamp.accepted=true;stamp.fusionRecorded=true;stamp.stage=GuideDiagnostics::Stage::Recorded;
     stamp.reason="same-source independent history inspector; completion pending";
     if(GuideCapture::TryRecord(token,static_cast<ID3D12GraphicsCommandList*>(DetailHistory::RealList(f.cmdList)),input,stamp))
         DlssNrWatchedLists::Add(f.cmdList);
     Barrier(f.cmdList,scratch,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+void CaptureHistoryDebug(const DetailReuse::Frame& f, const DlssNrDetailReuseConstants& params,
+                         const DetailHistory::Recording& recording, ID3D12Resource* fresh,
+                         ID3D12Resource* oldResidual, ID3D12Resource* oldContext, DlssNrDetailStabilitySample oldStability, ID3D12Resource* oldLighting)
+{
+    const auto view=GuideCapture::HistoryDebugView();
+    if(view==4||view==5||(view==1&&params.Reconstruction==3u&&params.FeedbackHistoryValid))return;
+    CaptureHistoryImage(f,recording,view,f.workWidth,f.workHeight,params.FeedbackHistoryValid!=0,
+        [&](ID3D12Resource* scratch) {
+            auto inspect=params;inspect.Mode=DlssNrDetailReuse_FeedbackInspect;inspect.DebugView=view;
+            return f.pass->DispatchDetailReuse(f.cmdList,inspect,f.workWidth,f.workHeight,
+                f.modelInput,fresh,oldResidual,oldContext,f.motion,scratch,nullptr,f.depth,nullptr,oldStability,{},oldLighting);
+        });
+}
+void CaptureSceneHistoryDebug(const DetailReuse::Frame& f, const DlssNrConstants& params,
+                              const DetailHistory::Recording& recording, ID3D12Resource* context,
+                              ID3D12Resource* light, ID3D12Resource* previous, ID3D12Resource* motionChange)
+{
+    if(GuideCapture::HistoryDebugView()!=1)return;
+    CaptureHistoryImage(f,recording,1,params.Width,params.Height,true,[&](ID3D12Resource* scratch) {
+        auto inspect=params;inspect.Mode=DlssNrMode_LightVisibilityInspect;
+        return f.pass->DispatchPass(f.cmdList,inspect,context,light,nullptr,f.depth,f.modelInput,
+                                   scratch,nullptr,previous,f.motion,motionChange);
+    });
 }
 #include "DlssNr_SceneCut.inl"
 #include "DlssNr_Spatial.inl"
@@ -2208,17 +2232,58 @@ DlssNr_Dx12::DlssNr_Dx12(std::string InName, ID3D12Device* InDevice)
     _init = true;
 }
 
+bool DlssNr_Dx12::PrepareSceneComposeInPlace(const D3D12_RESOURCE_DESC& output)
+{
+    if (!_init || _sceneComposeInPlacePipelineFailed ||
+        !(output.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return false;
+
+    // Colour SRV and UAV creation use this same typed view. Limit the direct
+    // path to the floating-point scene formats covered by pixel tests.
+    const auto view = TranslateTypelessFormats(output.Format);
+    if (view != DXGI_FORMAT_R16G16B16A16_FLOAT && view != DXGI_FORMAT_R32G32B32A32_FLOAT) return false;
+    if (view != _sceneComposeViewFormat)
+    {
+        _sceneComposeViewFormat = view;
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support { view, {}, {} };
+        constexpr auto readWrite = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+        _sceneComposeTypedLoad = SUCCEEDED(_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+                                                                         &support, sizeof(support))) &&
+                                 (support.Support2 & readWrite) == readWrite;
+    }
+    if (!_sceneComposeTypedLoad) return false;
+    if (!_sceneComposeInPlacePipelineState)
+        _sceneComposeInPlacePipelineFailed = !CreateComputePipeline(_device, &_sceneComposeInPlacePipelineState,
+            dlssnr_scene_history_in_place_cso, sizeof(dlssnr_scene_history_in_place_cso), nullptr);
+    return !_sceneComposeInPlacePipelineFailed;
+}
+
 bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssNrConstants& InConstants,
                                   ID3D12Resource* InSource, ID3D12Resource* InModel,
                                   ID3D12Resource* InOriginal, ID3D12Resource* InMotion,
                                   ID3D12Resource* InPrevEdit, ID3D12Resource* OutTarget,
-                                  ID3D12Resource* OutKeep)
+                                  ID3D12Resource* OutKeep, ID3D12Resource* previousVisibility, ID3D12Resource* sceneMotion,
+                                  ID3D12Resource* sceneMotionChange)
 {
     if (!_init || InCmdList == nullptr || _device == nullptr || InSource == nullptr || OutTarget == nullptr)
         return false;
-    if (InConstants.Mode == DlssNrMode_LayerLook && InConstants.LayerLookUiMask != 0 &&
+    if (InConstants.Mode == DlssNrMode_LayerLook && (InConstants.LayerLookFlags & DlssNrLayerLook_ProtectUi) &&
         (!kLayerLookUiMaskShaderReady || InPrevEdit == nullptr))
         return false;
+
+    const bool sceneHistory = InConstants.Mode == DlssNrMode_HistoryScene ||
+                              InConstants.Mode == DlssNrMode_HistoryCompose || InConstants.Mode == DlssNrMode_LightCompose ||
+                              InConstants.Mode == DlssNrMode_LightVisibilitySeed || InConstants.Mode == DlssNrMode_LightVisibilityInspect;
+    if (sceneHistory && !_sceneHistoryPipelineState)
+    {
+        if (_sceneHistoryPipelineFailed) return false;
+        _sceneHistoryPipelineFailed = true;
+        if (!CreateComputePipeline(_device, &_sceneHistoryPipelineState, dlssnr_scene_history_cso,
+                                   sizeof(dlssnr_scene_history_cso), nullptr)) return false;
+    }
+    const bool inPlace = InConstants.Mode == DlssNrMode_HistoryComposeInPlace || InConstants.Mode == DlssNrMode_LightComposeInPlace;
+    auto* const pipeline = inPlace ? _sceneComposeInPlacePipelineState :
+                           sceneHistory ? _sceneHistoryPipelineState : _pipelineState;
+    if (!pipeline) return false;
 
     const int acquiredSlot = DlssNrGpuLifetime::AcquireSlot(_heapUses, _heapIndex, NrRecording(_device, InCmdList));
     if (acquiredSlot < 0) return false;
@@ -2235,7 +2300,9 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
         InOriginal != nullptr ? InOriginal : InSource,
         InMotion != nullptr ? InMotion : InSource,
         InPrevEdit != nullptr ? InPrevEdit : InSource,
-        InSource,
+        previousVisibility ? previousVisibility : InSource,
+        sceneMotion ? sceneMotion : InSource,
+        sceneMotionChange ? sceneMotionChange : InSource,
     };
 
     for (uint32_t i = 0; i < kSrvCount; ++i)
@@ -2257,12 +2324,13 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
     }
 
     if (!DlssNrGpuLifetime::Retain(_heapUses[slot], { currentHeap.GetHeapCSU(), _constantBuffers[slot],
-            _rootSignature, _pipelineState, InSource, InModel, InOriginal, InMotion, InPrevEdit, OutTarget, OutKeep })) return false;
+            _rootSignature, pipeline, InSource, InModel, InOriginal, InMotion, InPrevEdit, OutTarget, OutKeep,
+            previousVisibility, sceneMotion, sceneMotionChange })) return false;
 
     ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
     InCmdList->SetDescriptorHeaps(_countof(heaps), heaps);
     InCmdList->SetComputeRootSignature(_rootSignature);
-    InCmdList->SetPipelineState(_pipelineState);
+    InCmdList->SetPipelineState(pipeline);
     InCmdList->SetComputeRootDescriptorTable(0, currentHeap.GetTableGPUStart());
 
     // Sized from the constants rather than from a resource, because the pass that shrinks the proxy
@@ -2318,6 +2386,10 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
 
 DlssNr_Dx12::~DlssNr_Dx12()
 {
+    if (_sceneComposeInPlacePipelineState)
+        _sceneComposeInPlacePipelineState->Release();
+    if (_sceneHistoryPipelineState)
+        _sceneHistoryPipelineState->Release();
     if (_finishedColorPipelineState)
         _finishedColorPipelineState->Release();
     if (_detailStatsPipelineState)
@@ -2326,6 +2398,8 @@ DlssNr_Dx12::~DlssNr_Dx12()
         _exposureAdaptPipelineState->Release();
     if (_detailReusePipelineState)
         _detailReusePipelineState->Release();
+    if (_reconstructionPipelineState)
+        _reconstructionPipelineState->Release();
     if (_spatialPipelineState)
         _spatialPipelineState->Release();
     if (_spatialGuidesPipelineState)
@@ -2763,7 +2837,8 @@ bool DlssNr_Dx12::DispatchDetailReuse(ID3D12GraphicsCommandList* InCmdList,
                                       ID3D12Resource* In2, ID3D12Resource* In3, ID3D12Resource* In4,
                                       ID3D12Resource* OutTarget, ID3D12Resource* OutSecond,
                                       ID3D12Resource* InHistoryDistrust, ID3D12Resource* OutContext,
-                                      DlssNrDetailStabilitySample InStability, DlssNrDetailStabilitySample OutStability)
+                                      DlssNrDetailStabilitySample InStability, DlssNrDetailStabilitySample OutStability,
+                                      ID3D12Resource* InLighting, ID3D12Resource* OutLighting)
 {
     if (!DetailReuseReady() || InCmdList == nullptr || _device == nullptr || In0 == nullptr ||
         OutTarget == nullptr || Width == 0 || Height == 0)
@@ -2774,7 +2849,9 @@ bool DlssNr_Dx12::DispatchDetailReuse(ID3D12GraphicsCommandList* InCmdList,
 
     const bool inspect = InConstants.Mode == DlssNrDetailReuse_FeedbackInspect;
     const bool resolve = InConstants.Mode == DlssNrDetailReuse_FeedbackResolve;
-    if ((inspect || resolve) && InConstants.FeedbackStabilitySeconds > 0)
+    const bool reconstruct = (inspect || resolve) && InConstants.Reconstruction != 0;
+    if (resolve && InConstants.Reconstruction == 3u && !OutLighting) return false;
+    if ((inspect || resolve) && InConstants.FeedbackStabilitySeconds > 0 && InConstants.Reconstruction == 0)
     {
         if (!InStability || InStability.residual == InStability.raw) return false;
         if (resolve)
@@ -2785,7 +2862,29 @@ bool DlssNr_Dx12::DispatchDetailReuse(ID3D12GraphicsCommandList* InCmdList,
                     output == OutTarget || output == OutSecond || output == OutContext) return false;
         }
     }
+    if ((inspect || resolve) && InConstants.Reconstruction == 2)
+    {
+        if (!InLighting || InStability || OutStability) return false;
+        if (resolve)
+        {
+            if (!OutLighting) return false;
+            for (auto* input : { In0, In1, In2, In3, In4, InHistoryDistrust, InLighting })
+                if (OutLighting == input) return false;
+            for (auto* output : { OutTarget, OutSecond, OutContext })
+                if (OutLighting == output || InLighting == output) return false;
+        }
+    }
     if (inspect && !HistoryInspectReady()) return false;
+    if (reconstruct && !_reconstructionPipelineState && !_reconstructionPipelineFailed)
+    {
+        CreateComputePipeline(_device, &_reconstructionPipelineState, dlssnr_reconstruction_cso,
+                              sizeof(dlssnr_reconstruction_cso), nullptr);
+        _reconstructionPipelineFailed = _reconstructionPipelineState == nullptr;
+        if (_reconstructionPipelineFailed)
+            LOG_WARN("DLSS-NR: the reconstruction pass could not be built; using the current NR picture");
+    }
+    auto* pipeline = reconstruct ? _reconstructionPipelineState : _detailReusePipelineState;
+    if (!pipeline) return false;
     const auto recording = NrRecording(_device, InCmdList);
     const int acquiredSlot = inspect
         ? DlssNrGpuLifetime::AcquireSlot(_historyInspectUses, _historyInspectIndex, recording)
@@ -2803,7 +2902,7 @@ bool DlssNr_Dx12::DispatchDetailReuse(ID3D12GraphicsCommandList* InCmdList,
         In3 != nullptr ? In3 : In0,
         In4 != nullptr ? In4 : In0,
         InHistoryDistrust != nullptr ? InHistoryDistrust : In0,
-        InStability.residual ? InStability.residual : In0,
+        InLighting ? InLighting : (InStability.residual ? InStability.residual : In0),
         InStability.raw ? InStability.raw : In0,
     };
 
@@ -2813,7 +2912,7 @@ bool DlssNr_Dx12::DispatchDetailReuse(ID3D12GraphicsCommandList* InCmdList,
     ID3D12Resource* const uavs[kUavCount] = {
         OutTarget, OutSecond != nullptr ? OutSecond : OutTarget,
         OutContext != nullptr ? OutContext : OutTarget,
-        OutStability.residual ? OutStability.residual : OutTarget,
+        OutLighting ? OutLighting : (OutStability.residual ? OutStability.residual : OutTarget),
         OutStability.raw ? OutStability.raw : OutTarget };
 
     for (uint32_t i = 0; i < kUavCount; ++i)
@@ -2826,14 +2925,15 @@ bool DlssNr_Dx12::DispatchDetailReuse(ID3D12GraphicsCommandList* InCmdList,
     }
 
     if (!DlssNrGpuLifetime::Retain(use, { currentHeap.GetHeapCSU(), constants,
-            _rootSignature, _detailReusePipelineState, In0, In1, In2, In3, In4,
+            _rootSignature, pipeline, In0, In1, In2, In3, In4,
             OutTarget, OutSecond, InHistoryDistrust, OutContext,
-            InStability.residual, InStability.raw, OutStability.residual, OutStability.raw })) return false;
+            InStability.residual, InStability.raw, OutStability.residual, OutStability.raw,
+            InLighting, OutLighting })) return false;
 
     ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
     InCmdList->SetDescriptorHeaps(_countof(heaps), heaps);
     InCmdList->SetComputeRootSignature(_rootSignature);
-    InCmdList->SetPipelineState(_detailReusePipelineState);
+    InCmdList->SetPipelineState(pipeline);
     InCmdList->SetComputeRootDescriptorTable(0, currentHeap.GetTableGPUStart());
     InCmdList->Dispatch((Width + _numThreadsX - 1) / _numThreadsX, (Height + _numThreadsY - 1) / _numThreadsY, 1);
 
@@ -3286,7 +3386,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     unsigned layerLookSlots = 0;
     bool layerLookMaskRequested = false;
     std::array<DlssNr::LayerLook::Profile, DlssNr::MaxPassCount> layerLookProfiles {};
-    if (independentLayerLook)
+    if (independentLayerLook && cfg.DlssNrLayerLookMode.value_or_default())
     {
         for (unsigned pass = 0; pass < requestedPasses; ++pass)
         {
@@ -3302,7 +3402,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             ? "layer Look UI mask requires matching regenerated mode-14 mask bytecode"
             : (!frame.FinishedPicture || frame.BeforeUpscale || cropColor || reduced)
             ? "layer Look UI mask requires exact native final-picture pixel coordinates"
-            : (cfg.DlssNrDetailReuse.value_or_default() || cfg.DlssNrPresentedTemporalDetail.value_or_default())
+            : (cfg.DlssNrDetailReuse.value_or_default() || (cfg.DlssNrPresentedTemporalDetail.value_or_default() || cfg.DlssNrReconstruction.value_or_default()))
             ? "layer Look UI mask has no current-mask contract for cached/temporal answers"
             : !DrawUiMask::LayerLookAvailable(cmdList, colour, width, height)
             ? "layer Look UI mask has no compatible same-frame Filter mask in the real NR callback"
@@ -3379,6 +3479,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     const unsigned int modelWidth = spatial ? EdgeCompression::Layout().modelW : workWidth;
     const unsigned int modelHeight = spatial ? EdgeCompression::Layout().modelH : workHeight;
     const DXGI_FORMAT modelFormat = spatial ? EdgeCompression::kFormat : proxyFormat;
+    const auto modelView = TranslateTypelessFormats(modelFormat);
+    const bool halfLookFeedback = modelView == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const bool canFuseLookFeedback = halfLookFeedback || modelView == DXGI_FORMAT_R32G32B32A32_FLOAT;
     if (layerLookMaskRequested && (spatial || modelWidth != width || modelHeight != height))
     {
         // A same-size packed layout is still not the capture's coordinate domain.
@@ -3524,28 +3627,6 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         return;
     }
 
-    if (g_nr.layerLookScratch != nullptr)
-    {
-        const auto lookDesc = g_nr.layerLookScratch->GetDesc();
-        if (layerLookSlots == 0 || lookDesc.Width != modelWidth || lookDesc.Height != modelHeight || lookDesc.Format != modelFormat)
-        {
-            ParkNrResource(g_nr.layerLookScratch);
-            g_nr.layerLookScratchFailed = false;
-        }
-    }
-    if (layerLookSlots && !g_nr.layerLookScratch && !g_nr.layerLookScratchFailed)
-    {
-        g_nr.layerLookScratch = CreateScratch(device, modelFormat, modelWidth, modelHeight);
-        g_nr.layerLookScratchFailed = !g_nr.layerLookScratch;
-    }
-    if (layerLookSlots && !g_nr.layerLookScratch)
-    {
-        ReportSkipOnce("enabled layer Look scratch unavailable; refusing an incomplete layer chain");
-        device->Release();
-        return;
-    }
-    if (!layerLookSlots) g_nr.layerLookScratchFailed = false;
-
     if (requestedPasses == 1)
     {
         // Reclaim the extra raster and clear its failure latch. Raising the count later gets one fresh
@@ -3689,6 +3770,15 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             LOG_WARN("DLSS-NR: could not allocate the eye adaptation texture; Automatic follows every frame at once");
     }
 
+    DlssNr::Nvfp4::Configure(DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses),
+                             Util::DllPath().parent_path() / L"OptiScaler" / L"nvfp4");
+    if (proxyBackend && DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses))
+    {
+        DlssNr::Nvfp4::Refuse("NVFP4 requires the NGX D3D12 path; the driver proxy cannot select these models");
+        device->Release();
+        return;
+    }
+
     if (g_nr.feature == nullptr && g_nr.output != nullptr && g_nr.colorCopy != nullptr &&
         g_nr.hdrCopy != nullptr)
     {
@@ -3706,7 +3796,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
         const auto tuning = PassTuning(cfg, 0);
         DlssNr::ModelScalars::Invalidate(DlssNr::ModelScalars::Consumer::Dx12);
-        const auto createPreset = PassPreset(cfg, 0);
+        const auto createPreset = DlssNr::Nvfp4::RuntimePreset(PassPreset(cfg, 0));
         if (!beginRecording())
         {
             device->Release();
@@ -3890,7 +3980,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             {
                 SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
                 const auto tuning = PassTuning(cfg, pass);
-                const auto createPreset = PassPreset(cfg, pass);
+                const auto createPreset = DlssNr::Nvfp4::RuntimePreset(PassPreset(cfg, pass));
                 g_nr.passFeature[pass] = g_nr.create(
                     snippet->wstring().c_str(), State::Instance().NVNGX_ApplicationDataPath.c_str(),
                     device, cmdList, g_nr.capabilityParams, modelWidth, modelHeight,
@@ -3929,6 +4019,57 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             device->Release();
             return;
         }
+    }
+
+    // Count only a contiguous set of ready, separate feature histories. A failed extra creation never
+    // falls back to reusing the main feature: that tells one temporal model several frames elapsed in
+    // one game frame and makes its history fight the later layers.
+    unsigned int effectivePasses = 1;
+    if (g_nr.passScratch != nullptr && g_nr.passClampScratch != nullptr)
+    {
+        for (unsigned int pass = 1; pass < requestedPasses; ++pass)
+        {
+            if (g_nr.passFeature[pass] == nullptr || g_nr.passPendingSubmission[pass])
+                break;
+            ++effectivePasses;
+        }
+    }
+
+    // Reject incomplete NVFP4 before colour, guide or timer state changes. The ordinary
+    // model's ready-prefix behavior is unchanged; a full-model request cannot use it.
+    if (effectivePasses != requestedPasses && DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses))
+    {
+        device->Release();
+        return;
+    }
+
+    const bool calibrationWanted = CalibrationWanted();
+    // Tune can pin the white point later in this frame and use only layer 0.
+    bool needsLayerLookScratch = calibrationWanted && layerLookProfiles[0].enabled;
+    for (unsigned pass = 0; pass < effectivePasses && !needsLayerLookScratch; ++pass)
+    {
+        const bool hasClamp = ((pass & 1u) == 0 ? g_nr.passClampScratch : g_nr.passClampScratch2) != nullptr;
+        if (layerLookProfiles[pass].enabled && (!canFuseLookFeedback || pass + 1 == effectivePasses || !hasClamp))
+            needsLayerLookScratch = true;
+    }
+    if (g_nr.layerLookScratch)
+    {
+        const auto lookDesc = g_nr.layerLookScratch->GetDesc();
+        if (!needsLayerLookScratch || lookDesc.Width != modelWidth || lookDesc.Height != modelHeight ||
+            lookDesc.Format != modelFormat)
+            ParkNrResource(g_nr.layerLookScratch);
+    }
+    if (!needsLayerLookScratch) g_nr.layerLookScratchFailed = false;
+    if (needsLayerLookScratch && !g_nr.layerLookScratch && !g_nr.layerLookScratchFailed)
+    {
+        g_nr.layerLookScratch = CreateScratch(device, modelFormat, modelWidth, modelHeight);
+        g_nr.layerLookScratchFailed = !g_nr.layerLookScratch;
+    }
+    if (needsLayerLookScratch && !g_nr.layerLookScratch)
+    {
+        ReportSkipOnce("enabled layer Look scratch unavailable; refusing an incomplete layer chain");
+        device->Release();
+        return;
     }
 
     // The upscaler has just written this, so it is a UAV. The model needs it readable.
@@ -4368,7 +4509,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // "Tune for this scene" (DlssNr_ExposureCalibrate_Dx12.inl): before the white point is resolved, so a run's
     // pinned white point (CalibrationWhitePoint) reaches the encode and resolve below. While no run is on and the menu
     // is not looking, only a timestamp.
-    if (CalibrationWanted())
+    if (calibrationWanted)
         CalibrationBeginFrame(cfg, device, width, height,
                               CalibrationSituation(cfg, usingAutoExposure, isHdrBuffer, frame.FinishedPicture,
                                                    frame.ExposureTexture != nullptr,
@@ -4433,10 +4574,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // While Tune for this scene runs, the white point is pinned on the CPU (the base frozen at its start times the
     // step's Trim) and the shader is not asked to recompute it from the live exposure, so the steps differ only by the
     // Trim. The sweep aborts if the live base drifts.
-    const bool calibrationPinned = CalibrationWhitePoint() > 0.0f;
-
+    const float calibrationWhitePoint = CalibrationWhitePoint();
+    const bool calibrationPinned = calibrationWhitePoint > 0.0f;
     if (calibrationPinned)
-        whitePoint = CalibrationWhitePoint();
+        whitePoint = calibrationWhitePoint;
 
     if (g_nr.diagQueuedAt != 0 && g_frames >= g_nr.diagQueuedAt + 8)
         ReportFrameStats(whitePoint, whitePointSource);
@@ -5051,20 +5192,6 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         return;
     }
 
-    // Count only a contiguous set of ready, separate feature histories. A failed extra creation never
-    // falls back to reusing the main feature: that tells one temporal model several frames elapsed in
-    // one game frame and makes its history fight the later layers.
-    unsigned int effectivePasses = 1;
-    if (g_nr.passScratch != nullptr && g_nr.passClampScratch != nullptr)
-    {
-        for (unsigned int pass = 1; pass < requestedPasses; ++pass)
-        {
-            if (g_nr.passFeature[pass] == nullptr || g_nr.passPendingSubmission[pass])
-                break;
-            ++effectivePasses;
-        }
-    }
-
     // A "Tune for this scene" run measures the first pass alone: it is the only one that sees the game's frame, the later
     // ones refine the model's own answer and make up whatever detail it missed, which flattens the measure until only the
     // shadow and highlight penalties decide (3 passes in NBA 2K27 picked +1 EV over a flat curve). The result then holds
@@ -5163,12 +5290,15 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     };
 
     bool changedUpstreamLook = false;
+    uint64_t lookChainRevision = 0;
     if (independentLayerLook)
     {
         for (unsigned pass = 0; pass < effectivePasses; ++pass)
         {
             if (changedUpstreamLook) g_nr.passNeedsReset[pass] = true;
             const auto revision = DlssNr::LayerLook::Revision(layerLookProfiles[pass]);
+            if (layerLookProfiles[pass].enabled)
+                lookChainRevision = DlssNr::LayerLook::AppendRevision(lookChainRevision, pass, revision);
             changedUpstreamLook |= revision != g_nr.layerLookRevision[pass];
             g_nr.layerLookRevision[pass] = revision;
         }
@@ -5213,7 +5343,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         frame.NativeBaseIdentityVerified && timingQueue != nullptr &&
         timingQueue == frame.NativePresentQueueIdentity;
     reuseFrame.independentFeedbackRequested = NrDetailHistoryPolicy::RequestsPresentedFeedback(
-        cfg.DlssNrPresentedTemporalDetail.value_or_default(), vulkanGame);
+        (cfg.DlssNrPresentedTemporalDetail.value_or_default() || cfg.DlssNrReconstruction.value_or_default()), vulkanGame);
     std::copy(std::begin(frame.NativePreSrOwner), std::end(frame.NativePreSrOwner), reuseFrame.preSrOwner.begin());
     if (frame.NativePreSrRoute && frame.RenderSubrectWidth && frame.RenderSubrectHeight)
     {
@@ -5268,9 +5398,12 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         cfg.DlssNrDebugView.value_or_default(),frame.InputEncoding,frame.ColourEncoding,
         frame.ColourEncodingFlagKnown,frame.ColourEncodingForced,frame.PreExposure };
     const bool historyExposureIndependent=DlssNrHistoryExposure::Independent(historyExposure,encodeParams);
+    const bool historySceneDomain = !vulkanGame && DlssNrHistoryExposure::SceneDomain(historyExposure, encodeParams);
+    reuseFrame.sceneDomain = historySceneDomain;
+    bool sceneHistoryAttempted = false;
     // A GPU texture's address/delayed meter never proves its contents. Only the
-    // ordinary passthrough history can omit exposure because its pixels do not
-    // use it. Legacy model skipping and transformed HDR retain exact gates.
+    // ordinary passthrough or post-resolve scene history can omit the internal
+    // meter. Legacy model skipping retains its exact exposure gate.
     reuseFrame.exposureContractKnown = exposureTex == nullptr &&
         std::isfinite(whitePoint) && std::isfinite(exposurePreMul) && std::isfinite(exposureBaseScale) &&
         std::isfinite(frame.PreExposure) && frame.PreExposure > 0.0f;
@@ -5488,18 +5621,17 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         reuseFrame.revision = revision * 1000003ull ^ coordinateKey;
         // Cache the exact post-Look chain, including layer order and inherited effective values.
         // Preserve the old cache identity byte-for-byte when no layer is enabled.
-        const auto lookRevision = independentLayerLook
-            ? DlssNr::LayerLook::ChainRevision(cfg, effectivePasses) : 0ull;
-        if (lookRevision) reuseFrame.revision = reuseFrame.revision * 1000003ull ^ lookRevision;
+        if (lookChainRevision) reuseFrame.revision = reuseFrame.revision * 1000003ull ^ lookChainRevision;
         // Exact local settings used by each live layer belong to the config
         // epoch, even when the provider keeps the same feature pointer.
         for (unsigned pass = 0; pass < effectivePasses; ++pass)
         {
-            const auto tuning = PassTuning(cfg, pass);
+            const auto profile = DlssNr::Profiles::EffectivePassProfileFor(cfg, pass);
+            const auto& tuning = profile.tuning;
             for (uint64_t part : { DetailReuse::FloatBits(tuning.intensity),
                 DetailReuse::FloatBits(tuning.structure), DetailReuse::FloatBits(tuning.tone),
-                DetailReuse::FloatBits(tuning.skin), uint64_t(tuning.autoMask), uint64_t(PassStyle(cfg, pass)),
-                uint64_t(PassPreset(cfg, pass)) })
+                DetailReuse::FloatBits(tuning.skin), uint64_t(tuning.autoMask), uint64_t(profile.style),
+                uint64_t(profile.preset) })
                 reuseFrame.revision = reuseFrame.revision * 1000003ull ^ part;
         }
         for (uint64_t part : { DetailReuse::FloatBits(cfg.DlssNrPassFeedback.value_or_default()),
@@ -5515,17 +5647,20 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     }
     if (reuseFrame.independentFeedbackRequested)
     {
-        for (const uint64_t part : std::array<uint64_t, 10> {
+        for (const uint64_t part : std::array<uint64_t, 13> {
+                 uint64_t(cfg.DlssNrReconstruction.value_or_default()),
+                 cfg.DlssNrReconstructionHistoryMs.value_or_default(),
+                 DetailReuse::FloatBits(cfg.DlssNrReconstructionStrength.value_or_default()),
+                 DetailReuse::FloatBits(cfg.DlssNrReconstructionSpatial.value_or_default()),
+                 DetailReuse::FloatBits(cfg.DlssNrReconstructionResponse.value_or_default()),
+                 DetailReuse::FloatBits(cfg.DlssNrReconstructionFinalStabilityMix.value_or_default()),
                  cfg.DlssNrPresentedTemporalDurationMs.value_or_default(),
                  cfg.DlssNrPresentedTemporalMaxAgeMs.value_or_default(),
                  DetailReuse::FloatBits(cfg.DlssNrPresentedTemporalStrength.value_or_default()),
-                 DetailReuse::FloatBits(cfg.DlssNrPresentedTemporalDepthTolerance.value_or_default()),
+                 DetailReuse::FloatBits(DlssNr::HistoryThresholds::Depth(cfg)),
                  DetailReuse::FloatBits(cfg.DlssNrPresentedTemporalColourTolerance.value_or_default()),
-                 DetailReuse::FloatBits(cfg.DlssNrPresentedTemporalMotionTolerance.value_or_default()),
-                 DetailReuse::FloatBits(cfg.DlssNrPresentedTemporalNoiseFloor.value_or_default()),
-                 cfg.DlssNrPresentedTemporalStabilityMs.value_or_default(),
-                 DetailReuse::FloatBits(cfg.DlssNrPresentedTemporalStabilityFloor.value_or_default()),
-                 DetailReuse::FloatBits(cfg.DlssNrPresentedTemporalStabilityClamp.value_or_default()) })
+                 DetailReuse::FloatBits(DlssNr::HistoryThresholds::Motion(cfg)),
+                 DetailReuse::FloatBits(cfg.DlssNrPresentedTemporalNoiseFloor.value_or_default()) })
             reuseFrame.revision = reuseFrame.revision * 1000003ull ^ part;
         const auto* sourceOwner = frame.NativePreSrRoute ? frame.NativePreSrOwner : frame.SceneGuideOwner;
         for (unsigned n = 0; n < 3; ++n)
@@ -5542,7 +5677,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         // Keep BeforeModel/AfterModel's existing pending-fence lifecycle intact.
         reusePlan = DetailReuse::BeforeModel(reuseFrame);
     }
-    DetailHistory::Before(reuseFrame);
+    if (!historySceneDomain) DetailHistory::Before(reuseFrame);
     ID3D12Resource* const actualModelMotion = spatial || sceneModelMotionCanonical ? modelMotion : reusePlan.motion;
     const unsigned actualModelMotionBaseX = spatial || sceneModelMotionCanonical ? 0u : reusePlan.motionBaseX;
     const unsigned actualModelMotionBaseY = spatial || sceneModelMotionCanonical ? 0u : reusePlan.motionBaseY;
@@ -5622,6 +5757,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     static_assert(DlssNr::MaxPassCount == DlssNrSceneCut::SubmissionReceipts::kPasses);
     const auto sceneCutAttempt = SceneCut::BeginModelAttempt(reused ? 0u : effectivePasses, false);
     unsigned completedModelPasses = 0;
+    bool nvfp4Rejected = false;
+    const float passFeedback = std::clamp(cfg.DlssNrPassFeedback.value_or_default(), 0.0f, 1.0f);
     for (unsigned int pass = 0; !reused && pass < effectivePasses && result == NVSDK_NGX_Result_Success;
          ++pass)
     {
@@ -5650,7 +5787,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         // selected detail mode, even while its current frame uses fresh NR.
         const bool detailModeSelected = NrDetailHistoryPolicy::RequiresFullModelEvaluation(
             cfg.DlssNrDetailReuse.value_or_default(), cfg.DlssNrDetailReuseInterval.value_or_default(),
-            cfg.DlssNrPresentedTemporalDetail.value_or_default());
+            (cfg.DlssNrPresentedTemporalDetail.value_or_default() || cfg.DlssNrReconstruction.value_or_default()));
         const bool vitEveryFrame = frame.FullModelRequired || frame.FreshColorResetFallback || detailModeSelected || reusePlan.active ||
             State::Instance().api == Vulkan;
         // Sample the actual first-pass consumer after normalization, packing,
@@ -5684,9 +5821,13 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             if(previewRecorded||offlineRecorded)DlssNrWatchedLists::Add(realCaptureList);
             }
         }
+        const bool nvfp4Pass = DlssNr::Nvfp4::IsNvfp4(profile.preset);
+        // The full-network model owns these launches. Preserve the old hybrid/reuse settings for other layers.
+        DlssNrNative::SetPrecision(nvfp4Pass ? 0u : cfg.DlssNrPrecision.value_or_default());
+        DlssNr::Nvfp4::BeginEvaluation(profile.preset);
         DlssNrNative::BeginEvaluate(passFeature, passReset,
-                                    vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
-                                    vitEveryFrame ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),
+                                    (vitEveryFrame || nvfp4Pass) ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
+                                    (vitEveryFrame || nvfp4Pass) ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),
                                     (long long) (g_nr.successfulDispatches & 0x3FFFFFFFFFFFFFFFull), cmdList,
                                     cfg.DlssNrKernelProfile.value_or_default());
         {
@@ -5704,7 +5845,33 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             tuning.tone, tuning.skin,
             tuning.autoMask ? 1 : 0, evalMvScaleX,
             evalMvScaleY);
+        DlssNr::Nvfp4::EndEvaluation(cmdList);
+        if (result == NVSDK_NGX_Result_Success && !DlssNr::Nvfp4::OursRan(true))
+        {
+            nvfp4Rejected = true;
+            result = NVSDK_NGX_Result_Fail;
+        }
         // Capture the actual forwarder arguments/result before reuse or post-model work can change state.
+        struct ScalarReceipt { bool valid=false; void* feature=nullptr; uint64_t epoch=0; float skin=0; bool mask=false; };
+        static std::array<ScalarReceipt, DlssNr::MaxPassCount> scalarReceipts{};
+        auto& scalarReceipt = scalarReceipts[pass];
+        if (!scalarReceipt.valid || scalarReceipt.feature != passFeature ||
+            scalarReceipt.epoch != g_nr.featureCreateEpoch || scalarReceipt.skin != tuning.skin || scalarReceipt.mask != tuning.autoMask)
+        {
+            scalarReceipt = {true, passFeature, g_nr.featureCreateEpoch, tuning.skin, tuning.autoMask};
+            float readback=0;
+            const auto getResult=g_nr.capabilityParams->Get("DLSSNR.SkinStructureStrength", &readback);
+            unsigned maskReadback=0;
+            const auto maskResult=g_nr.capabilityParams->Get("DLSSNR.UseAutoMask", &maskReadback);
+            LOG_INFO("F6 NR scalar receipt: dispatch={} pass={} feature={:X} create_epoch={} preset={} style={} "
+                     "skin_requested={} skin_readback={} get_result={} evaluate_result={} apply_model={} live={} "
+                     "auto_mask_requested={} auto_mask_readback={} mask_get_result={} observation=parameter_table_not_visual_effect",
+                     g_frames,pass,reinterpret_cast<uintptr_t>(passFeature),g_nr.featureCreateEpoch,
+                     profile.preset,profile.style,tuning.skin,readback,static_cast<unsigned>(getResult),
+                     static_cast<unsigned>(result),cfg.DlssNrApplyModel.value_or_default(),
+                     DlssNr::ModelScalars::Live(DlssNr::ModelScalars::Consumer::Dx12),
+                     tuning.autoMask,maskReadback,static_cast<unsigned>(maskResult));
+        }
         modelInputSample.depth = reinterpret_cast<uintptr_t>(modelDepth);
         modelInputSample.motion = reinterpret_cast<uintptr_t>(actualModelMotion);
         modelInputSample.motionBaseX = actualModelMotionBaseX;
@@ -5829,45 +5996,47 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         finalAnswer = passOutput;
         MakeModelReadable(finalAnswer);
 
-        if (independentLayerLook)
+        // Use the same immutable profile that passed preflight.
+        const auto& layerLook = layerLookProfiles[pass];
+        const bool feedsNext = pass + 1 < effectivePasses;
+        const bool fusedLook = layerLook.enabled && feedsNext && passClampTarget && canFuseLookFeedback;
+        if (layerLook.enabled)
         {
-            // Use the same immutable profile that passed this frame's preflight.
-            const auto& layerLook = layerLookProfiles[pass];
-            if (layerLook.enabled)
+            auto* const lookOutput = fusedLook ? passClampTarget : g_nr.layerLookScratch;
+            MakeModelWritable(lookOutput);
+            DlssNrConstants lookParams {};
+            lookParams.Mode = DlssNrMode_LayerLook;
+            lookParams.Width = modelWidth;
+            lookParams.Height = modelHeight;
+            DlssNrLook::FillWorkingDomain(lookParams, encodeParams);
+            DlssNrLook::Fill(lookParams, layerLook);
+            if (fusedLook)
             {
-                MakeModelWritable(g_nr.layerLookScratch);
-                DlssNrConstants lookParams {};
-                lookParams.Mode = DlssNrMode_LayerLook;
-                lookParams.Width = modelWidth;
-                lookParams.Height = modelHeight;
-                DlssNrLook::FillWorkingDomain(lookParams, encodeParams);
-                DlssNrLook::Fill(lookParams, layerLook);
-                // Borrow the actual Frame only inside NativeDriver's existing
-                // Nr Begin/End bracket. Disabled-mask layers perform no read or
-                // transition; the legacy t4 stand-in is never protection proof.
-                std::optional<DrawUiMask::LayerLookRead> uiRead;
-                if (layerLook.protectUi) uiRead.emplace(cmdList, colour, modelWidth, modelHeight);
-                ID3D12Resource* const uiMask = uiRead ? uiRead->Resource() : nullptr;
-                if ((layerLook.protectUi && !uiMask) ||
-                    !DispatchPass(cmdList, lookParams, finalAnswer, passInput, nullptr, nullptr, uiMask,
-                                  g_nr.layerLookScratch, nullptr))
-                {
-                    // Never cache or present a chain that silently omitted an enabled effect.
-                    result = NVSDK_NGX_Result_Fail;
-                    ArmSkippedPassResets(pass + 1);
-                    break;
-                }
-                // The SRV/constant slot already retains InPrevEdit (t4) through
-                // its real recording generation; the mask returns to COMMON.
-                uiRead.reset();
-                MakeModelReadable(g_nr.layerLookScratch);
-                finalAnswer = g_nr.layerLookScratch;
-                independentLookConsumed = true;
+                lookParams.LayerLookFlags |= DlssNrLayerLook_Feedback;
+                if (halfLookFeedback) lookParams.LayerLookFlags |= DlssNrLayerLook_FeedbackHalf;
+                lookParams.PassFeedback = passFeedback;
             }
+            // Borrow the actual same-frame mask inside the NativeDriver NR bracket.
+            std::optional<DrawUiMask::LayerLookRead> uiRead;
+            if (layerLook.protectUi) uiRead.emplace(cmdList, colour, modelWidth, modelHeight);
+            ID3D12Resource* const uiMask = uiRead ? uiRead->Resource() : nullptr;
+            if ((layerLook.protectUi && !uiMask) ||
+                !DispatchPass(cmdList, lookParams, finalAnswer, passInput, nullptr, nullptr, uiMask,
+                              lookOutput, nullptr))
+            {
+                // Never cache or present a chain that silently omitted an enabled effect.
+                result = NVSDK_NGX_Result_Fail;
+                ArmSkippedPassResets(pass + 1);
+                break;
+            }
+            uiRead.reset(); // The dispatch retains t4 through the real recording generation.
+            MakeModelReadable(lookOutput);
+            if (!fusedLook) finalAnswer = lookOutput;
+            independentLookConsumed = true;
         }
 
         ++completedModelPasses;
-        if (pass + 1 < effectivePasses)
+        if (feedsNext)
         {
             // passClampScratch2 is only allocated when the base clamp buffer (passClampScratch) is,
             // not gated into whether multipass runs at all (a 2-pass chain, one boundary, never needs
@@ -5886,48 +6055,36 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 }
                 ArmSkippedPassResets(pass + 1);
                 // A shortened answer cannot be saved under the full post-Look chain revision.
-                if (layerLookSlots != 0) result = NVSDK_NGX_Result_Fail;
+                if (layerLookSlots != 0 || DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses))
+                    result = NVSDK_NGX_Result_Fail;
                 break;
             }
 
-            // The model's raw answer is not guaranteed to stay in the [0,1]-per-channel range the
-            // encode step promised it as an input (the once-per-frame resolve guard below exists for
-            // exactly this reason). Restore that range here too, so an out-of-range intermediate
-            // answer cannot compound across the remaining passes. Scaled back via CubeScaleResidual
-            // against this pass's own proxy (passInput, already guaranteed valid) rather than a
-            // per-channel saturate: a per-channel clamp is a hue distorter (the smallest channel hits
-            // the bound first), the same reason the Replace guard and Composed boundedRatio elsewhere
-            // in this file both rescale by one scalar instead of clamping channels independently.
-            MakeModelWritable(passClampTarget);
-            DlssNrConstants clampParams {};
-            clampParams.Mode = DlssNrMode_ClampProxy;
-            clampParams.Width = modelWidth;
-            clampParams.Height = modelHeight;
-            // Clamped here, not trusted from the ini: the shader treats PassFeedback as a convex
-            // blend weight between two values it has already guaranteed are in the unit cube, and
-            // that guarantee only holds for a weight in [0,1]. A hand-edited value outside it would
-            // push the result back out of range, which is exactly what this whole boundary exists
-            // to prevent.
-            clampParams.PassFeedback =
-                std::clamp(cfg.DlssNrPassFeedback.value_or_default(), 0.0f, 1.0f);
-            if (!DispatchPass(cmdList, clampParams, finalAnswer, passInput, nullptr, nullptr, nullptr,
-                                passClampTarget, nullptr))
+            if (!fusedLook)
             {
-                // The buffer was never actually written -- feeding it to the next pass as input would
-                // hand NGX stale or uninitialized data, the opposite of what this clamp exists to
-                // prevent. Stop the chain here instead, same as the null-target case above.
-                static bool warnedClamp = false;
-                if (!warnedClamp)
+                MakeModelWritable(passClampTarget);
+                DlssNrConstants clampParams {};
+                clampParams.Mode = DlssNrMode_ClampProxy;
+                clampParams.Width = modelWidth;
+                clampParams.Height = modelHeight;
+                clampParams.PassFeedback = passFeedback;
+                if (!DispatchPass(cmdList, clampParams, finalAnswer, passInput, nullptr, nullptr, nullptr,
+                                  passClampTarget, nullptr))
                 {
-                    warnedClamp = true;
-                    LOG_WARN("DLSS-NR: interpass clamp dispatch failed; stopping at {} pass(es)", pass + 1);
+                    static bool warnedClamp = false;
+                    if (!warnedClamp)
+                    {
+                        warnedClamp = true;
+                        LOG_WARN("DLSS-NR: interpass clamp dispatch failed; stopping at {} pass(es)", pass + 1);
+                    }
+                    ArmSkippedPassResets(pass + 1);
+                    // An enabled layer chain or NVFP4 cannot deliver a shortened answer.
+                    if (layerLookSlots != 0 || DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses))
+                        result = NVSDK_NGX_Result_Fail;
+                    break;
                 }
-                ArmSkippedPassResets(pass + 1);
-                // Preserve the legacy prefix fallback only when no independent Look is active.
-                if (layerLookSlots != 0) result = NVSDK_NGX_Result_Fail;
-                break;
+                MakeModelReadable(passClampTarget);
             }
-            MakeModelReadable(passClampTarget);
 
             passInput = passClampTarget;
             passClampTarget =
@@ -5956,7 +6113,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         auto* const freshAnswer = finalAnswer;
         if(!GuideCapture::HistoryDebugView()&&g_nr.historyDebug)
         {ParkNrResource(g_nr.historyDebug);g_nr.historyDebugDevice=nullptr;g_nr.historyDebugQueue=nullptr;}
-        DetailHistory::After(reuseFrame, historyAnswerComplete, finalAnswer,CaptureHistoryDebug);
+        if (!historySceneDomain)
+            DetailHistory::After(reuseFrame, historyAnswerComplete, finalAnswer,CaptureHistoryDebug);
         if(historyAnswerComplete)CaptureHistoryColour(reuseFrame,finalAnswer,5,modelWidth,modelHeight);
         if (freshAnswer != finalAnswer)
         {
@@ -5969,68 +6127,6 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if (g_gpuTime) g_gpuTime->Mark(cmdList, DlssNrGpuTime::Point::HistoryEnd);
     // Model-call success and history recording are separate observations. Neither
     // CPU result nor queue ordering proves GPU completion or nonzero contribution.
-    GuideDiagnostics::ObserveConsumers([&] {
-    auto modelObservation=DlssNrGuideObservation::Source(frame);
-    modelObservation.configuration=reuseFrame.revision;
-    modelObservation.feature=reinterpret_cast<uintptr_t>(g_nr.feature);
-    modelObservation.owner=reuseFrame.owner;
-    modelObservation.depthFlip=depthTextureFlipY; modelObservation.motionFlip=motionTextureFlipY;
-    modelObservation.yNegated=invertMotionY; modelObservation.depthInverted=g_nr.guideDepthInverted;
-    modelObservation.opticalFlow=frame.MotionIsPictureFlow; modelObservation.phaseVerified=nativePhase.verified;
-    modelObservation.Set(GuideDiagnostics::Field::Phase,nativePhase.verified,true,GuideDiagnostics::Origin::ActualCall);
-    modelObservation.colour=DlssNrGuideObservation::Resource(modelInput,{0,0,modelWidth,modelHeight});
-    modelObservation.depth=DlssNrGuideObservation::Resource(modelDepth,{evalDepthX,evalDepthY,evalGuideW,evalGuideH});
-    modelObservation.motion=DlssNrGuideObservation::Resource(actualModelMotion,
-        {actualModelMotionBaseX,actualModelMotionBaseY,evalMotionW,evalMotionH});
-    modelObservation.scaleX=evalMvScaleX; modelObservation.scaleY=evalMvScaleY;
-    modelObservation.modelSuccess=!reused && historyAnswerComplete && modelInputSample.calls!=0;
-    modelObservation.accepted=modelInputSample.calls!=0;
-    modelObservation.stage=modelInputSample.calls?GuideDiagnostics::Stage::Recorded:GuideDiagnostics::Stage::Rejected;
-    modelObservation.reason=reused?"model skipped: history reuse":modelObservation.modelSuccess?
-        "model chain recorded successfully":"model chain failed or incomplete";
-    modelObservation.resetReason=reuseFrame.modelReset?"source/model reset":reusePlan.resetModel?"reuse realignment":"";
-    modelObservation.colourChoice="first model proxy";
-    DlssNrGuideObservation::Recorded(GuideDiagnostics::Consumer::NrModel,modelObservation,recording);
-    auto historyObservation=modelObservation;
-    historyObservation.colour=DlssNrGuideObservation::Resource(reuseFrame.modelInput,{0,0,workWidth,workHeight});
-    historyObservation.depth=DlssNrGuideObservation::Resource(reuseFrame.depth,
-        {reuseFrame.depthBaseX,reuseFrame.depthBaseY,reuseFrame.depthWidth,reuseFrame.depthHeight});
-    historyObservation.motion=DlssNrGuideObservation::Resource(reuseFrame.motion,
-        {reuseFrame.motionBaseX,reuseFrame.motionBaseY,reuseFrame.motionWidth,reuseFrame.motionHeight});
-    historyObservation.scaleX=reuseFrame.mvScaleX; historyObservation.scaleY=reuseFrame.mvScaleY;
-    historyObservation.historySource=DetailReuse::publishedOrdinal;
-    historyObservation.historyAvailable=DetailReuse::decision.historyUsable;
-    historyObservation.fusionRecorded=DetailReuse::temporalFusionRecorded;
-    const bool historyCaptureRecorded=DetailReuse::temporalRecording.pending && DetailReuse::temporalRecording.publish &&
-        DetailReuse::temporalRecording.commands==DetailReuse::RealTemporalCommands(cmdList) &&
-        DetailReuse::temporalRecording.ordinal==reuseFrame.frameNumber;
-    historyObservation.accepted=historyCaptureRecorded || historyObservation.fusionRecorded;
-    historyObservation.stage=historyObservation.accepted?GuideDiagnostics::Stage::Recorded:GuideDiagnostics::Stage::Rejected;
-    const auto historyStatus=DetailReuse::host.Status();
-    historyObservation.reason=historyObservation.fusionRecorded?"history fusion recorded; contribution unmeasured":
-        historyCaptureRecorded?"history source capture recorded; fusion not recorded":
-        !sceneAdmission.Admitted() && sceneAdmission.routeEligible?sceneGuideGate:
-        !nativePhase.verified && reuseFrame.nativeTemporalRouteRequested?nativePhase.reason:
-        !historyStatus.why.empty()?historyStatus.why:DetailReuse::historyReadiness;
-    if (reuseFrame.independentFeedbackRequested)
-    {
-        const auto feedback = DetailHistory::Status();
-        historyObservation.historySource = feedback.historySource;
-        historyObservation.historyAvailable = feedback.historyUsable;
-        historyObservation.fusionRecorded = feedback.recorded && feedback.historyUsable;
-        historyObservation.accepted = feedback.recorded;
-        historyObservation.stage = feedback.recorded ? GuideDiagnostics::Stage::Recorded : GuideDiagnostics::Stage::Rejected;
-        historyObservation.reason = feedback.recorded
-            ? (feedback.historyUsable ? "independent residual feedback recorded; pixel contribution unmeasured"
-                                      : "fresh detail seed recorded; no prior history accepted")
-            : feedback.reason;
-        historyObservation.colourChoice = frame.NativePreSrRoute ? "pre-SR raster residual history" : "canonical scene residual history";
-    }
-    // Rejected history does not become Completed just because the model's list did.
-    if (historyObservation.accepted)
-        DlssNrGuideObservation::Recorded(GuideDiagnostics::Consumer::NrHistory,historyObservation,recording);
-    else GuideDiagnostics::Publish(GuideDiagnostics::Consumer::NrHistory,historyObservation);
-    });
     g_nr.reset = false;
 
     // Compress screen edges: the packed model input and the model's answer back to the ordinary grid, both through the
@@ -6144,25 +6240,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         FillExposureConstants(resolveParams, cfg, usingAutoExposure ? 3u : 1u, frame.PreExposure);
         resolveParams.Width = width;
         resolveParams.Height = height;
-        resolveParams.TransferStrength = cfg.DlssNrTransferStrength.value_or_default();
-        const auto strength = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 1.0f; };
-        resolveParams.SkinProtection = cfg.DlssNrSkinProtection.value_or_default();
-        resolveParams.ShowSkinMask = cfg.DlssNrShowSkinMask.value_or_default();
-        resolveParams.SkinDetail = strength(cfg.DlssNrSkinDetail.value_or_default());
-        resolveParams.SkinColour = cfg.DlssNrSkinToneEnabled.value_or_default() ? strength(cfg.DlssNrSkinColour.value_or_default()) : 0.0f;
-        resolveParams.EnvironmentDetail = strength(cfg.DlssNrEnvironmentDetail.value_or_default());
-        resolveParams.EnvironmentColour = strength(cfg.DlssNrEnvironmentColour.value_or_default());
-        resolveParams.ColourStrength = cfg.DlssNrColourStrength.value_or_default();
-        if (independentLayerLook)
-            DlssNrLook::FillFinal(resolveParams, cfg, independentLookConsumed);
-        else
-            DlssNrLook::Fill(resolveParams, cfg); // Vulkan bridge retains the existing global Look path
-        resolveParams.ReplaceDetailStrength = cfg.DlssNrReplaceDetailStrength.value_or_default();
+        DlssNrLook::FillFinal(resolveParams, cfg, independentLookConsumed);
         resolveParams.ModelWorkScale = (reduced && workScale < 1.0f) ? workScale : 1.0f;
         resolveParams.DebugView = cfg.DlssNrDebugView.value_or_default();
         captureDebugView = resolveParams.DebugView;
-        resolveParams.MaxRatio = std::clamp(cfg.DlssNrMaxRatio.value_or_default(), 1.0f, 8.0f);
-        resolveParams.Transfer = cfg.DlssNrTransfer.value_or_default();
         // The debug views' scale when the shader has no live exposure to take the base white point from: the white
         // point in force on a linear HDR frame, the Paper white slider on a tone-mapped one. See DebugViewScale in
         // dlssnr.hlsl, which prefers the base white point (before the Trim) whenever the exposure texture is bound.
@@ -6170,7 +6251,6 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         resolveParams.Passthrough = isHdrBuffer ? 0u : 1u;
         resolveParams.InputEncoding = frame.InputEncoding;
         resolveParams.ReversibleMode = cfg.DlssNrReversibleMode.value_or_default();
-        resolveParams.ApplyModel = cfg.DlssNrApplyModel.value_or_default() ? 1u : 0u;
         resolveParams.CompareMode = cfg.DlssNrCompare.value_or_default();
         resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
         resolveParams.CompareZoom = std::max(1.0f, cfg.DlssNrCompareZoom.value_or_default());
@@ -6395,6 +6475,41 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             ReportSkipOnce("the current final colour resolve could not be recorded");
         }
 
+        // The mask preview is a diagnostic, not a resolved scene. The normal
+        // AbortScene path below invalidates previous feedback across this gap.
+        const bool skinMaskPreview = resolveParams.SkinProtection != DlssNrSkinProtection_Off &&
+                                     resolveParams.ShowSkinMask != 0;
+        if (composed && historySceneDomain && !skinMaskPreview)
+        {
+            auto sceneFrame = reuseFrame;
+            sceneFrame.modelInput = resolveOriginal;
+            sceneFrame.sceneOutput = resolveTarget;
+            sceneFrame.exposureContractKnown = true; // both inputs are now in the fixed scene domain
+            sceneFrame.exposureContract = { DetailReuse::FloatBits(1), DetailReuse::FloatBits(0),
+                DetailReuse::FloatBits(1), DetailReuse::FloatBits(frame.PreExposure), 0, 0,
+                resolveParams.ReversibleMode, (static_cast<uint64_t>(colourFormat) << 1) |
+                    DlssNrHistoryExposure::Domain(historyExposure) | (1ull << 62) };
+            if (g_gpuTime) g_gpuTime->MarkSceneHistory(cmdList);
+            DetailHistory::AfterScene(sceneFrame, resolveParams,
+                historyAnswerComplete && (!spatial || spatialUnpacked), CaptureHistoryDebug, CaptureSceneHistoryDebug);
+            sceneHistoryAttempted = true;
+            const auto feedback = DetailHistory::Status();
+            if (g_gpuTime)
+            {
+                using Scene = DlssNrGpuTime::SceneHistory;
+                g_gpuTime->MarkSceneHistory(cmdList, !feedback.recorded ? Scene::NotRecorded :
+                    cfg.DlssNrReconstruction.value_or_default() ? Scene::Reconstruction :
+                    cfg.DlssNrPresentedTemporalDetail.value_or_default() ? Scene::Stabilization : Scene::Detail);
+            }
+            static unsigned sceneHistoryLines = 0;
+            static std::string sceneHistoryReason;
+            if (sceneHistoryLines < 4 || (sceneHistoryLines < 32 && sceneHistoryReason != feedback.reason))
+            {
+                ++sceneHistoryLines; sceneHistoryReason = feedback.reason;
+                LOG_DEBUG("DLSS-NR scene history: source={} active={} usable={} recorded={} reason={} bytes={}",
+                    feedback.source, feedback.active, feedback.historyUsable, feedback.recorded, feedback.reason, feedback.bytes);
+            }
+        }
         if (composed && targetSupportsUav) RecordColorWrite(target);
         if (composed && !targetSupportsUav)
         {
@@ -6457,6 +6572,12 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 g_captureWriteAtFrame = g_frames + 8;
         }
     }
+    else if (nvfp4Rejected)
+    {
+        // Keep the original picture and all recorded resources. A recognition warm-up may retry;
+        // neither an ordinary-model fallback nor a partial layer chain enters display/history.
+        g_nr.reset = true;
+    }
     else if (spatialFailed)
     {
         // The unpack failed and has already turned compression off; this frame keeps the game's picture.
@@ -6482,6 +6603,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                   NgxResultName((unsigned int) result));
     }
 
+    if (historySceneDomain && !sceneHistoryAttempted) DetailHistory::AbortScene(reuseFrame);
+    // HDR scene history follows exposure restoration and is included in Resolve
+    // timing. The ordinary proxy history keeps its existing History timing.
     if (g_gpuTime) g_gpuTime->Mark(cmdList, DlssNrGpuTime::Point::ResolveEnd);
     // On an evaluation failure, intermediate A/B inputs may still be readable. Restore both persistent
     // ping-pong surfaces to the UAV state the next frame starts from.
@@ -6497,6 +6621,71 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     DetailReuse::AfterResolve(cmdList);
     DetailHistory::AfterResolve(cmdList);
+
+    GuideDiagnostics::ObserveConsumers([&] {
+    auto modelObservation=DlssNrGuideObservation::Source(frame);
+    modelObservation.configuration=reuseFrame.revision;
+    modelObservation.feature=reinterpret_cast<uintptr_t>(g_nr.feature);
+    modelObservation.owner=reuseFrame.owner;
+    modelObservation.depthFlip=depthTextureFlipY; modelObservation.motionFlip=motionTextureFlipY;
+    modelObservation.yNegated=invertMotionY; modelObservation.depthInverted=g_nr.guideDepthInverted;
+    modelObservation.opticalFlow=frame.MotionIsPictureFlow; modelObservation.phaseVerified=nativePhase.verified;
+    modelObservation.Set(GuideDiagnostics::Field::Phase,nativePhase.verified,true,GuideDiagnostics::Origin::ActualCall);
+    modelObservation.colour=DlssNrGuideObservation::Resource(modelInput,{0,0,modelWidth,modelHeight});
+    modelObservation.depth=DlssNrGuideObservation::Resource(modelDepth,{evalDepthX,evalDepthY,evalGuideW,evalGuideH});
+    modelObservation.motion=DlssNrGuideObservation::Resource(actualModelMotion,
+        {actualModelMotionBaseX,actualModelMotionBaseY,evalMotionW,evalMotionH});
+    modelObservation.scaleX=evalMvScaleX; modelObservation.scaleY=evalMvScaleY;
+    modelObservation.modelSuccess=!reused && historyAnswerComplete && modelInputSample.calls!=0;
+    modelObservation.accepted=modelInputSample.calls!=0;
+    modelObservation.stage=modelInputSample.calls?GuideDiagnostics::Stage::Recorded:GuideDiagnostics::Stage::Rejected;
+    modelObservation.reason=reused?"model skipped: history reuse":modelObservation.modelSuccess?
+        "model chain recorded successfully":"model chain failed or incomplete";
+    modelObservation.resetReason=reuseFrame.modelReset?"source/model reset":reusePlan.resetModel?"reuse realignment":"";
+    modelObservation.colourChoice="first model proxy";
+    DlssNrGuideObservation::Recorded(GuideDiagnostics::Consumer::NrModel,modelObservation,recording);
+    auto historyObservation=modelObservation;
+    historyObservation.colour=DlssNrGuideObservation::Resource(historySceneDomain && DetailHistory::Status().active ?
+        DetailHistory::sceneRaw : reuseFrame.modelInput,{0,0,workWidth,workHeight});
+    historyObservation.depth=DlssNrGuideObservation::Resource(reuseFrame.depth,
+        {reuseFrame.depthBaseX,reuseFrame.depthBaseY,reuseFrame.depthWidth,reuseFrame.depthHeight});
+    historyObservation.motion=DlssNrGuideObservation::Resource(reuseFrame.motion,
+        {reuseFrame.motionBaseX,reuseFrame.motionBaseY,reuseFrame.motionWidth,reuseFrame.motionHeight});
+    historyObservation.scaleX=reuseFrame.mvScaleX; historyObservation.scaleY=reuseFrame.mvScaleY;
+    historyObservation.historySource=DetailReuse::publishedOrdinal;
+    historyObservation.historyAvailable=DetailReuse::decision.historyUsable;
+    historyObservation.fusionRecorded=DetailReuse::temporalFusionRecorded;
+    const bool historyCaptureRecorded=DetailReuse::temporalRecording.pending && DetailReuse::temporalRecording.publish &&
+        DetailReuse::temporalRecording.commands==DetailReuse::RealTemporalCommands(cmdList) &&
+        DetailReuse::temporalRecording.ordinal==reuseFrame.frameNumber;
+    historyObservation.accepted=historyCaptureRecorded || historyObservation.fusionRecorded;
+    historyObservation.stage=historyObservation.accepted?GuideDiagnostics::Stage::Recorded:GuideDiagnostics::Stage::Rejected;
+    const auto historyStatus=DetailReuse::host.Status();
+    historyObservation.reason=historyObservation.fusionRecorded?"history fusion recorded; contribution unmeasured":
+        historyCaptureRecorded?"history source capture recorded; fusion not recorded":
+        !sceneAdmission.Admitted() && sceneAdmission.routeEligible?sceneGuideGate:
+        !nativePhase.verified && reuseFrame.nativeTemporalRouteRequested?nativePhase.reason:
+        !historyStatus.why.empty()?historyStatus.why:DetailReuse::historyReadiness;
+    if (reuseFrame.independentFeedbackRequested)
+    {
+        const auto feedback = DetailHistory::Status();
+        historyObservation.historySource = feedback.historySource;
+        historyObservation.historyAvailable = feedback.historyUsable;
+        historyObservation.fusionRecorded = feedback.recorded && feedback.historyUsable;
+        historyObservation.accepted = feedback.recorded;
+        historyObservation.stage = feedback.recorded ? GuideDiagnostics::Stage::Recorded : GuideDiagnostics::Stage::Rejected;
+        historyObservation.reason = feedback.recorded
+            ? (feedback.historyUsable ? "independent residual feedback recorded; pixel contribution unmeasured"
+                                      : "fresh detail seed recorded; no prior history accepted")
+            : feedback.reason;
+        historyObservation.colourChoice = historySceneDomain ? "exposure-restored scene-log residual history" :
+            frame.NativePreSrRoute ? "pre-SR raster residual history" : "canonical scene residual history";
+    }
+    // Rejected history does not become Completed just because the model's list did.
+    if (historyObservation.accepted)
+        DlssNrGuideObservation::Recorded(GuideDiagnostics::Consumer::NrHistory,historyObservation,recording);
+    else GuideDiagnostics::Publish(GuideDiagnostics::Consumer::NrHistory,historyObservation);
+    });
 
     Barrier(cmdList, g_nr.hdrCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -6515,6 +6704,21 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     // The final resolve commits the active rectangle. Earlier LUT/held-colour
     // writes remain visible even when the model fails; recording tracks both.
+    if (spatial)
+    {
+        static uint64_t previousLayout=0;
+        static unsigned spatialReceipts=0;
+        const auto layoutKey=(uint64_t(modelWidth)<<32)|modelHeight;
+        if (spatialReceipts<4 || previousLayout!=layoutKey || g_frames%300==0)
+        {
+            ++spatialReceipts; previousLayout=layoutKey;
+            LOG_INFO("F6 NR spatial receipt: dispatch={} source={}x{} ordinary={}x{} model={}x{} "
+                     "pack_recorded=true guides_recorded=true model_result={} unpack_recorded={} "
+                     "final_resolve_recorded={} queue={:X} observation=commands_recorded_not_gpu_complete",
+                     g_frames,width,height,workWidth,workHeight,modelWidth,modelHeight,
+                     static_cast<unsigned>(result),spatialUnpacked,composed,reinterpret_cast<uintptr_t>(timingQueue));
+        }
+    }
     FinishColor(composed);
     if (composed && frame.ColourRecording) frame.ColourRecording->Resolve();
     // Only the selected final colour, after guide/debug replacement AND active
@@ -6575,6 +6779,16 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                         sample.dispatch, sample.submissionEpoch, sample.queue, sample.list,
                         sample.fenceTarget, sample.fenceCompleted, sample.milliseconds,
                         ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6]);
+                    using Scene = DlssNrGpuTime::SceneHistory;
+                    if (sample.sceneHistory != Scene::Absent)
+                    {
+                        const char* mode = sample.sceneHistory == Scene::Reconstruction ? "experimental-nr-reconstruction" :
+                            sample.sceneHistory == Scene::Stabilization ? "independent-full-model-residual" :
+                            sample.sceneHistory == Scene::Detail ? "detail-reuse" : "not-recorded";
+                        LOG_INFO("F6 NR GPU scene history: sampleDispatch={} sampleEpoch={} queue=0x{:x} list=0x{:x} fenceTarget={} feedbackMode={} scene_history_ms={:.4f} subset=resolve same_recording=true",
+                            sample.dispatch, sample.submissionEpoch, sample.queue, sample.list, sample.fenceTarget,
+                            mode, sample.sceneHistoryMs);
+                    }
                 }
                 DetailReuse::RecordGpuTime(sample.milliseconds);
                 GpuTimeline::Publish(GpuTimeline::Stream::Nr, sample.reflexFrame, sample.beginQpcUs, sample.endQpcUs,
@@ -6678,14 +6892,15 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                     DetailReuse::historyReadiness, DetailReuse::recordingReadiness,
                     DetailReuse::sourceFenceIdentity,
                     reuseFrame.orderedNativeQueue, frame.NativeGuideContractVerified,
-                    cfg.DlssNrPresentedTemporalDetail.value_or_default(),
+                    (cfg.DlssNrPresentedTemporalDetail.value_or_default() || cfg.DlssNrReconstruction.value_or_default()),
+                    cfg.DlssNrReconstruction.value_or_default() ? "experimental-nr-reconstruction" :
                     reuseFrame.independentFeedbackRequested ? "independent-full-model-residual" :
                     reuseFrame.sceneGeometryVerified ? "picture-flow-conditional-scene-geometry" :
                     reuseFrame.pictureFlowReuseVerified ? "picture-flow-source-interval-no-depth" :
                     reuseFrame.pictureFlowFeedbackVerified ? "picture-flow-colour-no-depth" :
                         pictureTemporalQualified ? "picture-depth" :
                         reuseFrame.nativeTemporalRouteRequested ? "native-depth" : "unqualified",
-                    !cfg.DlssNrPresentedTemporalDetail.value_or_default() ? "not-requested" :
+                    !(cfg.DlssNrPresentedTemporalDetail.value_or_default() || cfg.DlssNrReconstruction.value_or_default()) ? "not-requested" :
                     reuseFrame.nativeTemporalRouteRequested ? (nativePhase.verified ? "native-qualified" : nativePhase.reason) :
                     pictureFeedbackQualified ? "qualified" :
                         !reuseFrame.pictureTemporalRouteRequested ? "ordinary-picture-route-unverified" :
@@ -7723,6 +7938,15 @@ void Shutdown()
     EdgeCompression::Shutdown();
 
     CollectRetiredNrAllocations();
+
+    // The model recording registry above proved every real consumer complete.
+    // These shared kernels/weights must never retire at a CPU Evaluate boundary.
+    if (g_nr.output != nullptr)
+    {
+        Microsoft::WRL::ComPtr<ID3D12Device> nvfp4Device;
+        if (SUCCEEDED(g_nr.output->GetDevice(IID_PPV_ARGS(&nvfp4Device))))
+            DlssNr::Nvfp4::Release(nvfp4Device.Get());
+    }
 
     if (g_nr.feature != nullptr && g_nr.release != nullptr)
         g_nr.release(g_nr.feature);

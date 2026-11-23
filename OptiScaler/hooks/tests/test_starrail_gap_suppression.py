@@ -75,6 +75,12 @@ sl::Result SubmitDlssgOptions(StreamlineProxy::OffFn call,const sl::ViewportHand
     const sl::DLSSGOptions& options){return call(viewport,options);}
 }
 struct DLSSG_Dx12 {
+    struct Pacing { void CloseAdmission(){} } pacing;
+    Pacing* _pacingLifetime=&pacing;
+    enum class ReflexOwnership {Running,ReleasePending,Released};
+    ReflexOwnership _reflexOwnership=ReflexOwnership::Running;
+    void RetryReflexOff(){_reflexOwnership=ReflexOwnership::Released;}
+    struct { bool active=false; UINT64 warningFrame=0, warningGeneration=0; } _starRailRecovery;
     dlssg::InputContinuity<4> _inputContinuity;
     dlssg::InputOwner inputOwner{},_runningInputOwner{};
     dlssg::options::Scope scope{};
@@ -119,7 +125,7 @@ struct DLSSG_Dx12 {
 };
 // INSERT_PRODUCTION
 enum class Fault {
-    None,OffFalse,OffThrow,TokenFalse,TokenThrow,TokenNull,TokenWrong,TagsFalse,TagsThrow,
+    None,OffFalse,OffWarning,OffThrow,TokenFalse,TokenThrow,TokenNull,TokenWrong,TagsFalse,TagsThrow,
     OffMissing,TokenMissing,TagsMissing,OwnerInOff,FrameInToken,LifecycleInTags,Reentrant
 };
 struct Calls {
@@ -138,6 +144,7 @@ struct Calls {
         Check(options.mode==sl::DLSSGMode::eOff,"gap sends actual Off payload");
         Check((uint32_t(options.flags)&uint32_t(sl::DLSSGFlags::eRetainResourcesWhenOff))!=0,"gap retains allocations");
         if(c.fault==Fault::OffThrow)throw std::runtime_error("sdk-off");
+        if(c.fault==Fault::OffWarning)return sl::Result::eWarnOutOfVRAM;
         if(c.fault==Fault::OwnerInOff)++c.provider.inputOwner.epoch;
         if(c.fault==Fault::Reentrant)
             Check(!c.provider.SuppressStarRailGapForPresent(),"reentrant suppression cannot issue nested SDK calls");
@@ -168,12 +175,12 @@ void Success(){
     ++scenarios;DLSSG_Dx12 p;Calls calls(p);
     Check(p.SuppressStarRailGapForPresent(),"first retained gap succeeds");
     Check(!p._starRailGapSuppressing&&p._starRailGapOffAccepted,"successful suppression publishes Off and clears guard");
-    Check(!p._dlssgOptionsAck.valid&&p._reflexOptionsAck.valid,"successful gap only invalidates FG ACK");
+    Check(!p._dlssgOptionsAck.valid&&!p._reflexOptionsAck.valid,"retained gap releases FG and Reflex ACK");
     Check(!p._generationState.acceptedKnown&&!p._framesToInterpolate,"gap never authorizes generated frames");
     Check(!p._starRailDispatchPending&&ReflexHooks::frameCount==0,"gap clears pending dispatch and reported generation");
     for(unsigned i=0;i<3;++i)Check(p.SuppressStarRailGapForPresent(),"cached Off still clears this Present's tags");
     Check(calls.off==1&&calls.tokens==4&&calls.tags==4,"one Off but per-Present token and null tags");
-    Check(!p.Apply(p._reflexOptionsAck,p.reflex).submitted,"successful gap preserves real Reflex ACK");
+    Check(p.Apply(p._reflexOptionsAck,p.reflex).submitted,"fresh Reflex request must submit after release");
     Check(p.Apply(p._dlssgOptionsAck,p._lastRunningOptions).submitted,"fresh On must really submit after gap");
 }
 void Failure(Fault fault,bool cached){
@@ -192,6 +199,14 @@ void Failure(Fault fault,bool cached){
 }
 int main() try{
     Success();
+    {
+        DLSSG_Dx12 p;
+        Calls calls(p,Fault::OffWarning);
+        Check(!p.SuppressStarRailGapForPresent() && !p._starRailGapOffAccepted && calls.tags==0 &&
+              p._starRailRecovery.active && p._starRailRecovery.warningFrame==p._frameCount &&
+              p._starRailRecovery.warningGeneration==p._inputContinuity.SourceGeneration(),
+              "real warning arms deferred recovery and grants no permission to tag or present");
+    }
     for(auto fault:{Fault::OffFalse,Fault::OffThrow,Fault::TokenFalse,Fault::TokenThrow,Fault::TokenNull,
         Fault::TokenWrong,Fault::TagsFalse,Fault::TagsThrow,Fault::OffMissing,Fault::TokenMissing,
         Fault::TagsMissing,Fault::OwnerInOff,Fault::FrameInToken,Fault::LifecycleInTags})Failure(fault,false);

@@ -3,6 +3,7 @@
 #include <State.h>
 #include <Config.h>
 #include "GuideOrientation.h"
+#include "FgProviderIdentity.h"
 #include <upscalers/CallerCpuTrace.h>
 
 #include <magic_enum.hpp>
@@ -10,7 +11,7 @@
 framegen::RuntimeSnapshot IFGFeature_Dx12::RuntimeIdentity(HRESULT result) const
 {
     framegen::RuntimeSnapshot snapshot;
-    snapshot.provider = reinterpret_cast<uintptr_t>(static_cast<const IFGFeature*>(this));
+    snapshot.provider = framegen::ProviderIdentity(this);
     snapshot.instance = _runtimeInstance;
     snapshot.tickNs = framegen::RuntimeNowNs();
     snapshot.presentResult = result;

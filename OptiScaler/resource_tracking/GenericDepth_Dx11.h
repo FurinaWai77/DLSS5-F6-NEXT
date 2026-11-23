@@ -4,6 +4,7 @@
 
 #include "GenericDepth_Select.h"
 #include <mods/gimi/GimiPresentSource.h>
+#include <mods/gimi/GimiCaptureDiagnostics.h>
 
 // Finds the scene's depth buffer in a Direct3D 11 game by watching how the game uses its depth-stencil views, with no ReShade
 // and no help from an upscaler call: the D3D11 adapter of the native input producer (see docs/NATIVE-INPUT-ADAPTERS.md), built on
@@ -36,6 +37,8 @@ void RevokeSourceObservations() noexcept;
 // new hook, draw, POST or original Present. The real native chain must expose
 // the exact captured device/context; D3D12/provider/generated routes refuse.
 bool RegisterModPresentSource(IDXGISwapChain*, HWND sourceWindow) noexcept;
+gimi::runtime::PresentSourceResize PrepareModPresentSourceResize(IDXGISwapChain*) noexcept;
+void ModPresentSourceResized(IDXGISwapChain*, HRESULT) noexcept;
 void ForgetModPresentSource(IDXGISwapChain*) noexcept;
 gimi::runtime::NativePresentSourcePtr PrepareModPresent(IDXGISwapChain* swapChain) noexcept;
 
@@ -61,7 +64,8 @@ Snapshot BestSnapshot();
 bool Installed();
 // Existing internal suppression, shared with the statically integrated MOD adapter.
 bool ModInternal() noexcept;
-void BindModRuntime(ID3D11Device* device) noexcept;
+void BindModRuntime(ID3D11Device* device,
+    gimi::runtime::CaptureSource source = gimi::runtime::CaptureSource::DeviceAdoption) noexcept;
 // Preserve early creation observation after the initializer's shader hooks;
 // Present uses the same per-request claim after following its actual device.
 // Existing D3D11 hook owner calls before StopAccepting/native revocation.

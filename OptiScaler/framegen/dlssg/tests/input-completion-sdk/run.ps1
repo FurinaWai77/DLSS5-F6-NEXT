@@ -3,11 +3,13 @@
 param(
     [Parameter(Mandatory)][string]$RuntimeDirectory,
     [string]$OutputDirectory='build/genshin-reshade-20261114/detail-feedback-20261114-140355/real-sdk-input',
-    [switch]$Visible
+    [switch]$Visible,
+    [ValidateSet('off','zero','exact')][string]$Menu
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$false
+if($Menu -and $Visible) {throw 'Select Menu or Visible'}
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../../../..'))
 $runtime=(Get-Item -LiteralPath $RuntimeDirectory).FullName
 $output=[IO.Path]::GetFullPath((Join-Path $root $OutputDirectory))
@@ -22,7 +24,7 @@ $batch=@"
 @echo off
 call "D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
 if errorlevel 1 exit /b %errorlevel%
-cl /nologo /std:c++20 /EHsc /MD /O2 /DNOMINMAX /I"$root/external/streamline" "$PSScriptRoot/host.cpp" /Fe:"$output/host.exe" /Fo:"$output/host.obj" /link d3d12.lib dxgi.lib user32.lib
+cl /nologo /std:c++20 /EHsc /MD /O2 /DNOMINMAX /I"$root/external/streamline" "$PSScriptRoot/host.cpp" /Fe:"$output/host.exe" /Fo:"$output/host.obj" /link d3d11.lib d3d12.lib dxgi.lib user32.lib
 exit /b %errorlevel%
 "@
 [IO.File]::WriteAllText((Join-Path $output 'compile.cmd'),$batch.Replace("`r`n","`n").Replace("`n","`r`n"))
@@ -31,10 +33,12 @@ try {
     & cmd.exe /d /c (Join-Path $output 'compile.cmd') *> (Join-Path $output 'compile.log')
     if($LASTEXITCODE -ne 0) {Get-Content (Join-Path $output 'compile.log') -Tail 15;throw 'SDK probe compilation failed'}
     $arguments=@($runtime,$output)
-    if($Visible) {$arguments+='--visible'}
+    if($Menu) {$arguments+="--menu-$Menu"}
+    elseif($Visible) {$arguments+='--visible'}
     & (Join-Path $output 'host.exe') @arguments *> (Join-Path $output 'result.log')
     $hostExit=$LASTEXITCODE
-    Get-Content (Join-Path $output 'result.log') -Tail 20
+    if($Menu) { Select-String -LiteralPath (Join-Path $output 'result.log') -Pattern '^MENU_CAPTURE','^MENU_RESULT','^FAIL','^CLEANUP_FAILED' }
+    else { Get-Content (Join-Path $output 'result.log') -Tail 20 }
     $after=@($identity | ForEach-Object {[pscustomobject]@{Path=$_.Path;Sha256=(Get-FileHash -LiteralPath $_.Path -Algorithm SHA256).Hash}})
     $after | ConvertTo-Json | Set-Content (Join-Path $output 'runtime-after.json') -Encoding utf8
     $changed=@($after | Where-Object {$item=$_;($identity | Where-Object Path -eq $item.Path).Sha256 -ne $item.Sha256})
@@ -48,7 +52,16 @@ try {
     } else {$null}
     $samples=[regex]::Matches($text,'(?m)^PRESENT_SAMPLE .+$')
     $outcome=if($hostExit -eq 0){'OWNING_INPUT_OBSERVED'}elseif($hostExit -eq 3){'CAPABILITY_UNAVAILABLE'}elseif($hostExit -eq 4){'NO_CONSUMED_INPUT_PROOF'}elseif($hostExit -eq 5){'CLEANUP_FAILED'}else{'PROBE_FAILED'}
-    [pscustomobject]@{TimestampUtc=[DateTime]::UtcNow.ToString('O');Exit=$hostExit;Outcome=$outcome;PresentSamples=$samples.Count;FocusDisabled=$text.Contains('DLSS-G disabled: window not focused');Visible=$Visible.IsPresent;ActiveStateModule=$active;InstalledRuntimeUnchanged=$true;GameStarted=$false;GamePerformanceValidated=$false} |
+    $menuResult=[regex]::Match($text,'(?m)^MENU_RESULT .+$').Value.Trim()
+    if($Menu -and $menuResult) {
+        $extra=[regex]::Match($menuResult,'sdk_extra=(\d+)').Groups[1].Value
+        $midpoint=[regex]::Match($menuResult,'midpoint_grid=(\d+)').Groups[1].Value
+        $outcome=if([int]$extra -gt 0 -and [int]$midpoint -gt 0){'MENU_MIDPOINT_OUTPUT_OBSERVED'}
+            elseif([int]$extra -gt 0){'SDK_EXTRA_OUTPUT_NO_MIDPOINT_PIXELS'}
+            elseif($menuResult -match 'focused=0'){'UNFOCUSED_SOURCE_ONLY'}
+            else{'NO_GENERATED_FRAME_OBSERVED'}
+    }
+    [pscustomobject]@{TimestampUtc=[DateTime]::UtcNow.ToString('O');Exit=$hostExit;Outcome=$outcome;PresentSamples=$samples.Count;FocusDisabled=$text.Contains('DLSS-G disabled: window not focused');Visible=($Visible.IsPresent -or [bool]$Menu);Menu=$Menu;MenuResult=$menuResult;ActiveStateModule=$active;InstalledRuntimeUnchanged=$true;GameStarted=$false;GamePerformanceValidated=$false} |
         ConvertTo-Json -Depth 4 | Set-Content (Join-Path $output 'result.json') -Encoding utf8
     if($hostExit -notin @(0,3,4)) {throw "Standalone real SDK probe failed: $hostExit"}
     # Preserve the explicit unsupported/inconclusive result for CLI callers.

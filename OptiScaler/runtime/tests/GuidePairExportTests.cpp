@@ -97,15 +97,29 @@ int main(int argc,char** argv){
         changed[1].stamp.motionJitterKnown=false;
         const auto noJitter=GuidePairExport::Detail::Convert(changed[1],&fp,now);
         Check(!GuidePairExport::Detail::Compare(changed,fp,noJitter).numericAvailable,"unknown jitter blocks exploratory pixel scores");
+        for(auto& im:changed){im.colour.clear();im.colourPresent=false;im.stamp.colour={};}
+        std::ostringstream guides;
+        Check(GuidePairExport::Write(guides,changed,id),"FG motion and depth remain exportable before final colour arrives");
+        Check(guides.str().find(Key("colourPresent")+"false")!=std::string::npos&&
+              guides.str().find(Key("colour")+"[]")!=std::string::npos&&
+              guides.str().find(Key("numericAvailable")+"false")!=std::string::npos&&
+              guides.str().find("FG guide pair has no final colour")!=std::string::npos,
+              "no final colour is fabricated and no reprojection score is reported");
+        auto badGuides=changed;badGuides[0].colour=pair[0].colour;Reject(badGuides,id);
+        badGuides=changed;badGuides[0].motion.clear();Reject(badGuides,id);
+        badGuides=changed;for(auto& im:badGuides)im.stream=GuideCapture::Stream::Source;Reject(badGuides,id);
         for(unsigned i=0;i<8;++i){
             Check(r.candidates[i].flags.Index()==i&&!r.candidates[i].valid,"refused candidate flags preserved");
             const auto images=GuideCalibration::MakeImages(p,c,GuideCalibration::Candidate(i),now);
             Check(images.residual.pixels.empty(),"metadata refusal produces no fake error map");
         }
         std::ostringstream failed;failed.setstate(std::ios::badbit);Check(!GuidePairExport::Write(failed,pair,id),"stream failure");
-        if(argc==3&&std::string(argv[1])=="--write-fixture"){
-            std::ofstream file(argv[2],std::ios::binary);Check(GuidePairExport::Write(file,pair,id),"cross-language fixture");
-        }else Check(argc==1,"usage: GuidePairExportTests [--write-fixture path]");
+        if(argc==3) {
+            const std::string flag=argv[1];
+            Check(flag=="--write-fixture"||flag=="--write-fg-guides","known fixture type");
+            std::ofstream file(argv[2],std::ios::binary);
+            Check(GuidePairExport::Write(file,flag=="--write-fg-guides"?changed:pair,id),"cross-language fixture");
+        }else Check(argc==1,"usage: GuidePairExportTests [--write-fixture path | --write-fg-guides path]");
         std::cout<<checks<<" GuidePairExport CPU checks passed"<<std::endl;return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<std::endl;return 1;}
 }

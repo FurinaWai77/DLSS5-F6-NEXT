@@ -19,6 +19,7 @@
 #include <mutex>
 
 using Microsoft::WRL::ComPtr;
+namespace gimi::runtime { class NativePresentScope; }
 
 class DECLSPEC_UUID("23b064bb-482d-416c-93b1-829acedfb3d0") Dx11wDx12SC final : public SwapchainHookBoundary
 {
@@ -82,6 +83,10 @@ class DECLSPEC_UUID("23b064bb-482d-416c-93b1-829acedfb3d0") Dx11wDx12SC final : 
     HRESULT STDMETHODCALLTYPE HookSetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void* pMetaData);
 
   private:
+    struct GameHudlessCopies;
+    std::unique_ptr<GameHudlessCopies> _gameHudlessCopies;
+    void _CopyGameHudlessDx11(UINT slot);
+    void _CopyGameHudlessDx12(UINT slot,ID3D12GraphicsCommandList* list);
     framegen::latency::Flags _frameLatencyFlags;
     std::mutex _frameLatencyMutex;
     void _RefreshFrameLatencyFlags();
@@ -181,6 +186,8 @@ class DECLSPEC_UUID("23b064bb-482d-416c-93b1-829acedfb3d0") Dx11wDx12SC final : 
     int _id = 0;
     LONG _refcount = 1;
     bool _modSourceRegistered = false;
+    HRESULT PresentImpl(UINT sync, UINT flags, bool present1);
+    HRESULT PresentFrame(UINT sync, UINT flags, bool present1, gimi::runtime::NativePresentScope&);
     UINT _lastFlags = 0;
 
     IFGFeature_Dx12* _fg = nullptr;

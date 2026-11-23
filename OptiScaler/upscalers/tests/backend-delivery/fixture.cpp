@@ -6,10 +6,13 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <nvsdk_ngx_params.h>
+#include <vulkan/vulkan.h>
+#include <nvsdk_ngx_vk.h>
 #include <upscalers/FeatureEvaluation.h>
 #include <upscalers/BackendSelection.h>
 #include <inputs/NVNGX_DLSS.h>
 #include <upscalers/FeatureTransition.h>
+#include <upscalers/NgxOptionalDx12Inputs.h>
 #include <chrono>
 #include <thread>
 #include <functional>
@@ -18,10 +21,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <string>
+using VkImageInfo = NVSDK_NGX_ImageViewInfo_VK;
 using Microsoft::WRL::ComPtr;
 #define LOG_ERROR(...) ((void)0)
 #define LOG_INFO(...) ((void)0)
+#define LOG_DEBUG(...) ((void)0)
 #define LOG_TRACE(...) ((void)0)
+#define LOG_FUNC() ((void)0)
 unsigned checks = 0;
 void Check(bool ok, const char* reason)
 {
@@ -32,6 +39,7 @@ struct Parameters final : NVSDK_NGX_Parameter
 {
     ID3D11Resource* output11 = nullptr;
     ID3D12Resource* output12 = nullptr;
+    std::map<std::string, void*> resources;
     bool refuseOutput = false;
     void Set(const char*, ID3D11Resource* p) override { if (!refuseOutput) output11 = p; }
     void Set(const char*, ID3D12Resource* p) override { if (!refuseOutput) output12 = p; }
@@ -45,8 +53,15 @@ struct Parameters final : NVSDK_NGX_Parameter
     UNUSED_PARAMETER(double)
     UNUSED_PARAMETER(unsigned)
     UNUSED_PARAMETER(int)
-    UNUSED_PARAMETER(void*)
 #undef UNUSED_PARAMETER
+    void Set(const char* key, void* p) override { resources[key] = p; }
+    NVSDK_NGX_Result Get(const char* key, void** p) const override
+    {
+        const auto it = resources.find(key);
+        if (it == resources.end()) return NVSDK_NGX_Result_Fail;
+        *p = it->second;
+        return NVSDK_NGX_Result_Success;
+    }
     void Reset() override {}
 };
 using NVNGX_Parameters = Parameters;
@@ -56,7 +71,7 @@ struct Config
     std::optional<Upscaler> Dx11Upscaler, Dx12Upscaler, VulkanUpscaler;
     std::optional<bool> DisableReactiveMask;
     std::optional<float> DlssReactiveMaskBias;
-    Option Dx11DelayedInit, OverlayMenu;
+    Option Dx11DelayedInit, OverlayMenu, DlssNrEnabled;
     static Config* Instance() { static Config config; return &config; }
 };
 struct Menu
@@ -84,14 +99,14 @@ struct Delivery
 {
     FeatureEvaluation nextEvaluation = FeatureEvaluation::OutputRecorded;
     bool failPass = false, outputChainComplete = true, outputGridPasses = true;
-    unsigned dispatches = 0, _frameCount = 0;
+    unsigned dispatches = 0, evaluations = 0, _frameCount = 0;
     std::unique_ptr<Menu> Imgui;
     std::recursive_mutex ImguiMutex;
     ID3D11Device* Device = nullptr;
     Timing timer;
     Timing* UpscalerTime = &timer;
     bool CanIsolateRecordingResources() const { return true; }
-    template<class... Args> FeatureEvaluation EvaluateInternal(Args...) { return nextEvaluation; }
+    template<class... Args> FeatureEvaluation EvaluateInternal(Args...) { ++evaluations; return nextEvaluation; }
     std::vector<Pass> Pipeline()
     {
         return {Pass{reinterpret_cast<void*>(1), reinterpret_cast<void*>(2),
@@ -115,15 +130,34 @@ struct Delivery
         InParameters->Set(NVSDK_NGX_Parameter_Output, paramOutput);
 #include "Dx11DeliveryProduction.inl"
     }
-    struct Context { ID3D12Resource** recordedOutput; bool isolatePassResources = false; std::optional<unsigned> recordingSlot; };
+    enum class OutputPolicy { Observe, RequireCompleteChain };
+    struct Context { ID3D12Resource** recordedOutput; OutputPolicy outputPolicy; bool isolatePassResources = false; std::optional<unsigned> recordingSlot; };
     bool Dx12(ID3D12GraphicsCommandList* InCommandList, Parameters* InParameters,
-              ID3D12Resource* paramOutput, ID3D12Resource** recordedOutput)
+              ID3D12Resource* paramOutput, ID3D12Resource** recordedOutput,
+              OutputPolicy policy = OutputPolicy::Observe)
     {
         *recordedOutput = nullptr;
-        Context context{recordedOutput};
+        Context context{recordedOutput,policy};
         auto pipeline = Pipeline();
-        auto* currentTarget = paramOutput;
+        auto* currentTarget = reinterpret_cast<ID3D12Resource*>(pipeline.front().inputBuffer);
 #include "Dx12DeliveryProduction.inl"
+    }
+    FeatureEvaluation Vk(NVSDK_NGX_Resource_VK* paramOutput, VkImageInfo currentTarget)
+    {
+        VkCommandBuffer InCmdBuffer = VK_NULL_HANDLE;
+        Parameters* InParameters = nullptr;
+        struct VkPass {
+            VkImageInfo inputBuffer, outputBuffer;
+            std::function<bool(const VkImageInfo&, const VkImageInfo&)> Dispatch;
+        };
+        const VkPass pipeline[] = {{currentTarget, paramOutput->Resource.ImageViewInfo,
+            [&](const VkImageInfo& input, const VkImageInfo& output) {
+                ++dispatches;
+                Check(paramOutput->Resource.ImageViewInfo.Image == input.Image && input.Image != output.Image,
+                      "Vulkan evaluates and postprocesses the selected intermediate");
+                return !failPass;
+            }}};
+#include "VkDeliveryProduction.inl"
     }
 };
 enum class FGInput { None, Upscaler };
@@ -152,6 +186,143 @@ struct State
     std::map<unsigned, bool> changeBackend;
     static State& Instance() { static State state; return state; }
 };
+namespace vk_bridge_test
+{
+enum class Event { Prepare, BeforeNr, Evaluate, Guides, Colour, AfterNr, CopyBack, Abort, Notify };
+std::vector<Event> events;
+constexpr const char* keys[] = { NVSDK_NGX_Parameter_Color, NVSDK_NGX_Parameter_MotionVectors,
+    NVSDK_NGX_Parameter_Output, NVSDK_NGX_Parameter_Depth, NVSDK_NGX_Parameter_ExposureTexture,
+    NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask };
+}
+namespace GenericDepthVk { void NoteUpscalerCall() {} }
+namespace DlssNr
+{
+void EvaluateBeforeUpscale(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*, ID3D12CommandQueue*, unsigned, bool)
+{ vk_bridge_test::events.push_back(vk_bridge_test::Event::BeforeNr); }
+void EvaluateAfterUpscale(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*, ID3D12CommandQueue*, bool, unsigned)
+{ vk_bridge_test::events.push_back(vk_bridge_test::Event::AfterNr); }
+}
+namespace VkPresentBridge
+{
+void FrameGenerationInputsQueued(ID3D12Fence* fence, uint64_t value)
+{
+    Check(fence && value == 7, "FG notification carries the copy-back completion point");
+    vk_bridge_test::events.push_back(vk_bridge_test::Event::Notify);
+}
+}
+struct BridgeProvider
+{
+    FeatureEvaluation result = FeatureEvaluation::OutputRecorded;
+    void* expectedTarget = nullptr;
+    bool wrongTarget = false;
+    long frame = 35;
+    long FrameCount() const { return frame; }
+    Upscaler GetUpscalerType() const { return Upscaler::DLSS; }
+    bool Evaluate(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter* parameters, ID3D12Resource** output)
+    {
+        vk_bridge_test::events.push_back(vk_bridge_test::Event::Evaluate);
+        void* target = nullptr;
+        Check(parameters->Get(NVSDK_NGX_Parameter_Output, &target) == NVSDK_NGX_Result_Success && target == expectedTarget,
+              "bridge provider receives the translated output");
+        *output = result == FeatureEvaluation::OutputRecorded ? static_cast<ID3D12Resource*>(target) : nullptr;
+        if (*output) ++frame;
+        if (wrongTarget) *output = reinterpret_cast<ID3D12Resource*>(uintptr_t{0x1235});
+        return result != FeatureEvaluation::Failed;
+    }
+};
+struct UpscalerInputsDx12
+{
+    static void Init(ID3D12Device*) {}
+    static bool UpscaleStart(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*, BridgeProvider* provider, long sourceFrame)
+    {
+        Check(sourceFrame + 1 == provider->FrameCount(), "FG keeps the source ordinal observed before Evaluate");
+        vk_bridge_test::events.push_back(vk_bridge_test::Event::Guides);
+        return true;
+    }
+    static void UpscaleEnd(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*, BridgeProvider* provider,
+                           ID3D12Resource* output, bool inputs)
+    {
+        Check(inputs && output == provider->expectedTarget, "FG receives the actual bridge output and its input receipt");
+        vk_bridge_test::events.push_back(vk_bridge_test::Event::Colour);
+    }
+};
+struct IFeature_VkwDx12
+{
+    std::mutex EvaluateMutex;
+    unsigned _frameCount = 0;
+    static constexpr unsigned VKDX12_BUFFER_COUNT = 3;
+    NVSDK_NGX_Handle handle{98};
+    ID3D12GraphicsCommandList* Dx12CommandList[VKDX12_BUFFER_COUNT] {};
+    ID3D12CommandQueue* Dx12CommandQueue = nullptr;
+    ID3D12Device* _bridgeDevice = nullptr;
+    ID3D12Fence* _lastCompleteFence = nullptr;
+    uint64_t _lastCompleteValue = 0;
+    struct Texture { ID3D12Resource* Dx12Resource = nullptr; };
+    Texture vkColor, vkMv, vkOut, vkDepth, vkExp, vkReactive;
+    std::unique_ptr<BridgeProvider> dx12Feature = std::make_unique<BridgeProvider>();
+    bool prepare = true, copyBack = true, fg = true;
+    const NVSDK_NGX_Handle* Handle() const { return &handle; }
+    bool AutoExposure() const { return true; }
+    bool IsInited() const { return true; }
+    bool FeedsFrameGeneration() const { return fg; }
+    bool ProcessVulkanTextures(VkCommandBuffer, NVSDK_NGX_Parameter*)
+    { vk_bridge_test::events.push_back(vk_bridge_test::Event::Prepare); return prepare; }
+    bool CopyBackOutput(VkCommandBuffer)
+    {
+        vk_bridge_test::events.push_back(vk_bridge_test::Event::CopyBack);
+        if (!copyBack) return false;
+        _lastCompleteFence = reinterpret_cast<ID3D12Fence*>(uintptr_t{0x1236});
+        _lastCompleteValue = 7;
+        return true;
+    }
+    void AbortPendingInterop(VkCommandBuffer, unsigned)
+    { vk_bridge_test::events.push_back(vk_bridge_test::Event::Abort); }
+    FeatureEvaluation Evaluate(VkCommandBuffer, NVSDK_NGX_Parameter*);
+};
+#include "VkBridgeDeliveryProduction.inl"
+
+void CheckVulkanBridge(ID3D12Resource* output)
+{
+    using E = vk_bridge_test::Event;
+    using Result = FeatureEvaluation;
+    IFeature_VkwDx12 bridge;
+    bridge.vkOut.Dx12Resource = output;
+    bridge.dx12Feature->expectedTarget = output;
+    Parameters params;
+    for (const char* key : vk_bridge_test::keys) params.Set(key, reinterpret_cast<void*>(uintptr_t{0x9000} + params.resources.size()));
+    const auto original = params.resources;
+    auto& config = *Config::Instance();
+    config.DlssNrEnabled.value = true;
+    const auto run = [&](Result expected, std::initializer_list<E> events)
+    {
+        const auto frames = bridge._frameCount;
+        vk_bridge_test::events.clear();
+        Check(bridge.Evaluate(VK_NULL_HANDLE, &params) == expected, "bridge preserves failure, accepted no-output and delivered output");
+        Check(params.resources == original, "all original caller resources survive bridge success or cancellation");
+        Check(vk_bridge_test::events == std::vector<E>(events), "bridge orders current output, NR, FG and interop notification");
+        Check(bridge._frameCount == frames + (expected == Result::OutputRecorded ? 1u : 0u),
+              "only a delivered frame advances the bridge slot");
+    };
+    for (auto result : {Result::NoOutput, Result::Failed})
+    {
+        bridge.dx12Feature->result = result;
+        run(result, {E::Prepare, E::BeforeNr, E::Evaluate, E::Abort});
+    }
+    bridge.dx12Feature->result = Result::OutputRecorded;
+    bridge.dx12Feature->wrongTarget = true;
+    run(Result::NoOutput, {E::Prepare, E::BeforeNr, E::Evaluate, E::Abort});
+    bridge.dx12Feature->wrongTarget = false;
+    bridge.copyBack = false;
+    run(Result::Failed, {E::Prepare, E::BeforeNr, E::Evaluate, E::Guides, E::Colour, E::AfterNr, E::CopyBack, E::Abort});
+    bridge.copyBack = true;
+    run(Result::OutputRecorded, {E::Prepare, E::BeforeNr, E::Evaluate, E::Guides, E::Colour, E::AfterNr, E::CopyBack, E::Notify});
+    bridge.fg = false;
+    run(Result::OutputRecorded, {E::Prepare, E::BeforeNr, E::Evaluate, E::AfterNr, E::CopyBack});
+    bridge.prepare = false;
+    run(Result::Failed, {E::Prepare, E::Abort});
+    State::Instance().changeBackend.erase(bridge.Handle()->Id);
+    config.DlssNrEnabled.value = false;
+}
 namespace native { bool OpticalFgNrEnabled() { return false; } }
 namespace IdentifyGpu { struct Gpu { bool dlssCapable = true; }; Gpu getPrimaryGpu() { return {}; } }
 namespace NVNGXProxy { bool IsDx11Inited() { return true; } }
@@ -224,6 +395,24 @@ int main()
     ComPtr<ID3D11Texture2D> texture;
     Check(SUCCEEDED(device->CreateTexture2D(&desc,nullptr,&texture)), "WARP output texture");
     auto* output12 = reinterpret_cast<ID3D12Resource*>(uintptr_t{0x1234});
+    CheckVulkanBridge(output12);
+    NVSDK_NGX_Resource_VK vkOutput{};
+    vkOutput.Type = NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW;
+    vkOutput.ReadWrite = true;
+    vkOutput.Resource.ImageViewInfo.Image = reinterpret_cast<VkImage>(uintptr_t{0x2000});
+    vkOutput.Resource.ImageViewInfo.ImageView = reinterpret_cast<VkImageView>(uintptr_t{0x2001});
+    vkOutput.Resource.ImageViewInfo.Width = 128;
+    vkOutput.Resource.ImageViewInfo.Height = 96;
+    auto scratch = vkOutput.Resource.ImageViewInfo;
+    scratch.Image = reinterpret_cast<VkImage>(uintptr_t{0x3000});
+    scratch.ImageView = reinterpret_cast<VkImageView>(uintptr_t{0x3001});
+    scratch.Width = scratch.Height = 32;
+    const auto checkVkRestored = [&] {
+        const auto& view = vkOutput.Resource.ImageViewInfo;
+        Check(view.Image == reinterpret_cast<VkImage>(uintptr_t{0x2000}) &&
+              view.ImageView == reinterpret_cast<VkImageView>(uintptr_t{0x2001}) &&
+              view.Width == 128 && view.Height == 96, "Vulkan restores caller output on every result");
+    };
     for (auto evaluation : {FeatureEvaluation::Failed, FeatureEvaluation::NoOutput, FeatureEvaluation::OutputRecorded})
     {
         Parameters parameters;
@@ -242,6 +431,14 @@ int main()
         Check((received12 == output12) == (evaluation == FeatureEvaluation::OutputRecorded), "DX12 current receipt only on current output");
         Check(delivery.dispatches == (evaluation == FeatureEvaluation::OutputRecorded ? 1u : 0u), "DX12 does not postprocess stale output");
         Check(parameters.output12 == output12, "DX12 restores caller output on every result");
+        delivery.dispatches = 0;
+        const auto beforeVk = delivery._frameCount;
+        Check(delivery.Vk(&vkOutput,scratch) == evaluation, "Vulkan preserves each provider disposition");
+        Check(delivery.dispatches == (evaluation == FeatureEvaluation::OutputRecorded ? 1u : 0u),
+              "Vulkan does not postprocess stale output");
+        Check(delivery._frameCount == beforeVk + (evaluation == FeatureEvaluation::OutputRecorded ? 1u : 0u),
+              "Vulkan advances its frame only for a final write");
+        checkVkRestored();
     }
     Parameters parameters;
     Delivery delivery;
@@ -252,6 +449,18 @@ int main()
     delivery.Dx11(context.Get(), &parameters, texture.Get(), &received11);
     delivery.Dx12(nullptr, &parameters, output12, &received12);
     Check(!received11 && !received12, "failed final pass cannot certify provider intermediate");
+    Check(delivery.Vk(&vkOutput,scratch) == FeatureEvaluation::Failed, "failed Vulkan final pass cannot publish output");
+    checkVkRestored();
+    {
+        Parameters refusesBinding;
+        refusesBinding.output12 = output12;
+        refusesBinding.refuseOutput = true;
+        const auto beforeEvaluate = delivery.evaluations;
+        const auto beforeDispatch = delivery.dispatches;
+        Check(!delivery.Dx12(nullptr, &refusesBinding, output12, &received12), "DX12 rejects an unbound intermediate");
+        Check(!received12 && refusesBinding.output12 == output12 && delivery.evaluations == beforeEvaluate &&
+              delivery.dispatches == beforeDispatch, "DX12 rejected binding never reaches the provider or its output passes");
+    }
     delivery.failPass = false;
     delivery.outputChainComplete = delivery.outputGridPasses = false;
     delivery.Dx11(context.Get(), &parameters, texture.Get(), &received11);

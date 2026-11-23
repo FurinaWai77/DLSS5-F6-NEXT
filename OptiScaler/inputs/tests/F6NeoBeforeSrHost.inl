@@ -4,6 +4,7 @@
 #include <tests/producer-transfer/ProducerFixture.h>
 #include <game/AnchorPatterns.h>
 #include <dxgi1_2.h>
+#include <integration/HoYoShadeApi.h>
 
 namespace NeoBeforeSrHost
 {
@@ -51,6 +52,16 @@ void CheckCurrentPixels(ID3D11Device* device, ID3D11DeviceContext* context,
     Check(current, "joint output interior contains the expected current SR input color");
     std::printf("neo pixels: extent=%ux%u color=%08x interior_tolerance=5 current=1\n",width,height,rgb);
 }
+bool ObservedInF6Log(std::string_view marker)
+{
+    std::ifstream log("OptiScaler.log");
+    for (std::string line; std::getline(log,line);)
+        if (line.find(marker) != std::string::npos) return true;
+    return false;
+}
+
+#include "F6NeoMxaoHost.inl"
+
 constexpr std::size_t RenderOffset = 0x70;
 constexpr auto Methods()
 {
@@ -67,7 +78,8 @@ __declspec(allocate(".neort")) constinit const auto methods = Methods();
 void Run(std::wstring_view mode)
 {
     const bool rejectGuides = mode == L"before-sr-neo-guide-reject";
-    const bool producerInput = mode == L"before-sr-neo-srgb" || mode == L"before-sr-neo-gamma-reject";
+    const bool mxao = mode.starts_with(L"before-sr-neo-mxao");
+    const bool producerInput = mxao || mode == L"before-sr-neo-srgb" || mode == L"before-sr-neo-gamma-reject";
     const bool filteredInput = mode == L"before-sr-neo-srgb";
     const auto rva = reinterpret_cast<std::uintptr_t>(methods.data()) -
         reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
@@ -114,15 +126,25 @@ void Run(std::wstring_view mode)
     std::array<std::uint8_t, 0x80> fields {};
     std::array<std::uint8_t, 0x80> rejectedFields {};
     std::uint32_t frameNumber = 0;
-    unsigned rejectedFrames = 0;
+    const auto publishRender = [&](UINT size) {
+        const auto put = [&](std::size_t offset, const auto& value) {
+            std::memcpy(fields.data()+offset, &value, sizeof(value));
+        };
+        put(0x24,0.f); put(0x28,0.f); put(0x50,++frameNumber);
+        put(0x58,size); put(0x5C,size); put(0x68,size*2); put(0x6C,size*2);
+        reinterpret_cast<void (*)(void*,void*)>(methods.data()+RenderOffset)(fields.data(),nullptr);
+    };
+    unsigned rejectedFrames = 0, compiledWarmupFrames = 0, acceptedFrames = 0;
     CaptureTextures textures;
     std::optional<producer_fixture::ProducerFixture> producer;
     if (producerInput) {
         producer.emplace(*device.Get());
         Check(producer->ready(), "create actual game producer bytecode fixture");
     }
+    if (mxao) RunMxao(mode, *device.Get(), *context.Get(), *presentation.Get(), *producer, publishRender);
     std::optional<std::uint32_t> previousSource;
     for (UINT size : {512u,384u,512u}) {
+        bool generationHasFilteredOutput = false;
         for (std::uint32_t rgb : {0xFF286AA4u, 0xFF934236u}) {
             CaptureFrame frame;
             frame.render = {size,size}; frame.display = {size*2,size*2}; frame.expect_provider = true;
@@ -132,7 +154,7 @@ void Run(std::wstring_view mode)
             frame.color_r10 = ((rgb & 255u) * 1023u + 127u) / 255u;
             frame.color_g10 = (((rgb >> 8) & 255u) * 1023u + 127u) / 255u;
             frame.color_b10 = (((rgb >> 16) & 255u) * 1023u + 127u) / 255u;
-            std::uint32_t expectedRgb = rgb;
+            std::uint32_t expectedRgb = rgb, currentSource = rgb;
             if (producerInput) {
                 frame.color_producer = [&](ID3D11DeviceContext& writer, ID3D11Texture2D& source) {
                     producer_fixture::Controls controls;
@@ -144,8 +166,7 @@ void Run(std::wstring_view mode)
                     if (!producer->record(writer,source,controls)) return false;
                     writer.OMSetRenderTargets(0,nullptr,nullptr);
                     const auto actual = ReadCenterPixel(*device.Get(),writer,source);
-                    Check(!previousSource || *previousSource != actual, "producer changes the actual current source color");
-                    previousSource = actual;
+                    currentSource = actual;
                     expectedRgb = (actual & 0xFFFFFF00u) |
                         (std::min)(255u,(actual & 255u)+(filteredInput ? 32u : 0u));
                     frame.color_r10 = ((expectedRgb & 255u)*1023u+127u)/255u;
@@ -156,18 +177,30 @@ void Run(std::wstring_view mode)
                     return true;
                 };
             }
-            frame.publish_render = [&] {
-                const auto put = [&](std::size_t offset, const auto& value) {
-                    std::memcpy(fields.data()+offset, &value, sizeof(value));
-                };
-                put(0x24,0.f); put(0x28,0.f); put(0x50,++frameNumber);
-                put(0x58,size); put(0x5C,size); put(0x68,size*2); put(0x6C,size*2);
-                reinterpret_cast<void (*)(void*,void*)>(methods.data()+RenderOffset)(fields.data(),nullptr);
-            };
-            Hr(presentation->Present(0,0), "actual Present before Neo source draw");
-            Check(draw_capture(device.Get(),context.Get(),frameNumber % 2 ? CaptureEntry::indexed :
-                CaptureEntry::draw,frame,stdout), "actual Neo/F6 current SR output survives producer transfer admission");
+            frame.publish_render = [&] { publishRender(size); };
+            const auto compileDeadline = GetTickCount64()+15000;
+            for (;;) {
+                Hr(presentation->Present(0,0), "actual Present before Neo source draw");
+                const bool currentOutput = draw_capture(device.Get(),context.Get(),frameNumber % 2 ? CaptureEntry::indexed :
+                    CaptureEntry::draw,frame,stdout);
+                // Each size generation owns a runtime whose effects compile asynchronously.
+                // Retry its first admitted input within the deadline; after this
+                // generation produces filtered pixels, failures are immediate.
+                if (!currentOutput && filteredInput && !generationHasFilteredOutput &&
+                    ObservedInF6Log("producer_color=producer-sdr")) {
+                    Check(GetTickCount64()<compileDeadline, "managed core compiles effects on the admitted current input");
+                    ++compiledWarmupFrames; Sleep(10); continue;
+                }
+                Check(currentOutput, "actual Neo/F6 current SR output survives producer transfer admission");
+                break;
+            }
             CheckCurrentPixels(device.Get(),context.Get(),textures.textures[8].Get(),expectedRgb);
+            generationHasFilteredOutput = filteredInput;
+            if (producerInput) {
+                Check(!previousSource || *previousSource != currentSource, "producer changes the actual current source color");
+                previousSource = currentSource;
+            }
+            ++acceptedFrames;
             if (rejectGuides) {
                 CaptureFrame rejected = frame;
                 rejected.expect_provider = false;
@@ -208,8 +241,9 @@ void Run(std::wstring_view mode)
             "rejected instances never select or retire a provider instance");
     }
     Check(beforeSrQueries == 0, "real Neo never used the EXE declaration substitute");
-    std::printf("neo product: frames=%u substitute_queries=%u filtered=%u producer_fixture=%u\n",
-        frameNumber,beforeSrQueries,filteredInput,producerInput);
+    Check(acceptedFrames == 6, "six scored current outputs across all dimension generations");
+    std::printf("neo product: frames=%u accepted=%u compile_warmup=%u substitute_queries=%u filtered=%u producer_fixture=%u\n",
+        frameNumber,acceptedFrames,compiledWarmupFrames,beforeSrQueries,filteredInput,producerInput);
     std::printf("PASS actual F6 V1 ABI and real Neo current-transfer SR pixels: %u checks\n",checks);
     // Vendor Shutdown1 and DLL teardown are separate from this input contract.
     ExitProcess(0);

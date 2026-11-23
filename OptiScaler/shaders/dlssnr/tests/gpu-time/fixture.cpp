@@ -125,6 +125,41 @@ void CheckEvidence(const DlssNrGpuTime::Evidence& e, Gpu& gpu, Recording& r, UIN
     }
 }
 void Cases(Gpu& gpu) {
+    {
+        using Scene = DlssNrGpuTime::SceneHistory;
+        using Point = DlssNrGpuTime::Point;
+        DlssNrGpuTime timer(gpu.device.Get(), "scene history", true);
+        Recording r(gpu.device.Get()), unrelated(gpu.device.Get());
+        for (const UINT64 dispatch : {1ull, 2ull, 3ull, 4ull, 64ull}) {
+            gpu.Start(timer, r, dispatch);
+            timer.MarkSceneHistory(r.list.Get()); // too early
+            Marks(timer, r.list.Get(), static_cast<unsigned>(Point::ResolveEnd));
+            timer.MarkSceneHistory(r.list.Get(), Scene::Detail); // end without begin
+            timer.MarkSceneHistory(unrelated.list.Get());
+            if (dispatch != 3) timer.MarkSceneHistory(r.list.Get());
+            timer.MarkSceneHistory(unrelated.list.Get(), Scene::Detail);
+            if (dispatch != 2) timer.MarkSceneHistory(r.list.Get(),
+                dispatch == 64 ? Scene::NotRecorded : Scene::Reconstruction);
+            timer.Mark(r.list.Get(), Point::ResolveEnd);
+            timer.MarkSceneHistory(r.list.Get(), Scene::Detail); // too late
+            timer.End(r.list.Get());
+            gpu.Submit(timer, r);
+            gpu.Wait();
+            timer.ReadGpuTime(gpu.queue.Get());
+            const auto fresh = timer.TakeFreshEvidence();
+            Check(fresh.size() == 1, "scene pair shares the total recording");
+            const auto& e = fresh.front();
+            CheckEvidence(e, gpu, r, dispatch, dispatch != 4);
+            const auto expected = dispatch == 1 ? Scene::Reconstruction :
+                dispatch == 64 ? Scene::NotRecorded : Scene::Absent;
+            Check(e.sceneHistory == expected, "only complete sampled scene pairs retain the recorded mode");
+            Check(e.sceneHistoryMs >= 0 && e.sceneHistoryMs <= e.intervalsMs[5], "scene pair is a subset of resolve");
+            if (expected == Scene::Absent) Check(e.sceneHistoryMs == 0, "absent scene never reports stale ticks");
+            r.Reset(timer, gpu.registry);
+        }
+        Hr(r.list->Close(), "close idle recording");
+        Hr(unrelated.list->Close(), "close unused recording");
+    }
     for (const bool profile : {false, true}) {
         DlssNrGpuTime timer(gpu.device.Get(), "test", profile);
         Recording r(gpu.device.Get()), unrelated(gpu.device.Get());

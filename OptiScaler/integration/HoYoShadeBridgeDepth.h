@@ -38,6 +38,7 @@ inline Input FromBridge(const interop::SharedInputReadRef& input, uint32_t width
         default: a.typedFormat = desc.Format; break;
         }
         a.stateKnown = a.directionKnown = true; a.reversed = reversed;
+        a.sharedShaderRead = true; // Same shared resource and reader used for the copy path.
         // NGX DX11 color/depth inputs share texture coordinates. Their common
         // top-left origin is preserved; no camera/FOV/linearization is invented.
         a.yFlipped = false;

@@ -6,8 +6,8 @@ source = (root / 'OptiScaler/shaders/dlssnr/DlssNr_Dx12.cpp').read_text(encoding
 out = root / 'build/common-core-tests'
 out.mkdir(parents=True, exist_ok=True)
 
-def guard(needle):
-    start = source.index(needle)
+def guard(needle, offset=0):
+    start = source.index(needle, offset)
     opening = source.index('{', start)
     depth = 1
     end = opening + 1
@@ -20,8 +20,14 @@ for name, needle in [('encode', 'if (!DispatchPass(cmdList, encodeParams'),
                      ('resize', 'if (!DispatchPass(cmdList, down, modelInput')]:
     (out / f'colour-{name}.inl').write_text(guard(needle), encoding='utf-8')
 start = source.index('composed = DispatchPass(cmdList, resolveParams')
-end = source.index('if (composed && CalibrationActive())', start)
-(out / 'colour-resolve.inl').write_text(source[start:end], encoding='utf-8')
+dispatch_end = source.index(';', start) + 1
+writeback = source.index('if (composed && targetSupportsUav)', dispatch_end)
+end = source.index('if (composed && CalibrationActive())', writeback)
+# The history fixture covers the history dispatch between resolve and writeback.
+# This fixture exercises the colour transaction's success/failure and commit.
+(out / 'colour-resolve.inl').write_text(
+    '\n'.join((source[start:dispatch_end], guard('if (!composed)', dispatch_end), source[writeback:end])),
+    encoding='utf-8')
 start = source.index('const bool targetSupportsUav =')
 end = source.index(';', start) + 1
 # Keep the descriptor's actual owner in the fixture too. Testing an input

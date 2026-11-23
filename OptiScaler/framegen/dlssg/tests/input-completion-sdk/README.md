@@ -27,6 +27,28 @@ It does not change foreground focus or synthesize input. The focused mode
 samples 120 source frames with a synthetic 16 ms cadence; default hidden mode
 samples 24. Neither measures game FPS or end-to-end Reflex latency.
 
+The synthetic moving-menu A/B uses the actual desktop output and requires the
+visible test window to be in the foreground during its 12-second startup wait.
+Click the generated test window when it appears. Run the same command for each
+mode so the fixed static glyphs and moving scanline are captured by DXGI Desktop
+Duplication:
+
+```powershell
+pwsh -NoProfile -File OptiScaler/framegen/dlssg/tests/input-completion-sdk/run.ps1 `
+  -RuntimeDirectory 'D:/path/to/streamline-starrail-2.13' -Menu off
+pwsh -NoProfile -File OptiScaler/framegen/dlssg/tests/input-completion-sdk/run.ps1 `
+  -RuntimeDirectory 'D:/path/to/streamline-starrail-2.13' -Menu zero
+pwsh -NoProfile -File OptiScaler/framegen/dlssg/tests/input-completion-sdk/run.ps1 `
+  -RuntimeDirectory 'D:/path/to/streamline-starrail-2.13' -Menu exact
+```
+
+`off` is the no-generation pixel baseline; `zero` submits the menu with zero
+motion and constant depth; `exact` supplies its known -24-pixel previous-frame
+vector as a positive control. `MENU_RESULT` separates SDK-reported extra
+frames from desktop pixels classified at the exact half-step (`midpoint_grid`).
+An unfocused run is explicitly `UNFOCUSED_SOURCE_ONLY` and cannot support an
+interpolation conclusion.
+
 Exit codes are preserved by `run.ps1`:
 
 | Exit | Meaning |

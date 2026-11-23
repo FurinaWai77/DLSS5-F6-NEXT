@@ -1,5 +1,9 @@
 #include "pch.h"
+#include <mods/textures/MiTextureStream.h>
 #include "D3D12_Hooks.h"
+#include <mods/zzmi/ZzmiDx12.h>
+#include <mods/zzmi/ZzmiCapture.h>
+#include <mods/gimi/MiGame.h>
 #include <with_dx12/with_dx12.h>
 #include <dlssnr/DlssNr_ExposureScan.h>
 
@@ -258,6 +262,87 @@ static void CALLBACK D3D12DebugCallback(D3D12_MESSAGE_CATEGORY Category, D3D12_M
 static void HookToDevice(ID3D12Device* InDevice);
 static void UnhookDevice();
 
+static bool IsZzmiProcess()
+{
+    static const bool zenless = gimi::runtime::GameFromExecutable(Util::ExePath().filename().wstring()) == gimi::runtime::Game::ZenlessZoneZero;
+    return zenless;
+}
+
+static void LogZzmiVertices(DWORD pid, UINT64 sequence, unsigned row, const zzmi::CaptureReport::Entry& entry)
+{
+    const auto& variants = entry.vertices;
+    LOG_INFO("ZZMI variants: pid={} sample={} row={} stored={} unlistedCalls={}", pid, sequence, row,
+             variants ? variants->size : 0, entry.unlistedVertexCalls);
+    if (!variants) return;
+    for (unsigned variant = 0; variant < variants->size; ++variant)
+    {
+        const auto& sample = variants->samples[variant];
+        const auto& pipeline = sample.draw.pipeline;
+        LOG_INFO("ZZMI vertex: pid={} sample={} row={} variant={} calls={} hash={:08X} vs={:08X} pso={} signature={} bindings={}",
+                 pid, sequence, row, variant, sample.calls, entry.draw.hash, pipeline ? pipeline->shaderHash : 0,
+                 pipeline ? magic_enum::enum_name(pipeline->origin) : std::string_view("unknown"),
+                 magic_enum::enum_name(pipeline ? pipeline->signature : zzmi::SignatureSource::Unknown),
+                 magic_enum::enum_name(pipeline ? pipeline->bindings : zzmi::BindingSource::Unknown));
+        for (unsigned slot = 0; slot < entry.draw.strides.size(); ++slot) if (entry.draw.known & (1u << slot))
+        {
+            const auto& stream = sample.draw.streams[slot];
+            LOG_INFO("ZZMI vb: pid={} sample={} row={} variant={} slot={} stride={} bytes={} owner={} serial={} offset={} heap={} flags={:X} placed={} priorFullCopy={} copySource={} copyBytes={} transition={} before={:X} after={:X}",
+                     pid, sequence, row, variant, slot, entry.draw.strides[slot], stream.bytes, zzmi::ViewIssueName(stream.issue),
+                     stream.resource, stream.offset, static_cast<unsigned>(stream.heap), static_cast<unsigned>(stream.flags), stream.placed,
+                     stream.fullCopy, stream.copySource, stream.copyBytes, stream.transition, static_cast<unsigned>(stream.before), static_cast<unsigned>(stream.after));
+        }
+        if (!pipeline) continue;
+        for (const auto& input : pipeline->elements)
+            LOG_INFO("ZZMI ia: pid={} sample={} row={} variant={} semantic={}{} slot={} format={} offset={} class={} step={} declaredMask={} readMask={}",
+                     pid, sequence, row, variant, input.name, input.index, input.slot, static_cast<unsigned>(input.format),
+                     input.offset, static_cast<unsigned>(input.classification), input.step, input.declaredMask, input.readMask);
+        for (const auto& binding : pipeline->resources)
+            LOG_INFO("ZZMI vs binding: pid={} sample={} row={} variant={} name={} reg={} space={} first={} count={} type={} cbufferBytes={}",
+                     pid, sequence, row, variant, binding.name, binding.registerClass, binding.space, binding.first, binding.count, binding.type, binding.bufferBytes);
+    }
+}
+
+static void LogZzmiCapture(const zzmi::CaptureReport& report) noexcept
+{
+    try
+    {
+        const auto pid = GetCurrentProcessId();
+        LOG_INFO("ZZMI capture: pid={} sample={} complete={} countFilter={} groups={} unknown={} overflow={} unlistedUnknown={}",
+                 pid, report.sequence, report.phase == zzmi::CapturePhase::Complete, report.filterCount, report.size,
+                 report.unknownViews, report.overflowCalls, report.unlistedUnknown);
+        const auto logRows = [&](const auto& rows, unsigned size) {
+            for (unsigned index = 0; index < size; ++index)
+            {
+                const auto& entry = rows[index]; const auto& draw = entry.draw;
+                LOG_INFO("ZZMI draw: pid={} sample={} result={} hash={:08X} first={} count={} base={} format={} viewBytes={} vbMask={:X} strides={},{},{},{},{},{},{},{} calls={} placed={} ambiguous={}",
+                         pid, report.sequence, zzmi::ViewIssueName(draw.issue), draw.hash, draw.first, draw.count, draw.base,
+                         static_cast<unsigned>(draw.format), draw.viewBytes, draw.known, draw.strides[0], draw.strides[1],
+                         draw.strides[2], draw.strides[3], draw.strides[4], draw.strides[5], draw.strides[6], draw.strides[7],
+                         entry.calls, draw.placed, draw.ambiguous);
+                if (draw.issue == zzmi::ViewIssue::None) LogZzmiVertices(pid, report.sequence, index, entry);
+            }
+        };
+        logRows(report.entries, report.size);
+        logRows(report.missing, report.missingSize);
+    }
+    catch (...) {}
+}
+
+static void NoteMiDeviceCreation(ID3D12Device* device)
+{
+    if (IsZzmiProcess()) zzmi::DeviceCreated(device, LogZzmiCapture);
+}
+
+static void NoteMiBuffer(HRESULT result, void** output, const D3D12_RESOURCE_DESC* desc,
+                         const D3D12_HEAP_PROPERTIES* properties, ID3D12Heap* placedHeap)
+{
+    if (FAILED(result) || !desc || desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        !output || !*output || !IsZzmiProcess() || (!properties && !placedHeap)) return;
+    Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+    if (SUCCEEDED(static_cast<IUnknown*>(*output)->QueryInterface(IID_PPV_ARGS(&buffer))))
+        zzmi::NoteBuffer(buffer.Get(), placedHeap ? placedHeap->GetDesc().Properties.Type : properties->Type, placedHeap != nullptr);
+}
+
 static inline D3D12_FILTER UpgradeToAF(D3D12_FILTER f)
 {
     // Skip point filter
@@ -463,6 +548,7 @@ static void TrackCreatedRootSignature(ID3D12RootSignature* rootSignature,
 
     if (trackHudfix)
         ResTrack_Dx12::RegisterRootSignature(rootSignature, desc);
+    if (IsZzmiProcess()) zzmi::NoteRootSignature(rootSignature, desc);
 }
 
 VALIDATE_HOOK(hkSetComputeRootSignature, PFN_SetComputeRootSignature)
@@ -1451,6 +1537,7 @@ VALIDATE_HOOK(hkD3D12CreateDevice, D3d12Proxy::PFN_D3D12CreateDevice)
 static HRESULT hkD3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid,
                                    void** ppDevice)
 {
+    if (mi::textures::Internal()) return o_D3D12CreateDevice(pAdapter, MinimumFeatureLevel, riid, ppDevice);
     // Private WithDx12 first-pair factory call only. Do not publish/capture or
     // initialize consumers of its seed; normal game creation stays unchanged.
     LOG_DEBUG("Adapter: {:X}, Level: {:X}, Caller: {}", (size_t) pAdapter, (UINT) MinimumFeatureLevel,
@@ -1528,10 +1615,16 @@ static HRESULT hkD3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Minimum
 
     LOG_DEBUG("o_D3D12CreateDevice result: {:X}", (UINT) result);
 
-    if (result == S_OK && ppDevice != nullptr && MinimumFeatureLevel != D3D_FEATURE_LEVEL_1_0_CORE && !nonPrimaryGpu)
+    const auto createdDevice = result == S_OK && ppDevice && MinimumFeatureLevel != D3D_FEATURE_LEVEL_1_0_CORE
+        ? static_cast<ID3D12Device*>(*ppDevice) : nullptr;
+    // ZZMI must observe object creation on the eventual game device even when
+    // the caller explicitly selects a secondary adapter. Bind drawing at the
+    // authenticated source Present, independently of the global GPU policy.
+    if (createdDevice) NoteMiDeviceCreation(createdDevice);
+
+    if (createdDevice && !nonPrimaryGpu)
     {
-        LOG_DEBUG("Device captured: {0:X}", (size_t) *ppDevice);
-        auto* const createdDevice = (ID3D12Device*) *ppDevice;
+        LOG_DEBUG("Device captured: {0:X}", (size_t) createdDevice);
 
         // The Vulkan bridge's D3D12 swapchain runs on its own device, which is what State holds while it is up. A device
         // the game makes after that (a Vulkan or dxvk game probing feature levels) is not the one the D3D12 side works on.
@@ -1616,6 +1709,7 @@ VALIDATE_HOOK(hkCreateDevice, PFN_CreateDevice)
 static HRESULT hkCreateDevice(ID3D12DeviceFactory* pFactory, IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel,
                               REFIID riid, void** ppDevice)
 {
+    if (mi::textures::Internal()) return o_CreateDevice(pFactory, pAdapter, MinimumFeatureLevel, riid, ppDevice);
     LOG_DEBUG("Adapter: {:X}, Level: {:X}, Caller: {}", (size_t) pAdapter, (UINT) MinimumFeatureLevel,
               Util::WhoIsTheCaller(_ReturnAddress()));
 
@@ -1711,6 +1805,7 @@ static HRESULT hkCreateDevice(ID3D12DeviceFactory* pFactory, IUnknown* pAdapter,
                 o_D3D12DeviceRelease(_intelD3D12Device);
         }
 
+        NoteMiDeviceCreation(createdDevice);
         HookToDevice(createdDevice);
         _d3d12Captured = true;
 
@@ -1914,7 +2009,7 @@ static HRESULT hkCreateCommittedResource(ID3D12Device* device, const D3D12_HEAP_
 
             LOG_DEBUG("IGDExtProxy::hkCreateCommittedResource result: {:X}", (UINT) result);
             _skipCommitedResource = false;
-
+            NoteMiBuffer(result, ppvResource, pDesc, pHeapProperties, nullptr);
             return result;
         }
     }
@@ -1922,6 +2017,8 @@ static HRESULT hkCreateCommittedResource(ID3D12Device* device, const D3D12_HEAP_
     const HRESULT created = o_CreateCommittedResource(device, pHeapProperties, HeapFlags, pDesc,
                                                       InitialResourceState, pOptimizedClearValue,
                                                       riidResource, ppvResource);
+
+    NoteMiBuffer(created, ppvResource, pDesc, pHeapProperties, nullptr);
 
     // Where the exposure scan sees the game's resources. Silent and cheap for everything that does
     // not match, and it does nothing at all unless Neural Rendering is running.
@@ -1952,13 +2049,14 @@ static HRESULT hkCreatePlacedResource(ID3D12Device* device, ID3D12Heap* pHeap, U
                                                             pOptimizedClearValue, riid, ppvResource);
             LOG_DEBUG("IGDExtProxy::hkCreatePlacedResource result: {:X}", (UINT) result);
             skipPlacedResource = false;
-
+            NoteMiBuffer(result, ppvResource, pDesc, nullptr, pHeap);
             return result;
         }
     }
 
     const HRESULT created = o_CreatePlacedResource(device, pHeap, HeapOffset, pDesc, InitialState,
                                                    pOptimizedClearValue, riid, ppvResource);
+    NoteMiBuffer(created, ppvResource, pDesc, nullptr, pHeap);
 
     if (SUCCEEDED(created) && ppvResource != nullptr)
         DlssNr::ExposureScan::NoteResource(pDesc, (ID3D12Resource*) *ppvResource);
@@ -2094,7 +2192,7 @@ static HRESULT hkCreateRootSignature(ID3D12Device* device, UINT nodeMask, const 
                                           State::Instance().activeFgInput == FGInput::Upscaler &&
                                           !config->FGDisableHUDFix.value_or_default();
 
-    if (!samplerOverride && !extendedStateRestore && !trackHudfixRootSignature)
+    if (!samplerOverride && !extendedStateRestore && !trackHudfixRootSignature && !IsZzmiProcess())
     {
         return o_CreateRootSignature(device, nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid,
                                      ppvRootSignature);

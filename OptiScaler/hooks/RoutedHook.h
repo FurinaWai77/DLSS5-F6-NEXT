@@ -23,6 +23,12 @@ class RoutedHook<Callback, MethodIndex, Domain, Result(*)(Args...)> final {
         const void* object;
     };
     inline static thread_local Frame* active = nullptr;
+    static bool ValidArguments(Args... args) {
+        if constexpr (requires { Domain::ValidArguments(args...); })
+            return Domain::ValidArguments(args...);
+        else
+            return true;
+    }
     template<bool Direct> static Result CallOriginal(Function original, Args... args) {
         if (!original) return static_cast<Result>(E_UNEXPECTED);
         if constexpr (std::is_void_v<Result>) {
@@ -47,6 +53,7 @@ class RoutedHook<Callback, MethodIndex, Domain, Result(*)(Args...)> final {
         else return std::get<0>(std::tuple<Args...>(args...));
     }
     template<size_t Index> static Result Thunk(Args... args) {
+        if (!ValidArguments(args...)) return static_cast<Result>(E_INVALIDARG);
         auto call = hooks.Acquire(Index);
         const auto original = call.Get();
         if (!original) return static_cast<Result>(E_UNEXPECTED);
@@ -77,6 +84,7 @@ public:
         hooks.AppendSlots(slots);
     }
     Result operator()(Args... args) const {
+        if (!ValidArguments(args...)) return static_cast<Result>(E_INVALIDARG);
         struct Suppress {
             Suppress() { ++RoutedDepth<Domain>; }
             ~Suppress() { --RoutedDepth<Domain>; }

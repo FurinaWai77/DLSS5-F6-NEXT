@@ -194,7 +194,7 @@ int main(){try {
         f.Bind(sourceView.Get(),bloomView.Get(),originalRt.Get(),8);f.SetConstant(0);
         ID3D11ShaderResourceView* inputs[]{depthView.Get(),motionView.Get(),sourceView.Get()};f.context->PSSetShaderResources(0,3,inputs);
         Profile profile;profile.colorSlot=2;profile.depthSlot=0;profile.motionSlot=1;profile.jitterSlot=0;profile.jitterOffsetX=0;profile.jitterOffsetY=4;profile.jitterScaleX=profile.jitterScaleY=profile.motionScaleX=profile.motionScaleY=1;
-        PassDx11 pass(f.device.Get(),f.context.Get());Demand(pass.Begin(profile,{Stage::Pixel,3},true),pass);
+        PassDx11 pass(f.device.Get(),f.context.Get());Demand(pass.Begin(profile,{Stage::Pixel,3}),pass);
         // Original TAA/history stays low resolution and is never overwritten by SR.
         consumer::Chain chain(f.context.Get());chain.Reset(original.Get());
         f.SetConstant(.5f);

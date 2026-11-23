@@ -49,7 +49,7 @@ def check_sources(dictionary):
     paths = [MENU / name for name in (
         "menu_common.cpp", "GuideDiagnosticsMenu.cpp", "NextgenNrLayers.h", "HoYoShadeControls.h",
         "NextgenLookControls.h", "NextgenF5Panels.h", "NextgenUi.cpp", "MenuPages.h")]
-    paths += [ROOT / "OptiScaler/dlssnr/DlssNr_Menu.cpp", ROOT / "OptiScaler/uid/DrawUidPanel.h"]
+    paths += [ROOT / "OptiScaler/dlssnr/DlssNr_Menu.cpp"]
     paths += [ROOT / "OptiScaler" / name for name in (
         "native/NativeDriver.cpp", "native/NativeDriverDx11.cpp", "native/NativeDriverDx12.cpp",
         "native/NativeDriverVk.cpp", "resource_tracking/GenericDepth_Dx11.cpp",

@@ -196,7 +196,7 @@
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderOutputFile>$(IntDir)$(TargetName).pch</PrecompiledHeaderOutputFile>
-      <AdditionalOptions>/w34996 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /w34996 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -231,7 +231,7 @@
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
-      <AdditionalOptions>/w34996 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /w34996 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -290,7 +290,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
       <PrecompiledHeader>Use</PrecompiledHeader>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <AdditionalOptions>/w34996 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /w34996 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -342,8 +342,10 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="inputs\taa\TaaTemporalEvidenceDx11.h" />
     <ClInclude Include="inputs\taa\TaaConstantBuffer.h" />
     <ClInclude Include="inputs\taa\TaaPassDx11.h" />
+    <ClInclude Include="inputs\taa\TaaSharedInputsDx11.h" />
     <ClInclude Include="inputs\taa\TaaDepthStencilDx11.h" />
     <ClInclude Include="inputs\taa\TaaInputDx11.h" />
+    <ClInclude Include="inputs\taa\TaaFrameTiming.h" />
     <ClCompile Include="inputs\taa\TaaInputDx11.cpp" />
     <ClInclude Include="inputs\NeoBeforeSrV1.h" />
     <ClInclude Include="inputs\BeforeSrInput.h" />
@@ -370,6 +372,10 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="upscalers\FeatureTransition.h" />
     <ClInclude Include="inputs\FG\UpscalerFrameParameters.h" />
     <ClInclude Include="framegen\dlssg\DlssgOptionsPolicy.h" />
+    <ClInclude Include="framegen\dlssg\DlssgGameInterface.h" />
+    <ClInclude Include="hooks\FactoryHookTarget.h" />
+    <ClInclude Include="menu\PresentQueue.h" />
+    <ClInclude Include="upscalers\Dx11BridgeStateGuard.h" />
     <ClInclude Include="shaders\dlssnr\SceneGuideContract.h" />
   </ItemGroup>
   <ItemGroup>
@@ -707,6 +713,10 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dllmain.h" />
     <ClInclude Include="menu\menu_dx_base.h" />
     <ClInclude Include="menu\menu_common.h" />
+    <ClInclude Include="menu\MiModPicker.h" />
+    <ClInclude Include="menu\MiPreviewCache.h" />
+    <ClInclude Include="menu\MiRocketCards.h" />
+    <ClInclude Include="menu\F6Motion.h" />
     <ClInclude Include="menu\NextgenUi.h" />
     <ClInclude Include="menu\MenuInputPolicy.h" />
     <ClInclude Include="menu\menu_dx11.h" />
@@ -764,7 +774,9 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="gpu_time\GpuTime_Dx12.cpp" />
     <ClCompile Include="hooks\Amdxc64_Hooks.cpp" />
     <ClCompile Include="framegen\FinalOutputEndpoint.cpp" />
-    <ClCompile Include="framegen\dlssg\DLSSG_Dx12.cpp" />
+    <ClCompile Include="framegen\dlssg\DLSSG_Dx12.cpp">
+      <PreprocessorDefinitions Condition="'$(F6PresentationProbe)'=='true'">F6_PRESENTATION_PROBE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="framegen\dlssg\Kcd2Hdr.cpp" />
     <ClCompile Include="framegen\ffx\FSRFG_Dx12.cpp" />
     <ClCompile Include="framegen\IFGFeature.cpp" />
@@ -1082,6 +1094,25 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="dlssnr\DlssNr_LutStatus.cpp" />
     <ClCompile Include="dlssnr\DlssNr_Proxy.cpp" />
     <ClCompile Include="dlssnr\DlssNr_Menu.cpp" />
+    <ClCompile Include="dlssnr\NrNvfp4.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="dlssnr\NrNvfp4.h" />
+    <ClCompile Include="dlssnr\nvfp4\NrFfnV2.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="dlssnr\nvfp4\NrFfnV2.h" />
+    <ClCompile Include="dlssnr\nvfp4\NrSwin4.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="dlssnr\nvfp4\NrSwin4.h" />
+    <ClCompile Include="dlssnr\nvfp4\NrNet4.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="dlssnr\nvfp4\NrNet4.h" />
+    <ClInclude Include="dlssnr\NrModelSelection.h" />
+    <ClInclude Include="dlssnr\nvfp4\NrUploadLifetime.h" />
+    <ClInclude Include="dlssnr\nvfp4\NrAssetLayout.h" />
     <ClCompile Include="dlssnr\DlssNrNative.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -1114,6 +1145,9 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="OptiScaler.rc" />
+    <ResourceCompile Include="mods\zzmi\ZzmiBuiltin.rc" />
+    <ClCompile Include="mods\zzmi\ZzmiBuiltin.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\zzmi\ZzmiSkinning.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
   </ItemGroup>
   <ItemGroup>
     <None Include="shaders\magnifier\precompile\Magnifier_Shader_Vk.spv" />
@@ -1135,6 +1169,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="integration\HoYoShadeCorePaths.h" />
     <ClInclude Include="integration\HoYoShadeCoreLoad.h" />
     <ClInclude Include="integration\HoYoShadeDepth.h" />
+    <ClInclude Include="integration\HoYoShadeGpuTiming.h" />
     <ClCompile Include="integration\HoYoShadeOwnedRuntime.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <PreprocessorDefinitions>HOYOSHADE_OWNED_RUNTIME_STANDALONE;HOYOSHADE_OWNED_RUNTIME_PRODUCT_LOGGING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
@@ -1167,9 +1202,11 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="mods\gimi\GimiConfig.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
-    <ClCompile Include="mods\gimi\GimiPlan.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
-    <ClCompile Include="mods\gimi\GimiCommands.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\gimi\GimiHostConfig.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\gimi\GimiPlan.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader><FloatingPointModel>Precise</FloatingPointModel></ClCompile>
+    <ClCompile Include="mods\gimi\GimiCommands.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader><FloatingPointModel>Precise</FloatingPointModel></ClCompile>
     <ClCompile Include="mods\gimi\GimiUserState.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\gimi\MiRocketCatalog.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiIdentity.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiFormats.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiDds.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
@@ -1178,9 +1215,23 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="mods\gimi\GimiNativeOverlay.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiDrawCache.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiDx11Executor.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\gimi\GimiBufferCompute.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiFormatText.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiTextRender.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiRuntime.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\textures\MiTextureCatalog.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\textures\MiTexturePayload.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\textures\MiTextureStream.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\textures\MiTextureStorage.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories Condition="'$(MiDirectStorageInclude)' != ''">$(MiDirectStorageInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions Condition="'$(MiDirectStorageInclude)' != ''">MI_DIRECTSTORAGE_SDK;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="mods\zzmi\ZzmiMesh.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\zzmi\ZzmiOverlay.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\zzmi\ZzmiMaterial.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\zzmi\ZzmiVertexContract.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\zzmi\ZzmiDx12.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiShaderSource.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiShaderTools.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiDxbcBridge.cpp">
@@ -1420,11 +1471,21 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="mods\gimi\GimiOutlineContract.h" />
     <ClInclude Include="mods\gimi\GimiDxbcBridge.h" />
     <ClInclude Include="mods\gimi\GimiConfig.h" />
+    <ClInclude Include="mods\gimi\GimiHostConfig.h" />
+    <ClInclude Include="mods\gimi\GimiResourceTypes.h" />
+    <ClInclude Include="mods\gimi\GimiDx11Plan.h" />
+    <ClInclude Include="mods\gimi\GimiCaptureDiagnostics.h" />
     <ClInclude Include="mods\gimi\GimiPlan.h" />
     <ClInclude Include="mods\gimi\GimiCommands.h" />
     <ClInclude Include="mods\gimi\GimiUserState.h" />
+    <ClInclude Include="mods\gimi\MiRocketCatalog.h" />
+    <ClInclude Include="mods\gimi\GimiSelection.h" />
+    <ClInclude Include="mods\gimi\GimiSelectionPlan.h" />
     <ClInclude Include="mods\gimi\GimiExpression.h" />
+    <ClInclude Include="mods\gimi\GimiExpressionParser.h" />
+    <ClInclude Include="mods\gimi\GimiCompileDiagnostic.h" />
     <ClInclude Include="mods\gimi\GimiIdentity.h" />
+    <ClInclude Include="mods\gimi\GimiIndexContent.h" />
     <ClInclude Include="mods\gimi\GimiFormats.h" />
     <ClInclude Include="mods\gimi\GimiDds.h" />
     <ClInclude Include="mods\gimi\GimiResources.h" />
@@ -1434,8 +1495,15 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="mods\gimi\GimiDrawCache.h" />
     <ClInclude Include="mods\gimi\GimiDx11Resources.h" />
     <ClInclude Include="mods\gimi\GimiDx11Executor.h" />
+    <ClInclude Include="mods\gimi\GimiDx11Raster.h" />
+    <ClInclude Include="mods\gimi\GimiBufferCompute.h" />
     <ClInclude Include="mods\gimi\GimiFormatText.h" />
     <ClInclude Include="mods\gimi\GimiRuntime.h" />
+    <ClInclude Include="mods\MiWorkLane.h" />
+    <ClInclude Include="mods\textures\MiTextureCatalog.h" />
+    <ClInclude Include="mods\textures\MiTexturePayload.h" />
+    <ClInclude Include="mods\textures\MiTextureStorage.h" />
+    <ClInclude Include="mods\textures\MiTextureStream.h" />
     <ClInclude Include="mods\gimi\GimiPresentSource.h" />
     <ClInclude Include="mods\gimi\GimiShaderSource.h" />
   </ItemGroup>

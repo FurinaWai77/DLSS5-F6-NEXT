@@ -1519,6 +1519,9 @@ KeyboardFrame CaptureKeyboardFrame()
     out.owner = _state.TargetHwnd; out.focused = _state.Focused;
     out.valid = out.owner != nullptr;
     for (unsigned i = 0; i < out.down.size(); ++i) out.down[i] = _state.Keys[i].Down;
+    constexpr int mouseKeys[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+    for (std::size_t button = 0; button < std::size(mouseKeys); ++button)
+        out.down[mouseKeys[button]] = _state.MouseButtons[button].Down;
     return out;
 }
 

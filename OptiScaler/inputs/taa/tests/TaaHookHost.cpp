@@ -33,7 +33,17 @@ ID3D11Device* fixtureDevice=nullptr;
 void Hr(HRESULT result,const std::source_location at=std::source_location::current()) {
     if(SUCCEEDED(result))return;
     std::fprintf(stderr,"graphics fixture API failed: line=%u hr=%08lX\n",at.line(),static_cast<unsigned long>(result));
-    if(fixtureDevice)std::fprintf(stderr,"device removed reason=%08lX\n",static_cast<unsigned long>(fixtureDevice->GetDeviceRemovedReason()));
+    if(fixtureDevice) {
+        std::fprintf(stderr,"device removed reason=%08lX\n",static_cast<unsigned long>(fixtureDevice->GetDeviceRemovedReason()));
+        ComPtr<ID3D11InfoQueue> messages;
+        if(SUCCEEDED(fixtureDevice->QueryInterface(IID_PPV_ARGS(&messages))))
+            for(UINT64 i=0;i<messages->GetNumStoredMessages();++i){
+                SIZE_T bytes=0;messages->GetMessage(i,nullptr,&bytes);std::vector<unsigned char> storage(bytes);
+                auto* m=reinterpret_cast<D3D11_MESSAGE*>(storage.data());
+                if(SUCCEEDED(messages->GetMessage(i,m,&bytes))&&m->Severity<=D3D11_MESSAGE_SEVERITY_WARNING)
+                    std::fprintf(stderr,"D3D11 VALIDATION: %s\n",m->pDescription);
+            }
+    }
     throw std::runtime_error("graphics fixture API failed");
 }
 void GeometryEvidence(ID3D11Buffer* buffer,ID3D11InputLayout* layout,unsigned frame) {
@@ -66,6 +76,9 @@ int wmain(int argc,wchar_t** argv) {
         Check(factoryRoute==L"default"||factoryRoute==L"native"||factoryRoute==L"wrapped","known factory route");
         const bool explicitFactory=factoryRoute!=L"default";
         const std::wstring mode=argv[1];
+        const bool hdrHistory=std::filesystem::exists("hdr-history.fixture");
+        const bool modelPixels=std::filesystem::exists("model-input.rgba16f");
+        Check(!modelPixels||(!hdrHistory&&mode==L"pixel-source-nr"),"model pixels use the isolated static source-NR route");
         const auto floatCase=before_sr_float::Find(mode);
         if(mode.starts_with(L"auto-packed"))return RunPackedHook(mode);
         const bool observationJoined=mode==L"auto-observation-joined";
@@ -129,7 +142,7 @@ float4 temporal(float2 position) {
         const auto hash=DrawObservationDx11::ShaderByteHash(selected->GetBufferPointer(),selected->GetBufferSize());
         std::ofstream profile("taa-profile.ini");
         profile<<"[TAA.Profile]\nSchema=1\nStage="<<(compute?"compute":"pixel")<<"\nShaderHash="<<std::hex<<std::setw(16)<<std::setfill('0')<<hash
-            <<"\nColorSlot=2\nDepthSlot=0\nMotionSlot=1\nOutputSlot=0\nMotionEncoding=linear\nMotionUnits=pixels\nMotionScaleX=1\nMotionScaleY=1\nMotionJittered=false\nJitterSlot=0\nJitterOffsetX=0\nJitterOffsetY=4\nJitterUnits=pixels\nJitterScaleX=1\nJitterScaleY=1\nDepthInverted=false\nHDR=false\nHistory=preserve-original\nThreadsX=8\nThreadsY=8\n";
+            <<"\nColorSlot=2\nDepthSlot=0\nMotionSlot=1\nOutputSlot=0\nMotionEncoding=linear\nMotionUnits=pixels\nMotionScaleX=1\nMotionScaleY=1\nMotionJittered=false\nJitterSlot=0\nJitterOffsetX=0\nJitterOffsetY=4\nJitterUnits=pixels\nJitterScaleX=1\nJitterScaleY=1\nDepthInverted=false\nHDR="<<(hdrHistory?"true":"false")<<"\nHistory=preserve-original\nThreadsX=8\nThreadsY=8\n";
         if(fullsize)profile<<"OutputRoute=observe-upscale\n";
         profile.close();
         const auto module=LoadLibraryW(L"OptiScaler.dll");Check(module!=nullptr,"load actual isolated F6 DLL");
@@ -161,12 +174,12 @@ float4 temporal(float2 position) {
                 Check(factoryRoute==L"wrapped"?SUCCEEDED(query):query==E_NOINTERFACE,"actual public factory route identity");
                 std::printf("PASS actual public factory route: %ls wrapped=%s hwnd=%p\n",factoryRoute.c_str(),wrapper?"true":"false",window);
             }
-            Hr(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,matrixPost?D3D11_CREATE_DEVICE_DEBUG:0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context));
+            Hr(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,(matrixPost||hdrHistory)?D3D11_CREATE_DEVICE_DEBUG:0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context));
             DXGI_SWAP_CHAIN_DESC1 desc{};desc.Width=desc.Height=present;desc.Format=chainDesc.BufferDesc.Format;
             desc.BufferCount=desc.SampleDesc.Count=1;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT|DXGI_USAGE_SHADER_INPUT;
             desc.SwapEffect=DXGI_SWAP_EFFECT_DISCARD;ComPtr<IDXGISwapChain1> interop;
             Hr(factory->CreateSwapChainForHwnd(device.Get(),window,&desc,nullptr,nullptr,&interop));Hr(interop.As(&chain));
-        } else Hr(D3D11CreateDeviceAndSwapChain(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,matrixPost?D3D11_CREATE_DEVICE_DEBUG:0,nullptr,0,D3D11_SDK_VERSION,&chainDesc,&chain,&device,nullptr,&context));
+        } else Hr(D3D11CreateDeviceAndSwapChain(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,(matrixPost||hdrHistory)?D3D11_CREATE_DEVICE_DEBUG:0,nullptr,0,D3D11_SDK_VERSION,&chainDesc,&chain,&device,nullptr,&context));
         fixtureDevice=device.Get();
         const auto texture=[&](unsigned size,DXGI_FORMAT format,UINT extraBindings=D3D11_BIND_UNORDERED_ACCESS) {
             D3D11_TEXTURE2D_DESC d{};d.Width=d.Height=size;d.Format=format;d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
@@ -190,6 +203,13 @@ float4 temporal(float2 position) {
                 const auto at=(size_t(y)*render+x)*4;for(unsigned c=0;c<3;++c)pixels[at+c]=value;pixels[at+3]=0x3c00;
             }
             context->UpdateSubresource(inputs[2].Get(),0,nullptr,pixels.data(),render*8,0);
+        }
+        std::vector<unsigned char> modelSource;
+        if(modelPixels) {
+            std::ifstream input("model-input.rgba16f",std::ios::binary);
+            modelSource.assign(std::istreambuf_iterator<char>(input),{});
+            Check(modelSource.size()==size_t(render)*render*8,"exact 256x256 RGBA16F model input");
+            context->UpdateSubresource(inputs[2].Get(),0,nullptr,modelSource.data(),render*8,0);
         }
         auto previousColor=texture(output,DXGI_FORMAT_R16G16B16A16_FLOAT);ComPtr<ID3D11ShaderResourceView> previousView;Hr(device->CreateShaderResourceView(previousColor.Get(),nullptr,&previousView));
         ComPtr<ID3D11RenderTargetView> previousRtv;Hr(device->CreateRenderTargetView(previousColor.Get(),nullptr,&previousRtv));const float previousValue[]{.25f,.25f,.25f,1};context->ClearRenderTargetView(previousRtv.Get(),previousValue);
@@ -321,17 +341,31 @@ float4 temporal(float2 position) {
             const auto values=before_sr_float::Decode(pixelBytes,d.Format);
             context->Unmap(staging.Get(),0);return values;
         };
-        unsigned checked=0,gray=0,magenta=0,greenHistory=0,rejectedJitter=0;
-        const unsigned frames=continuity?72:sourceReturn?72:extentRaster?145:timed?97:depthCoverage==4?326:24;
+        unsigned checked=0,gray=0,magenta=0,greenHistory=0,rejectedJitter=0,hdrCurrent=0;
+        std::array<float,2> hdrLuma{};
+        std::ofstream hdrTrace;
+        if(hdrHistory) { hdrTrace.open("hdr-pixels.csv"); hdrTrace << "frame,source,r,g,b,a\n"; hdrTrace.precision(9); }
+        const unsigned frames=hdrHistory?96:continuity?72:sourceReturn?72:extentRaster?145:timed?97:depthCoverage==4?326:std::filesystem::exists("nvfp4.fixture")?48:24;
         unsigned sourceBefore=0,sourceAfter=0,deliveredGray=0,recoveryLearning=0,directionalFrames=0,continuityGap=0,matrixVerified=0,matrixMismatches=0;
         std::array<float,4> lastDirections{};
         const auto captureStart=std::chrono::steady_clock::now();
+        ComPtr<ID3D11Query> warmupCompletion;
+        const D3D11_QUERY_DESC warmupDesc{D3D11_QUERY_EVENT,0};
+        Hr(device->CreateQuery(&warmupDesc,&warmupCompletion));
         unsigned floatPhase=0,floatConsecutive=0,floatVerified=0;
         const auto floatDeadline=GetTickCount64()+25000;
         for(unsigned frame=0;floatCase?(floatPhase<3&&GetTickCount64()<floatDeadline):frame<frames;++frame) {
             const bool absent=continuity&&frame>=24&&frame<32;
             const bool jitterGap=continuity&&frame==44;
             const bool consumerGap=continuity&&fullsize&&frame==56;
+            if(hdrHistory) {
+                context->ClearState();
+                ComPtr<ID3D11RenderTargetView> sourceView;
+                Hr(device->CreateRenderTargetView(inputs[2].Get(),nullptr,&sourceView));
+                const float value=(frame/12)%2?.55f:.45f;
+                const float colour[]{value,value,value,1};
+                context->ClearRenderTargetView(sourceView.Get(),colour);
+            }
             std::optional<before_sr_float::Pixels> floatSource;
             if(floatCase) {
                 context->ClearState();
@@ -453,6 +487,18 @@ float4 temporal(float2 position) {
                 }
             }
             Hr(chain->Present(0,0));
+            if(frame==5&&!floatCase) {
+                // The fixture starts exact per-frame assertions next frame.
+                // Retire its own warmup submissions on this actual context;
+                // product slots still use their own events and keep Busy refusal.
+                context->End(warmupCompletion.Get());context->Flush();
+                BOOL complete=FALSE;const auto deadline=GetTickCount64()+10000;
+                HRESULT status=S_FALSE;
+                while((status=context->GetData(warmupCompletion.Get(),&complete,sizeof(complete),0))==S_FALSE) {
+                    Check(GetTickCount64()<deadline,"fixture warmup GPU completion deadline");Sleep(1);
+                }
+                Hr(status);Check(complete!=FALSE,"fixture warmup GPU event completed");
+            }
             if(fullsize&&(frame==0||frame==1||frame==6))GeometryEvidence(presentVertices.Get(),presentLayout.Get(),frame);
             if(floatCase) {
                 const auto currentSource=before_sr_float::Read(device.Get(),context.Get(),inputs[2].Get());
@@ -498,6 +544,17 @@ float4 temporal(float2 position) {
                     if(frame>=54)++sourceAfter;
                 }
                 if(sourceReturn&&frame>=48&&frame<54&&std::isfinite(out[0])&&out[0]>.05f&&out[0]<.7f&&std::abs(out[0]-out[1])<.03f&&std::abs(out[0]-out[2])<.03f)++recoveryLearning;
+                if(hdrHistory) {
+                    hdrTrace << frame << ',' << ((frame/12)%2?.55f:.45f) << ','
+                             << out[0] << ',' << out[1] << ',' << out[2] << ',' << out[3] << std::endl;
+                    const auto source=read(inputs[2].Get());
+                    const float value=(frame/12)%2?.55f:.45f;
+                    Check(std::abs(source[0]-value)<.001f&&source[0]==source[1]&&source[1]==source[2]&&source[3]==1,
+                          "HDR source remains in its current original colour domain");
+                    const bool finite=std::all_of(out.begin(),out.end(),[](float v){return std::isfinite(v);});
+                    if(finite&&out[0]>.05f&&out[0]<16&&out[1]>.05f&&out[1]<16&&out[2]>.05f&&out[2]<16&&out[3]==1)++hdrCurrent;
+                    if(frame>=48&&frame%12==11)hdrLuma[(frame/12)%2]=(out[0]+out[1]+out[2])/3;
+                }
                 if(out[0]>.95f&&out[1]<.05f&&out[2]>.95f)++magenta;
                 if(aux[0]==0&&aux[1]==1&&aux[2]==0)++greenHistory;
                 if(alternate&&frame==8&&out[0]==1&&out[1]==0&&out[2]==1)++rejectedJitter;
@@ -585,6 +642,28 @@ float4 temporal(float2 position) {
         }
         else if(opaqueConsumer) {Check(gray==checked,"opaque submissions retain original-target SR rather than permanently withholding it");std::printf("PASS opaque consumer cancellation retains current target output: frames=%u\n",gray);}
         else if(fullsize) {if(pattern){Check(directionalFrames==checked,"directional output remains current on every measured frame");std::printf("PASS directional source and final consumer pixels: frames=%u top=%f bottom=%f left=%f right=%f flip=%d replay=%d\n",directionalFrames,lastDirections[0],lastDirections[1],lastDirections[2],lastDirections[3],patternFlip,postReplay);}Check(deliveredGray==checked&&magenta==checked,"actual consumer gets full-size SR while original low TAA remains untouched");std::printf("PASS actual full-size consumer pixels: render=%u output=%u delivered=%u replay=%d static_default_vb=true\n",render,present,deliveredGray,postReplay);}
+        else if(hdrHistory) {
+            Check(hdrCurrent==checked&&magenta==0,"HDR NR returns finite current output and preserves alpha on every checked frame");
+            Check(hdrLuma[1]>hdrLuma[0]+.015f,"HDR output follows actual current scene brightness changes");
+            std::printf("PASS actual HDR Source NR current output: frames=%u low=%f high=%f alpha=true source_unchanged=true\n",hdrCurrent,hdrLuma[0],hdrLuma[1]);
+        }
+        else if(modelPixels) {
+            const auto source=before_sr_float::Read(device.Get(),context.Get(),inputs[2].Get());
+            Check(source.bytes==modelSource,"actual model test preserves every source byte");
+            const auto pixels=before_sr_float::Read(device.Get(),context.Get(),target.Get());
+            Check(pixels.width==render&&pixels.height==render&&pixels.format==DXGI_FORMAT_R16G16B16A16_FLOAT,
+                  "actual model test returns the complete typed output");
+            for(unsigned y=0;y<pixels.height;++y)for(unsigned x=0;x<pixels.width;++x) {
+                const auto value=pixels.At(x,y);
+                Check(std::all_of(value.begin(),value.end(),[](float v){return std::isfinite(v);}),"model output is finite");
+                Check(value[3]==1,"model output preserves alpha");
+            }
+            std::ofstream dump("model-output.rgba16f",std::ios::binary);
+            dump.write(reinterpret_cast<const char*>(pixels.bytes.data()),static_cast<std::streamsize>(pixels.bytes.size()));
+            dump.close();Check(bool(dump),"complete model output readback saved");
+            std::printf("PASS actual Source NR model pixels: width=%u height=%u bytes=%zu source_unchanged=true\n",
+                        pixels.width,pixels.height,pixels.bytes.size());
+        }
         else if(replacing) Check(gray==checked,"actual TAA Hook -> selected SR -> gray copyback on every checked frame");
         else Check(magenta==checked,"off/discover/no-output must preserve original magenta on every checked frame");
         if(matrixPost){Check(matrixVerified==checked&&matrixMismatches==0,"every measured exact matrix/postprocess frame matched the independent oracle");std::printf("PASS exact PS6CA VSF1CE matrix and multi-texture oracle: frames=%u noise_branch=true\n",matrixVerified);}

@@ -119,6 +119,10 @@ void EvaluateBeforeUpscale(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Paramet
 
 // The settings panel, drawn inside OptiScaler's menu.
 void RenderMenu(::Config* config, float menuResScale, MenuPages::Page page);
+// Optical F5Low fallback upscaler-input section, embedded inside the SR page.
+void RenderF5LowInUpscaler(::Config* config, bool defaultOpen);
+// Flush release-to-commit controls before the menu saves or closes.
+void CommitPendingMenuEdits();
 
 // The main menu's header line for the native modes (Optical F5Low), by the rule in menu/HeaderBanner.h. True when it
 // drew the line and its button, false when the line is the menu's own (a game's feature, or no offer to make).

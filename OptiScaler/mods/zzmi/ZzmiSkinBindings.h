@@ -1,0 +1,227 @@
+#pragma once
+
+#include "ZzmiBufferRanges.h"
+#include <bitset>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+
+namespace zzmi
+{
+inline constexpr GUID VolatileLayoutId{0xd847ba07,0x0871,0x403e,{0xb3,0x2d,0x8d,0x00,0xb7,0x88,0x00,0xc2}};
+inline constexpr GUID SkinRootId{0x8d5ae3b2,0x0f6d,0x4fca,{0x88,0x49,0xf9,0xc8,0x96,0xad,0xd2,0x20}};
+inline constexpr GUID ReadOnlyGraphicsRootId{0x83c472b3,0xba3f,0x4a25,{0xae,0xba,0x00,0xcf,0xdf,0x56,0x6f,0x9c}};
+inline constexpr UINT SkinProducerCrc = 0xED1F63C4;
+inline constexpr UINT BodyVertexStride = 40, MatrixStride = 64;
+
+// ED1F63C4 reads its structured palette at t2 and writes the current IA stream at u0.
+inline bool DescribeSkinProducer(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc) noexcept
+{
+    const auto match = [](const auto& layout) {
+        if (layout.NumParameters != 2 || layout.NumStaticSamplers || layout.Flags) return false;
+        const auto& inputs = layout.pParameters[0];
+        const auto& output = layout.pParameters[1];
+        if (inputs.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
+            output.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
+            inputs.ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL || output.ShaderVisibility != D3D12_SHADER_VISIBILITY_ALL ||
+            inputs.DescriptorTable.NumDescriptorRanges != 2 || output.DescriptorTable.NumDescriptorRanges != 1) return false;
+        const auto at = [](const auto& range, auto type, UINT count, UINT offset) {
+            return range.RangeType == type && range.NumDescriptors == count && !range.BaseShaderRegister &&
+                !range.RegisterSpace && (range.OffsetInDescriptorsFromTableStart == offset ||
+                    range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND);
+        };
+        return at(inputs.DescriptorTable.pDescriptorRanges[0], D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0) &&
+            at(inputs.DescriptorTable.pDescriptorRanges[1], D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 3) &&
+            at(output.DescriptorTable.pDescriptorRanges[0], D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
+    };
+    switch (desc.Version)
+    {
+    case D3D_ROOT_SIGNATURE_VERSION_1_0: return match(desc.Desc_1_0);
+    case D3D_ROOT_SIGNATURE_VERSION_1_1: return match(desc.Desc_1_1);
+    case D3D_ROOT_SIGNATURE_VERSION_1_2: return match(desc.Desc_1_2);
+    default: return false;
+    }
+}
+
+struct SkinBufferView
+{
+    std::weak_ptr<BufferSource> source;
+    UINT64 first = 0;
+    UINT count = 0, stride = 0;
+    bool writable = false;
+};
+
+struct SkinDescriptorHeap
+{
+    SIZE_T cpu;
+    UINT64 gpu;
+    UINT count, increment;
+    std::unordered_map<UINT, SkinBufferView> views;
+    static constexpr UINT PageSize = 1024;
+    struct Page
+    {
+        Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+        std::bitset<PageSize> initialized;
+    };
+    std::unordered_map<UINT, Page> pages;
+
+    std::optional<UINT> Slot(UINT64 start, UINT64 handle) const noexcept
+    {
+        if (handle < start) return {};
+        const auto delta = handle - start;
+        if (delta % increment || delta / increment >= count) return {};
+        return static_cast<UINT>(delta / increment);
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE Mirror(UINT slot) const noexcept
+    {
+        const auto found = pages.find(slot / PageSize);
+        if (found == pages.end() || !found->second.heap || !found->second.initialized[slot % PageSize]) return {};
+        return {found->second.heap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(slot % PageSize) * increment};
+    }
+};
+
+class SkinDescriptors
+{
+    using Key = std::pair<ID3D12Device*, SIZE_T>;
+    std::mutex mutex_;
+    std::map<Key, std::weak_ptr<SkinDescriptorHeap>> heaps_;
+    struct Location { std::shared_ptr<SkinDescriptorHeap> heap; UINT slot = 0; };
+    Location Find(ID3D12Device* device, SIZE_T handle) const
+    {
+        const auto upper = heaps_.upper_bound({device, handle});
+        if (upper == heaps_.begin()) return {};
+        const auto entry = std::prev(upper);
+        if (entry->first.first != device) return {};
+        auto heap = entry->second.lock();
+        if (heap) if (const auto slot = heap->Slot(heap->cpu, handle)) return {std::move(heap), *slot};
+        return {};
+    }
+    static void Write(SkinDescriptorHeap& heap, UINT slot, const SkinBufferView& view)
+    {
+        if (view.count) heap.views.insert_or_assign(slot, view);
+        else heap.views.erase(slot);
+    }
+    // D3D12 only allows descriptor copies from CPU-only heaps. Keep a CPU
+    // copy for the lifetime of the shader-visible heap. A package can start
+    // using descriptors the game populated before activation or reloading.
+    template<class Copy> static void WriteMirror(ID3D12Device* device, SkinDescriptorHeap& heap, UINT slot, UINT count, Copy copy)
+    {
+        if (!heap.gpu) return;
+        for (UINT done = 0; done < count;)
+        {
+            constexpr auto pageSize = SkinDescriptorHeap::PageSize;
+            auto& page = heap.pages[(slot + done) / pageSize];
+            const auto withinPage = (slot + done) % pageSize;
+            const auto length = (std::min)(pageSize - withinPage, count - done);
+            if (!page.heap)
+            {
+                const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, pageSize,
+                    D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+                device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&page.heap));
+            }
+            const bool copied = page.heap && copy({page.heap->GetCPUDescriptorHandleForHeapStart().ptr +
+                SIZE_T(withinPage) * heap.increment}, done, length);
+            for (UINT i = 0; i < length; ++i) page.initialized.set(withinPage + i, copied);
+            done += length;
+        }
+    }
+public:
+    void Add(ID3D12Device* device, const std::shared_ptr<SkinDescriptorHeap>& heap)
+    {
+        std::lock_guard lock(mutex_);
+        std::erase_if(heaps_, [](const auto& item) { return item.second.expired(); });
+        heaps_.insert_or_assign({device, heap->cpu}, heap);
+    }
+    template<class Create> void Store(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE cpu, const SkinBufferView& view, Create create)
+    {
+        std::lock_guard lock(mutex_);
+        const auto to = Find(device, cpu.ptr);
+        if (!to.heap) return;
+        WriteMirror(device, *to.heap, to.slot, 1, [&](D3D12_CPU_DESCRIPTOR_HANDLE target, UINT, UINT) {
+            create(target);
+            return true;
+        });
+        Write(*to.heap, to.slot, view);
+    }
+    void Copy(ID3D12Device* device, UINT numDest, const D3D12_CPU_DESCRIPTOR_HANDLE* dest, const UINT* destSizes,
+              UINT numSrc, const D3D12_CPU_DESCRIPTOR_HANDLE* src, const UINT* srcSizes, UINT increment)
+    {
+        std::lock_guard lock(mutex_);
+        UINT sourceRange = 0, sourceIndex = 0;
+        const auto size = [](const UINT* sizes, UINT index) { return sizes ? sizes[index] : 1u; };
+        for (UINT range = 0; range < numDest; ++range)
+        {
+            for (UINT index = 0; index < size(destSizes, range);)
+            {
+                while (sourceRange < numSrc && sourceIndex == size(srcSizes, sourceRange))
+                {
+                    ++sourceRange;
+                    sourceIndex = 0;
+                }
+                if (sourceRange == numSrc) return;
+                const auto length = (std::min)(size(destSizes, range) - index, size(srcSizes, sourceRange) - sourceIndex);
+                const auto to = Find(device, dest[range].ptr + SIZE_T(index) * increment);
+                const D3D12_CPU_DESCRIPTOR_HANDLE input{src[sourceRange].ptr + SIZE_T(sourceIndex) * increment};
+                index += length;
+                sourceIndex += length;
+                if (!to.heap || length > to.heap->count - to.slot) continue;
+                const auto from = Find(device, input.ptr);
+                WriteMirror(device, *to.heap, to.slot, length, [&](D3D12_CPU_DESCRIPTOR_HANDLE target, UINT offset, UINT count) {
+                    if (from.heap && from.heap->gpu) return false;
+                    device->CopyDescriptorsSimple(count, target, {input.ptr + SIZE_T(offset) * increment},
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    return true;
+                });
+                if (to.heap->views.empty() && (!from.heap || from.heap->views.empty())) continue;
+                for (UINT i = 0; i < length; ++i)
+                {
+                    SkinBufferView value;
+                    if (from.heap && i < from.heap->count - from.slot)
+                        if (const auto found = from.heap->views.find(from.slot + i); found != from.heap->views.end()) value = found->second;
+                    Write(*to.heap, to.slot + i, value);
+                }
+            }
+        }
+    }
+    bool CopyMaterial(ID3D12Device* device, const SkinDescriptorHeap& source, ID3D12DescriptorHeap* destination,
+                      const VolatileMaterialLayout& layout, const std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 64>& tables,
+                      UINT offset, const std::array<ID3D12Resource*, PixelSlots>& textures)
+    {
+        std::lock_guard lock(mutex_);
+        std::array<D3D12_CPU_DESCRIPTOR_HANDLE, VolatileMaterialLayout::MaxDescriptors> sources{};
+        for (unsigned root = 0; root < layout.tables.size(); ++root)
+        {
+            const auto& table = layout.tables[root];
+            if (!table.count) continue;
+            const auto first = source.Slot(source.gpu, tables[root].ptr);
+            if (!source.gpu || !first || table.count > source.count - *first) return false;
+            for (UINT i = 0; i < table.count; ++i)
+            {
+                auto& handle = sources[table.first + i];
+                handle = source.Mirror(*first + i);
+                if (!handle.ptr) return false;
+            }
+        }
+        const UINT increment = source.increment;
+        const D3D12_CPU_DESCRIPTOR_HANDLE start{destination->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(offset) * increment};
+        device->CopyDescriptors(1, &start, &layout.size, layout.size, sources.data(), nullptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        for (UINT slot = 0; slot < PixelSlots; ++slot)
+            if (textures[slot])
+                device->CreateShaderResourceView(textures[slot], nullptr, {start.ptr + SIZE_T(layout.pixel[slot] - 1) * increment});
+        return true;
+    }
+    std::array<SkinBufferView, 2> Resolve(const SkinDescriptorHeap& heap, UINT64 inputs, UINT64 output)
+    {
+        std::lock_guard lock(mutex_);
+        const auto at = [&](UINT64 handle, UINT offset) -> SkinBufferView {
+            if (!heap.gpu) return {};
+            const auto slot = heap.Slot(heap.gpu, handle);
+            if (!slot || offset >= heap.count - *slot) return {};
+            const auto found = heap.views.find(*slot + offset);
+            return found == heap.views.end() ? SkinBufferView{} : found->second;
+        };
+        return {at(inputs, 2), at(output, 0)};
+    }
+};
+}

@@ -1,5 +1,6 @@
 // The runner inserts actual producer methods; only SDK/API boundaries are mocked.
 #include <framegen/FgRuntimeStatus.h>
+#include <framegen/FgProviderIdentity.h>
 #include <framegen/DlssgStateSample.h>
 #include <iostream>
 #include <thread>
@@ -11,7 +12,7 @@ constexpr UINT DXGI_PRESENT_TEST=1;
 struct IDXGISwapChain {};
 unsigned checks=0;
 void Check(bool v,const char* msg) {++checks; if(!v){std::cerr<<msg<<'\n';std::exit(1);}}
-struct IFGFeature { virtual ~IFGFeature()=default; uint64_t padding=0; };
+class IFGFeature { public: virtual ~IFGFeature()=default; uint64_t padding=0; };
 struct IFGFeature_Dx12 : virtual IFGFeature {
     const uint64_t _runtimeInstance=framegen::NextRuntimeInstance();
     bool _waitingNewFrameData=false,_isActive=true; uint64_t _targetFrame=0,_frameCount=4;
@@ -47,13 +48,18 @@ struct XeFG_Dx12 : virtual IFGFeature_Dx12 {
     void ObservePresentReturned(IDXGISwapChain*,UINT,HRESULT);
 };
 // INSERT_PRODUCTION
-framegen::RuntimeSnapshot Read(IFGFeature* provider) {
+framegen::RuntimeSnapshot Read(IFGFeature_Dx12* provider) {
     framegen::RuntimeSnapshot s;
-    Check(framegen::RuntimeState().Read(reinterpret_cast<uintptr_t>(provider),framegen::RuntimeNowNs(),s),"canonical provider read");return s;
+    Check(framegen::RuntimeState().Read(framegen::ProviderIdentity(provider),framegen::RuntimeNowNs(),s),"menu reads adjusted virtual provider base");return s;
 }
 int main(){
     IDXGISwapChain chain,other;
     DLSSG_Dx12 dlssg; dlssg._swapChain=&chain;
+    IFGFeature_Dx12* menuProvider=&dlssg;
+    Check(framegen::ProviderIdentity(menuProvider)==reinterpret_cast<uintptr_t>(static_cast<IFGFeature*>(&dlssg)),
+          "typed identity matches the real virtual base");
+    Check(framegen::ProviderIdentity(menuProvider)!=reinterpret_cast<uintptr_t>(menuProvider),
+          "fixture covers the actual nonzero virtual-base offset");
     const auto now=framegen::RuntimeNowNs();
     sdkSample.api=1; sdkSample.queryBeginNs=now-2000000;sdkSample.queryEndNs=now-1000000;sdkSample.succeeded=true;
     sdkSample.outputRate={1,0,now-1000000000,now-1000000,120,60,120,true};

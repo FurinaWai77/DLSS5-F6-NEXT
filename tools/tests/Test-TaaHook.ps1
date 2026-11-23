@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
     [string]$Artifact,
@@ -14,6 +14,22 @@ param(
     [string]$NrRuntimeDirectory,
     [string]$CorePath='D:/APPS/test/TEST/HoYoShadeHub_Portable_1.4.5.0_x64_Full/HoYoShade/ReShade64.dll',
     [switch]$EnableSourceNr,
+    [switch]$HdrHistory,
+    [switch]$AutoHdr,
+    [switch]$SpatialHistory,
+    [switch]$NrReconstruction,
+    [switch]$DisableHistory,
+    [switch]$ImmediateExposure,
+    [switch]$ExtendedLook,
+    [float]$ModelSkinStructure = 1,
+    [string]$ModelPixelInput,
+    [bool]$ModelAutoMask = $true,
+    [ValidateSet(0,1,2,3,4,15,16)][uint32]$ModelPreset = 0,
+    [string]$Nvfp4AssetDirectory,
+    [ValidateSet('running','refused')][string]$Nvfp4Expected = 'running',
+    [ValidateRange(0,2)][uint32]$ModelStyle = 0,
+    [float]$ModelStructure = 1,
+    [float]$ModelTone = 1,
     [ValidateSet('host','starrail')][string]$GameIdentity='host',
     [ValidateSet('before-sr-r11','before-sr-fp16','before-sr-f32','off','discover','skip','pixel','pixel-source-nr','auto-source-return','auto-observation-joined','pixel-upscale','pixel-fullsize','pixel-fullsize-replay','auto-fullsize-pattern','auto-fullsize-pattern-flip','auto-fullsize-matrix-replay','auto-continuity','auto-fullsize-continuity','auto-fullsize-pattern-replay','auto-fullsize','auto-fullsize-replay','auto-fullsize-dispatch','auto-fullsize-opaque','auto-pixel-larger-screen','auto-packed-fullsize','auto-packed-gap','auto-packed','auto-packed-range','auto-packed-recovery','compute','compute-upscale','shutdown','state-switch','auto-pixel','auto-pixel-upscale','auto-compute','auto-compute-upscale','auto-no-jitter','auto-switch','auto-linked-pixel','auto-linked-compute','auto-unsupported','auto-raster-evidence','auto-raster-warmup','auto-raster-timed','auto-raster-extent','auto-projection','auto-projection-timed','auto-projection-stale','auto-projection-mismatch','auto-projection-unknown','auto-projection-multi','auto-projection-no-dsv-default','auto-projection-no-dsv-enabled','auto-projection-dsv-always','auto-projection-dsv-less')][string[]]$Cases=@(),
     [string]$DevCmd='D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat'
@@ -57,6 +73,18 @@ foreach($case in $Cases) {
     $null=[IO.Directory]::CreateDirectory($path)
     Add-FixtureLibrary $dll (Join-Path $path 'OptiScaler.dll')
     Add-FixtureLibrary $runtime (Join-Path $path 'nvngx_dlss.dll')
+    if (($EnableSourceNr -or $case -in @('pixel-source-nr','auto-source-return')) -and $ModelPreset -ge 4) {
+        if (!$Nvfp4AssetDirectory) {throw 'NVFP4 model cases require Nvfp4AssetDirectory'}
+        if ($Nvfp4Expected -eq 'running' -and !$ModelPixelInput) {throw 'Positive NVFP4 tests require ModelPixelInput; these models can change the neutral-gray oracle'}
+        [IO.File]::WriteAllText((Join-Path $path 'nvfp4.fixture'), $Nvfp4Expected)
+        $assetRoot = (Get-Item -LiteralPath $Nvfp4AssetDirectory).FullName
+        foreach ($asset in Get-ChildItem -LiteralPath $assetRoot -File -Recurse) {
+            $relative = [IO.Path]::GetRelativePath($assetRoot, $asset.FullName)
+            $target = Join-Path (Join-Path $path 'OptiScaler/nvfp4') $relative
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            Add-FixtureLibrary $asset.FullName $target
+        }
+    }
     if($case.StartsWith('auto-projection')) {
         if(!$ProjectionEvidence){throw 'Projection cases require exact captured shader evidence'}
         Copy-Item -LiteralPath (Join-Path $ProjectionEvidence 'PS-137B32A04AB724F0.dxbc') -Destination (Join-Path $path 'projection-motion.ps.dxbc')
@@ -101,6 +129,28 @@ foreach($case in $Cases) {
         if(!$NrRuntimeDirectory){throw 'Source NR case requires verified NrRuntimeDirectory'}
         foreach($name in @('nvngx_dlssnr.dll','nvngx.dll_dlssnr.dll')) {Add-FixtureLibrary (Join-Path $NrRuntimeDirectory $name) (Join-Path $path $name)}
     }
+    if($HdrHistory -and !$sourceNr){throw 'HDR history fixture requires Source NR'}
+    if($AutoHdr -and !$HdrHistory){throw 'Auto HDR fixture requires HDR history'}
+    if($HdrHistory){[IO.File]::WriteAllText((Join-Path $path 'hdr-history.fixture'),'1')}
+    if($ModelPixelInput) {
+        if($case -ne 'pixel-source-nr' -or $HdrHistory){throw 'Model pixel input requires the static pixel-source-nr fixture'}
+        Copy-Item -LiteralPath $ModelPixelInput -Destination (Join-Path $path 'model-input.rgba16f')
+    }
+    $hdrSettings=if($HdrHistory){"WorkingScale=0.86
+ColourEncoding=$(if($AutoHdr){0}else{1})
+WhitePointSource=3
+Compare=0
+DebugView=0"}else{''}
+    if($HdrHistory -and $ImmediateExposure) {$hdrSettings+="`nAutoExposureAdaptBrighterSeconds=0`nAutoExposureAdaptDarkerSeconds=0"}
+    if($SpatialHistory) {$hdrSettings+="`nSpatialCompression=true"}
+    if($ExtendedLook) {$hdrSettings+="`nLookStrength=-0.5`nLookColour=3.5`nSkinProtection=true`nSkinToneEnabled=true`nSkinDetail=-1`nSkinColour=20"}
+    $hdrSettings+="`nSkinStructure="+$ModelSkinStructure.ToString('R',[Globalization.CultureInfo]::InvariantCulture)
+    if ($sourceNr) {$hdrSettings+="`nPreset=$ModelPreset`nStyle=$ModelStyle"}
+    if($ModelPixelInput) {
+        $hdrSettings+="`nAutoMask="+$ModelAutoMask.ToString().ToLowerInvariant()+"`nColourEncoding=2`nWorkingScale=1`nApplyModel=true`nPresentedTemporalDetail=false`nDetailReuse=false"
+        $hdrSettings+="`nLocalStructure="+$ModelStructure.ToString('R',[Globalization.CultureInfo]::InvariantCulture)
+        $hdrSettings+="`nLocalTone="+$ModelTone.ToString('R',[Globalization.CultureInfo]::InvariantCulture)
+    }
     $nrEnabled=if($sourceNr){'true'}else{'false'}
     $sourceReturn=$case -eq 'auto-source-return'
     $interop=if($sourceReturn -or $FactoryRoute -ne 'default'){"FGInput=Upscaler
@@ -129,8 +179,11 @@ $interop
 [DlssNr]
 Enabled=$nrEnabled
 FinishedPicture=true
+$hdrSettings
 $resident
-PresentedTemporalDetail=true
+Reconstruction=$(if($NrReconstruction -and !$DisableHistory){'true'}else{'false'})
+ReconstructionHistoryMs=100
+PresentedTemporalDetail=$(if($DisableHistory -or $NrReconstruction){'false'}else{'true'})
 PresentedTemporalDurationMs=1000
 MotionYInverted=true
 DepthTextureFlipY=true
@@ -171,6 +224,27 @@ LogFileName=./OptiScaler.log
     $log=if(Test-Path (Join-Path $path 'OptiScaler.log')){[IO.File]::ReadAllText((Join-Path $path 'OptiScaler.log'))}else{''}
     $outcome=if($case -eq 'auto-observation-joined'){'PASS actual B12 seed and same-owner raster joins:'}else{'PASS actual F6 TAA Hook and provider pixels'}
     $pass=$finished -and $process.ExitCode -eq 0 -and $stdout.Contains($outcome)
+    if($ModelPixelInput) {
+        $pass=$pass -and $stdout.Contains('PASS actual Source NR model pixels:')
+        $pass=$pass -and (Test-Path -LiteralPath (Join-Path $path 'model-output.rgba16f'))
+        $requested=[regex]::Escape($ModelSkinStructure.ToString('R',[Globalization.CultureInfo]::InvariantCulture))
+        $pass=$pass -and [regex]::IsMatch($log,"F6 NR scalar receipt:[^\r\n]*skin_requested=$requested skin_readback=$requested [^\r\n]*evaluate_result=1[^\r\n]*apply_model=true")
+        $maskRequested=$ModelAutoMask.ToString().ToLowerInvariant()
+        $maskReadback=if($ModelAutoMask){1}else{0}
+        $pass=$pass -and [regex]::IsMatch($log,"F6 NR scalar receipt:[^\r\n]*auto_mask_requested=$maskRequested auto_mask_readback=$maskReadback mask_get_result=1")
+    }
+    if($HdrHistory -and !$DisableHistory) {
+        $pass=$pass -and [regex]::IsMatch($log,'DLSS-NR scene history:[^\r\n]*active=true[^\r\n]*usable=true[^\r\n]*recorded=true')
+    }
+    if($AutoHdr) {
+        $pass=$pass -and $ini.Contains('ColourEncoding=0')
+        $pass=$pass -and [regex]::IsMatch($log,'TAA continuity:[^\r\n]*sr_hdr_requested=true sr_hdr_declared=true')
+        $pass=$pass -and [regex]::IsMatch($log,'automatic colour uses [^\r\n]*SR HDR flag declared=true, colour transform on')
+        $pass=$pass -and !$log.Contains('colour encoding forced to')
+    }
+    if($ExtendedLook) {
+        $pass=$pass -and [regex]::IsMatch($log,'NR look resolve:[^\r\n]*strength=-0.5[^\r\n]*colour=3.5[^\r\n]*skinDetail=-1[^\r\n]*skinColour=20')
+    }
     if($beforeSr) {
         $pass=$pass -and $stdout.Contains('PASS independent TAA BeforeSR float source values:')
         $pass=$pass -and $stdout.Contains('phases=3 verified=12 source_unchanged=true auxiliary_unchanged=true')
@@ -230,10 +304,19 @@ LogFileName=./OptiScaler.log
         }
         $coverageSamples=$records.Count;$pass=$pass -and $coverageSamples -gt 0
     }
-    if($sourceNr -and $Backend -in @('dlss_12','auto')) {
+    $nvfp4Refused=$sourceNr -and $ModelPreset -ge 4 -and $Nvfp4Expected -eq 'refused'
+    if ($sourceNr -and $ModelPreset -ge 4) {
+        $running=$log.Contains('DLSS-NR NVFP4: running: this pass is our 4-bit kernels')
+        if ($nvfp4Refused) {
+            $pass=$pass -and !$running -and $log.Contains('DLSS-NR NVFP4: FAILED')
+            $pass=$pass -and [regex]::IsMatch($log,'F6 source NR:[^\r\n]*written=false')
+            $pass=$pass -and ![regex]::IsMatch($log,'F6 source NR:[^\r\n]*written=true')
+        } else {$pass=$pass -and $running}
+    }
+    if($sourceNr -and !$nvfp4Refused -and $Backend -in @('dlss_12','auto')) {
         $sourceWrites=[regex]::Matches($log,'F6 source NR:.*written=true').Count
         $pass=$pass -and $sourceWrites -ge 1 -and $log.Contains('stage=sr-output same_recording=true')
-        if(!$sourceReturn) {
+        if(!$sourceReturn -and !$DisableHistory) {
             # This case covers the source model's full guide/feedback receipts.
             $pass=$pass -and $log.Contains('orderedNativeQueue=true')
             # In the switch case, sparse global samples may belong to Present NR.
@@ -289,7 +372,8 @@ LogFileName=./OptiScaler.log
         # still evaluates current full-size SR without resetting or rebuilding it.
         $continuityProof=[pscustomobject]@{Created=$created;ProviderReleases=$released;Evaluations=$evaluated.Count;ResetSourceFrames=$resetFrames;StableFinalHandle=$sameHandle}
     }
-    $row=[pscustomobject]@{Case=$case;Backend=$Backend;FactoryRoute=$FactoryRoute;PrivateBoundary=$privateBoundary;GameIdentity=$caseIdentity;Pass=$pass;Continuity=$continuityProof;CoverageSamples=$coverageSamples;PID=$process.Id;Exit=$process.ExitCode;Timeout=(!$finished);ArtifactSHA256=(Get-FileHash -LiteralPath (Join-Path $path 'OptiScaler.dll')).Hash;RuntimeSHA256=(Get-FileHash -LiteralPath (Join-Path $path 'nvngx_dlss.dll')).Hash;Path=$path;Pixels=$stdout.Trim()}
+    if($NrReconstruction -and !$DisableHistory -and $sourceNr -and $Backend -in @('dlss_12','auto')){$pass=$pass -and $log.Contains('feedbackMode=experimental-nr-reconstruction')}
+    $row=[pscustomobject]@{AutoHdr=[bool]$AutoHdr;Reconstruction=($NrReconstruction -and !$DisableHistory);Case=$case;Backend=$Backend;FactoryRoute=$FactoryRoute;PrivateBoundary=$privateBoundary;GameIdentity=$caseIdentity;Pass=$pass;Continuity=$continuityProof;CoverageSamples=$coverageSamples;PID=$process.Id;Exit=$process.ExitCode;Timeout=(!$finished);ArtifactSHA256=(Get-FileHash -LiteralPath (Join-Path $path 'OptiScaler.dll')).Hash;RuntimeSHA256=(Get-FileHash -LiteralPath (Join-Path $path 'nvngx_dlss.dll')).Hash;Path=$path;Pixels=$stdout.Trim()}
     $row | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $path 'receipt.json') -Encoding utf8
     $results+=$row
     $row | Format-List

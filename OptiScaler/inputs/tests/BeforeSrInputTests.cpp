@@ -232,10 +232,27 @@ int main() {
             HoYoShade::BindBeforeSrInput(endpoint, &unknown, typelessBinding);
             Check(!endpoint.sdr && !endpoint.declaredInput,
                 "unknown current producer revokes a global SDR hint and former typed view together");
+            constexpr auto sourceValues = HoYoShade::BeforeSrUnknownTransfer::NeoRgba8SourceValues;
+            const auto numeric = HoYoShade::BindBeforeSrInput(endpoint, &unknown, typelessBinding, sourceValues);
+            const auto numericFormats = HoYoShade::ResolveColorFormats(endpoint, DXGI_FORMAT_R8G8B8A8_TYPELESS);
+            const bool ordinaryUnorm = view == DXGI_FORMAT_R8G8B8A8_UNORM;
+            Check(!endpoint.sdr && (ordinaryUnorm ? numeric == HoYoShade::BeforeSrColor::SourceValues &&
+                numericFormats && numericFormats.linear == numericFormats.srgb :
+                numeric == HoYoShade::BeforeSrColor::TransferUnknown && !numericFormats),
+                "opt-in works only for numeric UNORM and never grants an sRGB conversion or SDR identity");
+            auto wrongResource = typelessBinding; wrongResource.color = nullptr;
+            Check(HoYoShade::ResolveBeforeSrInput(&unknown, wrongResource, sourceValues).color ==
+                HoYoShade::BeforeSrColor::ResourceMismatch, "opt-in cannot replace call resource identity");
+            auto wrongOrigin = unknown; wrongOrigin.origin = interop::SrInputOrigin::Ngx;
+            Check(HoYoShade::ResolveBeforeSrInput(&wrongOrigin, typelessBinding, sourceValues).color ==
+                HoYoShade::BeforeSrColor::TransferUnknown, "the opt-in is not a policy for undeclared NGX inputs");
+            auto noDepth = unknown; noDepth.frame.guides_known = false;
+            Check(HoYoShade::ResolveBeforeSrInput(&noDepth, typelessBinding, sourceValues).color ==
+                HoYoShade::BeforeSrColor::TransferUnknown, "numeric Neo path still needs its current guide declaration");
             for (auto unsupported : {ColorTransfer::linear, ColorTransfer::pq}) {
                 auto hdr = source; hdr.frame.color_transfer = static_cast<interop::ColorTransfer>(unsupported);
                 endpoint.sdr = true;
-                Check(HoYoShade::BindBeforeSrInput(endpoint, &hdr, typelessBinding) == HoYoShade::BeforeSrColor::TransferUnsupported &&
+                Check(HoYoShade::BindBeforeSrInput(endpoint, &hdr, typelessBinding, sourceValues) == HoYoShade::BeforeSrColor::TransferUnsupported &&
                     !endpoint.sdr && !endpoint.declaredInput, "unsupported HDR input grants no typeless stage endpoint");
             }
             for (auto badView : {DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_TYPELESS,

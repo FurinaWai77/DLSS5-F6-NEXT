@@ -4,6 +4,7 @@
 #include <d3d11_1.h>
 #include <vector>
 #include <fstream>
+#include <dwmapi.h>
 
 namespace PresentationHost
 {
@@ -136,13 +137,77 @@ void WINAPI Observe(const Sample* sample)
         picture.center[0], picture.center[1], picture.center[2]);
 }
 
-void Run(HMODULE module, bool useSentinel, bool stable, bool rawControl = false)
+struct StarRailRecoveryFixture
+{
+    static inline uint64_t faultFrame = 0;
+    static inline unsigned warnings = 0;
+    static inline HWND target = nullptr;
+    static inline HWND presentedWindow = nullptr;
+    static void WINAPI ObserveTarget(const Sample* sample)
+    {
+        if (sample->stage != Stage::FgInput) return;
+        Check(sample->chain && SUCCEEDED(sample->chain->GetHwnd(&presentedWindow)) &&
+            presentedWindow == target, "the FG presenter owns the visible fixture window");
+    }
+    static BOOL WINAPI Fault(StarRailFault stage, uint64_t frame)
+    {
+        if (stage == StarRailFault::Capability && eval >= 12 && !faultFrame)
+        {
+            faultFrame = frame;
+            std::printf("test capability unavailable: source=%llu evaluate=%u\n",
+                static_cast<unsigned long long>(frame), eval);
+            return TRUE;
+        }
+        if (stage == StarRailFault::RetainedOff && frame == faultFrame && !warnings)
+        {
+            ++warnings;
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    static void CheckDisplayed(HWND window, COLORREF expected)
+    {
+        POINT pixel{512,512};
+        Check(ClientToScreen(window, &pixel) != FALSE, "fixture sample point");
+        const auto deadline = GetTickCount64() + 2000;
+        COLORREF observed = CLR_INVALID;
+        HWND sampledWindow = nullptr;
+        do {
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+                DispatchMessageW(&message);
+            Hr(DwmFlush(), "compositor flush");
+            const auto screen = GetDC(nullptr);
+            Check(screen != nullptr, "screen DC");
+            observed = GetPixel(screen, pixel.x, pixel.y);
+            ReleaseDC(nullptr, screen);
+            sampledWindow = WindowFromPoint(pixel);
+            const auto matches = [&](unsigned want, unsigned actual) {
+                return want ? actual >= 180 : actual <= 40;
+            };
+            if (presentedWindow == window && observed != CLR_INVALID &&
+                matches(GetRValue(expected),GetRValue(observed)) &&
+                matches(GetGValue(expected),GetGValue(observed)) &&
+                matches(GetBValue(expected),GetBValue(observed))) return;
+            Sleep(10);
+        } while (GetTickCount64() < deadline);
+        std::fprintf(stderr, "pixel=(%ld,%ld) actual=%08lx expected=%08lx sampled_window=%p fixture=%p\n",
+            pixel.x,pixel.y,observed,expected,static_cast<void*>(sampledWindow),static_cast<void*>(window));
+        Check(false, "current source must reach the visible fixture window");
+    }
+};
+
+void Run(HMODULE module, bool useSentinel, bool stable, bool rawControl = false, bool starRailRecovery = false)
 {
     sentinel = useSentinel;
     rawOnly = rawControl;
     requireStable = stable;
     std::printf("probe require_stable=%u sentinel=%u\n", requireStable ? 1u : 0u, sentinel ? 1u : 0u);
-    Entry<Install>(module, "F6_Test_SetPresentationProbe")(&Observe);
+    if (starRailRecovery)
+        Entry<void (WINAPI*)(InjectStarRailFault)>(module, "F6_Test_SetStarRailRecoveryFault")(&StarRailRecoveryFixture::Fault);
+    else
+        Entry<Install>(module, "F6_Test_SetPresentationProbe")(&Observe);
     const auto createFactory = Entry<decltype(&CreateDXGIFactory1)>(module, "CreateDXGIFactory1");
     ComPtr<IDXGIFactory2> factory;
     const auto deadline = GetTickCount64() + 10000;
@@ -156,9 +221,17 @@ void Run(HMODULE module, bool useSentinel, bool stable, bool rawControl = false)
     ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
     Hr(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
         &device, nullptr, &context), "real DX11 device");
-    const auto hwnd = CreateWindowExW(0, L"STATIC", L"F6 isolated presentation fixture", WS_POPUP,
+    const auto hwnd = CreateWindowExW(starRailRecovery ? WS_EX_TOPMOST | WS_EX_NOACTIVATE : 0,
+        L"STATIC", L"F6 isolated presentation fixture", WS_POPUP,
         0, 0, 1024, 1024, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    Check(hwnd != nullptr, "isolated hidden window");
+    Check(hwnd != nullptr, "isolated presentation window");
+    if (starRailRecovery)
+    {
+        StarRailRecoveryFixture::target = hwnd;
+        Entry<Install>(module, "F6_Test_SetPresentationProbe")(&StarRailRecoveryFixture::ObserveTarget);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        UpdateWindow(hwnd);
+    }
     DXGI_SWAP_CHAIN_DESC1 desc {}; desc.Width = desc.Height = 1024; desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = desc.BufferCount = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
     desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
@@ -184,6 +257,40 @@ void Run(HMODULE module, bool useSentinel, bool stable, bool rawControl = false)
     Ngx(Entry<decltype(&NVSDK_NGX_D3D11_CreateFeature)>(module, "NVSDK_NGX_D3D11_CreateFeature")(
         context.Get(), NVSDK_NGX_Feature_SuperSampling, p, &handle), "real SR feature");
     const auto evaluate = Entry<F6EvaluateV1>(module, k_f6_evaluate_v1);
+    if (starRailRecovery)
+    {
+        unsigned before = 0, after = 0;
+        for (eval = 1; eval <= 24; ++eval)
+        {
+            frame.Fill(context.Get(), {256u, 512u, 800u});
+            frame.Bind(p);
+            p->Set(NVSDK_NGX_Parameter_Reset, eval == 1 ? 1 : 0);
+            F6EvalReceiptV1 receipt;
+            Ngx(evaluate(context.Get(), handle, p, nullptr, eval, &receipt), "StarRail fixture SR Evaluate");
+            const auto oldWarnings = StarRailRecoveryFixture::warnings;
+            const bool green = (eval & 1u) != 0;
+            const float color[] {0, green ? 1.0f : 0.0f, green ? 0.0f : 1.0f, 1};
+            context->ClearRenderTargetView(rtv.Get(), color);
+            const auto result = chain->Present(1, 0);
+            if (StarRailRecoveryFixture::warnings != oldWarnings)
+            {
+                Check(result == DXGI_ERROR_INVALID_CALL, "uncertain FG frame vetoes SDK Present");
+                continue;
+            }
+            Check(result == S_OK, "actual StarRail visible Present");
+            if (!StarRailRecoveryFixture::warnings) ++before;
+            else if (after < 2)
+            {
+                StarRailRecoveryFixture::CheckDisplayed(hwnd, green ? RGB(0,255,0) : RGB(0,0,255));
+                std::printf("displayed base source after warning: evaluate=%u green=%u\n", eval, green);
+                ++after;
+            }
+        }
+        Check(before >= 2 && after == 2 && StarRailRecoveryFixture::warnings == 1,
+            "real presenter exercised warning and two changing base frames");
+        std::puts("PASS StarRail displayed two source frames after retained Off warning");
+        return;
+    }
     // Several true sources allow an asynchronous NR model to become ready.
     // Each source then has four Presents: identical, identical, HUD-only, scene.
     for (eval = 1; eval <= 12; ++eval) {

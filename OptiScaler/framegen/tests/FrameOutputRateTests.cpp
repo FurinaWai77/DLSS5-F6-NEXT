@@ -15,7 +15,8 @@ int main()
     for (uint64_t i = 1; i <= 100; ++i)
         window.Observe(1, 0, i + 1, i, start + (i-1)*step, start+i*step, 2, true);
     auto rate = window.Read(start + 100*step);
-    Check(rate.known && std::abs(rate.hz - 200.0) < 0.001 && rate.frames == 200, "continuous interval count");
+    Check(rate.known && std::abs(rate.hz - 200.0) < 0.001 && rate.lastNs == start + 100*step &&
+          rate.frames == 2 * (rate.lastNs - rate.firstNs) / step, "continuous interval count");
     Check(window.Read(start + 100*step).frames == rate.frames, "read consumed samples");
     Check(!window.Read(start + 100*step + 3000000001ull).known, "stale sample");
     window.Observe(1, 0, 103, 102, start + 101*step, start+102*step, 100, true);
@@ -39,5 +40,17 @@ int main()
     Check(!window.Read(start+31*step).known, "API switch invalidates old rate");
     window.Observe(2,0,33,32,start+31*step,start+31*step,3,true);
     Check(!window.Read(start+31*step).known, "zero interval is unknown");
+
+    // Once warm, a continuous SDK stream never freezes on the previous window.
+    window.Reset();
+    for (uint64_t i = 1; i <= 160; ++i)
+    {
+        window.Observe(1, 0, i+1, i, start+(i-1)*step, start+i*step, i <= 100 ? 2 : 1, true);
+        rate = window.Read(start+i*step);
+        if (i >= 25)
+            Check(rate.known && rate.sequence == i+1 && rate.lastNs == start+i*step, "warm rate stopped updating");
+        if (i >= 145)
+            Check(std::abs(rate.hz - 100.0) < 0.001, "SDK rate retained old cadence after 450 ms");
+    }
     std::cout << "FrameOutputRate: PASS\n";
 }

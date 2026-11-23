@@ -40,6 +40,8 @@ struct LatestStageStatus
     uint64_t stream = 0, generation = 0, frame = 0;
     OutputKind output = OutputKind::Original;
     bool naturalSuppressed = false;
+    bool depthBound = false; // This attempt reflected the input DEPTH binding.
+    uint64_t observedAt = 0; // GetTickCount64 at the placement decision.
 };
 
 struct StatusSnapshot

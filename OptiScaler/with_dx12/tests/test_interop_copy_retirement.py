@@ -87,15 +87,12 @@ check("if (completedValue == UINT64_MAX)" in wait and "actual != UINT64_MAX && a
 check("CopySlotAdmission(const CopySlotAdmission&) = delete" in admission and
       "Clear(); // A mismatch" in admission,
       "the proof is noncopyable and consumed on success or mismatch")
-for entry in (
-    "HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT",
-):
-    present = function(source, entry)
-    check("CopySlotAdmission copyAdmission;" in present and
-          "_CopyDx11BackBufferToShared(" in present and
-          "_CopyDx11SharedToDx12FGBackBuffer(" in present and
-          len(re.findall(r"_CopyDx11(?:BackBufferToShared|SharedToDx12FGBackBuffer)\(\s*\w+\s*,\s*copyAdmission(?:\s*,\s*copiedColour\.GetAddressOf\(\))?\s*\)", present)) == 2,
-          f"both copies share a fresh local proof in {entry}")
+present = function(source, "HRESULT Dx11wDx12SC::PresentFrame(")
+check("CopySlotAdmission copyAdmission;" in present and
+      "_CopyDx11BackBufferToShared(" in present and
+      "_CopyDx11SharedToDx12FGBackBuffer(" in present and
+      len(re.findall(r"_CopyDx11(?:BackBufferToShared|SharedToDx12FGBackBuffer)\(\s*\w+\s*,\s*copyAdmission(?:\s*,\s*copiedColour\.GetAddressOf\(\))?\s*\)", present)) == 2,
+      "both copies share a fresh local proof in PresentFrame")
 check(submission.index("ExecuteCommandLists(") < submission.index("colorQueue->Signal(") <
       submission.index("if (FAILED(result))") < submission.index(uncertain) <
       submission.index("_lastInteropCopyFenceValue = signalValue;"),

@@ -18,7 +18,7 @@ class Dx11VertexReplacement final
     Microsoft::WRL::ComPtr<ID3D11VertexShader> original_, shader_;
     std::array<IniParameterRead, 256> reads_{};
     std::array<UINT, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> addedConstantBytes_{}, requiredConstantBytes_{};
-    std::uint32_t readCount_ = 0;
+    std::uint32_t readCount_ = 0, nullGuards_ = 0;
     std::uint64_t plan_ = 0, lease_ = 0;
     std::string sourceLabel_;
     std::array<std::string, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> constantLabels_;
@@ -31,6 +31,7 @@ public:
     auto ReadCount() const noexcept { return readCount_; }
     const auto& AddedConstantBytes() const noexcept { return addedConstantBytes_; }
     const auto& RequiredConstantBytes() const noexcept { return requiredConstantBytes_; }
+    auto NullGuards() const noexcept { return nullGuards_; }
     bool ValidFor(ID3D11Device*, ID3D11VertexShader* original, ShaderIdentity,
                   std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept;
 };
@@ -54,6 +55,7 @@ class Dx11PixelReplacement final
     std::uint64_t plan_ = 0, lease_ = 0;
     bool diffuseResources_ = false; // genuine float4 Target6 + exact TexFx instructions
     bool outlineResources_ = false; // exact content-qualified template only
+    Id coverageTexture_ = InvalidId;
 public:
     Dx11PixelReplacement() = default;
     ID3D11PixelShader* Shader() const noexcept { return shader_.Get(); }
@@ -63,6 +65,7 @@ public:
     // Not a declaration-only resource/sampler authorization.
     bool OutlineResources() const noexcept { return outlineResources_; }
     bool DiffuseResources() const noexcept { return diffuseResources_; }
+    Id CoverageTexture() const noexcept { return coverageTexture_; }
     bool ValidFor(ID3D11Device*, ID3D11PixelShader* original, ShaderIdentity,
                   std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept;
 };
@@ -80,7 +83,7 @@ class ShaderRegexLibrary final
     struct Impl;
     struct Prepared;
     Prepared PrepareStage(std::shared_ptr<const ShaderSource>, ShaderIdentity, ShaderModel,
-        ID3D11Device*, ID3D11DeviceChild*, std::uint64_t plan, std::uint64_t lease, bool vertex) const;
+        ID3D11Device*, ID3D11DeviceChild*, std::uint64_t plan, std::uint64_t lease, bool vertex, const ShaderSource*) const;
     std::shared_ptr<const Impl> impl_;
     explicit ShaderRegexLibrary(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
 public:
@@ -89,7 +92,7 @@ public:
     // either preparation (created replacements must not register as GIMI originals).
     PreparedPixelShader Prepare(std::shared_ptr<const ShaderSource>, ShaderIdentity original, ShaderModel,
         ID3D11Device*, ID3D11PixelShader* originalShader, std::uint64_t planGeneration,
-        std::uint64_t replacementLease) const;
+        std::uint64_t replacementLease, const ShaderSource* vertexProducer = nullptr) const;
     PreparedVertexShader PrepareVertex(std::shared_ptr<const ShaderSource>, ShaderIdentity original, ShaderModel,
         ID3D11Device*, ID3D11VertexShader* originalShader, std::uint64_t planGeneration,
         std::uint64_t replacementLease) const;

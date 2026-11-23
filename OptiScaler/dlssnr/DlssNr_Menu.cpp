@@ -1,7 +1,7 @@
 ﻿#include "pch.h"
 #include <menu/GuideDiagnosticsMenu.h>
 #include <dlssnr/ModelScalarPolicy.h>
-#include <runtime/GuideCapture.h>
+#include <menu/PendingFloatEdits.h>
 
 #if defined(_MSC_VER)
 #pragma execution_character_set("utf-8")
@@ -11,6 +11,7 @@
 #include "DlssNr.h"
 #include "DlssNr_ExposureScan.h"
 #include "DlssNrNative.h"
+#include "NrNvfp4.h"
 
 
 #include <Config.h>
@@ -532,47 +533,46 @@ static void ModelScalarHelp(const char* label)
     else if (std::strcmp(label, "局部色调") == 0)
         HelpMarker("大范围光照变化。越高重新布光越强，越低越保留原光照。默认 1；预设 B 上限为 1，其他预设上限为 2。");
     else if (std::strcmp(label, "皮肤结构") == 0)
-        HelpMarker("皮肤细节强度，默认 1。0 为平滑皮肤，旧版 -1 跟随局部结构。预设 B 上限为 1，其他预设上限为 2。");
+        HelpMarker("皮肤细节强度，范围 -1 至 20，默认 1。0 为平滑皮肤，-1 跟随局部结构。修改时同步启用本层自动皮肤遮罩，否则模型会忽略此值；效果取决于皮肤检测。");
+}
+
+static MenuEdits::PendingFloats pendingSliderEdits;
+
+void DlssNr::CommitPendingMenuEdits()
+{
+    pendingSliderEdits.CommitAll();
 }
 
 // Geometry controls commit on release because they change feature resources.
 template <typename Option>
 static bool DeferredSlider(const char* label, Option* opt, float mn, float mx,
-                           float def, const char* fmt = "%.2f", bool inheritReset = false)
+                           float def, const char* fmt = "%.2f", bool inheritReset = false,
+                           std::function<void()> commitDependency = {})
 {
-    static std::unordered_map<ImGuiID, float> pending;
-    const ImGuiID id = ImGui::GetID(label);
-
-    auto it = pending.find(id);
-    float value = it != pending.end() ? it->second : (opt->has_value() ? opt->value() : def);
+    float value = pendingSliderEdits.Value(opt, opt->has_value() ? opt->value() : def);
     bool changed = false;
 
-    if (MenuText::SliderFloat(label, &value, mn, mx, fmt))
-        pending[id] = value;
+    if (MenuText::SliderFloat(label, &value, mn, mx, fmt) && std::isfinite(value))
+        pendingSliderEdits.Stage(opt, std::clamp(value, mn, mx), [opt, label = std::string(label), commitDependency](float committed) {
+            *opt = committed;
+            if (commitDependency) commitDependency();
+            LOG_INFO("F6 NR menu scalar commit: item={} value={} mode=deferred", label, committed);
+        });
 
-    if (ImGui::IsItemDeactivatedAfterEdit())
-    {
-        auto committed = pending.find(id);
-
-        if (committed != pending.end())
-        {
-            *opt = std::clamp(committed->second, mn, mx);
-            pending.erase(committed);
-            changed = true;
-        }
-    }
+    if (ImGui::IsItemDeactivatedAfterEdit() || !ImGui::IsItemActive())
+        changed = pendingSliderEdits.Commit(opt);
 
     ImGui::SameLine();
 
     const std::string resetId = std::string("重置##") + label;
-    if (MenuText::SmallButton(resetId.c_str(), inheritReset ? (opt->has_value() || pending.contains(id)) :
+    if (MenuText::SmallButton(resetId.c_str(), inheritReset ? (opt->has_value() || pendingSliderEdits.Contains(opt)) :
                               !NextgenSliderStyle::IsDefault(value, def)))
     {
         if (inheritReset)
             *opt = std::optional<float> {};
         else
             *opt = def;
-        pending.erase(id);
+        pendingSliderEdits.Discard(opt);
         changed = true;
     }
 
@@ -586,24 +586,23 @@ static bool DriverProxyProfilesLocked(const Config* config);
 // controls, avoiding a feature recreation on every drag step. Reset preserves later-pass inheritance.
 template <typename Option>
 static bool ModelScalarSlider(const char* label, Option* opt, float mn, float mx,
-                              float def, const char* fmt = "%.2f", bool inheritReset = false)
+                              float def, const char* fmt = "%.2f", bool inheritReset = false,
+                              std::function<void()> commitDependency = {})
 {
     def = std::isfinite(def) ? std::clamp(def, mn, mx) : 1.0f;
-    if (opt->has_value())
-    {
-        const float bounded = std::isfinite(opt->value()) ? std::clamp(opt->value(), mn, mx) : 1.0f;
-        if (opt->value() != bounded)
-            *opt = bounded;
-    }
     const auto consumer = DlssNr::IsRunningVk() ? DlssNr::ModelScalars::Consumer::Vulkan
                                                : DlssNr::ModelScalars::Consumer::Dx12;
     if (DriverProxyProfilesLocked(Config::Instance()) || !DlssNr::ModelScalars::Live(consumer))
-        return DeferredSlider(label, opt, mn, mx, def, fmt, inheritReset);
+        return DeferredSlider(label, opt, mn, mx, def, fmt, inheritReset, commitDependency);
 
+    pendingSliderEdits.Commit(opt); // Do not strand an edit when the consumer becomes live.
     float value = opt->has_value() ? opt->value() : def;
-    bool changed = MenuText::SliderFloat(label, &value, mn, mx, fmt);
+    bool changed = MenuText::SliderFloat(label, &value, mn, mx, fmt) && std::isfinite(value);
     if (changed)
+    {
         *opt = std::clamp(value, mn, mx);
+        if (commitDependency) commitDependency();
+    }
 
     ImGui::SameLine();
     const std::string resetId = std::string("重置##") + label;
@@ -620,19 +619,31 @@ static bool ModelScalarSlider(const char* label, Option* opt, float mn, float mx
     return changed;
 }
 
+template <typename Option, typename Mask>
+static bool ModelSkinSlider(Option* opt, Mask* mask, float def, bool inheritReset = false)
+{
+    // SkinStructureStrength requires the model's semantic mask. Commit the
+    // dependency with the intentional edit, including save/hide deferred flush.
+    return ModelScalarSlider("皮肤结构", opt, DlssNr::Profiles::SkinScalarMinimum,
+        DlssNr::Profiles::SkinScalarMaximum, def, "%.2f", inheritReset, [mask] { *mask = true; });
+}
+
 // Only a deliberate selection writes config. Unknown/legacy values stay visible without being
 // clamped into one of the supported names merely because the menu was rendered.
 static bool ProfileChoiceCombo(const char* label, uint32_t* value, bool* inherit,
-                               const char* const* names, int nameCount)
+                               const char* const* names, int nameCount, const unsigned* values = nullptr)
 {
     NrMenuBreadcrumb("profile.preview.begin");
     const bool inherited = inherit != nullptr && *inherit;
     std::string unknown;
     const char* preview = "自动（继承第 1 次）";
+    int modelIndex = -1;
+    for (int i = 0; i < nameCount; ++i)
+        if (*value == (values ? values[i] : unsigned(i))) modelIndex = i;
     if (!inherited)
     {
-        if (*value < (uint32_t) nameCount)
-            preview = names[*value];
+        if (modelIndex >= 0)
+            preview = names[modelIndex];
         else
         {
             // Translation is UTF-8 display data, not an MSVC runtime format string.
@@ -648,23 +659,26 @@ static bool ProfileChoiceCombo(const char* label, uint32_t* value, bool* inherit
     choices.reserve(nameCount+(inherit?1:0));
     if(inherit)choices.push_back("自动（继承第 1 次）");
     for(int i=0;i<nameCount;++i)choices.push_back(names[i]);
-    int selected=inherited?0:(*value<(uint32_t)nameCount?int(*value)+(inherit?1:0):-1);
+    int selected=inherited?0:(modelIndex>=0?modelIndex+(inherit?1:0):-1);
     const bool changed=MenuText::Segmented(label,&selected,choices.data(),int(choices.size()));
     if(selected<0)MenuText::TextDisabled("%s",preview);
     if(changed){
         if(inherit)*inherit=selected==0;
-        if(!inherit || selected>0)*value=uint32_t(selected-(inherit?1:0));
+        if(!inherit || selected>0) {
+            const auto index = unsigned(selected-(inherit?1:0));
+            *value = values ? values[index] : index;
+        }
     }
     return changed;
 }
 
 // An absent later-pass setting inherits pass 1; supported values remain zero-based.
 static bool InheritedProfileCombo(const char* label, CustomOptional<uint32_t, NoDefault>* opt,
-                                  const char* const* names, int nameCount)
+                                  const char* const* names, int nameCount, const unsigned* values = nullptr)
 {
     bool inherit = !opt->has_value();
     uint32_t value = opt->value_or(0u);
-    if (!ProfileChoiceCombo(label, &value, &inherit, names, nameCount))
+    if (!ProfileChoiceCombo(label, &value, &inherit, names, nameCount, values))
         return false;
 
     if (inherit)
@@ -694,15 +708,32 @@ static unsigned int VisiblePassCount(const Config* config)
 
 // The effective value is captured only at an actual UI commit. No render/GPU
 // owner is queried here; same-value/inheritance-only edits emit no A/B event.
+static const char* const kNrModelNames[] = {
+    "默认", "预设 A", "预设 B", "Original - NVFP4", "NVFP4 2xPass-in-one", "NVFP4 3xPass-in-one"
+};
+static_assert(IM_ARRAYSIZE(kNrModelNames) == std::size(Nvfp4::ModelValues));
+
+static void RenderNvfp4ModelStatus(const Config* config, unsigned pass)
+{
+    if (!Nvfp4::IsNvfp4(Profiles::PassPreset(*config, pass))) return;
+    HelpMarker("NVFP4 requires RTX 50 and D3D12 processing, with OptiScaler/nvfp4 beside the DLL. "
+               "2x/3xPass-in-one each runs once per configured F6 layer. A missing or unsupported model leaves "
+               "the picture unchanged. Changing models resets this layer's history.");
+    if (const auto problem = Nvfp4::Problem(); !problem.empty())
+        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "NVFP4 unavailable: %s", problem.c_str());
+    else
+        MenuText::TextDisabled(Nvfp4::Running() ? "NVFP4 kernels running" : "NVFP4 waiting for evaluation");
+}
+
 static void InheritedPresetCombo(Config* config, unsigned pass,
                                  CustomOptional<uint32_t, NoDefault>* opt,
                                  const char* const* names, int nameCount)
 {
-    const auto before = Profiles::PassPreset(*config, pass);
-    if (InheritedProfileCombo("模型预设", opt, names, nameCount))
+    if (InheritedProfileCombo("模型预设", opt, names, nameCount, Nvfp4::ModelValues))
     {
         Profiles::ClampConfiguredModelScalars(*config);
-        }
+    }
+    RenderNvfp4ModelStatus(config, pass);
 }
 
 // Which API's Optical F5Low drivers and depth finder this game uses: a game presents with one of them. A dxvk game
@@ -1175,15 +1206,17 @@ static void RenderEnableToggle(Config* config)
     HelpMarker("开启 DLSS 神经渲染。需要 nvngx_dlssnr.dll 以及随附的 nvngx.dll_dlssnr.dll。");
     if (config->IsStarRailInputProfile())
     {
+        const bool taaReplacement = config->TaaMode.value_or_default() == taa::Mode::Replace;
         const bool placement = config->DlssNrFinishedPicture.value_or_default() &&
             !config->DlssNrRunBeforeSr.value_or_default() && !config->DlssNrDeferredDlss.value_or_default();
         bool resident = config->StarRailForceNRResident.ObservedValue();
-        ImGui::BeginDisabled(!placement);
+        ImGui::BeginDisabled(taaReplacement || !placement);
         if (MenuText::Checkbox("强制 NR 常驻（崩铁）", &resident))
             config->StarRailForceNRResident = resident;
         ImGui::EndDisabled();
         HelpMarker("仅用于成品画面 NR。DLSS 引导缺失时继续处理当前画面；不改变 SR、FG 或 NR 注入位置。");
-        if (!placement) MenuText::TextDisabled("常驻需要先选择成品画面 NR。");
+        if (taaReplacement) MenuText::TextDisabled("TAA 模式下不支持强制常驻。");
+        else if (!placement) MenuText::TextDisabled("常驻需要先选择成品画面 NR。");
     }
 }
 
@@ -1300,7 +1333,7 @@ static void RenderRunningStatus(Config* config, const NrCommon& nr)
         // With Reuse detail between frames, full and reused frames alternate, so one reading is either the heavy or
         // the light one; the average over the recent frames is the real per-frame cost.
         const bool detailStatusRequested = config->DlssNrDetailReuse.value_or_default() ||
-            (!vulkan && config->DlssNrPresentedTemporalDetail.value_or_default());
+            (!vulkan && (config->DlssNrPresentedTemporalDetail.value_or_default() || config->DlssNrReconstruction.value_or_default()));
         const auto detailReuse = !detailStatusRequested ? DlssNr::DetailReuseInfo {}
                                  : vulkan               ? DlssNr::DetailReuseStatusVk()
                                                         : DlssNr::DetailReuseStatus();
@@ -1591,7 +1624,7 @@ static void RenderF5LowPage(Config* config, const NrCommon& nr)
             ? "Multi-frame NR reuse: unsupported on Vulkan; saved settings are retained."
             : "多帧 NR 复用：Vulkan 暂未支持；已保存设置保持不变。");
     else if (!config->DlssNrDetailReuse.value_or_default() &&
-             !config->DlssNrPresentedTemporalDetail.value_or_default())
+             !config->DlssNrPresentedTemporalDetail.value_or_default() && !config->DlssNrReconstruction.value_or_default())
         MenuText::TextUnformatted("跨帧复用与细节持续反馈：关闭");
     else
     {
@@ -1696,7 +1729,7 @@ static void RenderPassFeedback(Config* config, float menuResScale)
         // do yet (there is no boundary between passes to damp), which is a clearer statement
         // than making it vanish and reappear as Passes changes.
         const bool noBoundary = VisiblePassCount(config) <= 1u;
-        ImGui::BeginDisabled(noBoundary);
+        ImGui::BeginDisabled(noBoundary || DlssNr::IsRunningVk());
         float feedback = config->DlssNrPassFeedback.value_or_default();
         if (MenuText::SliderFloat("后续处理反馈", &feedback, 0.0f, 1.0f,
                                feedback >= 1.0f ? "%.2f（完整效果）" : "%.2f"))
@@ -1706,7 +1739,9 @@ static void RenderPassFeedback(Config* config, float menuResScale)
             config->DlssNrPassFeedback = 1.0f;
         ImGui::EndDisabled();
 
-        HelpMarker("每次额外处理有多少变化传给下一次。1 表示完整效果，较低时变化更温和稳定。默认 1；一次处理时不生效。");
+        HelpMarker(NextgenUi::English()
+            ? "Controls how much of the edit reaches the next model. Native Vulkan passes its model output directly."
+            : "控制前一层的修改有多少传给下一层。原生 Vulkan 直接传递模型输出，不使用此设置。");
     }
 
     ImGui::PopItemWidth();
@@ -2585,7 +2620,6 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
 // Cross-frame NR reuse controls retain their exact configuration fields and backend gates.
 static void RenderReusePage(Config* config, float menuResScale)
 {
-    if(MenuText::Button("打开每帧细节保留调试"))GuideDiagnosticsMenu::OpenHistoryWindow();
     ImGui::PushItemWidth(220.0f * menuResScale);
     MenuText::SeparatorText(NextgenUi::English() ? "Multi-frame NR reuse" : "多帧NR复用");
     RenderPassFeedback(config, menuResScale);
@@ -2597,6 +2631,57 @@ static void RenderReusePage(Config* config, float menuResScale)
         MenuText::TextWrapped(NextgenUi::English()
             ? "Basic NR and the existing global Look remain available where supported."
             : "基础 NR 与原有全局 Look 仍按现有能力提供。");
+        ImGui::PopItemWidth();
+        return;
+    }
+    bool reconstruction = config->DlssNrReconstruction.value_or_default();
+    if (MenuText::Checkbox("NR重构(实验性)", &reconstruction))
+        config->DlssNrReconstruction = reconstruction;
+    HelpMarker(NextgenUi::English()
+        ? "Strength blends the current NR result with its temporal correction. Zero keeps the current NR result. Stable lighting edits are not limited by their difference from the source."
+        : "重构强度控制帧间修正量。0 保留当帧 NR；稳定的提亮或压暗不会因为与原画差得多而被削弱。");
+    if (reconstruction)
+    {
+        float amount = config->DlssNrReconstructionStrength.value_or_default();
+        if (MenuText::SliderFloat("重构强度", &amount, 0.0f, 1.0f, "%.2f"))
+            config->DlssNrReconstructionStrength = amount;
+        int history = static_cast<int>(config->DlssNrReconstructionHistoryMs.value_or_default());
+        if (MenuText::SliderInt("重构历史（毫秒）", &history, 16, 250, "%d ms"))
+            config->DlssNrReconstructionHistoryMs = static_cast<uint32_t>(history);
+        HelpMarker(NextgenUi::English()
+            ? "Scene lighting uses four times this window, up to one second. Shorten it if lighting lingers after a change."
+            : "场景光照使用此时长的 4 倍，最多 1 秒。光照变化后若仍有拖尾，可缩短历史。");
+        GuideDiagnosticsMenu::RenderHistoryThresholds(*config, true);
+        if (MenuText::TreeNode("重构高级参数"))
+        {
+            float spatial = config->DlssNrReconstructionSpatial.value_or_default();
+            if (MenuText::SliderFloat("空间降噪", &spatial, 0.0f, 1.0f, "%.2f"))
+                config->DlssNrReconstructionSpatial = spatial;
+            float response = config->DlssNrReconstructionResponse.value_or_default();
+            if (MenuText::SliderFloat("变化响应", &response, 0.0f, 1.0f, "%.2f"))
+                config->DlssNrReconstructionResponse = response;
+            HelpMarker(NextgenUi::English()
+                ? "Higher values release lighting history sooner when the source changes; on the model grid this controls detail response."
+                : "值越高，原画变化时越快释放光照历史；模型网格路线用它控制细节响应。");
+            float stabilityMix = config->DlssNrReconstructionFinalStabilityMix.value_or_default();
+            if (MenuText::SliderFloat("最终稳定混合", &stabilityMix, 0.0f, 1.0f, "%.2f"))
+                config->DlssNrReconstructionFinalStabilityMix = stabilityMix;
+            HelpMarker(NextgenUi::English()
+                ? "Legacy comparison. Set to zero for reconstruction alone. Does not turn on the old final stabilizer."
+                : "旧方案的对照项。0 为单独使用重构；不会开启旧的「最终稳定」。");
+            ImGui::TreePop();
+        }
+        const auto status = DlssNr::DetailReuseStatus();
+        if (status.active)
+            MenuText::TextUnformatted(status.feedbackHistoryUsable
+                ? "NR重构：已记录重构处理" : "NR重构：已记录当前种子，等待相邻历史");
+        else MenuText::TextWrapped("NR重构：%s", status.why.empty()
+                ? "等待当前 NR 输入" : NrOptionsStatusChinese(status.why).c_str());
+    }
+    if (MenuText::Button("打开每帧细节保留调试"))
+        GuideDiagnosticsMenu::OpenHistoryWindow();
+    if (reconstruction)
+    {
         ImGui::PopItemWidth();
         return;
     }
@@ -2661,10 +2746,8 @@ static void RenderReusePage(Config* config, float menuResScale)
     {
         const auto status = DlssNr::DetailReuseStatus();
         ImGui::BeginDisabled(vitReuseVk);
-        GuideDiagnosticsMenu::RenderHistoryTuning(config);
+        GuideDiagnosticsMenu::RenderHistoryTuning(*config, false);
         ImGui::EndDisabled();
-        // Measurement is now explicitly owned by the separate debug window.
-        // Merely visiting this settings page must not start pixel readbacks.
         if (status.active)
         {
             MenuText::TextUnformatted(status.feedbackHistoryUsable
@@ -2674,15 +2757,6 @@ static void RenderReusePage(Config* config, float menuResScale)
         else
             MenuText::TextWrapped("细节持续反馈：%s", status.why.empty()
                 ? "等待当前 NR 输入" : NrOptionsStatusChinese(status.why).c_str());
-        static GuideCapture::ContributionSample measured;
-        const auto now = GuideDiagnostics::Now();
-        GuideCapture::ReadHistoryMeasurement(measured);
-        if (!vitReuseVk &&
-            measured.Matches(status.feedbackOwner, status.feedbackConfiguration, status.feedbackSource, now))
-            MenuText::Text("历史贡献：%.1f%% 采样点 | 源帧 %llu | %llu ms 前",
-                100.0f * measured.changed, measured.source, now - measured.tick);
-        else
-            MenuText::TextDisabled("历史贡献：等待本配置的 GPU 实测");
         if (status.modelCallCountsKnown)
             MenuText::Text("模型调用：%llu 次 | 失败 %llu 次", status.modelCalls, status.modelFailures);
         else
@@ -3310,6 +3384,7 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
     }
 
 
+    ImGui::BeginDisabled(DlssNrProxyCurve::IsReplace((uint32_t) reversible));
     float transfer = config->DlssNrTransferStrength.value_or_default();
     if (MenuText::SliderFloat("细节强度", &transfer, 0.0f, 2.0f, "%.2f"))
         config->DlssNrTransferStrength = transfer;
@@ -3329,6 +3404,7 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
         config->DlssNrColourStrength = 1.0f;
 
     HelpMarker("越高 NR 颜色变化越强，超过 1 可能更饱和；0 保留游戏颜色。默认 1。");
+    ImGui::EndDisabled();
 
     ImGui::PopItemWidth();
 }
@@ -3337,20 +3413,16 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
 static void RenderLayerLook(Config* config, unsigned layer)
 {
     const bool allowIndependent = CurrentNativeApi() != NativeApi::Vulkan;
-    const bool independent = allowIndependent && config && config->DlssNrLayerLookMode.value_or_default();
+    if (!allowIndependent || !config || !config->DlssNrLayerLookMode.value_or_default()) return;
     const char* resetText = NextgenUi::English() ? "Reset" : "重置";
-    const float resetWidth = independent
-        ? ImGui::CalcTextSize(resetText).x + ImGui::GetStyle().FramePadding.x * 2.f : ImGui::GetFrameHeight();
+    const float resetWidth = ImGui::CalcTextSize(resetText).x + ImGui::GetStyle().FramePadding.x * 2.f;
     const NextgenSliderStyle::ScopedResetWidth reset(resetWidth);
-    const MenuText::ScopedSeparatorOmission heading(layer == 0u
-        ? (NextgenUi::English() ? "Layer 1 Look" : "第一层 Look") : "");
     NextgenLookControls::RenderLayer(config, layer, VisiblePassCount(config), allowIndependent);
 }
 
-// Mode policy stays on NR Global; actual parameter editors belong to their layer pages.
 static void RenderGlobalLookPage(Config* config)
 {
-    NextgenLookControls::RenderGlobal(config,VisiblePassCount(config),CurrentNativeApi()!=NativeApi::Vulkan);
+    NextgenLookControls::RenderGlobal(config,CurrentNativeApi()!=NativeApi::Vulkan);
 }
 
 // Model passes and Colour.
@@ -3359,7 +3431,7 @@ static void RenderFirstLayerParameters(Config* config, float menuResScale)
     ImGui::PushItemWidth(220.0f * menuResScale);
 
     static const char* styles[] = { "标准", "自然", "电影感" };
-    static const char* presets[] = { "默认", "预设 A", "预设 B" };
+    const auto& presets = kNrModelNames;
     const bool profilesLocked = DriverProxyProfilesLocked(config);
     if (profilesLocked)
         MenuText::TextWrapped("驱动代理模式暂不支持在游戏中切换模型和预设，已锁定相关选项与多次处理预设。");
@@ -3375,24 +3447,20 @@ static void RenderFirstLayerParameters(Config* config, float menuResScale)
         HelpMarker("这是画面风格选择，不会切换模型文件。模型预设单独控制模型渲染提示。");
         ImGui::BeginDisabled(profilesLocked);
         uint32_t preset = config->DlssNrPreset.value_or_default();
-        if (ProfileChoiceCombo("模型预设", &preset, nullptr, presets, IM_ARRAYSIZE(presets)))
+        if (ProfileChoiceCombo("模型预设", &preset, nullptr, presets, IM_ARRAYSIZE(presets), Nvfp4::ModelValues))
         {
             const auto before = config->DlssNrPreset.value_or_default();
             config->DlssNrPreset = preset;
             Profiles::ClampConfiguredModelScalars(*config);
             }
         ImGui::EndDisabled();
-        HelpMarker("与模型选择独立的预设提示：默认、预设 A、预设 B。切换时将强度收敛到当前预设上限：B 为 1，其他为 2；默认均为 1。未知／旧版值会保留，直到主动选择其他选项。");
+        HelpMarker("与模型选择独立的预设提示：默认、预设 A、预设 B。切换时整体、局部结构与局部色调按预设收敛：B 上限 1，其他上限 2；皮肤结构范围始终为 -1 至 20。默认均为 1。未知／旧版值会保留，直到主动选择其他选项。");
+        RenderNvfp4ModelStatus(config, 0u);
         const auto effective = Profiles::EffectivePassProfileFor(*config, 0u);
         const float scalarMax = Profiles::ScalarMaximum(effective.preset);
         ModelScalarSlider("整体强度", &config->DlssNrIntensity, 0.0f, scalarMax, 1.0f);
         ModelScalarSlider("局部结构", &config->DlssNrLocalStructure, 0.0f, scalarMax, 1.0f);
         ModelScalarSlider("局部色调", &config->DlssNrLocalTone, 0.0f, scalarMax, 1.0f);
-        ModelScalarSlider("皮肤结构", &config->DlssNrSkinStructure, -1.0f, scalarMax, 1.0f);
-        bool mask = config->DlssNrAutoMask.value_or_default();
-        if (MenuText::Checkbox("自动皮肤遮罩", &mask))
-            config->DlssNrAutoMask = mask;
-        HelpMarker("使用模型自身皮肤检测控制皮肤结构，准确度因场景而异；与下方按颜色选择的遮罩不同。");
         ImGui::PopID();
     }
 
@@ -3404,7 +3472,7 @@ static void RenderSecondLayerParameters(Config* config, float menuResScale)
     ImGui::PushItemWidth(220.0f * menuResScale);
 
     static const char* styles[] = { "标准", "自然", "电影感" };
-    static const char* presets[] = { "默认", "预设 A", "预设 B" };
+    const auto& presets = kNrModelNames;
     const bool profilesLocked = DriverProxyProfilesLocked(config);
     if (profilesLocked)
         MenuText::TextWrapped("驱动代理模式暂不支持在游戏中切换模型和预设，已锁定相关选项与多次处理预设。");
@@ -3423,7 +3491,7 @@ static void RenderSecondLayerParameters(Config* config, float menuResScale)
         ModelScalarSlider("整体强度", &config->DlssNrPass2Intensity, 0.0f, scalarMax, effective.tuning.intensity, "%.2f", true);
         ModelScalarSlider("局部结构", &config->DlssNrPass2LocalStructure, 0.0f, scalarMax, effective.tuning.structure, "%.2f", true);
         ModelScalarSlider("局部色调", &config->DlssNrPass2LocalTone, 0.0f, scalarMax, effective.tuning.tone, "%.2f", true);
-        ModelScalarSlider("皮肤结构", &config->DlssNrPass2SkinStructure, -1.0f, scalarMax, effective.tuning.skin, "%.2f", true);
+        ModelSkinSlider(&config->DlssNrPass2SkinStructure, &config->DlssNrPass2AutoMask, effective.tuning.skin, true);
         bool mask = config->DlssNrPass2AutoMask.has_value() ? config->DlssNrPass2AutoMask.value() : config->DlssNrAutoMask.value_or_default();
         if (MenuText::Checkbox("自动皮肤遮罩", &mask))
             config->DlssNrPass2AutoMask = mask;
@@ -3447,7 +3515,7 @@ static void RenderRemainingPasses(Config* config, float menuResScale)
         MenuText::SeparatorText("模型与处理参数");
     }
     static const char* styles[] = { "标准", "自然", "电影感" };
-    static const char* presets[] = { "默认", "预设 A", "预设 B" };
+    const auto& presets = kNrModelNames;
     const bool profilesLocked = DriverProxyProfilesLocked(config);
     if (visiblePasses >= 3u && profilesLocked)
         MenuText::TextWrapped("驱动代理模式暂不支持在游戏中切换模型和预设，已锁定相关选项与多次处理预设。");
@@ -3469,7 +3537,7 @@ static void RenderRemainingPasses(Config* config, float menuResScale)
         ModelScalarSlider("整体强度", &settings.intensity, 0.0f, scalarMax, effective.tuning.intensity, "%.2f", true);
         ModelScalarSlider("局部结构", &settings.structure, 0.0f, scalarMax, effective.tuning.structure, "%.2f", true);
         ModelScalarSlider("局部色调", &settings.tone, 0.0f, scalarMax, effective.tuning.tone, "%.2f", true);
-        ModelScalarSlider("皮肤结构", &settings.skin, -1.0f, scalarMax, effective.tuning.skin, "%.2f", true);
+        ModelSkinSlider(&settings.skin, &settings.autoMask, effective.tuning.skin, true);
         bool mask = settings.autoMask.value_or(config->DlssNrAutoMask.value_or_default());
         if (MenuText::Checkbox("自动皮肤遮罩", &mask))
             settings.autoMask = mask;
@@ -3491,7 +3559,7 @@ static void RenderThirdLayerParameters(Config* config, float menuResScale)
 
     const unsigned int visiblePasses = VisiblePassCount(config);
     static const char* styles[] = { "标准", "自然", "电影感" };
-    static const char* presets[] = { "默认", "预设 A", "预设 B" };
+    const auto& presets = kNrModelNames;
     const bool profilesLocked = DriverProxyProfilesLocked(config);
     if (visiblePasses >= 3u && profilesLocked)
         MenuText::TextWrapped("驱动代理模式暂不支持在游戏中切换模型和预设，已锁定相关选项与多次处理预设。");
@@ -3511,7 +3579,7 @@ static void RenderThirdLayerParameters(Config* config, float menuResScale)
         ModelScalarSlider("整体强度", &config->DlssNrPass3Intensity, 0.0f, scalarMax, effective.tuning.intensity, "%.2f", true);
         ModelScalarSlider("局部结构", &config->DlssNrPass3LocalStructure, 0.0f, scalarMax, effective.tuning.structure, "%.2f", true);
         ModelScalarSlider("局部色调", &config->DlssNrPass3LocalTone, 0.0f, scalarMax, effective.tuning.tone, "%.2f", true);
-        ModelScalarSlider("皮肤结构", &config->DlssNrPass3SkinStructure, -1.0f, scalarMax, effective.tuning.skin, "%.2f", true);
+        ModelSkinSlider(&config->DlssNrPass3SkinStructure, &config->DlssNrPass3AutoMask, effective.tuning.skin, true);
         bool mask = config->DlssNrPass3AutoMask.has_value() ? config->DlssNrPass3AutoMask.value() : config->DlssNrAutoMask.value_or_default();
         if (MenuText::Checkbox("自动皮肤遮罩", &mask))
             config->DlssNrPass3AutoMask = mask;
@@ -3532,32 +3600,49 @@ static void RenderColourAndLighting(Config* config, float menuResScale)
     ImGui::PushItemWidth(220.0f * menuResScale);
 
     NrMenuBreadcrumb("passes.colour.begin");
-    MenuText::SeparatorText("颜色");
 
-    if (MenuText::TreeNode("皮肤与环境（最终修改）"))
+    if (MenuText::CollapsingHeader("皮肤与环境（最终修改）"))
     {
+        const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
+        ImGui::SeparatorText(tr("模型皮肤结构", "Model skin structure"));
+        ImGui::PushID(MenuText::StableLabel("第 1 次处理").c_str());
+        ModelSkinSlider(&config->DlssNrSkinStructure, &config->DlssNrAutoMask, 1.0f);
+        bool mask = config->DlssNrAutoMask.value_or_default();
+        if (MenuText::Checkbox("自动皮肤遮罩", &mask))
+            config->DlssNrAutoMask = mask;
+        HelpMarker("使用模型自身皮肤检测控制皮肤结构；关闭后皮肤结构值不生效。修改皮肤结构会同步开启。与下方按颜色选择的遮罩不同。");
+        ImGui::PopID();
+
+        MenuText::SeparatorText("颜色");
         MenuText::TextWrapped("按颜色选择皮肤，分别调整皮肤和环境的最终 NR 效果。选择可能不准确，请检查预览。");
         bool filter = config->DlssNrSkinProtection.value_or_default();
         if (MenuText::Checkbox("分别控制皮肤与环境", &filter))
             config->DlssNrSkinProtection = filter;
         ImGui::BeginDisabled(!filter);
+        bool faithful = config->DlssNrSkinFaithful.value_or_default();
+        if (MenuText::Checkbox("二游肤色高还原", &faithful))
+            config->DlssNrSkinFaithful = faithful;
+        HelpMarker("更贴近原画肤色，减弱过重的提亮与压暗。仍可调整下方滑条。暖色材质可能入选，眼白通常不在遮罩内。");
         bool tone = config->DlssNrSkinToneEnabled.value_or_default();
         if (MenuText::Checkbox("允许肤色变化", &tone))
             config->DlssNrSkinToneEnabled = tone;
         HelpMarker("允许 NR 修改选中的皮肤颜色。关闭可保留原色，同时仍可改变细节。");
-        const auto slider = [](const char* label, auto& option) {
+        const auto slider = [faithful](const char* label, auto& option, bool skin = false) {
             float v = option.value_or_default();
-            if (MenuText::SliderFloat(label, &v, 0.0f, 1.0f, "%.2f"))
+            if (MenuText::SliderFloat(label, &v, skin ? -1.0f : 0.0f, skin ? 20.0f : 1.0f, "%.2f",
+                    ImGuiSliderFlags_AlwaysClamp) && std::isfinite(v))
                 option = v;
             ImGui::SameLine();
             const std::string resetId = std::string("重置##") + label;
             if (MenuText::SmallButton(resetId.c_str(), !NextgenSliderStyle::IsDefault(v, 1.0f)))
                 option = 1.0f;
-            HelpMarker("此区域的 NR 强度。越高越强，0 为无效果，默认 1 为完整效果。");
+            HelpMarker(skin && faithful
+                ? "0 关闭这一项改动。数值越高改动越强，负值反向；高还原模式下明暗变化有上限。"
+                : "此区域的 NR 强度。0 为无效果，1 为完整效果；皮肤可调 -1 至 20，负值反向，超过 1 增强。");
         };
-        slider("皮肤细节／光照", config->DlssNrSkinDetail);
+        slider("皮肤细节／光照", config->DlssNrSkinDetail, true);
         ImGui::BeginDisabled(!tone);
-        slider("皮肤颜色", config->DlssNrSkinColour);
+        slider("皮肤颜色", config->DlssNrSkinColour, true);
         ImGui::EndDisabled();
         slider("环境细节／光照", config->DlssNrEnvironmentDetail);
         slider("环境颜色", config->DlssNrEnvironmentColour);
@@ -3565,7 +3650,6 @@ static void RenderColourAndLighting(Config* config, float menuResScale)
         if (MenuText::Checkbox("预览颜色遮罩", &preview))
             config->DlssNrShowSkinMask = preview;
         ImGui::EndDisabled();
-        ImGui::TreePop();
     }
 
     ImGui::PopItemWidth();
@@ -3808,19 +3892,31 @@ bool RenderHeaderBanner(Config* config, HeaderBanner::Feature feature, bool upsc
 
         if (MenuText::SmallButton(banner.action == Action::UseF5Low ? "启用 Optical F5Low##headerf5low"
                                                                  : "Optical F5Low 设置##headerf5low"))
-            MenuPages::RequestPage(MenuPages::Page::NrF5Low);
+            MenuPages::RequestPage(MenuPages::Page::Upscaler);
     }
 
     return true;
+}
+
+void RenderF5LowInUpscaler(Config* config, bool defaultOpen)
+{
+    if (config == nullptr)
+        return;
+
+    const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
+    const ImGuiTreeNodeFlags flags = defaultOpen ? ImGuiTreeNodeFlags_DefaultOpen : 0;
+    if (ImGui::CollapsingHeader(tr("Optical F5Low（无超分／TAA 输入时兜底）###f5low-sr",
+                                   "Optical F5Low (fallback when no upscaler / TAA)###f5low-sr"), flags))
+    {
+        const NrCommon nr = ReadNrCommon(config);
+        RenderF5LowPage(config, nr);
+    }
 }
 
 void RenderF5LowUpscalerNote()
 {
     MenuText::TextWrapped(
         "由 Optical F5Low 驱动：游戏未调用超分接口，此超分以相同尺寸运行来稳定画面。");
-
-    if (MenuText::SmallButton("Optical F5Low 设置##upscalernote"))
-        MenuPages::RequestPage(MenuPages::Page::NrF5Low);
 
     ImGui::Spacing();
 }
@@ -3836,7 +3932,7 @@ void RenderF5LowFrameGenHint(Config* config, bool noUpscalerFeature)
     MenuText::TextWrapped("游戏没有调用超分接口？Optical F5Low 的 NR＋超分与插帧模式可提供插帧输入。");
 
     if (MenuText::SmallButton("启用 Optical F5Low##framegenhint"))
-        MenuPages::RequestPage(MenuPages::Page::NrF5Low);
+        MenuPages::RequestPage(MenuPages::Page::Upscaler);
 
     ImGui::Spacing();
 }
@@ -3901,7 +3997,6 @@ void RenderMenu(Config* config, float menuResScale, MenuPages::Page page)
         HoYoShadeControls::Render(config, CurrentNativeApi() == NativeApi::Vulkan, beforeSrPath);
         return;
     }
-    Profiles::ClampConfiguredModelScalars(*config);
     static int previousFrame = -1;
     const int frame = ImGui::GetFrameCount();
     nrMenuTraceActive = false;
@@ -3924,14 +4019,51 @@ void RenderMenu(Config* config, float menuResScale, MenuPages::Page page)
     switch (MenuPages::NavigationPage(page))
     {
     case Page::NrStatus:
+    {
+        const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
         RenderRunningStatus(config, nr);
         RenderPassCount(config, menuResScale);
         RenderSharedResolution(config, menuResScale, nr);
         RenderOutputPage(config, menuResScale, nr);
-        RenderOptionsPage(config, menuResScale, nr);
         RenderColourAndLighting(config, menuResScale);
+        if (ImGui::CollapsingHeader(tr("处理位置、方向修正与边缘压缩###nr-options-adv",
+                                       "Placement, orientation & edge compression###nr-options-adv")))
+        {
+            RenderOptionsPage(config, menuResScale, nr);
+            RenderInputExtras(config, menuResScale, nr);
+        }
+        break;
+    }
+    case Page::NrLook:
         RenderGlobalLookPage(config);
-        RenderInputExtras(config, menuResScale, nr);
+        break;
+    case Page::NrLayer1:
+    {
+        const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
+        RenderFirstLayerParameters(config, menuResScale);
+        RenderLayerLook(config, 0u);
+        if (ImGui::CollapsingHeader(tr("上采样（所有层共享）###nr-shared-upsampling", "Upsampling (shared across layers)###nr-shared-upsampling")))
+        {
+            RenderSharedUpsampling(config, menuResScale, nr);
+        }
+        break;
+    }
+    case Page::NrLayer2:
+        if (VisiblePassCount(config) >= 2u)
+        {
+            RenderLayerLook(config, 1u);
+            NextgenNrLayers::SecondLayerControls([&] { RenderSecondLayerParameters(config, menuResScale); });
+        }
+        break;
+    case Page::NrLayer3:
+        if (VisiblePassCount(config) >= 3u)
+        {
+            RenderThirdLayerParameters(config, menuResScale);
+            RenderLayerLook(config, 2u);
+        }
+        break;
+    case Page::NrUnsorted:
+        RenderUnsortedPage(config, menuResScale);
         break;
     case Page::NrReuse:
     {
@@ -3939,40 +4071,6 @@ void RenderMenu(Config* config, float menuResScale, MenuPages::Page page)
         RenderReusePage(config, menuResScale);
         break;
     }
-    case Page::NrF5Low:
-        RenderF5LowPage(config, nr);
-        break;
-    case Page::NrLayer1:
-        RenderFirstLayerParameters(config, menuResScale);
-        RenderLayerLook(config, 0u);
-        if (MenuPages::Show(MenuPages::Category::Unfinished)) MenuText::SeparatorText("本层细节");
-        if (MenuPages::Show(MenuPages::Category::Unfinished)) NextgenNrLayers::UnavailableDetails();
-        MenuText::SeparatorText("上采样（所有层共享）");
-        MenuText::TextWrapped("以下设置影响所有处理层；模型分辨率在 NR 全局，逐层独立分辨率、放大与 DLSS 尚不可用。");
-        RenderSharedUpsampling(config, menuResScale, nr);
-        break;
-    case Page::NrLayer2:
-        if (VisiblePassCount(config) < 2u)
-            break;
-        RenderLayerLook(config, 1u);
-        if (NextgenNrLayers::SecondLayerControls([&] { RenderSecondLayerParameters(config, menuResScale); }))
-        {
-        }
-        if (MenuPages::Show(MenuPages::Category::Unfinished)) MenuText::SeparatorText("本层细节");
-        if (MenuPages::Show(MenuPages::Category::Unfinished)) NextgenNrLayers::UnavailableDetails();
-        if (MenuPages::Show(MenuPages::Category::Unfinished))
-            MenuText::TextWrapped("待实现：第二层独立分辨率、放大与 DLSS。模型分辨率在 NR 全局，上采样使用第一层页面标明的共享设置。");
-        break;
-    case Page::NrLayer3:
-        if (VisiblePassCount(config) >= 3u)
-        {
-            RenderThirdLayerParameters(config,menuResScale);
-            RenderLayerLook(config, 2u);
-        }
-        break;
-    case Page::NrUnsorted:
-        RenderUnsortedPage(config, menuResScale);
-        break;
     case Page::Hdr:
     {
         const MenuText::ScopedSeparatorOmission heading("HDR");

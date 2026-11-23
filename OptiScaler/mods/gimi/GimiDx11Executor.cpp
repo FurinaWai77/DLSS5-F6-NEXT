@@ -1,6 +1,10 @@
 #include "GimiDx11Executor.h"
 #include "GimiShaderTools.h"
+#include "GimiDx11Parameters.h"
+#include "GimiIndexContent.h"
+#include <Logger.h>
 
+#include <bit>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -28,12 +32,6 @@ bool BufferDescriptor(const D3D11_BUFFER_DESC& a, const D3D11_BUFFER_DESC& b) no
 {
     return a.ByteWidth == b.ByteWidth && a.Usage == b.Usage && a.BindFlags == b.BindFlags &&
         a.CPUAccessFlags == b.CPUAccessFlags && a.MiscFlags == b.MiscFlags && a.StructureByteStride == b.StructureByteStride;
-}
-bool TextureDescriptor(const D3D11_TEXTURE2D_DESC& a, const D3D11_TEXTURE2D_DESC& b) noexcept
-{
-    return a.Width == b.Width && a.Height == b.Height && a.MipLevels == b.MipLevels && a.ArraySize == b.ArraySize &&
-        a.Format == b.Format && a.SampleDesc.Count == b.SampleDesc.Count && a.SampleDesc.Quality == b.SampleDesc.Quality &&
-        a.Usage == b.Usage && a.BindFlags == b.BindFlags && a.CPUAccessFlags == b.CPUAccessFlags && a.MiscFlags == b.MiscFlags;
 }
 std::uint64_t BindingKey(Binding b) noexcept
 {
@@ -216,14 +214,33 @@ bool StandardSampleFilter(D3D11_FILTER filter) noexcept
     default: return false; // mode_default cannot infer a comparison/reduction ABI
     }
 }
+bool IsBatchRasterAction(const Action& action) noexcept
+{
+    switch (action.op)
+    {
+    case ActionOp::Bind: case ActionOp::SetResource: case ActionOp::SetParameter:
+    case ActionOp::Draw: case ActionOp::DrawIndexed: case ActionOp::DrawIndexedInstanced:
+    case ActionOp::OriginalDrawBoundary: case ActionOp::UnbindVertexConstant:
+        return true;
+    default: return false;
+    }
+}
 struct PreparedAction
 {
     Action action;
+    BufferComputeDispatch compute;
     bool skipRaster = false; // XXMI auto with an empty IB emits no physical draw
+    bool coverage = false;
     std::uint32_t resource = NoResource;
-    std::uint32_t parameters = 0; // exact immutable page at this action/reader
+    ID3D11Texture2D* depthCopySource = nullptr;
+    std::uint32_t parameters = 0; // packet-owned parameter version at this reader
     std::array<std::uint32_t, 4> overlayResources{}; // owning packet indices, including known-null
     std::array<std::uint64_t, D3D11_SO_BUFFER_SLOT_COUNT> streamBytes{};
+    UINT meshMinimum = 0, meshMaximum = 0;
+    std::uint32_t meshStreamMask = 0;
+    bool packageStreams = false;
+    std::uint32_t packageVertexMask = 0;
+    std::array<std::uint32_t, GimiVertexSlots> meshStreamVertices{};
     std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> outputs{};
     ID3D11RasterizerState* raster = nullptr; // owned by static resources or saved entry
     ID3D11DepthStencilView* depth = nullptr; // all views owned by original snapshot or packet resources
@@ -239,8 +256,10 @@ struct ResolutionCache
 struct Dx11ExecutionLease::Storage
 {
     std::shared_ptr<const Plan> plan;
+    std::shared_ptr<Dx11BufferCompute> bufferCompute;
     std::shared_ptr<const Dx11StaticResources> parameters, rasterOwner;
-    std::uint32_t initialParameters = 0, finalParameters = 0;
+    std::shared_ptr<Dx11ParameterPages> parameterPages;
+    std::uint64_t initialParameterRevision = 0;
     Dx11PipelineBinding pipeline;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -260,7 +279,13 @@ struct Dx11ExecutionLease::Storage
     std::array<ComPtr<ID3D11RenderTargetView>, 8> originalOutputs;
     ComPtr<ID3D11DepthStencilView> originalDepth;
     std::array<Dx11OutputBinding, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> simulatedOutputs{};
-    bool outputsChanged = false, outputTape = false;
+    bool outputsChanged = false, outputTape = false, outputsInitialized = false;
+    bool rasterBatch = false;
+    bool rasterCaptured = false, iniCaptured = false;
+    // A qualified stream-output pass keeps its original VS/GS readers. The
+    // command VM may still update IniParams for later raster/compute readers.
+    bool RasterParameterReader() const noexcept { return parameters && !pipeline.geometryShader; }
+    unsigned boundaries = 0;
     struct RasterScope { std::array<Dx11OutputBinding, 9> outputs; ID3D11RasterizerState* raster = nullptr; };
     std::vector<RasterScope> rasterScopes; // constructor allocated, bounded by tape capacity
     unsigned rasterDepth = 0;
@@ -268,20 +293,21 @@ struct Dx11ExecutionLease::Storage
     std::uint32_t simulatedConstantNulls = 0;
     Id failedVertexConstant = InvalidId;
     const char* vertexConstantReason = nullptr;
-    // Real original PS samplers used by a command-bound DDS consumer. Commands
-    // cannot alter them; retain without redundant per-raster sampler setters.
+    D3D11_BUFFER_DESC vertexConstantDesc{};
+    UINT vertexConstantFirst = 0, vertexConstantCount = 0, vertexConstantRequired = 0;
+    // Retain the game's actual samplers without rebinding them.
     std::array<ComPtr<ID3D11SamplerState>, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT> pixelSamplers;
     std::uint32_t pixelSamplerMask = 0;
     bool pixelSamplersCaptured = false;
     Dx11StreamOutputBinding streams;
     std::array<std::uint64_t, D3D11_SO_BUFFER_SLOT_COUNT> streamPlanned{}, streamIssued{};
+    Dx11PackagePoseKey packagePose;
+    std::shared_ptr<const Dx11PackageStream> isolatedStream;
+    std::uint64_t nativeStreamBytes = 0;
     std::vector<PreparedAction> tape;
     std::vector<Dx11RetainedBinding> resources;
     std::vector<Dx11AliasChange> aliases;
     std::vector<ResolutionCache> lookup;
-    std::array<std::uint32_t, DepthCopyCapacity> preparedDepth{};
-    std::array<bool, DepthCopyCapacity> copiedDepth{};
-    unsigned depthCount = 0;
     std::array<Binding, PrivateTextureCapacity> textureWrites{};
     unsigned textureWriteCount = 0;
     bool TextureReady(std::uint32_t index) const noexcept
@@ -326,19 +352,21 @@ struct Dx11ExecutionLease::Storage
         while (slots < resources.size() * 2) slots *= 2;
         lookup.resize(slots);
     }
-    bool Fail(Dx11ExecutionError e) noexcept { error = e; return false; }
-    bool Reset(const Dx11ExecutionRequest& r) noexcept
+    const char* failureReason = nullptr;
+    UINT failureSlot = UINT_MAX, failureDetail = 0;
+    bool Fail(Dx11ExecutionError e, const char* reason = nullptr, UINT slot = UINT_MAX, UINT detail = 0) noexcept
+    { error = e; failureReason = reason; failureSlot = slot; failureDetail = detail; return false; }
+    void ReleaseInvocation() noexcept
     {
-        // Called only when no external retirement owner holds this flight.
-        // Retained COM references from earlier submitted work can therefore be
-        // released; resetting a CPU frame/ordinal alone never reaches here.
         saved.Clear(); vertexInputs.Clear(); geometryInputs.Clear(); queriedIndex = {};
         overlayLibrary.reset(); overlaySampler.Reset(); overlayCompute.Reset(); overlayBlend.Reset();
         overlayBlendFactor = {}; overlaySampleMask = 0; overlayCaptured = false;
         for (auto& query : queriedOutputs) query = {};
         for (auto& output : originalOutputs) output.Reset();
-        originalDepth.Reset(); simulatedOutputs = {}; outputsChanged = outputTape = false;
-        streams = {}; streamPlanned = {}; streamIssued = {};
+        originalDepth.Reset(); simulatedOutputs = {}; outputsChanged = false;
+        outputTape = outputsInitialized = rasterCaptured = iniCaptured = rasterBatch = false; boundaries = 0;
+        streams = {}; streamPlanned = {}; streamIssued = {}; packagePose = {};
+        isolatedStream.reset(); nativeStreamBytes = 0;
         for (unsigned slot = 0; slot < pixelSamplers.size(); ++slot)
             if (pixelSamplerMask & (1u << slot)) pixelSamplers[slot].Reset();
         pixelSamplerMask = 0; pixelSamplersCaptured = false;
@@ -347,32 +375,82 @@ struct Dx11ExecutionLease::Storage
         for (unsigned n = 0; n < resourceCount; ++n) resources[n] = {};
         for (unsigned n = 0; n < aliasCount; ++n) aliases[n] = {};
         for (unsigned n = 0; n < writeCount; ++n) writes[n].Reset();
+        for (unsigned n = 0; n < tapeCount; ++n)
+            if (tape[n].action.op == ActionOp::Compute) tape[n].compute = {};
         resourceCount = aliasCount = writeCount = tapeCount = failedAction = 0;
-        depthCount = textureWriteCount = 0; copiedDepth = {};
+        textureWriteCount = 0;
         for (unsigned n = 0; n < rasterDepth; ++n) rasterScopes[n] = {};
         rasterDepth = 0; simulatedRaster = nullptr; simulatedConstantNulls = 0;
         failedVertexConstant = InvalidId; vertexConstantReason = nullptr;
         simulatedVertices.fill(NoResource); simulatedIndex = NoResource;
         simulatedOutline.fill(NoResource);
+        pipeline = {}; plan.reset(); parameters.reset(); rasterOwner.reset(); bufferCompute.reset();
+        parameterPages.reset();
+        context.Reset(); device.Reset();
+    }
+    bool Reset(const Dx11ExecutionRequest& r, std::shared_ptr<Dx11ParameterPages> pages = {}) noexcept
+    {
+        ReleaseInvocation();
         error = Dx11ExecutionError::None;
+        failureReason = nullptr; failureSlot = UINT_MAX; failureDetail = 0;
         if (stamp == (std::numeric_limits<std::uint64_t>::max)()) return Fail(Dx11ExecutionError::Capacity);
         ++stamp;
         plan = r.commands->PlanOwner(); pipeline = r.pipeline;
+        rasterBatch = r.useRasterBatch;
+        outputTape = !r.privateComputeObservation &&
+            (plan->Touches().rasterCustom || plan->Touches().debugOverlay || plan->Touches().outputSetters);
         device = r.device; context = r.context;
         parameters.reset(); rasterOwner = plan->Touches().rasterCustom ? r.statics : nullptr;
         if (rasterOwner && (rasterOwner->DeviceGeneration() != pipeline.epochs.device ||
             !OnDevice(rasterOwner->Raster(1), r.device) || !OnDevice(rasterOwner->Raster(2), r.device)))
             return Fail(Dx11ExecutionError::WrongOwner);
-        initialParameters = finalParameters = r.parameterState;
-        if (plan->Touches().iniParameters)
+        if (plan->Touches().iniParameters && (!r.skipOnlyUnderPressure || r.useRasterBatch))
         {
-            if (r.statics->DeviceGeneration() != pipeline.epochs.device ||
-                !r.statics->ParameterView(initialParameters) ||
-                !OnDevice(r.statics->ParameterView(initialParameters), r.device))
+            if (!pages) return Fail(Dx11ExecutionError::Busy, "IniParams flights awaiting retirement");
+            if (r.statics->DeviceGeneration() != pipeline.epochs.device || pages->Owner() != r.statics)
                 return Fail(Dx11ExecutionError::UnsupportedParameter);
             parameters = r.statics;
+            parameterPages = std::move(pages);
+            parameterPages->Reset(r.commands->Parameters());
         }
+        bufferCompute=r.bufferCompute;
+        initialParameterRevision = r.commands->ParameterRevision();
         return true;
+    }
+    bool KeepRasterOwners(Dx11RasterOwners& owners) const noexcept
+    {
+        bool success = true;
+        const auto keep = [&](const auto& owner) { if (success) success = owners.Keep(owner); };
+        const auto keepCom = [&](const auto& owner) { keep(owner.Get()); };
+        const auto keepComArray = [&](const auto& range) { for (const auto& owner : range) keepCom(owner); };
+        const auto keepOutput = [&](const Dx11OutputBinding& output) {
+            keep(output.owner); keep(output.rtv); keep(output.dsv); keep(output.texture);
+        };
+        const auto keepBinding = [&](const Dx11RetainedBinding& binding) {
+            keep(binding.statics); keep(binding.game); keep(binding.ownedTexture);
+            keepCom(binding.nativeResource); keepCom(binding.nativeView); keep(binding.packageStream); keep(binding.dispatchStream);
+            keepOutput(binding.output);
+        };
+        const auto keepReaders = [&](const VertexInputRetention& inputs) {
+            keepComArray(inputs.constants); keepComArray(inputs.views); keepComArray(inputs.samplers);
+            for (const auto& reader : inputs.leases)
+            {
+                keep(reader.owner); keepCom(reader.nativeResource); keepCom(reader.nativeView);
+            }
+        };
+        keep(plan); keep(parameters); keep(parameterPages); keep(pipeline.owner);
+        keep(pipeline.vertexReplacement); keep(pipeline.pixelReplacement);
+        keepCom(saved.layout); keepCom(saved.vertexShader); keepCom(saved.pixelShader); keepCom(saved.geometryShader);
+        keepComArray(saved.vertices); keepCom(saved.index); keepComArray(saved.pixels); keepComArray(saved.vertexTextures);
+        keepComArray(saved.vertexConstants); keepCom(saved.iniVertex); keepCom(saved.outlineSampler);
+        keepComArray(pixelSamplers); keepReaders(vertexInputs); keepReaders(geometryInputs);
+        keepComArray(originalOutputs); keepCom(originalDepth); keep(isolatedStream);
+        keepBinding(queriedIndex);
+        for (const auto& output : queriedOutputs) keepOutput(output);
+        for (unsigned index = 0; index < writeCount; ++index) keepCom(writes[index]);
+        for (unsigned index = 0; index < resourceCount; ++index) keepBinding(resources[index]);
+        for (const auto& target : streams.targets) { keep(target.owner); keepCom(target.nativeBuffer); }
+        return success;
     }
     template<class T> bool WriteView(T* view) noexcept
     {
@@ -384,13 +462,15 @@ struct Dx11ExecutionLease::Storage
     bool CapturePipeline(const Dx11ExecutionRequest& r) noexcept
     {
         const auto& p = r.pipeline;
-        if (parameters && (!p.iniParameterSlotUnused || p.geometryShader))
+        if (r.privateComputeObservation && (!r.observationPrograms || !bufferCompute || !parameters ||
+            p.vertexReplacement || p.pixelReplacement || p.geometryShader)) return Fail(Dx11ExecutionError::Unsupported);
+        if (!r.privateComputeObservation && RasterParameterReader() && !p.iniParameterSlotUnused)
             return Fail(Dx11ExecutionError::UnsupportedParameter);
         if (p.vertexReplacement && (!parameters || !p.iniParameterSlotUnused || p.geometryShader ||
             !p.vertexReplacement->ValidFor(r.device, p.vertexShader, p.vertexIdentity, p.epochs.plan, p.epochs.device) ||
             !OnDevice(p.vertexReplacement->Shader(), r.device)))
             return Fail(Dx11ExecutionError::VertexShader);
-        if (p.pixelReplacement && (!parameters || !p.iniParameterSlotUnused || p.geometryShader ||
+        if (p.pixelReplacement && ((p.pixelReplacement->CoverageTexture() == InvalidId && (!parameters || !p.iniParameterSlotUnused)) || p.geometryShader ||
             !p.pixelReplacement->ValidFor(r.device, p.pixelShader, p.pixelIdentity, p.epochs.plan, p.epochs.device) ||
             !OnDevice(p.pixelReplacement->Shader(), r.device)))
             return Fail(Dx11ExecutionError::UnsupportedParameter);
@@ -420,21 +500,37 @@ struct Dx11ExecutionLease::Storage
             saved.pixelShader.Get() != p.pixelShader || saved.topology != p.topology)
             return Fail(Dx11ExecutionError::Layout);
 
+        // Private CS work forwards the original draw internally, so the outer
+        // draw hook will not journal its SO writes. Require real empty slots.
+        if (r.privateComputeObservation)
+        {
+            ID3D11Buffer* actual[D3D11_SO_BUFFER_SLOT_COUNT]{};
+            r.context->SOGetTargets(D3D11_SO_BUFFER_SLOT_COUNT, actual);
+            bool empty = true;
+            for (auto* buffer : actual) if (buffer) { empty = false; buffer->Release(); }
+            return empty || Fail(Dx11ExecutionError::Unsupported);
+        }
+
         ComPtr<ID3D11HullShader> hs; ComPtr<ID3D11DomainShader> ds; ComPtr<ID3D11GeometryShader> gs;
         r.context->HSGetShader(hs.GetAddressOf(), nullptr, nullptr);
         r.context->DSGetShader(ds.GetAddressOf(), nullptr, nullptr);
         UINT geometryClasses = 0;
         r.context->GSGetShader(gs.GetAddressOf(), nullptr, &geometryClasses);
-        if (hs || ds || geometryClasses || gs.Get() != p.geometryShader) return Fail(Dx11ExecutionError::Unsupported);
+        if (hs || ds || geometryClasses || gs.Get() != p.geometryShader)
+            return Fail(Dx11ExecutionError::Unsupported, "bound stage mismatch");
         saved.geometryShader = gs;
         const auto* contract = p.streamContract;
         if (gs && (!OnDevice(gs.Get(), r.device) || !contract || !contract->qualified ||
             !p.geometryInputs || !p.geometryInputs->qualified || !p.geometryIdentity.object ||
             p.geometryIdentity.knowledge != Knowledge::Known || p.geometryIdentity.generation != p.epochs.device ||
-            p.topology != D3D11_PRIMITIVE_TOPOLOGY_POINTLIST ||
-            contract->rasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM ||
-            !r.resources->RetainStreamOutput(streams) || !streams.revision || streams.mask != contract->slots))
-            return Fail(Dx11ExecutionError::Unsupported);
+            p.pixelShader || p.topology != D3D11_PRIMITIVE_TOPOLOGY_POINTLIST))
+            return Fail(Dx11ExecutionError::Unsupported, "stream stage contract");
+        if (gs && contract->rasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM)
+            return Fail(Dx11ExecutionError::Unsupported, "stream allows rasterization", UINT_MAX, contract->rasterizedStream);
+        if (gs && !r.resources->RetainStreamOutput(streams))
+            return Fail(Dx11ExecutionError::Unsupported, "stream target retention");
+        if (gs && (!streams.revision || streams.mask != contract->slots))
+            return Fail(Dx11ExecutionError::Unsupported, "stream target mask", streams.mask, contract->slots);
         ID3D11Buffer* stream[D3D11_SO_BUFFER_SLOT_COUNT]{};
         r.context->SOGetTargets(D3D11_SO_BUFFER_SLOT_COUNT, stream);
         bool streamGood = true;
@@ -453,7 +549,7 @@ struct Dx11ExecutionLease::Storage
                 actual->Release();
             }
         }
-        if (!streamGood) return Fail(Dx11ExecutionError::Unsupported);
+        if (!streamGood) return Fail(Dx11ExecutionError::Unsupported, "stream target binding mismatch");
 
         // FL11.1 has 64 UAV slots, FL11.0 has eight. Reject ALL OM UAVs:
         // PrepareDraw requires a stable query set across the original raster,
@@ -476,7 +572,7 @@ struct Dx11ExecutionLease::Storage
         r.context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, uavCount, unordered);
         bool omWrites = false;
         for (unsigned n = 0; n < uavCount; ++n) if (unordered[n]) { omWrites = true; unordered[n]->Release(); unordered[n] = nullptr; }
-        if (omWrites) return Fail(Dx11ExecutionError::Unsupported);
+        if (omWrites) return Fail(Dx11ExecutionError::Unsupported, "output merger UAV bound");
         r.context->CSGetUnorderedAccessViews(0, uavCount, unordered);
         for (unsigned n = 0; n < uavCount; ++n) if (unordered[n])
         {
@@ -498,15 +594,21 @@ struct Dx11ExecutionLease::Storage
         return good && CaptureShaderInputs(r, false) && (!p.geometryShader || CaptureShaderInputs(r, true));
     }
     bool VertexRead(const Dx11ExecutionRequest& r, ID3D11Resource* resource,
-                    ID3D11ShaderResourceView* view, Dx11VertexReadLease& out) noexcept
+                    ID3D11ShaderResourceView* view, Dx11VertexReadLease& out,
+                    const char** reason = nullptr, ID3D11Buffer* originalConstant = nullptr) noexcept
     {
-        if (!resource || !r.resources->RetainVertexRead(resource, view, out) || !out.owner || !out.object ||
-            out.generation != r.pipeline.epochs.device || out.resource != resource || out.srv != view ||
-            !OnDevice(resource, r.device)) return Fail(Dx11ExecutionError::Unsupported);
-        // Creation ownership and map/write qualification came from the provider,
-        // independently of these actual descriptor/shape/hazard checks.
+        const auto reject = [&](const char* message, Dx11ExecutionError e = Dx11ExecutionError::Unsupported) noexcept {
+            if (reason) *reason = message;
+            return Fail(e);
+        };
+        if (!resource) return reject("binding is null");
+        if (!OnDevice(resource, r.device)) return reject("reader buffer belongs to a different device");
         for (UINT n = 0; n < writeCount; ++n)
-            if (writes[n].Get() == resource) return Fail(Dx11ExecutionError::Hazard);
+            if (writes[n].Get() == resource) return reject("reader aliases an active output", Dx11ExecutionError::Hazard);
+        if (originalConstant ? !r.resources->RetainRasterConstant(originalConstant, out) :
+            !r.resources->RetainVertexRead(resource, view, out)) return reject("game reader lease refused");
+        if (!out.owner || !out.object || out.generation != r.pipeline.epochs.device ||
+            out.resource != resource || out.srv != view) return reject("game reader lease identity differs from the binding");
         return true;
     }
     bool CaptureShaderInputs(const Dx11ExecutionRequest& r, bool geometry) noexcept
@@ -521,17 +623,17 @@ struct Dx11ExecutionLease::Storage
             const UINT extra = !geometry && r.pipeline.vertexReplacement ?
                 r.pipeline.vertexReplacement->RequiredConstantBytes()[slot] : 0;
             if (!contract->constantBytes[slot] && !extra) continue;
-            // Added slots are executable-code authority, never stale original
-            // RDEF. A nonnull buffer needs the same exact game read owner and
-            // range as original inputs; actual null is a distinct zero-read
-            // API binding, not a fabricated resource/content/default page.
+            const auto required = (std::max)(extra, contract->constantBytes[slot]);
+            D3D11_BUFFER_DESC desc{};
             const auto refuse = [&](const char* reason) noexcept {
-                if (!extra) return Fail(Dx11ExecutionError::Unsupported);
+                if (geometry || !r.pipeline.vertexReplacement)
+                    return Fail(Dx11ExecutionError::Unsupported, reason, slot, required);
                 failedVertexConstant = slot; vertexConstantReason = reason;
+                vertexConstantDesc = desc; vertexConstantRequired = required;
+                vertexConstantFirst = kept.first[slot]; vertexConstantCount = kept.count[slot];
                 return Fail(Dx11ExecutionError::VertexConstant);
             };
             if (added && contract->constantBytes[slot]) return refuse("original reflected slot conflicts with added reader");
-            const auto required = (std::max)(extra, contract->constantBytes[slot]);
             kept.constantMask |= 1u << slot;
             if (auto* range = r.pipeline.vertexRangeContext)
             {
@@ -545,18 +647,30 @@ struct Dx11ExecutionLease::Storage
                 kept.first[slot] = 0; kept.count[slot] = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
             }
             auto* buffer = kept.constants[slot].Get(); auto& lease = kept.leases[slot];
+            if (buffer && !geometry && r.pipeline.vertexReplacement && (r.pipeline.vertexReplacement->NullGuards() & (1u << slot)))
+                return refuse("specialized VS requires the actual added guard buffer to be unbound");
             if (added && !buffer) continue; // authentic getter null, no COM reader owner exists
+            if (!buffer) return refuse("binding is null");
+            buffer->GetDesc(&desc);
             if (!kept.count[slot] || kept.count[slot] > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT)
                 return refuse("actual constant binding range is empty or exceeds 4096 vectors");
-            if (!VertexRead(r, buffer, nullptr, lease))
-                return extra ? refuse("nonnull CB lacks current exact game read owner/device/coverage or has write hazard") : false;
-            D3D11_BUFFER_DESC desc{}; buffer->GetDesc(&desc);
             const auto offset = std::uint64_t(kept.first[slot]) * 16;
-            if (lease.buffer != buffer || !BufferDescriptor(desc, lease.bufferDesc) ||
-                desc.BindFlags != D3D11_BIND_CONSTANT_BUFFER || desc.MiscFlags || !desc.ByteWidth || (desc.ByteWidth % 16) ||
+            if (desc.BindFlags != D3D11_BIND_CONSTANT_BUFFER || desc.MiscFlags || desc.StructureByteStride ||
+                !desc.ByteWidth || (desc.ByteWidth % 16) ||
                 offset > desc.ByteWidth || required > desc.ByteWidth - offset ||
                 required > std::uint64_t(kept.count[slot]) * 16)
-                return refuse("actual descriptor/first/count does not cover exact added CB byte range");
+                return refuse("actual descriptor/first/count does not cover the executable CB byte range");
+            const char* reason = nullptr;
+            // The typed rewrite also checks declarations from original DXBC.
+            // An executable slot it uses may be missing from RDEF reflection.
+            auto* original = !geometry && r.pipeline.vertexReplacement && !added ? buffer : nullptr;
+            if (!VertexRead(r, buffer, nullptr, lease, &reason, original))
+            {
+                if (!geometry && r.pipeline.vertexReplacement) return refuse(reason);
+                return Fail(error, reason, slot, required);
+            }
+            if (lease.buffer != buffer || !BufferDescriptor(desc, lease.bufferDesc))
+                return refuse("retained constant buffer does not match the actual binding");
         }
         for (UINT slot = 0; slot < contract->resources.size(); ++slot)
         {
@@ -566,21 +680,25 @@ struct Dx11ExecutionLease::Storage
             if (geometry) r.context->GSGetShaderResources(slot, 1, kept.views[slot].GetAddressOf());
             else r.context->VSGetShaderResources(slot, 1, kept.views[slot].GetAddressOf());
             auto* view = kept.views[slot].Get();
-            if (!view || !OnDevice(view, r.device)) return Fail(Dx11ExecutionError::Binding);
+            if (!view || !OnDevice(view, r.device))
+                return Fail(Dx11ExecutionError::Binding, "shader input SRV is null or foreign", slot, static_cast<UINT>(shape.kind));
             ComPtr<ID3D11Resource> resource; view->GetResource(resource.GetAddressOf());
             auto& lease = kept.leases[kept.constants.size() + slot];
-            if (!VertexRead(r, resource.Get(), view, lease)) return false;
+            const char* reason = nullptr;
+            if (!VertexRead(r, resource.Get(), view, lease, &reason))
+                return Fail(error, reason, slot, static_cast<UINT>(shape.kind));
             D3D11_SHADER_RESOURCE_VIEW_DESC desc{}; view->GetDesc(&desc);
             D3D11_RESOURCE_DIMENSION dimension{}; resource->GetType(&dimension);
-            if (shape.kind == Dx11VertexReadKind::TypedBuffer || shape.kind == Dx11VertexReadKind::StructuredBuffer)
+            if (shape.kind == Dx11VertexReadKind::TypedBuffer || shape.kind == Dx11VertexReadKind::StructuredBuffer ||
+                shape.kind == Dx11VertexReadKind::TextureBuffer)
             {
                 if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER || !lease.buffer ||
                     static_cast<ID3D11Resource*>(lease.buffer) != resource.Get() || desc.ViewDimension != D3D11_SRV_DIMENSION_BUFFER)
-                    return Fail(Dx11ExecutionError::Unsupported);
+                    return Fail(Dx11ExecutionError::Unsupported, "shader input is not a buffer view", slot, desc.ViewDimension);
                 D3D11_BUFFER_DESC buffer{}; lease.buffer->GetDesc(&buffer);
                 if (!BufferDescriptor(buffer, lease.bufferDesc) || !(buffer.BindFlags & D3D11_BIND_SHADER_RESOURCE) ||
                     (buffer.BindFlags & (lease.gpuOrdered ? (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL) : WriteBindings)) || (buffer.MiscFlags & ~D3D11_RESOURCE_MISC_BUFFER_STRUCTURED))
-                    return Fail(Dx11ExecutionError::Unsupported);
+                    return Fail(Dx11ExecutionError::Unsupported, "shader input buffer flags", slot, buffer.BindFlags);
                 UINT stride = 0;
                 if (shape.kind == Dx11VertexReadKind::StructuredBuffer)
                 {
@@ -591,8 +709,15 @@ struct Dx11ExecutionLease::Storage
                 }
                 else
                 {
-                    if (buffer.MiscFlags || buffer.StructureByteStride || !VertexReturnFormat(desc.Format, shape.returns))
+                    if (buffer.MiscFlags || buffer.StructureByteStride)
                         return Fail(Dx11ExecutionError::Unsupported);
+                    if (shape.kind == Dx11VertexReadKind::TextureBuffer)
+                    {
+                        if (desc.Format != DXGI_FORMAT_R32G32B32A32_UINT && desc.Format != DXGI_FORMAT_R32G32B32A32_SINT &&
+                            desc.Format != DXGI_FORMAT_R32G32B32A32_FLOAT)
+                            return Fail(Dx11ExecutionError::Unsupported, "TBuffer format", slot, desc.Format);
+                    }
+                    else if (!VertexReturnFormat(desc.Format, shape.returns)) return Fail(Dx11ExecutionError::Unsupported);
                     stride = FormatElementBytes(desc.Format);
                 }
                 if (!stride || !desc.Buffer.NumElements || (std::uint64_t(desc.Buffer.FirstElement) + desc.Buffer.NumElements) * stride > buffer.ByteWidth)
@@ -653,11 +778,7 @@ struct Dx11ExecutionLease::Storage
     bool Resolve(const Dx11ExecutionRequest& r, Binding binding, std::uint32_t& out,
                  const Dx11RetainedBinding* acquired = nullptr, bool allowOutput = false) noexcept
     {
-        // Pending copy destinations are visible ONLY inside this packet. A
-        // direct-map collision cannot expose an unsubmitted pool slot globally.
-        for (unsigned n = 0; n < depthCount; ++n)
-            if (SameBinding(resources[preparedDepth[n]].value.binding, binding))
-            { out = preparedDepth[n]; return true; }
+        if (binding.IsOriginalPixel()) return Fail(Dx11ExecutionError::Binding);
         auto& cached = lookup[static_cast<std::size_t>(BindingKey(binding)) & (lookup.size() - 1)];
         if (cached.stamp == stamp && SameBinding(cached.binding, binding))
         {
@@ -732,8 +853,11 @@ struct Dx11ExecutionLease::Storage
                     if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER || !v.buffer ||
                         static_cast<ID3D11Resource*>(v.buffer) != v.resource) return Fail(Dx11ExecutionError::Binding);
                     D3D11_BUFFER_DESC desc{}; v.buffer->GetDesc(&desc);
+                    const bool indexRead = !binding.view && !binding.stride && HasObservedIndexContent(identity, binding.format);
                     if (!BufferDescriptor(desc, identity.buffer) || desc.ByteWidth != binding.byteSize ||
-                        binding.offset > desc.ByteWidth || (desc.BindFlags & (identity.gpuOrdered ? (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL) : WriteBindings)) || (desc.MiscFlags & SharedResources))
+                        binding.offset > desc.ByteWidth || (desc.MiscFlags & SharedResources) ||
+                        (!indexRead && (desc.BindFlags & (identity.gpuOrdered ?
+                            (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL) : WriteBindings))))
                         return Fail(Dx11ExecutionError::Binding);
                 }
                 else if (identity.kind == IdentityKind::Texture2D)
@@ -765,6 +889,34 @@ struct Dx11ExecutionLease::Storage
         out = resourceCount++;
         resources[out] = std::move(resolved);
         cached = {binding, stamp, out};
+        return true;
+    }
+    bool ResolveOriginalPixel(const Dx11ExecutionRequest& r, Binding binding, Target target, std::uint32_t& out) noexcept
+    {
+        if (target.kind != TargetKind::PixelTexture || target.index >= PixelSlots ||
+            binding.view != target.index + 1ull || binding.generation != stamp ||
+            !Bit(saved.pixelCaptured, target.index) || !saved.pixels[target.index])
+            return Fail(Dx11ExecutionError::Binding);
+        auto& cached = lookup[static_cast<std::size_t>(BindingKey(binding)) & (lookup.size() - 1)];
+        if (cached.stamp == stamp && SameBinding(cached.binding, binding)) out = cached.resource;
+        else
+        {
+            if (resourceCount == resources.size()) return Fail(Dx11ExecutionError::Capacity);
+            Dx11RetainedBinding retained;
+            retained.nativeView = saved.pixels[target.index];
+            retained.nativeView->GetResource(&retained.nativeResource);
+            if (!OnDevice(retained.nativeView.Get(), r.device) || !OnDevice(retained.nativeResource.Get(), r.device))
+                return Fail(Dx11ExecutionError::WrongOwner);
+            retained.value.binding = binding;
+            retained.value.srv = retained.nativeView.Get(); retained.value.resource = retained.nativeResource.Get();
+            out = resourceCount++;
+            resources[out] = std::move(retained);
+            cached = {binding, stamp, out};
+        }
+        auto* resource = resources[out].value.resource;
+        if (OutputConflict(resource)) return Fail(Dx11ExecutionError::Hazard);
+        for (unsigned n = 0; n < writeCount; ++n)
+            if (writes[n].Get() == resource) return Fail(Dx11ExecutionError::Hazard);
         return true;
     }
     bool ValidateOutput(const Dx11ExecutionRequest& r, const Dx11OutputBinding& o) noexcept
@@ -815,7 +967,8 @@ struct Dx11ExecutionLease::Storage
     }
     bool InitialOutputs(const Dx11ExecutionRequest& r) noexcept
     {
-        if (!outputTape) return true;
+        if (!outputTape || outputsInitialized) return true;
+        outputsInitialized = true;
         for (unsigned slot = 0; slot < simulatedOutputs.size(); ++slot)
         {
             auto& o = simulatedOutputs[slot];
@@ -853,6 +1006,11 @@ struct Dx11ExecutionLease::Storage
             if (index != NoResource && resources[index].value.resource == resource) return true;
         }
         return false;
+    }
+    bool PrepareTextureWrite(std::uint32_t resource) noexcept
+    {
+        if (CommandReadConflict(resources[resource].value.resource)) return Fail(Dx11ExecutionError::Hazard);
+        return WroteTexture(resource);
     }
     bool PrepareOutput(const Dx11ExecutionRequest& r, PreparedAction& prepared) noexcept
     {
@@ -921,23 +1079,34 @@ struct Dx11ExecutionLease::Storage
     {
         Storage& work;
         const Dx11ExecutionRequest& request;
+        const char* readFailure = nullptr;
         static bool Read(void* raw, Target target, Binding& binding) noexcept
         {
             auto& q = *static_cast<CheckedQueries*>(raw);
-            const auto& r = q.request; auto& w = q.work;
-            if (w.parameters && (target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture) &&
+            const bool ok = q.ReadChecked(target, binding);
+            if (ok) q.readFailure = nullptr;
+            return ok;
+        }
+        bool ReadChecked(Target target, Binding& binding) noexcept
+        {
+            const auto& r = request; auto& w = work;
+            readFailure = "reserved-slot";
+            if (w.plan->Touches().iniParameters && (target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture) &&
                 target.index == IniParameterRegister) return false;
+            readFailure = "binding-provider";
             if (!r.queries.readBinding || !r.queries.readBinding(r.queries.context, target, binding)) return false;
             // Shader IDs have their own identity revision, not a device epoch.
             // CapturePipeline already compared the ACTUAL current COM shaders.
             if (target.kind == TargetKind::VertexShader || target.kind == TargetKind::PixelShader)
             {
+                readFailure = "shader-identity";
                 if (target.index) return false;
                 const auto& shader = target.kind == TargetKind::VertexShader ? w.pipeline.vertexIdentity : w.pipeline.pixelIdentity;
                 return binding.object == shader.object && binding.generation == shader.generation && !binding.view;
             }
             if (target.kind == TargetKind::RenderTarget || target.kind == TargetKind::DepthTarget)
             {
+                readFailure = "output-identity";
                 const bool depth = target.kind == TargetKind::DepthTarget;
                 if (depth ? target.index != 0 : target.index >= 8) return false;
                 Dx11OutputBinding described;
@@ -981,12 +1150,14 @@ struct Dx11ExecutionLease::Storage
                 w.queriedOutputs[depth ? 8 : target.index] = std::move(described);
                 return true; // metadata does not enter Resolve/Bindable or the GPU read set
             }
+            readFailure = "slot-out-of-range";
             if (!((target.kind == TargetKind::VertexBuffer && target.index < VertexSlots) ||
                   (target.kind == TargetKind::IndexBuffer && !target.index) ||
                   ((target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture) && target.index < PixelSlots))) return false;
             Dx11RetainedBinding described;
             if (target.kind == TargetKind::IndexBuffer && r.resources->DescribeGameIndex(binding, described))
             {
+                readFailure = "index-identity";
                 // Check/Filter read only metadata. Do not promote this retained
                 // descriptor to a stableReadOnly/bindable resource capability.
                 w.CaptureIndex(r.context);
@@ -1011,7 +1182,11 @@ struct Dx11ExecutionLease::Storage
                 return true;
             }
             std::uint32_t resolved;
-            if (!w.Resolve(r, binding, resolved) || !w.Bindable(resolved, target)) return false;
+            readFailure = "resource-lease";
+            if (!w.Resolve(r, binding, resolved)) return false;
+            readFailure = "slot-incompatible";
+            if (!w.Bindable(resolved, target)) return false;
+            readFailure = "getter-mismatch";
             const auto& v = w.resources[resolved].value;
             if (target.kind == TargetKind::VertexBuffer)
             {
@@ -1033,26 +1208,27 @@ struct Dx11ExecutionLease::Storage
             w.CapturePixel(r.context, target.index);
             return v.srv == w.saved.pixels[target.index].Get();
         }
-        static bool CopyDepth(void* raw, Binding source, Binding& destination) noexcept
+        static bool CopyDepth(void* raw, Binding source, Id alias, Binding& destination) noexcept
         {
             auto& q = *static_cast<CheckedQueries*>(raw); auto& w = q.work;
             const auto& r = q.request;
             const auto& output = w.queriedOutputs[8];
-            if (!source.object || !SameBinding(output.binding, source) || w.depthCount == w.preparedDepth.size()) return false;
+            q.readFailure = "depth-copy";
+            if (!source.object || !SameBinding(output.binding, source)) return false;
             Dx11RetainedBinding acquired;
-            if (!r.resources->AcquireDepthCopy(output, acquired) || !acquired.ownedTexture) return false;
+            if (!r.resources->AcquireDepthCopy(output, alias, acquired) || !acquired.ownedTexture) return false;
             const auto& depth = *acquired.ownedTexture;
-            if (depth.purpose != OwnedTexturePurpose::DepthCopy || depth.source.owner != output.owner || !SameBinding(depth.source.binding, source) ||
-                !(depth.source.view == output.view) || depth.texture.Get() == output.texture) return false;
+            if (!MatchesDepthCopy(depth, output, alias)) return false;
             std::uint32_t resource;
             if (!w.Resolve(r, acquired.value.binding, resource, &acquired)) return false;
             destination = acquired.value.binding;
-            w.preparedDepth[w.depthCount++] = resource;
+            q.readFailure = nullptr;
             return true;
         }
         static bool CopyDescription(void* raw, Target sourceTarget, Binding source, Id alias, Binding& destination) noexcept
         {
             auto& q = *static_cast<CheckedQueries*>(raw); auto& w = q.work;
+            q.readFailure = "copy-description";
             const bool depth = sourceTarget.kind == TargetKind::DepthTarget;
             if ((!depth && sourceTarget.kind != TargetKind::RenderTarget) || (depth ? sourceTarget.index != 0 : sourceTarget.index >= 8)) return false;
             const auto& output = w.queriedOutputs[depth ? 8 : sourceTarget.index];
@@ -1062,12 +1238,10 @@ struct Dx11ExecutionLease::Storage
             Dx11RetainedBinding acquired;
             if (!q.request.resources->AcquireOutputDescription(output, alias, acquired) || !acquired.ownedTexture) return false;
             const auto& target = *acquired.ownedTexture;
-            if (target.purpose != OwnedTexturePurpose::OutputDescription || target.alias != alias ||
-                target.source.owner != output.owner || !SameBinding(target.source.binding, source) ||
-                !(target.source.view == output.view) || target.texture.Get() == output.texture) return false;
+            if (!MatchesOutputDescription(target, output, alias)) return false;
             std::uint32_t index;
             if (!w.Resolve(q.request, acquired.value.binding, index, &acquired)) return false;
-            destination = acquired.value.binding; return true; // storage only, no producer receipt
+            destination = acquired.value.binding; q.readFailure = nullptr; return true; // storage only, no producer receipt
         }
         static bool OutputReference(void* raw, Binding binding, bool depth, Binding& typed) noexcept
         {
@@ -1104,11 +1278,6 @@ struct Dx11ExecutionLease::Storage
             return q.request.queries.textureMatches &&
                 q.request.queries.textureMatches(q.request.queries.context, p, query, ids, capacity, count);
         }
-        static bool Parameter(void* raw, Id scalar, float& value) noexcept
-        {
-            const auto& q = *static_cast<CheckedQueries*>(raw);
-            return q.work.parameters && q.work.parameters->ReadParameter(q.work.initialParameters, scalar, value);
-        }
         static bool Constant(void* raw, Id slot, Id scalar, float& value) noexcept
         {
             const auto& q = *static_cast<CheckedQueries*>(raw);
@@ -1116,7 +1285,64 @@ struct Dx11ExecutionLease::Storage
             return r.owner->Current(r.device, r.context, r.pipeline.epochs) && r.queries.readPixelConstant &&
                 r.queries.readPixelConstant(r.queries.context, slot, scalar, value);
         }
-        CommandQueries Commands() noexcept { return {this, Read, Filter, Parameter, Matches, CopyDepth, CopyDescription, Native, OutputReference, Constant}; }
+        static bool Metadata(void* raw, Target target, Binding& binding) noexcept
+        {
+            const auto& q=*static_cast<CheckedQueries*>(raw); const auto& r=q.request;
+            if (q.work.plan->Touches().iniParameters && (target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture) &&
+                target.index == IniParameterRegister) return false;
+            return r.owner->Current(r.device,r.context,r.pipeline.epochs) && r.resources->CurrentMetadataBinding(target,binding);
+        }
+        static bool CheckBinding(void* raw, Target target, Binding& binding, bool& noCandidates) noexcept
+        {
+            auto& q = *static_cast<CheckedQueries*>(raw); const auto& r = q.request;
+            if (q.work.plan->Touches().iniParameters && (target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture) &&
+                target.index == IniParameterRegister) return false;
+            if (!r.owner->Current(r.device, r.context, r.pipeline.epochs)) return false;
+            const bool read = r.resources->CurrentCheckBinding(target, binding, noCandidates);
+            if (!read) q.readFailure = "check-metadata-provider";
+            return read;
+        }
+        static bool OriginalPixel(void* raw, Target target, Binding& binding) noexcept
+        {
+            auto& q = *static_cast<CheckedQueries*>(raw);
+            const auto& r = q.request;
+            if (std::string_view(q.readFailure ? q.readFailure : "") != "binding-provider" ||
+                target.kind != TargetKind::PixelTexture || target.index >= PixelSlots ||
+                !r.owner->Current(r.device, r.context, r.pipeline.epochs)) return false;
+            q.work.CapturePixel(r.context, target.index);
+            const auto& srv = q.work.saved.pixels[target.index];
+            if (!srv || !OnDevice(srv.Get(), r.device)) return false;
+            binding = {UINT64_MAX, target.index + 1ull, q.work.stamp};
+            q.readFailure = nullptr;
+            return true;
+        }
+        static bool Property(void* raw, Target target, Binding binding, ResourceProperty property, float& value) noexcept
+        {
+            const auto& q=*static_cast<CheckedQueries*>(raw); const auto& r=q.request;
+            return r.owner->Current(r.device,r.context,r.pipeline.epochs) && r.resources->DescribeProperty(target,binding,property,value);
+        }
+        static bool Store(void* raw, Binding binding, Id scalar, float& value) noexcept
+        {
+            const auto& q=*static_cast<CheckedQueries*>(raw); const auto& r=q.request;
+            return r.owner->Current(r.device,r.context,r.pipeline.epochs) && r.resources->ReadBufferScalar(binding,scalar,value);
+        }
+        CommandQueries Commands() noexcept
+        {
+            CommandQueries out;
+            out.context = this; out.readBinding = Read; out.filterIndex = Filter; out.textureMatches = Matches;
+            out.depthCopy = CopyDepth; out.copyDescription = CopyDescription;
+            out.nativeValue = Native; out.outputReference = OutputReference; out.readPixelConstant = Constant;
+            out.readMetadataBinding=Metadata; out.resourceProperty=Property; out.readBufferScalar=Store;
+            out.readOriginalPixel = OriginalPixel;
+            out.readCheckBinding = CheckBinding;
+            if (request.skipOnlyUnderPressure || request.useRasterBatch)
+            {
+                out.depthCopy = nullptr;
+                out.copyDescription = nullptr;
+                out.readBufferScalar = nullptr;
+            }
+            return out;
+        }
     };
     bool Bindable(std::uint32_t resource, Target target) noexcept
     {
@@ -1157,7 +1383,7 @@ struct Dx11ExecutionLease::Storage
         std::array<std::uint64_t, 2> pixelMask{}, materialMask{}, vertexTextureMask{};
         bool index = false;
         std::uint32_t constantMask = 0;
-        unsigned boundaries = 0;
+        const unsigned initialBoundaries = boundaries;
         for (unsigned n = 0; n < batch.count; ++n)
         {
             failedAction = n;
@@ -1173,12 +1399,18 @@ struct Dx11ExecutionLease::Storage
                 else if (a.destination.kind == TargetKind::IndexBuffer && a.destination.index == 0) index = true;
                 else if (a.destination.kind == TargetKind::VertexTexture && a.destination.index < PixelSlots)
                 {
-                    if (!Bit(vertexTextureMask, a.destination.index)) vertexTextureSlots[vertexTextureSlotCount++] = a.destination.index;
+                    if (!Bit(vertexTextureMask, a.destination.index) &&
+                        std::find(vertexTextureSlots.begin(), vertexTextureSlots.begin() + vertexTextureSlotCount,
+                            a.destination.index) == vertexTextureSlots.begin() + vertexTextureSlotCount)
+                        vertexTextureSlots[vertexTextureSlotCount++] = a.destination.index;
                     SetBit(vertexTextureMask, a.destination.index);
                 }
                 else if (a.destination.kind == TargetKind::PixelTexture && a.destination.index < PixelSlots)
                 {
-                    if (!Bit(materialMask, a.destination.index)) materialSlots[materialSlotCount++] = a.destination.index;
+                    if (!Bit(materialMask, a.destination.index) &&
+                        std::find(materialSlots.begin(), materialSlots.begin() + materialSlotCount,
+                            a.destination.index) == materialSlots.begin() + materialSlotCount)
+                        materialSlots[materialSlotCount++] = a.destination.index;
                     SetBit(materialMask, a.destination.index); SetBit(pixelMask, a.destination.index);
                 }
                 else return Fail(Dx11ExecutionError::Unsupported);
@@ -1227,6 +1459,12 @@ struct Dx11ExecutionLease::Storage
                     a.destination.index >= plan->Resources().size() || plan->Resources()[a.destination.index].kind != ResourceKind::Alias)
                     return Fail(Dx11ExecutionError::Tape);
                 break;
+            case ActionOp::Compute:
+                if (!r.bufferCompute || !parameters || a.compute>=plan->Computes().size()) return Fail(Dx11ExecutionError::Tape);
+                break;
+            case ActionOp::ClearBuffer:
+                if (!r.bufferCompute) return Fail(Dx11ExecutionError::Tape);
+                break;
             case ActionOp::ClearTarget:
                 if (!plan->Touches().clearTargets) return Fail(Dx11ExecutionError::Tape);
                 break;
@@ -1244,29 +1482,35 @@ struct Dx11ExecutionLease::Storage
             default: return Fail(Dx11ExecutionError::Tape);
             }
         }
-        if (boundaries != 1) return Fail(Dx11ExecutionError::Tape);
+        if (batch.includesDrawBoundary != (boundaries != initialBoundaries) ||
+            ((!batch.ordered || batch.final) && boundaries != 1)) return Fail(Dx11ExecutionError::Tape);
         if (pipeline.pixelReplacement && pipeline.pixelReplacement->OutlineResources())
         {
             SetBit(pixelMask, 69); SetBit(pixelMask, 70);
         }
         if (pipeline.pixelReplacement && pipeline.pixelReplacement->DiffuseResources()) SetBit(pixelMask, 69);
-        if (plan->Touches().rasterCustom || plan->Touches().debugOverlay)
+        if (!rasterCaptured && (plan->Touches().rasterCustom || plan->Touches().debugOverlay))
         {
+            rasterCaptured = true;
             r.context->RSGetState(saved.raster.GetAddressOf());
             if (saved.raster && !OnDevice(saved.raster.Get(), r.device)) return Fail(Dx11ExecutionError::WrongOwner);
             simulatedRaster = saved.raster.Get();
         }
-        if (parameters)
+        if (RasterParameterReader())
         {
             SetBit(pixelMask, IniParameterRegister);
-            r.context->VSGetShaderResources(IniParameterRegister, 1, saved.iniVertex.GetAddressOf());
+            if (!iniCaptured)
+            {
+                r.context->VSGetShaderResources(IniParameterRegister, 1, saved.iniVertex.GetAddressOf());
+                iniCaptured = true;
+            }
         }
         if (constantMask)
         {
             saved.constantRanges = r.pipeline.vertexRangeContext;
             if (saved.constantRanges && !OnDevice(saved.constantRanges.Get(), r.device))
                 return Fail(Dx11ExecutionError::WrongOwner);
-            for (unsigned n = 0; n < saved.vertexConstants.size(); ++n) if (constantMask & (1u << n))
+            for (unsigned n = 0; n < saved.vertexConstants.size(); ++n) if ((constantMask & (1u << n)) && !(saved.constantCaptured & (1u << n)))
             {
                 saved.constantCaptured |= 1u << n;
                 if (saved.constantRanges)
@@ -1323,12 +1567,11 @@ struct Dx11ExecutionLease::Storage
         if (!CaptureOverlay(r) || a.debugOverlay >= overlayLibrary->stages.size()) return Fail(Dx11ExecutionError::Tape);
         const auto& stages = overlayLibrary->stages[a.debugOverlay];
         if (!OnDevice(stages.vs.Get(), r.device) || !OnDevice(stages.ps.Get(), r.device)) return Fail(Dx11ExecutionError::WrongOwner);
-        float pass = 0;
-        if (!parameters->ReadParameter(finalParameters, 70 * 4, pass) || (pass != 1.0f && pass != 2.0f))
-            return Fail(Dx11ExecutionError::UnsupportedParameter);
-        prepared.parameters = finalParameters; // exact preloaded t120 page at this reader
-        prepared.raster = simulatedRaster; // restore CALL-entry scope, not outer frame RS
-        if (!parameters->ParameterView(prepared.parameters) || !simulatedOutputs[0].rtv)
+        const float pass = parameterPages->Working()[70 * 4];
+        if (pass != 1.0f && pass != 2.0f) return Fail(Dx11ExecutionError::UnsupportedParameter);
+        if (!parameterPages->Reader(prepared.parameters)) return Fail(Dx11ExecutionError::Capacity);
+        prepared.raster = simulatedRaster;
+        if (!OnDevice(parameterPages->View(prepared.parameters), r.device) || !simulatedOutputs[0].rtv)
             return Fail(Dx11ExecutionError::Binding);
         for (unsigned i = 0; i < a.overlayBindings.size(); ++i)
         {
@@ -1344,9 +1587,7 @@ struct Dx11ExecutionLease::Storage
             const auto& target = kept.ownedTexture;
             if (!target || kept.game.get() != target.get() || !kept.value.sampleableFloat2D ||
                 !ValidatePrivateTexture(*target, r.device) || !TextureReady(index) || OutputConflict(kept.value.resource) ||
-                (i == 2 ? target->purpose != OwnedTexturePurpose::DepthCopy :
-                    target->purpose != OwnedTexturePurpose::OutputDescription) ||
-                (i < 2 ? target->source.view.depth : !target->source.view.depth))
+                !target->SupportsOverlayInput(i))
                 return Fail(Dx11ExecutionError::PixelMaterial);
             D3D11_SHADER_RESOURCE_VIEW_DESC view{}; kept.value.srv->GetDesc(&view);
             if (view.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || view.Texture2D.MostDetailedMip || view.Texture2D.MipLevels != 1)
@@ -1407,7 +1648,7 @@ struct Dx11ExecutionLease::Storage
             return Fail(Dx11ExecutionError::Generation);
         return Bindable(simulatedIndex, {TargetKind::IndexBuffer, 0});
     }
-    bool Indexed(const Dx11ExecutionRequest& r, UINT count, UINT first, INT baseVertex) noexcept
+    bool Indexed(const Dx11ExecutionRequest& r, UINT count, UINT first, INT baseVertex, PreparedAction& prepared) noexcept
     {
         if (!count) return true; // legal no-op still issued at its real boundary
         if (!InitialIndex(r)) return false;
@@ -1427,7 +1668,7 @@ struct Dx11ExecutionLease::Storage
         const auto minimum = std::int64_t(window.minimum) + baseVertex;
         const auto maximum = std::int64_t(window.maximum) + baseVertex;
         if (minimum < 0 || maximum < minimum || maximum > UINT32_MAX) return Fail(Dx11ExecutionError::VertexBounds);
-        return Vertices(r, static_cast<std::uint64_t>(maximum));
+        return Vertices(r, static_cast<std::uint64_t>(minimum), static_cast<std::uint64_t>(maximum), &prepared);
     }
     bool AutoIndices(const Dx11ExecutionRequest& r, Action& a, bool& skipRaster) noexcept
     {
@@ -1446,18 +1687,83 @@ struct Dx11ExecutionLease::Storage
         if (!count) return true; // no IB exists/needed for this physical call
         const auto maximum = std::uint64_t(first) + count - 1;
         if (maximum > UINT32_MAX) return Fail(Dx11ExecutionError::VertexBounds);
-        return Vertices(r, maximum);
+        return Vertices(r, first, maximum);
     }
-    bool Vertices(const Dx11ExecutionRequest& r, std::uint64_t maximum) noexcept
+    bool Vertices(const Dx11ExecutionRequest& r, std::uint64_t minimum, std::uint64_t maximum, PreparedAction* indexed = nullptr) noexcept
     {
         const auto& layout = *r.pipeline.layout;
+        const bool customDraw = indexed && indexed->action.op != ActionOp::OriginalDrawBoundary;
+        const bool package = customDraw && r.requirePackageCheck &&
+            resources[simulatedIndex].value.identity.origin == ResourceOrigin::Custom;
+        Dx11MeshReadRange primary;
         for (unsigned slot = 0; slot < GimiVertexSlots; ++slot) if (layout.Slots() & (1u << slot))
         {
             if (!InitialVertex(r, slot)) return false;
-            const auto& vb = resources[simulatedVertices[slot]].value;
-            if (!vb.buffer || vb.binding.stride != layout.Strides()[slot] ||
-                std::uint64_t(vb.binding.offset) + std::uint64_t(maximum) * vb.binding.stride + layout.Ends()[slot] > vb.binding.byteSize)
-                return Fail(Dx11ExecutionError::VertexBounds);
+            const auto& retained = resources[simulatedVertices[slot]];
+            const auto& vb = retained.value;
+            const auto stride = vb.binding.stride;
+            const auto elementEnd = layout.Ends()[slot];
+            if (!vb.buffer)
+                return Fail(Dx11ExecutionError::VertexBounds, "input vertex buffer missing", slot);
+            const auto requiredStride = vb.identity.origin == ResourceOrigin::Custom ? elementEnd : layout.Strides()[slot];
+            if (stride < requiredStride || (vb.identity.origin != ResourceOrigin::Custom && stride != requiredStride))
+                return Fail(Dx11ExecutionError::VertexBounds, "input vertex stride incompatible with layout", slot, stride);
+            const auto end = std::uint64_t(vb.binding.offset) + maximum * stride + elementEnd;
+            const bool stream = vb.identity.gpuOrdered && (vb.identity.buffer.BindFlags & D3D11_BIND_STREAM_OUTPUT);
+            const auto* alternate = package && (stream || retained.dispatchWriteEnd) ? retained.PackageVertexStream() : nullptr;
+            const auto capacity = alternate ? alternate->byteWidth : vb.binding.byteSize;
+            if (end > capacity)
+                return Fail(Dx11ExecutionError::VertexBounds, "input vertex buffer range", slot, capacity);
+            const bool compute = retained.dispatchWriteEnd && (!retained.dispatchStream || alternate);
+            const auto begin = std::uint64_t(vb.binding.offset) + minimum * stride;
+            if (package && retained.dispatchHistoryPrimary &&
+                (slot != DispatchHistoryVertexSlot || !alternate || !primary.stream || !primary.stream->dispatchStream ||
+                 primary.stream->value.binding.object != retained.dispatchHistoryPrimary ||
+                 primary.stream->value.binding.offset != vb.binding.offset || primary.stream->value.binding.stride != stride ||
+                 saved.vertices[slot].Get() != vb.buffer || saved.strides[slot] != stride || saved.offsets[slot] != vb.binding.offset))
+            {
+                r.owner->ObserveMeshRead(retained, slot, UINT(begin), UINT(end), indexed->action,
+                                         alternate != nullptr, Dx11MeshReadOutcome::UnprovenWriter, primary, "compute-history-pair");
+                return Fail(Dx11ExecutionError::VertexBounds, "previous compute pose requires the matching current vertex", slot);
+            }
+            if (compute && end > retained.dispatchWriteEnd)
+            {
+                if (customDraw) r.owner->ObserveMeshRead(retained, slot, UINT(begin), UINT(end), indexed->action,
+                                                         alternate != nullptr, Dx11MeshReadOutcome::OutsideWrite, primary, "compute-write-range");
+                return Fail(Dx11ExecutionError::VertexBounds, "input vertex outside current compute write", slot, UINT(end));
+            }
+            if (stream)
+            {
+                const auto writeBegin = alternate ? retained.packageWriteBegin : retained.streamWriteBegin;
+                const auto writeEnd = alternate ? retained.packageWriteEnd : retained.streamWriteEnd;
+                if (end > writeEnd || begin < writeBegin)
+                {
+                    if (customDraw) r.owner->ObserveMeshRead(retained, slot, UINT(begin), UINT(end), indexed->action,
+                                                             alternate != nullptr, Dx11MeshReadOutcome::OutsideWrite, primary, "write-range");
+                    return Fail(Dx11ExecutionError::VertexBounds, "input vertex outside published stream write", slot, UINT(end));
+                }
+                const Dx11RetainedBinding* currentPosition = nullptr;
+                if (primary.stream && (indexed->packageVertexMask & 1u) &&
+                    saved.vertices[slot].Get() == vb.buffer && saved.strides[slot] == stride &&
+                    saved.offsets[slot] == vb.binding.offset)
+                    currentPosition = primary.stream;
+                const auto* refusal = package ? r.owner->PackageMeshReadRefusal(retained, UINT(begin), UINT(end), currentPosition) : nullptr;
+                if (refusal)
+                {
+                    r.owner->ObserveMeshRead(retained, slot, UINT(begin), UINT(end), indexed->action,
+                                             alternate != nullptr, Dx11MeshReadOutcome::UnprovenWriter, primary, refusal);
+                    return Fail(Dx11ExecutionError::VertexBounds, "package index requires current replacement stream", slot, UINT(end));
+                }
+            }
+            if (customDraw && !slot && (stream || (compute && alternate))) primary = {&retained, UINT(begin), UINT(end)};
+            if (alternate) indexed->packageVertexMask |= 1u << slot;
+            if (customDraw && (stream || compute))
+            {
+                indexed->meshStreamMask |= 1u << slot;
+                indexed->meshStreamVertices[slot] = simulatedVertices[slot];
+                indexed->meshMinimum = UINT(minimum);
+                indexed->meshMaximum = UINT(maximum);
+            }
         }
         return true;
     }
@@ -1479,22 +1785,23 @@ struct Dx11ExecutionLease::Storage
             static_cast<UINT>(srv.Format) == view.binding.format && !srv.Texture2D.MostDetailedMip &&
             srv.Texture2D.MipLevels == desc.MipLevels;
     }
-    bool CapturePixelSamplers(const Dx11ExecutionRequest& r, const Dx11PixelInputs& inputs) noexcept
+    bool CapturePixelSamplers(const Dx11ExecutionRequest& r, const dxbc::PixelBindings& inputs) noexcept
     {
         if (pixelSamplersCaptured) return true;
-        // Reflection provides no texture-to-sampler pairing. Retain every real
-        // original PS sampler and refuse comparison/reduction in this narrow
-        // color-DDS path rather than invent a relationship or sampler preset.
-        if (inputs.comparisonSamplers) return Fail(Dx11ExecutionError::PixelSampler);
-        for (unsigned slot = 0; slot < pixelSamplers.size(); ++slot) if (inputs.samplers & (1u << slot))
+        for (unsigned slot = 0; slot < pixelSamplers.size(); ++slot)
         {
+            const auto mask = 1u << slot;
+            if (!(inputs.samplers & mask)) continue;
             pixelSamplerMask |= 1u << slot;
             auto& sampler = pixelSamplers[slot];
             r.context->PSGetSamplers(slot, 1, sampler.GetAddressOf());
             if (!sampler) continue; // authentic API null is retained as null
-            if (!OnDevice(sampler.Get(), r.device)) return Fail(Dx11ExecutionError::PixelSampler);
+            if (!OnDevice(sampler.Get(), r.device))
+                return Fail(Dx11ExecutionError::PixelSampler, "pixel-sampler-device", slot);
             D3D11_SAMPLER_DESC desc{}; sampler->GetDesc(&desc);
-            if (!StandardSampleFilter(desc.Filter)) return Fail(Dx11ExecutionError::PixelSampler);
+            const bool expectedComparison = (inputs.comparisonSamplers & mask) != 0;
+            if (expectedComparison != bool(D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter)))
+                return Fail(Dx11ExecutionError::PixelSampler, "pixel-sampler-mode", slot, desc.Filter);
         }
         pixelSamplersCaptured = true;
         return true;
@@ -1526,7 +1833,7 @@ struct Dx11ExecutionLease::Storage
                     !(retained.ownedTexture ? value.sampleableFloat2D : ImmutableSampledDds(r, index)))
                     return Fail(Dx11ExecutionError::Binding);
                 // Reflection has no texture-to-sampler pairing: retain all
-                // originals and reject comparison/reduction filters, as for PS.
+                // originals and reject comparison/reduction filters for VS.
                 for (unsigned s = 0; s < vertexInputs.samplers.size(); ++s)
                     if (inputs->samplers & (1u << s))
                     {
@@ -1559,12 +1866,23 @@ struct Dx11ExecutionLease::Storage
             const auto* inputs = pipeline.pixelInputs;
             if (!pipeline.pixelShader) continue; // no physical PS consumer
             if (!inputs || !inputs->qualified) return Fail(Dx11ExecutionError::PixelMaterial);
-            const auto& shape = inputs->resources[slot];
-            if (!shape.declared) continue; // binding transport only, no consumer claim
-            if (shape.type != D3D_SIT_TEXTURE || shape.dimension != D3D_SRV_DIMENSION_TEXTURE2D ||
-                shape.returns != D3D_RETURN_TYPE_FLOAT ||
+            if (!inputs->DeclaresResource(slot)) continue; // binding transport only
+            if (inputs->resources[slot] != dxbc::PixelResource::FloatTexture2D ||
                 !(retained.ownedTexture ? retained.value.sampleableFloat2D : ImmutableSampledDds(r, index)))
                 return Fail(Dx11ExecutionError::PixelMaterial);
+            // A comparison sampler on an untouched shadow input is unrelated
+            // to this DDS. Require comparison format support only for a view
+            // that a comparison instruction can actually read.
+            if (inputs->MayCompareResource(slot))
+            {
+                if (!inputs->comparisonResourcesKnown)
+                    return Fail(Dx11ExecutionError::PixelSampler, "pixel-comparison-resource-unknown", slot);
+                const auto format = static_cast<DXGI_FORMAT>(retained.value.binding.format);
+                UINT support = 0;
+                if (FAILED(r.device->CheckFormatSupport(format, &support)) ||
+                    !(support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON))
+                    return Fail(Dx11ExecutionError::PixelSampler, "pixel-comparison-resource-format", slot, format);
+            }
             if (!CapturePixelSamplers(r, *inputs)) return false;
             qualifiedPixels[slot] = index; // exact immutable lease; no repeated descriptor work
         }
@@ -1613,7 +1931,8 @@ struct Dx11ExecutionLease::Storage
         if (!retained.value.binding.object) return true; // real resinfo guard, no sample claim
         if (OutputConflict(retained.value.resource) || !TextureReady(index) ||
             !(retained.ownedTexture ? retained.value.sampleableFloat2D : ImmutableSampledDds(r, index)) ||
-            !pipeline.pixelInputs || !pipeline.pixelInputs->qualified || !CapturePixelSamplers(r, *pipeline.pixelInputs))
+            !pipeline.pixelInputs || !pipeline.pixelInputs->qualified || pipeline.pixelInputs->comparisonSamplers ||
+            !CapturePixelSamplers(r, *pipeline.pixelInputs))
             return Fail(Dx11ExecutionError::PixelMaterial);
         return true; // sampler is the captured ORIGINAL declared slot, not s15 guessed from Outline
     }
@@ -1625,36 +1944,98 @@ struct Dx11ExecutionLease::Storage
         if (indexed || !contract || !contract->qualified || !contract->maxVertices || !contract->instances)
             return Fail(Dx11ExecutionError::Unsupported);
         const auto maximum = std::uint64_t(count) * contract->maxVertices * contract->instances;
+        const bool isolated = r.isolatePackageStream && streams.mask == 1;
         for (UINT slot = 0; slot < streams.targets.size(); ++slot) if (streams.mask & (1u << slot))
         {
             const auto& target = streams.targets[slot]; const auto stride = contract->strides[slot];
-            if (!stride || target.cursorUpper > target.descriptor.ByteWidth ||
-                streamPlanned[slot] > target.descriptor.ByteWidth - target.cursorUpper ||
-                maximum > (target.descriptor.ByteWidth - target.cursorUpper - streamPlanned[slot]) / stride)
-                return Fail(Dx11ExecutionError::VertexBounds);
+            const auto capacity = isolated ? UINT_MAX : target.descriptor.ByteWidth;
+            const auto cursor = isolated ? 0 : target.cursorUpper;
+            if (!stride || cursor > capacity || streamPlanned[slot] > capacity - cursor ||
+                maximum > (capacity - cursor - streamPlanned[slot]) / stride)
+                return Fail(Dx11ExecutionError::VertexBounds, "stream output capacity", slot, capacity);
             bytes[slot] = maximum * stride; streamPlanned[slot] += bytes[slot];
         }
         return true;
     }
+    bool PrepareIsolatedStream(const Dx11ExecutionRequest& r, const BatchView& batch) noexcept
+    {
+        if (!r.isolatePackageStream) return true;
+        const auto* contract = r.pipeline.streamContract;
+        if (!batch.final || !batch.skipOriginal || !r.draw.vertexCount || r.draw.drawIndexed || r.draw.instanced ||
+            streams.mask != 1 || !contract || !contract->vertexPassthrough || contract->maxVertices != 1 ||
+            contract->instances != 1 || !contract->strides[0] || pipeline.vertexReplacement || pipeline.pixelReplacement)
+            return Fail(Dx11ExecutionError::Unsupported, "package stream isolation contract");
+        ComPtr<ID3D11Predicate> predicate; BOOL expected = FALSE;
+        r.context->GetPredication(&predicate, &expected);
+        if (predicate) return Fail(Dx11ExecutionError::Unsupported, "predicated package stream");
+        const PreparedAction* producer = nullptr;
+        for (unsigned index = 0; index < tapeCount; ++index)
+        {
+            const auto& entry = tape[index]; const auto& action = entry.action;
+            if (action.op == ActionOp::OriginalDrawBoundary || action.op == ActionOp::SetParameter) continue;
+            if (action.op == ActionOp::Bind && action.destination.kind == TargetKind::VertexBuffer) continue;
+            if (action.op != ActionOp::Draw || !entry.packageStreams || !entry.streamBytes[0] || producer)
+                return Fail(Dx11ExecutionError::Unsupported, "package stream isolation tape");
+            producer = &entry;
+        }
+        const auto& target = streams.targets[0];
+        const auto nativeBytes = std::uint64_t(r.draw.vertexCount) * contract->strides[0];
+        if (!producer || target.bindingOffset != 0 || target.cursorUpper || nativeBytes > target.descriptor.ByteWidth)
+            return Fail(Dx11ExecutionError::VertexBounds, "package stream requires a fresh zero-offset target");
+        const auto replacementBytes = static_cast<UINT>(producer->streamBytes[0]);
+        isolatedStream = r.owner->AcquirePackageStream(target, replacementBytes);
+        if (!isolatedStream || isolatedStream->byteWidth < replacementBytes || isolatedStream->buffer.Get() == target.buffer ||
+            !OnDevice(isolatedStream->buffer.Get(), r.device))
+            return Fail(Dx11ExecutionError::Retention, "package stream allocation unavailable");
+        nativeStreamBytes = nativeBytes;
+        return true;
+    }
     bool PrepareTape(const Dx11ExecutionRequest& r, const BatchView& batch) noexcept
     {
-        if (!batch.includesDrawBoundary || batch.phase != Phase::Pre || batch.plan != plan.get() || !batch.actions ||
-            !batch.count || batch.count > tape.size()) return Fail(Dx11ExecutionError::Tape);
-        if (!CaptureBindings(r, batch) || !InitialOutputs(r)) return false;
-        if (outputTape || plan->Touches().clearTargets || plan->Touches().depthCopy)
+        if ((!batch.includesDrawBoundary && !batch.ordered) || batch.phase != Phase::Pre || batch.plan != plan.get() ||
+            !batch.actions || batch.count > tape.size() - tapeCount || (!batch.count && !batch.final))
+            return Fail(Dx11ExecutionError::Tape);
+        if (r.privateComputeObservation)
+        {
+            for (unsigned n = 0; n < batch.count; ++n)
+            {
+                failedAction = n;
+                const auto& action = batch.actions[n];
+                if (action.op == ActionOp::SetParameter || action.op == ActionOp::Compute) continue;
+                if (action.op != ActionOp::OriginalDrawBoundary || action.skipOriginal || batch.skipOriginal ||
+                    ++boundaries != 1 || !RasterAvailable(r, r.draw.drawIndexed, r.draw.instanced))
+                    return Fail(Dx11ExecutionError::Tape);
+            }
+        }
+        else if (!CaptureBindings(r, batch) || !InitialOutputs(r)) return false;
+        const bool copiesDescription = plan->Touches().outputDescription &&
+            std::any_of(batch.actions, batch.actions + batch.count,
+                [](const Action& action) { return action.op == ActionOp::CopyDescription; });
+        if (!r.privateComputeObservation && (outputTape || plan->Touches().clearTargets || plan->Touches().depthCopy || copiesDescription))
         {
             ComPtr<ID3D11Predicate> predicate; BOOL predicateValue = FALSE;
             r.context->GetPredication(&predicate, &predicateValue);
             if (predicate) return Fail(Dx11ExecutionError::Unsupported); // no conditional initialization receipt
         }
-        tapeCount = batch.count;
+        const unsigned firstAction = tapeCount;
+        tapeCount += batch.count;
         for (unsigned n = 0; n < batch.count; ++n)
         {
             failedAction = n;
-            auto& prepared = tape[n]; prepared = {}; prepared.resource = NoResource; prepared.action = batch.actions[n];
+            auto& prepared = tape[firstAction + n]; prepared = {}; prepared.resource = NoResource; prepared.action = batch.actions[n];
             auto& a = prepared.action;
             switch (a.op)
             {
+            case ActionOp::Compute:
+                if (!bufferCompute || !bufferCompute->Prepare(r.context,a,*r.resources,prepared.compute) ||
+                    !parameterPages || !parameterPages->Reader(prepared.parameters)) return Fail(Dx11ExecutionError::Binding);
+                break;
+            case ActionOp::ClearBuffer:
+            {
+                Dx11LeaseView view;
+                if (!bufferCompute || !bufferCompute->CanClear(a.binding,view)) return Fail(Dx11ExecutionError::Binding);
+                break;
+            }
             case ActionOp::DebugOverlay:
                 if (!PrepareOverlay(r, prepared)) return false;
                 break;
@@ -1679,9 +2060,11 @@ struct Dx11ExecutionLease::Storage
                 simulatedConstantNulls |= std::uint32_t{1} << a.constantSlot;
                 break;
             case ActionOp::Bind:
-                if (!Resolve(r, a.binding, prepared.resource) || !Bindable(prepared.resource, a.destination)) return false;
-                for (unsigned i = 0; i < depthCount; ++i)
-                    if (preparedDepth[i] == prepared.resource && !copiedDepth[i]) return Fail(Dx11ExecutionError::Tape);
+                if (a.binding.IsOriginalPixel())
+                {
+                    if (!ResolveOriginalPixel(r, a.binding, a.destination, prepared.resource)) return false;
+                }
+                else if (!Resolve(r, a.binding, prepared.resource) || !Bindable(prepared.resource, a.destination)) return false;
                 if (a.destination.kind == TargetKind::VertexBuffer) simulatedVertices[a.destination.index] = prepared.resource;
                 else if (a.destination.kind == TargetKind::IndexBuffer) simulatedIndex = prepared.resource;
                 else if (a.destination.kind == TargetKind::VertexTexture)
@@ -1698,13 +2081,19 @@ struct Dx11ExecutionLease::Storage
                 break;
             case ActionOp::CopyDescription:
             {
-                if (!Resolve(r, a.binding, prepared.resource)) return false;
-                const auto& target = resources[prepared.resource].ownedTexture;
-                if (!target || target->purpose != OwnedTexturePurpose::OutputDescription || target->alias != a.destination.index ||
-                    !SameBinding(target->source.binding, a.previous) || !ValidatePrivateTexture(*target, r.device))
+                std::uint32_t resource;
+                if (!Resolve(r, a.binding, resource)) return false;
+                const auto& target = resources[resource].ownedTexture;
+                const auto source = std::find_if(queriedOutputs.begin(), queriedOutputs.end(),
+                    [&](const auto& output) { return SameBinding(output.binding, a.previous); });
+                if (!target || source == queriedOutputs.end() || !MatchesOutputDescription(*target, *source, a.destination.index) ||
+                    !ValidatePrivateTexture(*target, r.device))
                     return Fail(Dx11ExecutionError::Binding);
-                // No GPU copy and no initialized-content claim. SetResource
-                // below owns this descriptor through the existing journal.
+                if (!TextureReady(resource))
+                {
+                    if (!PrepareTextureWrite(resource)) return false;
+                    prepared.resource = resource;
+                }
                 break;
             }
             case ActionOp::ClearTarget:
@@ -1716,41 +2105,30 @@ struct Dx11ExecutionLease::Storage
                     return Fail(Dx11ExecutionError::Binding);
                 // Private objects remain within this owning packet. At this
                 // tape position a clear cannot race an active simulated VS/PS reader.
-                if (CommandReadConflict(target->texture.Get())) return Fail(Dx11ExecutionError::Hazard);
-                if (!WroteTexture(prepared.resource)) return false;
+                if (!PrepareTextureWrite(prepared.resource)) return false;
                 break;
             }
             case ActionOp::CopyDepth:
             {
-                if (!Resolve(r, a.binding, prepared.resource)) return false;
+                const auto& source = queriedOutputs[8];
+                if (a.destination.kind != TargetKind::Resource || !SameBinding(source.binding, a.previous) ||
+                    !ValidateOutput(r, source) || !Resolve(r, a.binding, prepared.resource)) return Fail(Dx11ExecutionError::Binding);
                 const auto& retained = resources[prepared.resource];
                 const auto& depth = retained.ownedTexture;
-                D3D11_TEXTURE2D_DESC expected{}; D3D11_SHADER_RESOURCE_VIEW_DESC view{}; UINT texel = 0;
-                if (!depth || !SameBinding(depth->source.binding, a.previous) ||
-                    depth->source.owner != queriedOutputs[8].owner ||
-                    !DepthCopyShape(queriedOutputs[8], expected, view, texel)) return Fail(Dx11ExecutionError::Binding);
-                D3D11_TEXTURE2D_DESC actual{}; depth->texture->GetDesc(&actual);
-                D3D11_SHADER_RESOURCE_VIEW_DESC srv{}; depth->srv->GetDesc(&srv);
-                if (!TextureDescriptor(actual, expected) || srv.Format != view.Format ||
-                    srv.ViewDimension != view.ViewDimension || srv.Texture2D.MostDetailedMip || srv.Texture2D.MipLevels != 1)
+                if (!depth || !MatchesDepthCopy(*depth, source, a.destination.index) || !ValidatePrivateTexture(*depth, r.device))
                     return Fail(Dx11ExecutionError::Binding);
-                bool found = false;
-                for (unsigned i = 0; i < depthCount; ++i) if (preparedDepth[i] == prepared.resource)
-                { if (copiedDepth[i]) return Fail(Dx11ExecutionError::Tape); copiedDepth[i] = found = true; }
-                if (!found || !WroteTexture(prepared.resource)) return Fail(Dx11ExecutionError::Tape);
+                if (!PrepareTextureWrite(prepared.resource)) return false;
+                prepared.depthCopySource = source.texture;
                 break;
             }
             case ActionOp::SetParameter:
-                if (!parameters || !parameters->WriteParameter(finalParameters, a.parameter, a.value, prepared.parameters) ||
-                    !parameters->ParameterView(prepared.parameters)) return Fail(Dx11ExecutionError::UnsupportedParameter);
-                finalParameters = prepared.parameters;
+                if (!parameters || !parameterPages->Write(a.parameter, a.value))
+                    return Fail(Dx11ExecutionError::UnsupportedParameter);
                 break;
             case ActionOp::SetResource:
             {
                 std::uint32_t previous, next;
                 if (!Resolve(r, a.previous, previous, nullptr, true) || !Resolve(r, a.binding, next, nullptr, true)) return false;
-                for (unsigned i = 0; i < depthCount; ++i)
-                    if (preparedDepth[i] == next && !copiedDepth[i]) return Fail(Dx11ExecutionError::Tape);
                 if (aliasCount == aliases.size()) return Fail(Dx11ExecutionError::Capacity);
                 // CommandState already applied alias semantics transactionally.
                 // This is ownership journaling, never a second alias interpreter.
@@ -1764,20 +2142,41 @@ struct Dx11ExecutionLease::Storage
                     return Fail(Dx11ExecutionError::Unsupported);
                 [[fallthrough]];
             case ActionOp::DrawIndexed:
-                if (!AutoIndices(r, a, prepared.skipRaster) || !Indexed(r, a.count, a.first, a.baseVertex)) return false;
+                if (!AutoIndices(r, a, prepared.skipRaster) || !Indexed(r, a.count, a.first, a.baseVertex, prepared)) return false;
                 break;
             case ActionOp::Draw:
                 if (!NonIndexed(r, a.count, a.first)) return false;
+                if (streams.mask && simulatedVertices[0] != NoResource && simulatedVertices[1] != NoResource)
+                {
+                    prepared.packageStreams = resources[simulatedVertices[0]].value.identity.origin == ResourceOrigin::Custom &&
+                        resources[simulatedVertices[1]].value.identity.origin == ResourceOrigin::Custom;
+                    if (r.isolatePackageStream && prepared.packageStreams && pipeline.layout->Slots() == 3u)
+                    {
+                        const auto& position = resources[simulatedVertices[0]];
+                        const auto& blend = resources[simulatedVertices[1]];
+                        Binding nativePosition, nativeBlend;
+                        if (position.statics && blend.statics &&
+                            r.resources->CurrentBinding({TargetKind::VertexBuffer, 0}, nativePosition) &&
+                            r.resources->CurrentBinding({TargetKind::VertexBuffer, 1}, nativeBlend))
+                            packagePose = {pipeline.qualified.object, pipeline.vertexIdentity.object, pipeline.geometryIdentity.object,
+                                position.value.binding.object, blend.value.binding.object, position.value.binding.stride,
+                                position.value.binding.offset, blend.value.binding.stride, blend.value.binding.offset, a.first, a.count,
+                                nativePosition.object, nativeBlend.object, nativePosition.stride, nativePosition.offset,
+                                nativeBlend.stride, nativeBlend.offset};
+                    }
+                }
                 break;
             case ActionOp::OriginalDrawBoundary:
+                if (r.privateComputeObservation) break;
                 if (!a.skipOriginal && !(r.draw.drawIndexed ?
-                    Indexed(r, r.draw.indexCount, r.draw.firstIndex, r.draw.baseVertex) :
+                    Indexed(r, r.draw.indexCount, r.draw.firstIndex, r.draw.baseVertex, prepared) :
                     NonIndexed(r, r.draw.vertexCount, r.draw.firstVertex))) return false;
                 break;
             default: return Fail(Dx11ExecutionError::UnsupportedParameter); // caught in full first pass
             }
             const bool original = a.op == ActionOp::OriginalDrawBoundary;
-            if (!prepared.skipRaster && (a.op == ActionOp::Draw || a.op == ActionOp::DrawIndexed || a.op == ActionOp::DrawIndexedInstanced || (original && !a.skipOriginal)))
+            if (!r.privateComputeObservation && !prepared.skipRaster &&
+                (a.op == ActionOp::Draw || a.op == ActionOp::DrawIndexed || a.op == ActionOp::DrawIndexedInstanced || (original && !a.skipOriginal)))
             {
                 // Original nonnull CB input qualification cannot prove a
                 // subsequent reader of a slot explicitly nulled by this tape.
@@ -1796,15 +2195,25 @@ struct Dx11ExecutionLease::Storage
                 // the unchanged original draw and POST replacement draws.
                 // SetParameter actions remain fully validated above; only
                 // their redundant physical SRV setters are deferred.
-                prepared.parameters = finalParameters;
+                if (RasterParameterReader() && (!parameterPages->Reader(prepared.parameters) ||
+                    !OnDevice(parameterPages->View(prepared.parameters), r.device)))
+                    return Fail(Dx11ExecutionError::Capacity);
                 const bool indexed = original ? r.draw.drawIndexed : a.op != ActionOp::Draw;
                 const auto count = original ? (indexed ? r.draw.indexCount : r.draw.vertexCount) : a.count;
+                if (pipeline.pixelReplacement && pipeline.pixelReplacement->CoverageTexture() != InvalidId)
+                {
+                    const auto resource = simulatedPixels[pipeline.pixelReplacement->CoverageTexture()];
+                    if (resource != NoResource && resources[resource].statics && resources[resource].value.binding.object)
+                    {
+                        if (!ImmutableSampledDds(r, resource) || OutputConflict(resources[resource].value.resource))
+                            return Fail(Dx11ExecutionError::PixelMaterial);
+                        prepared.coverage = true;
+                    }
+                }
                 if (!VertexTextureMaterials(r) || !PixelMaterials(r) || !OutlineMaterial(r) || !DiffuseMaterial(r) || !PrepareStreams(r, count, indexed, prepared.streamBytes)) return false;
             }
         }
-        if (rasterDepth) return Fail(Dx11ExecutionError::Tape);
-        for (unsigned i = 0; i < depthCount; ++i)
-            if (!copiedDepth[i]) return Fail(Dx11ExecutionError::Tape);
+        if ((!batch.ordered || batch.final) && rasterDepth) return Fail(Dx11ExecutionError::Tape);
         // Actual t120 loads qualify the parameter consumer independently of
         // optional t69/t70 material presence. Full-null resource state is legal
         // under the exact template; it is never reported as sampled material.
@@ -1814,6 +2223,34 @@ struct Dx11ExecutionLease::Storage
 
 Dx11ExecutionLease::Dx11ExecutionLease(std::uint32_t capacity) : state_(std::make_unique<Storage>(capacity)) {}
 Dx11ExecutionLease::~Dx11ExecutionLease() = default;
+bool Dx11RasterOwners::Keep(IUnknown* object, const std::shared_ptr<const void>& owner) noexcept
+{
+    const auto* key = object ? static_cast<const void*>(object) : owner.get();
+    if (!key) return true;
+    auto hash = reinterpret_cast<std::uintptr_t>(key);
+    hash ^= hash >> 15;
+    auto bucket = (hash >> 3) & (lookup_.size() - 1);
+    while (lookup_[bucket])
+    {
+        const auto& pin = pins_[lookup_[bucket] - 1];
+        if (pin.Key() == key && bool(pin.object) == bool(object)) return true;
+        bucket = (bucket + 1) & (lookup_.size() - 1);
+    }
+    if (count_ == pins_.size()) return false;
+    auto& pin = pins_[count_++];
+    pin.object = object; pin.owner = owner; pin.bucket = bucket;
+    lookup_[bucket] = static_cast<std::uint16_t>(count_);
+    return true;
+}
+void Dx11RasterOwners::Trim(std::size_t count) noexcept
+{
+    while (count_ > count)
+    {
+        auto& pin = pins_[--count_];
+        lookup_[pin.bucket] = 0;
+        pin = {};
+    }
+}
 const Dx11AliasChange* Dx11ExecutionLease::Aliases() const noexcept { return state_->aliases.data(); }
 std::uint32_t Dx11ExecutionLease::AliasCount() const noexcept { return state_->aliasCount; }
 const Dx11RetainedBinding* Dx11ExecutionLease::Resources() const noexcept { return state_->resources.data(); }
@@ -1821,31 +2258,59 @@ std::uint32_t Dx11ExecutionLease::ResourceCount() const noexcept { return state_
 const Dx11PipelineBinding& Dx11ExecutionLease::Pipeline() const noexcept { return state_->pipeline; }
 const std::shared_ptr<const Plan>& Dx11ExecutionLease::PlanOwner() const noexcept { return state_->plan; }
 const std::shared_ptr<const Dx11StaticResources>& Dx11ExecutionLease::ParameterOwner() const noexcept { return state_->parameters; }
-std::uint32_t Dx11ExecutionLease::InitialParameters() const noexcept { return state_->initialParameters; }
-std::uint32_t Dx11ExecutionLease::FinalParameters() const noexcept { return state_->finalParameters; }
+std::uint64_t Dx11ExecutionLease::InitialParameterRevision() const noexcept { return state_->initialParameterRevision; }
 const Dx11StreamOutputBinding& Dx11ExecutionLease::StreamOutput() const noexcept { return state_->streams; }
 const std::array<std::uint64_t, D3D11_SO_BUFFER_SLOT_COUNT>& Dx11ExecutionLease::StreamBytesIssued() const noexcept { return state_->streamIssued; }
+const std::shared_ptr<const Dx11PackageStream>& Dx11ExecutionLease::PackageStream() const noexcept { return state_->isolatedStream; }
+Dx11PackagePoseKey Dx11ExecutionLease::PackagePoseKey() const noexcept { return state_->packagePose; }
+std::uint64_t Dx11ExecutionLease::NativeStreamBytesIssued() const noexcept { return state_->nativeStreamBytes; }
+bool Dx11ExecutionLease::UsesRasterBatch() const noexcept { return state_->rasterBatch; }
+bool Dx11ExecutionLease::KeepRasterOwners(Dx11RasterOwners& owners) const noexcept { return state_->KeepRasterOwners(owners); }
+void Dx11ExecutionLease::Retire() const noexcept { state_->ReleaseInvocation(); }
 
 struct Dx11Executor::Storage
 {
     std::vector<std::shared_ptr<Dx11ExecutionLease>> flights;
+    std::shared_ptr<Dx11ExecutionLease> rasterScratch;
+    std::shared_ptr<const Dx11ParameterFlights> parameterFlights;
+    std::shared_ptr<Dx11ParameterPages> batchPages;
     std::uint32_t capacity;
     bool executing = false; // only the authenticated serial context owner calls
-    explicit Storage(std::uint32_t actions) : capacity(actions) {}
+    bool reportedBatchFallback = false;
+    explicit Storage(std::uint32_t actions)
+        : rasterScratch(new Dx11ExecutionLease(actions)), capacity(actions) {}
 };
-Dx11Executor::Dx11Executor(std::uint32_t actions, std::uint32_t flights)
+Dx11Executor::Dx11Executor(std::uint32_t actions, std::uint32_t flights, ID3D11Device* device,
+    const std::shared_ptr<const Dx11StaticResources>& statics, std::shared_ptr<const Dx11ParameterFlights> parameterFlights)
 {
     if (!actions || actions > 4096 || !flights || flights > 16)
         throw std::invalid_argument("GIMI DX11 executor requires bounded action/retirement capacities");
     state_ = std::make_unique<Storage>(actions);
     state_->flights.reserve(flights);
     for (unsigned n = 0; n < flights; ++n)
-        state_->flights.emplace_back(new Dx11ExecutionLease(actions));
+        state_->flights.push_back(std::shared_ptr<Dx11ExecutionLease>(new Dx11ExecutionLease(actions)));
+    if (statics && statics->Files()->Parameters().required)
+    {
+        if (!parameterFlights) throw std::invalid_argument("Missing shared IniParams flights");
+        state_->parameterFlights = std::move(parameterFlights);
+        state_->batchPages = std::make_shared<Dx11ParameterPages>(device, statics, actions);
+    }
 }
 Dx11Executor::~Dx11Executor() = default;
 
 Dx11ExecutionResult Dx11Executor::Execute(const Dx11ExecutionRequest& r) noexcept
 {
+    bool retryLegacy = false;
+    auto result = ExecuteInvocation(r, retryLegacy);
+    if (!retryLegacy) return result;
+    auto legacy = r;
+    legacy.useRasterBatch = false;
+    return ExecuteInvocation(legacy, retryLegacy);
+}
+
+Dx11ExecutionResult Dx11Executor::ExecuteInvocation(const Dx11ExecutionRequest& r, bool& retryLegacy) noexcept
+{
+    retryLegacy = false;
     Dx11ExecutionResult result;
     if (!r.enabled) { result.error = Dx11ExecutionError::Disabled; return result; }
     if (!r.device || !r.context || !r.commands || !r.programs || !r.programCount || !r.statics ||
@@ -1866,71 +2331,147 @@ Dx11ExecutionResult Dx11Executor::Execute(const Dx11ExecutionRequest& r) noexcep
         (r.draw.instanced && (!r.draw.drawIndexed || !r.owner->SupportsIndexedInstanced())) ||
         r.commands->PlanOwner()->Limits().actions > state_->capacity)
     { result.error = Dx11ExecutionError::Unsupported; return result; }
-    // The immutable preload owns a proven finite parameter domain. All page
-    // transitions are still checked before the first GPU effect below.
+    // Every reached reader image is frozen and retained by its packet before
+    // the first upload, binding or raster operation.
     if (!r.owner->Current(r.device, r.context, r.pipeline.epochs) || !r.resources->StableForInvocation(r.pipeline))
     { result.error = Dx11ExecutionError::WrongOwner; return result; }
 
+    if (r.skipOnlyUnderPressure && !r.useRasterBatch)
+    {
+        result.error = Dx11ExecutionError::Busy;
+        if (!r.requirePackageCheck || !r.draw.drawIndexed || r.privateComputeObservation || r.isolatePackageStream) return result;
+        auto& scratch = *state_->rasterScratch->state_;
+        if (scratch.Reset(r))
+        {
+            scratch.parameters = r.commands->PlanOwner()->Touches().iniParameters ? r.statics : nullptr;
+            if (scratch.CapturePipeline(r))
+            {
+                Dx11ExecutionLease::Storage::CheckedQueries queries{scratch, r};
+                const auto prepared = r.commands->PrepareDraw(r.programs, r.programCount, r.draw, queries.Commands(),
+                    r.requiredProgram, r.requiredOverrides, r.requiredOverrideCount, r.observationPrograms,
+                    r.selectionPrograms, r.requirePackageCheck);
+                const auto& batch = prepared.batch;
+                const bool cpuSkip = prepared && batch.final && batch.includesDrawBoundary && batch.skipOriginal &&
+                    std::all_of(batch.actions, batch.actions + batch.count, [](const Action& action) {
+                        return action.op == ActionOp::SetParameter ||
+                            (action.op == ActionOp::OriginalDrawBoundary && action.skipOriginal);
+                    });
+                if (cpuSkip &&
+                    r.owner->Current(r.device, r.context, r.pipeline.epochs) && r.resources->StableForInvocation(r.pipeline))
+                {
+                    r.commands->Accept();
+                    result.error = Dx11ExecutionError::None;
+                    result.originalSkipped = result.consumed = true;
+                }
+                else r.commands->Discard();
+            }
+        }
+        scratch.ReleaseInvocation();
+        return result;
+    }
+
     std::shared_ptr<Dx11ExecutionLease> packet;
-    for (const auto& flight : state_->flights)
+    if (r.useRasterBatch) packet = state_->rasterScratch;
+    else for (const auto& flight : state_->flights)
         if (flight.use_count() == 1) { packet = flight; break; }
     // use_count is an AVAILABILITY test, not a fence completion query. Only the
     // caller's authenticated retirement owner is allowed to drop its reference.
     if (!packet) { result.error = Dx11ExecutionError::Busy; return result; }
     auto& work = *packet->state_;
-    if (!work.Reset(r)) { result.error = work.error; return result; }
+    struct ReleaseUnsubmitted
+    {
+        Dx11ExecutionLease::Storage& work;
+        bool transferred = false;
+        ~ReleaseUnsubmitted() { if (!transferred) work.ReleaseInvocation(); }
+    } release{work};
+    const auto pages = r.useRasterBatch ? state_->batchPages :
+        state_->parameterFlights ? state_->parameterFlights->Acquire() : nullptr;
+    if (!work.Reset(r, pages)) { result.error = work.error; result.failureReason = work.failureReason; return result; }
     if (!work.CapturePipeline(r))
     {
         result.error = work.error; result.vertexConstantSlot = work.failedVertexConstant;
-        result.vertexConstantReason = work.vertexConstantReason; return result;
+        result.failureReason = work.failureReason; result.failureSlot = work.failureSlot; result.failureDetail = work.failureDetail;
+        result.vertexConstantReason = work.vertexConstantReason;
+        result.vertexConstantDesc = work.vertexConstantDesc; result.vertexConstantRequired = work.vertexConstantRequired;
+        result.vertexConstantFirst = work.vertexConstantFirst; result.vertexConstantCount = work.vertexConstantCount;
+        return result;
     }
     Dx11ExecutionLease::Storage::CheckedQueries queries{work, r};
-    result.prepared = r.commands->PrepareDraw(r.programs, r.programCount, r.draw, queries.Commands(), r.requiredProgram,
-        r.requiredOverrides, r.requiredOverrideCount, r.observationPrograms, r.selectionPrograms);
-    if (!result.prepared) { result.error = Dx11ExecutionError::Prepare; result.prepared.batch = {}; return result; }
-    const auto failure = [&](Dx11ExecutionError error, unsigned action) noexcept
+    const auto prepare = r.isolatePackageStream || r.useRasterBatch ? &CommandState::PrepareDraw : &CommandState::BeginDraw;
+    result.prepared = (r.commands->*prepare)(r.programs, r.programCount, r.draw, queries.Commands(), r.requiredProgram,
+        r.requiredOverrides, r.requiredOverrideCount, r.observationPrograms, r.selectionPrograms, r.requirePackageCheck);
+    if (r.useRasterBatch)
     {
-        result.error = error; result.action = action;
         const auto& batch = result.prepared.batch;
-        if (batch.actions && action < batch.count)
+        const bool prepared = result.prepared && batch.final && batch.includesDrawBoundary;
+        const auto* unsupported = prepared ? std::find_if_not(batch.actions, batch.actions + batch.count, IsBatchRasterAction) : nullptr;
+        if (!prepared || unsupported != batch.actions + batch.count)
         {
-            result.prepared.program = batch.actions[action].program;
-            result.prepared.command = batch.actions[action].command;
-            result.prepared.phase = batch.actions[action].phase;
+            if (!std::exchange(state_->reportedBatchFallback, true))
+                LOG_INFO("MI raster batch requires ordered execution: prepare={} op={} program={} command={}",
+                    unsigned(result.prepared.error), prepared ? unsigned(unsupported->op) : UINT_MAX,
+                    prepared ? unsupported->program : result.prepared.program,
+                    prepared ? unsupported->command : result.prepared.command);
+            r.commands->Discard(); retryLegacy = true; result.prepared.batch = {};
+            return result;
         }
-        r.commands->Discard(); result.prepared.batch = {};
-    };
-    if (!work.PrepareTape(r, result.prepared.batch))
-    { failure(work.error, work.failedAction); return result; }
-    if (!r.owner->Current(r.device, r.context, work.pipeline.epochs) || !r.resources->StableForInvocation(work.pipeline))
-    { failure(Dx11ExecutionError::OwnerChanged, 0); return result; }
-
-    std::uint64_t reservation = 0;
-    if (!r.owner->Reserve(packet, reservation))
-    { failure(Dx11ExecutionError::Retention, 0); return result; }
-    std::uint64_t nesting = 0;
-    const bool entered = r.owner->EnterInternal(r.context, nesting);
-    if (!entered || !r.owner->InternalActive(r.context))
-    {
-        if (entered) r.owner->LeaveInternal(r.context, nesting);
-        r.owner->Finish(reservation, Dx11ExecutionOutcome::Cancelled);
-        failure(Dx11ExecutionError::Suppression, 0); return result;
     }
-
-    bool gpuIssued = false, successful = true, parametersBound = false;
-    std::uint32_t boundParameters = work.initialParameters;
+    std::uint64_t reservation = 0, nesting = 0;
+    std::uint64_t expectedRevision = r.commands->ParameterRevision();
+    bool reserved = false, entered = false, prefixAccepted = false;
+    bool gpuIssued = false, segmentIssued = false, successful = true, parametersBound = false;
+    bool uncertain = false, complete = false;
+    unsigned uploadedParameters = 0, boundParameters = UINT32_MAX, action = 0, failedLocal = 0;
+    Dx11ExecutionError executionError = Dx11ExecutionError::None;
     const auto bindParameters = [&](std::uint32_t state) noexcept {
         if (parametersBound && state == boundParameters) return;
-        auto* srv = work.parameters->ParameterView(state); // whole tape prevalidated
+        auto* srv = work.parameterPages->View(state);
         boundParameters = state; parametersBound = true;
-        gpuIssued = true; work.saved.iniVertexChanged = true;
+        gpuIssued = segmentIssued = true; work.saved.iniVertexChanged = true;
         SetBit(work.saved.pixelChanged, IniParameterRegister);
         r.context->VSSetShaderResources(IniParameterRegister, 1, &srv);
         r.context->PSSetShaderResources(IniParameterRegister, 1, &srv);
     };
-    Dx11ExecutionError executionError = Dx11ExecutionError::None;
-    unsigned action = 0;
-    for (; action < work.tapeCount; ++action)
+    for (;;)
+    {
+        segmentIssued = false;
+        if (!result.prepared) { executionError = Dx11ExecutionError::Prepare; break; }
+        const unsigned firstAction = work.tapeCount;
+        if (r.commands->ParameterRevision() != expectedRevision || !work.PrepareTape(r, result.prepared.batch))
+        { executionError = work.error == Dx11ExecutionError::None ? Dx11ExecutionError::OwnerChanged : work.error;
+          failedLocal = work.failedAction; break; }
+        if (!reserved && !work.PrepareIsolatedStream(r, result.prepared.batch))
+        { executionError = work.error; break; }
+        if (!r.owner->Current(r.device, r.context, work.pipeline.epochs) || !r.resources->StableForInvocation(work.pipeline))
+        { executionError = Dx11ExecutionError::OwnerChanged; break; }
+        if (!reserved)
+        {
+            if (!r.owner->Reserve(packet, reservation))
+            {
+                executionError = Dx11ExecutionError::Retention;
+                retryLegacy = r.useRasterBatch;
+                break;
+            }
+            reserved = true;
+            entered = r.owner->EnterInternal(r.context, nesting);
+            if (!entered || !r.owner->InternalActive(r.context))
+            { executionError = Dx11ExecutionError::Suppression; break; }
+            if (work.isolatedStream)
+            {
+                // Keep the native pose current for any consumer that takes the
+                // original path; replacement output goes to a separate target.
+                gpuIssued = segmentIssued = true;
+                r.originalDraw(r.context, r.draw.vertexCount, r.draw.firstVertex);
+            }
+        }
+        else if (!r.owner->Extend(reservation, expectedRevision))
+        { executionError = Dx11ExecutionError::Retention; break; }
+        if (work.parameters && uploadedParameters < work.parameterPages->Count())
+        {
+            gpuIssued = segmentIssued = true;
+            work.parameterPages->UploadNew(r.context, uploadedParameters);
+        }
+    for (action = firstAction; action < work.tapeCount; ++action)
     {
         const auto& prepared = work.tape[action]; const auto& a = prepared.action;
         if (!r.owner->Current(r.device, r.context, work.pipeline.epochs) || !r.owner->InternalActive(r.context))
@@ -1938,10 +2479,24 @@ Dx11ExecutionResult Dx11Executor::Execute(const Dx11ExecutionRequest& r) noexcep
         // PrepareTape already validated every scalar transition and retained
         // every page. Bind the frozen complete image only when a GPU reader
         // reaches it; PRE/POST writes and restores still commit in full.
+        if (a.op == ActionOp::OriginalDrawBoundary && a.skipOriginal)
+        { result.originalSkipped = true; result.consumed = true; }
         if (a.op == ActionOp::SetParameter) continue;
-        if (a.op == ActionOp::ClearTarget)
+        if (a.op == ActionOp::Compute)
         {
-            gpuIssued = true; // before the void clear: partial submission retains real owner
+            gpuIssued=segmentIssued=true;
+            if (!work.bufferCompute->Submit(r.context,&prepared.compute,work.parameterPages->View(prepared.parameters)))
+            { successful=false; executionError=Dx11ExecutionError::Raster; break; }
+        }
+        else if (a.op == ActionOp::ClearBuffer)
+        {
+            gpuIssued=segmentIssued=true;
+            if (!work.bufferCompute->Clear(r.context,a.binding))
+            { successful=false; executionError=Dx11ExecutionError::Raster; break; }
+        }
+        else if (a.op == ActionOp::ClearTarget || (a.op == ActionOp::CopyDescription && prepared.resource != NoResource))
+        {
+            gpuIssued = segmentIssued = true; // before the void clear: partial submission retains real owner
             ClearPrivateTexture(r.context, *work.resources[prepared.resource].ownedTexture);
         }
         else if (a.op == ActionOp::CopyDepth)
@@ -1950,26 +2505,26 @@ Dx11ExecutionResult Dx11Executor::Execute(const Dx11ExecutionRequest& r) noexcep
             // Same authenticated ORIGINAL immediate context, at this exact
             // tape position. No ref, readback, staging upload or implicit resolve.
             // CopyResource has no HRESULT: potential emission owns quarantine.
-            gpuIssued = true;
-            r.context->CopyResource(depth->texture.Get(), depth->source.texture);
+            gpuIssued = segmentIssued = true;
+            r.context->CopyResource(depth->texture.Get(), prepared.depthCopySource);
         }
         else if (a.op == ActionOp::UnbindVertexConstant)
         {
             // Saved COM/range owners already belong to the reserved packet.
             // Mark potential emission before the void setter; the unchanged
             // restoration/Signal/quarantine path owns every failure afterwards.
-            gpuIssued = true; work.saved.constantChanged |= std::uint32_t{1} << a.constantSlot;
+            gpuIssued = segmentIssued = true; work.saved.constantChanged |= std::uint32_t{1} << a.constantSlot;
             ID3D11Buffer* empty = nullptr;
             r.context->VSSetConstantBuffers(a.constantSlot, 1, &empty);
         }
         else if (a.op == ActionOp::BindOutput)
         {
-            gpuIssued = true; work.outputsChanged = true; // before the void setter
+            gpuIssued = segmentIssued = true; work.outputsChanged = true; // before the void setter
             r.context->OMSetRenderTargets(static_cast<UINT>(prepared.outputs.size()), prepared.outputs.data(), prepared.depth);
         }
         else if (a.op == ActionOp::BeginRasterCustom || a.op == ActionOp::EndRasterCustom)
         {
-            gpuIssued = true; work.saved.rasterChanged = true;
+            gpuIssued = segmentIssued = true; work.saved.rasterChanged = true;
             r.context->RSSetState(prepared.raster);
             if (a.op == ActionOp::EndRasterCustom)
             {
@@ -1982,7 +2537,7 @@ Dx11ExecutionResult Dx11Executor::Execute(const Dx11ExecutionRequest& r) noexcep
             const auto& v = work.resources[prepared.resource].value;
             // Mark potential command emission BEFORE the void D3D call. There
             // is no HRESULT proving that no command reached the driver.
-            gpuIssued = true;
+            gpuIssued = segmentIssued = true;
             if (a.destination.kind == TargetKind::VertexBuffer)
             {
                 auto* buffer = v.buffer;
@@ -2012,29 +2567,28 @@ Dx11ExecutionResult Dx11Executor::Execute(const Dx11ExecutionRequest& r) noexcep
             // t120 pages, shaders, OM owners and alias before/after images.
             // Any setter may have reached the driver: no fallback redraw.
             if (work.parameters) bindParameters(prepared.parameters);
-            gpuIssued = true;
+            gpuIssued = segmentIssued = true;
             work.BeginOverlay(r.context, prepared);
-            const bool before = r.owner->BeforeDraw(r.context, 3, 0, false);
-            bool after = false;
-            if (before)
-            {
-                r.originalDraw(r.context, 3, 0); ++result.rasterCalls;
-                after = r.owner->AfterDraw(r.context, 3, 0, false);
-            }
+            Dx11RasterCommand command;
+            command.purpose = Dx11RasterPurpose::Overlay;
+            command.count = 3; command.draw = r.originalDraw;
+            const auto raster = r.owner->SubmitRaster(r.context, command);
+            result.rasterCalls += raster.called ? 1u : 0u;
+            gpuIssued |= raster.effects; segmentIssued |= raster.effects;
             work.EndOverlay(r.context, prepared); // also restore on observer refusal
-            if (!before || !after)
+            if (!raster.called || !raster.completed)
             { successful = false; executionError = Dx11ExecutionError::Raster; break; }
         }
         else if (a.op == ActionOp::DrawIndexed || a.op == ActionOp::Draw || a.op == ActionOp::DrawIndexedInstanced ||
                  (a.op == ActionOp::OriginalDrawBoundary && !a.skipOriginal))
         {
             if (prepared.skipRaster) continue;
-            if (work.parameters) bindParameters(prepared.parameters);
+            if (!r.privateComputeObservation && work.RasterParameterReader()) bindParameters(prepared.parameters);
             const bool original = a.op == ActionOp::OriginalDrawBoundary;
             const bool indexed = original ? r.draw.drawIndexed : a.op != ActionOp::Draw;
             const bool instanced = original ? r.draw.instanced : a.op == ActionOp::DrawIndexedInstanced;
-            const auto instances = original ? r.draw.instanceCount : a.instances;
-            const auto firstInstance = original ? r.draw.firstInstance : a.firstInstance;
+            const auto instances = instanced ? (original ? r.draw.instanceCount : a.instances) : 1u;
+            const auto firstInstance = instanced ? (original ? r.draw.firstInstance : a.firstInstance) : 0u;
             const UINT count = original ? (indexed ? r.draw.indexCount : r.draw.vertexCount) : a.count;
             const UINT first = original ? (indexed ? r.draw.firstIndex : r.draw.firstVertex) : a.first;
             const INT base = original ? r.draw.baseVertex : a.baseVertex;
@@ -2044,63 +2598,150 @@ Dx11ExecutionResult Dx11Executor::Execute(const Dx11ExecutionRequest& r) noexcep
                 // Whole tape preflight and Reserve precede this real setter.
                 // Rebind EXACTLY the captured object (including real null).
                 auto* sampler = work.saved.outlineSampler.Get();
-                gpuIssued = true; work.saved.outlineSamplerChanged = true;
+                gpuIssued = segmentIssued = true; work.saved.outlineSamplerChanged = true;
                 r.context->PSSetSamplers(15, 1, &sampler);
             }
             if (work.pipeline.vertexReplacement && !work.saved.vertexShaderChanged)
             {
                 // Whole-tape qualification and Reserve own the authentic
-                // source/signature, replacement, immutable pages and exact
-                // extra CB ranges. BeforeRaster sees the REAL bound shader.
-                gpuIssued = true; work.saved.vertexShaderChanged = true;
+                // source/signature, replacement, reader versions and exact
+                // extra CB ranges. The physical operation sees the real shader.
+                gpuIssued = segmentIssued = true; work.saved.vertexShaderChanged = true;
                 r.context->VSSetShader(work.pipeline.vertexReplacement->Shader(), nullptr, 0);
             }
-            if (work.pipeline.pixelReplacement && !work.saved.pixelShaderChanged)
+            const bool replacePixel = work.pipeline.pixelReplacement &&
+                (work.pipeline.pixelReplacement->CoverageTexture() == InvalidId || prepared.coverage);
+            if (replacePixel != work.saved.pixelShaderChanged)
             {
                 // Reserve already retained the exact capability and parameter
                 // pages. Mark potential emission BEFORE the void setter. The
                 // observer sees the ACTUAL shader; never spoof original identity.
-                gpuIssued = true; work.saved.pixelShaderChanged = true;
-                r.context->PSSetShader(work.pipeline.pixelReplacement->Shader(), nullptr, 0);
+                gpuIssued = segmentIssued = true; work.saved.pixelShaderChanged = replacePixel;
+                r.context->PSSetShader(replacePixel ? work.pipeline.pixelReplacement->Shader() : work.saved.pixelShader.Get(), nullptr, 0);
             }
-            // Before=false opens no observer. Every true Before is paired with
-            // exactly one real typed trampoline and its matching After, even
-            // when After reports failure. An outer scope must use the hook's
-            // Consumed disposition, never emit another physical-raster Before.
-            const bool before = instanced ? r.owner->BeforeIndexedInstanced(r.context, count, instances, first, base, firstInstance, original) :
-                indexed ? r.owner->BeforeRaster(r.context, count, first, base, original) :
-                r.owner->BeforeDraw(r.context, count, first, original);
-            if (!before) { successful = false; executionError = Dx11ExecutionError::Raster; break; }
-            gpuIssued = true; ++result.rasterCalls;
-            for (UINT slot = 0; slot < work.streamIssued.size(); ++slot) work.streamIssued[slot] += prepared.streamBytes[slot];
-            if (original) result.originalCalled = true;
-            if (instanced) r.originalInstanced(r.context, count, instances, first, base, firstInstance);
-            else if (indexed) r.original(r.context, count, first, base);
-            else r.originalDraw(r.context, count, first);
-            const bool after = instanced ? r.owner->AfterIndexedInstanced(r.context, count, instances, first, base, firstInstance, original) :
-                indexed ? r.owner->AfterRaster(r.context, count, first, base, original) :
-                r.owner->AfterDraw(r.context, count, first, original);
-            if (!after) { successful = false; executionError = Dx11ExecutionError::Raster; break; }
+            // The hook owner encloses the actual operation, including any TAA
+            // binding changes. No outer request observation is open here.
+            Dx11RasterCommand command;
+            command.kind = instanced ? Dx11RasterKind::IndexedInstanced : indexed ? Dx11RasterKind::Indexed : Dx11RasterKind::Draw;
+            command.count = count; command.first = first; command.base = base;
+            command.instances = instances; command.firstInstance = firstInstance;
+            command.originalBoundary = original;
+            command.draw = r.originalDraw; command.indexed = r.original; command.instanced = r.originalInstanced;
+            if (work.isolatedStream)
+            {
+                auto* output = work.isolatedStream->buffer.Get();
+                constexpr UINT offset = 0;
+                r.context->SOSetTargets(1, &output, &offset);
+            }
+            const auto bindPackageVertices = [&](bool replacement) noexcept {
+                for (auto mask = prepared.packageVertexMask; mask; mask &= mask - 1)
+                {
+                    const auto slot = std::countr_zero(mask);
+                    const auto& vertex = work.resources[prepared.meshStreamVertices[slot]];
+                    auto* buffer = replacement ? vertex.PackageVertexStream()->buffer.Get() : vertex.value.buffer;
+                    const auto& binding = vertex.value.binding;
+                    r.context->IASetVertexBuffers(slot, 1, &buffer, &binding.stride, &binding.offset);
+                }
+            };
+            command.explicitPixelSlots = work.saved.pixelChanged;
+            if (work.parameters && !r.privateComputeObservation && work.RasterParameterReader())
+                SetBit(command.explicitPixelSlots, IniParameterRegister);
+            if (r.requirePackageCheck && indexed && !original)
+            {
+                command.action = &a;
+                for (UINT i = 0; i < command.poseReads.size(); ++i)
+                {
+                    const UINT slot = i ? DispatchHistoryVertexSlot : 0;
+                    if (!(prepared.meshStreamMask & (1u << slot))) continue;
+                    const auto& vertex = work.resources[prepared.meshStreamVertices[slot]];
+                    const auto& binding = vertex.value.binding;
+                    command.poseReads[i] = {&vertex, binding.offset + prepared.meshMinimum * binding.stride,
+                        binding.offset + prepared.meshMaximum * binding.stride + work.pipeline.layout->Ends()[slot]};
+                }
+            }
+            bindPackageVertices(true);
+            const auto raster = r.owner->SubmitRaster(r.context, command);
+            if (work.isolatedStream)
+            {
+                auto* output = work.streams.targets[0].buffer;
+                constexpr UINT append = UINT(-1);
+                r.context->SOSetTargets(1, &output, &append);
+            }
+            bindPackageVertices(false);
+            gpuIssued |= raster.effects || raster.called; segmentIssued |= raster.effects || raster.called;
+            if (raster.called)
+            {
+                ++result.rasterCalls;
+                if (raster.completed && !original)
+                    for (auto mask = prepared.meshStreamMask; mask; mask &= mask - 1)
+                    {
+                        const auto slot = std::countr_zero(mask);
+                        const auto& vertex = work.resources[prepared.meshStreamVertices[slot]];
+                        const auto& binding = vertex.value.binding;
+                        const auto begin = binding.offset + std::uint64_t(prepared.meshMinimum) * binding.stride;
+                        const auto end = binding.offset + std::uint64_t(prepared.meshMaximum) * binding.stride + work.pipeline.layout->Ends()[slot];
+                        r.owner->ObserveMeshRead(vertex, slot, UINT(begin), UINT(end), a,
+                                                 (prepared.packageVertexMask & (1u << slot)) != 0, Dx11MeshReadOutcome::Submitted,
+                                                 {}, nullptr);
+                    }
+                for (UINT slot = 0; slot < work.streamIssued.size(); ++slot) work.streamIssued[slot] += prepared.streamBytes[slot];
+                if (original) result.originalCalled = true;
+            }
+            if (!raster.called || !raster.completed)
+            { successful = false; executionError = Dx11ExecutionError::Raster; break; }
         }
         // SetResource was simulated/journaled by CommandState and retained in
         // Reserve. It emits no setter and is NOT silently ignored: only the
         // successful Accept/Finish pair commits those exact aliases.
     }
-    if (successful && (!r.owner->Current(r.device, r.context, work.pipeline.epochs) || !r.owner->InternalActive(r.context)))
-    { successful = false; executionError = Dx11ExecutionError::OwnerChanged; }
-    work.Restore(r.context);
-    r.owner->LeaveInternal(r.context, nesting);
-    if (!successful)
-    {
-        result.consumed = gpuIssued; result.quarantined = gpuIssued;
-        failure(executionError, action);
-        r.owner->Finish(reservation, gpuIssued ? Dx11ExecutionOutcome::Quarantine : Dx11ExecutionOutcome::Cancelled);
-        return result;
+
+        if (successful && (!r.owner->Current(r.device, r.context, work.pipeline.epochs) || !r.owner->InternalActive(r.context)))
+        { successful = false; executionError = Dx11ExecutionError::OwnerChanged; }
+        if (!successful)
+        { failedLocal = action - firstAction; uncertain = segmentIssued; break; }
+        if (!r.owner->Commit(reservation))
+        { executionError = Dx11ExecutionError::Retention; uncertain = gpuIssued; break; }
+        const bool final = result.prepared.batch.final;
+        r.commands->Accept(); prefixAccepted = true;
+        expectedRevision = r.commands->ParameterRevision();
+        if (final) { complete = true; break; }
+        result.prepared = r.commands->ResumeDraw(queries.Commands());
     }
-    r.commands->Accept(); // combined PrepareDraw already closes its invocation
-    result.originalSkipped = result.prepared.batch.skipOriginal;
-    result.prepared.batch = {}; result.consumed = true;
-    r.owner->Finish(reservation, Dx11ExecutionOutcome::Submitted);
+    if (entered)
+    {
+        // Preserve the initial game snapshot throughout all segments; restore
+        // once on final success or refusal, never between VM continuations.
+        work.Restore(r.context);
+        r.owner->LeaveInternal(r.context, nesting);
+    }
+    if (!complete)
+    {
+        result.error = executionError; result.action = failedLocal;
+        result.failureReason = work.failureReason; result.failureSlot = work.failureSlot; result.failureDetail = work.failureDetail;
+        if (result.error == Dx11ExecutionError::Prepare && result.prepared.error == ExecutionError::UnknownBinding)
+            result.bindingReadFailure = queries.readFailure;
+        const auto& batch = result.prepared.batch;
+        if (batch.actions && failedLocal < batch.count)
+        {
+            result.prepared.program = batch.actions[failedLocal].program;
+            result.prepared.command = batch.actions[failedLocal].command;
+            result.prepared.phase = batch.actions[failedLocal].phase;
+        }
+        r.commands->Discard();
+    }
+    result.consumed |= gpuIssued || prefixAccepted;
+    result.prepared.batch = {};
+    if (reserved)
+    {
+        const auto outcome = uncertain ? Dx11ExecutionOutcome::Quarantine :
+            gpuIssued ? Dx11ExecutionOutcome::Submitted : Dx11ExecutionOutcome::NoGpuWork;
+        release.transferred = !r.useRasterBatch && outcome != Dx11ExecutionOutcome::NoGpuWork;
+        if (!r.owner->Finish(reservation, outcome))
+        {
+            result.quarantined = true;
+            if (result.error == Dx11ExecutionError::None) result.error = Dx11ExecutionError::Retention;
+        }
+    }
     return result;
 }
 } // namespace gimi

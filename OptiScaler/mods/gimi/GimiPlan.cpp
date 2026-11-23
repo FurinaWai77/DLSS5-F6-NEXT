@@ -1,5 +1,6 @@
 #include "GimiPlan.h"
 #include "GimiExpression.h"
+#include "GimiExpressionParser.h"
 #include "GimiOutlineContract.h"
 #include "GimiDiffuseContract.h"
 #include "GimiVertexContract.h"
@@ -17,21 +18,61 @@
 
 namespace gimi
 {
+bool KeyChordDown(const std::vector<KeyButton>& chord, const std::array<bool, 256>& keys) noexcept
+{
+    if (chord.empty()) return false;
+    for (const auto& button : chord)
+    {
+        bool down = keys[button.code];
+        if (button.code == 0x10) down = down || keys[0xa0] || keys[0xa1];
+        else if (button.code == 0x11) down = down || keys[0xa2] || keys[0xa3];
+        else if (button.code == 0x12) down = down || keys[0xa4] || keys[0xa5];
+        if (down == button.inverted) return false;
+    }
+    return true;
+}
 namespace detail
 {
-struct CompileFailure { Diagnostic diagnostic; };
-[[noreturn]] static void Fail(const SourceLocation& source, std::string message,
-                             DiagnosticCode code = DiagnosticCode::Unsupported)
-{
-    throw CompileFailure{{code, source, std::move(message)}};
-}
-
 static bool Starts(std::string_view s, std::string_view prefix) { return s.compare(0, prefix.size(), prefix) == 0; }
 static bool Integer(std::string_view s, std::uint32_t& value, int base = 10)
 {
     if (s.empty()) return false;
     const auto r = std::from_chars(s.data(), s.data() + s.size(), value, base);
     return r.ec == std::errc() && r.ptr == s.data() + s.size();
+}
+static std::uint8_t ButtonCode(std::string_view name)
+{
+    if (Starts(name, "vk_")) name.remove_prefix(3);
+    if (name.size() == 1 && name[0] >= 'a' && name[0] <= 'z') return static_cast<std::uint8_t>(name[0] - 'a' + 'A');
+    if (name.size() == 1 && name[0] >= '0' && name[0] <= '9') return static_cast<std::uint8_t>(name[0]);
+    std::uint32_t number = 0;
+    if (Starts(name, "0x") && Integer(name.substr(2), number, 16) && number >= 8 && number < 255)
+        return static_cast<std::uint8_t>(number);
+    if (Starts(name, "f") && Integer(name.substr(1), number) && number >= 1 && number <= 24)
+        return static_cast<std::uint8_t>(0x6f + number);
+    if (Starts(name, "numpad") && Integer(name.substr(6), number) && number <= 9)
+        return static_cast<std::uint8_t>(0x60 + number);
+    struct Name { std::string_view text; std::uint8_t code; };
+    static constexpr Name names[] = {
+        {"lbutton",0x01},{"rbutton",0x02},{"mbutton",0x04},{"xbutton1",0x05},{"xbutton2",0x06},
+        {"back",0x08},{"backspace",0x08},{"tab",0x09},{"return",0x0d},{"enter",0x0d},
+        {"shift",0x10},{"ctrl",0x11},{"control",0x11},{"alt",0x12},{"menu",0x12},
+        {"pause",0x13},{"capital",0x14},{"capslock",0x14},{"escape",0x1b},{"esc",0x1b},
+        {"space",0x20},{"prior",0x21},{"pageup",0x21},{"next",0x22},{"pagedown",0x22},
+        {"end",0x23},{"home",0x24},{"left",0x25},{"up",0x26},{"right",0x27},{"down",0x28},
+        {"snapshot",0x2c},{"insert",0x2d},{"delete",0x2e},{"lwin",0x5b},{"rwin",0x5c},{"apps",0x5d},
+        {"multiply",0x6a},{"add",0x6b},{"separator",0x6c},{"subtract",0x6d},{"decimal",0x6e},{"divide",0x6f},
+        {"numlock",0x90},{"scroll",0x91},{"lshift",0xa0},{"rshift",0xa1},
+        {"lctrl",0xa2},{"lcontrol",0xa2},{"rctrl",0xa3},{"rcontrol",0xa3},
+        {"lalt",0xa4},{"lmenu",0xa4},{"ralt",0xa5},{"rmenu",0xa5},
+        {"oem_1",0xba},{"oem_plus",0xbb},{"oem_comma",0xbc},{"oem_minus",0xbd},
+        {"oem_period",0xbe},{"oem_2",0xbf},{"oem_3",0xc0},{"oem_4",0xdb},
+        {"oem_5",0xdc},{"oem_6",0xdd},{"oem_7",0xde},{"oem_102",0xe2},
+        {";",0xba},{"=",0xbb},{",",0xbc},{"-",0xbd},{".",0xbe},{"/",0xbf},{"`",0xc0},
+        {"[",0xdb},{"\\",0xdc},{"]",0xdd},{"'",0xde}
+    };
+    for (const auto& entry : names) if (entry.text == name) return entry.code;
+    return 0;
 }
 static bool Parameter(std::string_view s, Id& id)
 {
@@ -54,110 +95,6 @@ static bool Variable(std::string_view v)
 }
 
 using Scope = std::vector<std::map<std::string, Id>>;
-struct Operator { std::string_view token; int precedence; ExprOp op; bool right = false; };
-// Versioned language table, deliberately independent of ORFix's character data.
-static constexpr Operator Operators[] = {
-    {"||", 1, ExprOp::Or}, {"&&", 2, ExprOp::And}, {"==", 3, ExprOp::Equal}, {"!=", 3, ExprOp::NotEqual},
-    {"<=", 4, ExprOp::LessEqual}, {">=", 4, ExprOp::GreaterEqual}, {"<", 4, ExprOp::Less}, {">", 4, ExprOp::Greater},
-    {"+", 5, ExprOp::Add}, {"-", 5, ExprOp::Subtract}, {"**", 7, ExprOp::Power, true},
-    {"//", 6, ExprOp::FloorDivide}, {"*", 6, ExprOp::Multiply}, {"/", 6, ExprOp::Divide}, {"%", 6, ExprOp::Modulo}};
-
-class ExpressionParser
-{
-    std::string text_;
-    std::size_t pos_ = 0;
-    SourceLocation source_;
-    std::function<ExprToken(std::string_view)> operand_;
-    std::vector<ExprToken> code_;
-    std::uint32_t depth_ = 0, maxDepth_;
-
-    void Space() { while (pos_ < text_.size() && (text_[pos_] == ' ' || text_[pos_] == '\t')) ++pos_; }
-    void Atom()
-    {
-        Space();
-        if (pos_ == text_.size()) Fail(source_, "Missing expression operand", DiagnosticCode::InvalidSyntax);
-        const char c = text_[pos_];
-        if (c == '+' || c == '-' || c == '!')
-        {
-            ++pos_;
-            Parse(8); // upstream unary binds more tightly than exponent
-            code_.push_back({c == '+' ? ExprOp::Positive : c == '-' ? ExprOp::Negate : ExprOp::Not});
-            return;
-        }
-        if (c == '(')
-        {
-            ++pos_; Parse(1); Space();
-            if (pos_ == text_.size() || text_[pos_++] != ')') Fail(source_, "Unclosed expression parenthesis", DiagnosticCode::InvalidSyntax);
-            return;
-        }
-        if ((c >= '0' && c <= '9') || c == '.')
-        {
-            // Float parsing intentionally treats leading zeros as decimal (ORFix
-            // uses 037731.17). Locale-independent decimal/scientific literals.
-            float value = 0;
-            const auto parsed = std::from_chars(text_.data() + pos_, text_.data() + text_.size(), value, std::chars_format::general);
-            if (parsed.ec != std::errc() || parsed.ptr == text_.data() + pos_ || !std::isfinite(value))
-                Fail(source_, "Invalid/nonfinite numeric literal");
-            pos_ = static_cast<std::size_t>(parsed.ptr - text_.data());
-            code_.push_back({ExprOp::Literal, value});
-            return;
-        }
-        const auto start = pos_;
-        while (pos_ < text_.size())
-        {
-            const auto x = text_[pos_];
-            if ((x >= 'a' && x <= 'z') || (x >= '0' && x <= '9') || x == '_' || x == '$' || x == '\\' || x == '.') ++pos_;
-            // Stage SRV targets use ps-tN/vs-tN, not subtraction.
-            else if (x == '-' && pos_ == start + 2 && (text_.compare(start, 2, "ps") == 0 || text_.compare(start, 2, "vs") == 0) &&
-                     pos_ + 1 < text_.size() && text_[pos_ + 1] == 't') ++pos_;
-            // A package-relative namespace may contain a hyphen in a filename;
-            // only consume it inside the namespace portion, before a '\\'.
-            else if (x == '-' && text_.find('\\', start) < pos_ &&
-                     text_.find('\\', pos_ + 1) < text_.find_first_of(" \t()!<>=+*/%&|,$", pos_ + 1)) ++pos_;
-            else break;
-        }
-        if (start == pos_) Fail(source_, "Unsupported expression token at column " + std::to_string(pos_ + 1));
-        code_.push_back(operand_(std::string_view(text_).substr(start, pos_ - start)));
-    }
-    void Parse(int minimum)
-    {
-        if (++depth_ > maxDepth_) Fail(source_, "Expression nesting limit exceeded", DiagnosticCode::Limit);
-        Atom();
-        for (;;)
-        {
-            Space();
-            const Operator* found = nullptr;
-            // Longest operator wins, so unsupported === never becomes == plus =.
-            for (const auto& op : Operators)
-                if (text_.compare(pos_, op.token.size(), op.token) == 0 &&
-                    (!found || op.token.size() > found->token.size())) found = &op;
-            if (!found || found->precedence < minimum) break;
-            pos_ += found->token.size();
-            Parse(found->precedence + (found->right ? 0 : 1));
-            code_.push_back({found->op});
-        }
-        --depth_;
-    }
-public:
-    ExpressionParser(std::string_view text, SourceLocation source, std::uint32_t depth,
-                     std::function<ExprToken(std::string_view)> operand)
-        : text_(LowerAscii(text)), source_(std::move(source)), operand_(std::move(operand)), maxDepth_(depth) {}
-    Expression Compile()
-    {
-        Parse(1); Space();
-        if (pos_ != text_.size()) Fail(source_, "Unsupported expression syntax at column " + std::to_string(pos_ + 1));
-        std::uint32_t current = 0, maximum = 0;
-        for (const auto& token : code_)
-        {
-            if (ExpressionOperand(token.op)) ++current;
-            else if (token.op <= ExprOp::Not) { if (!current) Fail(source_, "Invalid unary expression"); }
-            else { if (current < 2) Fail(source_, "Invalid binary expression"); --current; }
-            maximum = (std::max)(maximum, current);
-        }
-        if (current != 1 || maximum > maxDepth_) Fail(source_, "Expression stack limit exceeded", DiagnosticCode::Limit);
-        return {source_, std::move(code_), maximum};
-    }
-};
 
 class Compiler
 {
@@ -165,12 +102,23 @@ class Compiler
     std::shared_ptr<Plan> plan_{new Plan};
     std::map<std::string, const ConfigSection*> sections_;
     std::map<std::string, std::vector<const ConfigSection*>> regexSections_;
-    std::map<std::string, ConfigEntry> declarations_;
-    std::vector<const ConfigEntry*> constantOrder_;
+    struct GlobalDeclaration
+    {
+        const ConfigEntry* entry = nullptr;
+        std::string name;
+        bool persistent = false, locked = false;
+    };
+    struct ConstantInitializer
+    {
+        const ConfigEntry* entry = nullptr;
+        const GlobalDeclaration* global = nullptr;
+    };
+    std::map<std::string, GlobalDeclaration> declarations_;
+    std::vector<ConstantInitializer> constantOrder_;
     bool initializingConstants_ = false;
     std::map<std::string, Id> globals_, resources_, programs_;
     std::set<std::string> compilingGlobals_, compilingPrograms_;
-    std::set<std::string> triggerFiles_, fixedKeySections_;
+    std::set<std::string> triggerFiles_, keySections_;
     std::uint32_t commandCount_ = 0, tokenCount_ = 0;
     std::uint32_t initializationCommands_ = 0;
     std::map<Id, Id> initialResourceOrigins_;
@@ -190,6 +138,23 @@ class Compiler
         if (sections_.count(plain)) return plain;
         Fail(at, "Missing section dependency: " + plain, DiagnosticCode::MissingDependency);
     }
+    GlobalDeclaration ParseGlobalDeclaration(const ConfigEntry& entry)
+    {
+        GlobalDeclaration result; result.entry = &entry;
+        auto key = Trim(std::string_view(entry.key).substr(7));
+        while (!key.empty() && key.front() != '$')
+        {
+            const auto end = key.find_first_of(" \t");
+            const auto flag = key.substr(0, end);
+            if (flag == "persist" && !result.persistent) result.persistent = true;
+            else if (flag == "locked" && !result.locked) result.locked = true;
+            else Fail(entry.source, "Unknown or repeated global modifier: " + flag);
+            key = end == key.npos ? std::string{} : Trim(std::string_view(key).substr(end));
+        }
+        if (!Variable(key)) Fail(entry.source, "Invalid global declaration: " + key);
+        result.name = VariableName(key, entry.nameSpace);
+        return result;
+    }
     Id Global(std::string name, const SourceLocation& at)
     {
         if (const auto existing = globals_.find(name); existing != globals_.end()) return existing->second;
@@ -197,13 +162,14 @@ class Compiler
         if (declaration == declarations_.end()) Fail(at, "Unknown variable dependency: " + name, DiagnosticCode::MissingDependency);
         if (!compilingGlobals_.insert(name).second) Fail(at, "Global initializer cycle: " + name, DiagnosticCode::Cycle);
         if (compilingGlobals_.size() > request_.limits.callDepth) Fail(at, "Global initializer depth exceeded", DiagnosticCode::Limit);
-        const auto& e = declaration->second;
+        const auto& declared = declaration->second;
+        const auto& e = *declared.entry;
         Scope empty(1);
         const Id expression = Expr(e.value.empty() ? "0" : e.value, e, empty, true);
         const auto initial = Constant(plan_->expressions_[expression], at);
         if (plan_->variables_.size() >= request_.maxVariables) Fail(at, "Variable limit exceeded", DiagnosticCode::Limit);
         const Id id = static_cast<Id>(plan_->variables_.size());
-        plan_->variables_.push_back({e.source, name, initial, Starts(e.key, "global persist "), false});
+        plan_->variables_.push_back({e.source, name, initial, declared.persistent, false, declared.locked});
         globals_.emplace(name, id);
         compilingGlobals_.erase(name);
         return id;
@@ -218,6 +184,13 @@ class Compiler
             Fail(at.source, "Global static initializer references a not-yet-initialized variable: " + resolved);
         return Global(resolved, at.source);
     }
+    Id WritableVariable(std::string_view name, const ConfigEntry& at, const Scope& scope)
+    {
+        const Id id = Var(name, at, scope);
+        if (plan_->variables_[id].locked)
+            Fail(at.source, "Locked variable is not writable: " + plan_->variables_[id].name);
+        return id;
+    }
     void Touch(Target target)
     {
         auto& touch = plan_->touches_;
@@ -225,6 +198,7 @@ class Compiler
         else if (target.kind == TargetKind::IndexBuffer) touch.indexBuffer = true;
         else if (target.kind == TargetKind::PixelTexture) touch.pixelTextures[target.index / 64] |= std::uint64_t{1} << (target.index % 64);
         else if (target.kind == TargetKind::VertexTexture) touch.vertexTextures[target.index / 64] |= std::uint64_t{1} << (target.index % 64);
+        else if (IsComputeBinding(target)) touch.nativeDispatch = true;
         else if (target.kind == TargetKind::This) touch.dynamicThis = true;
     }
     Target TargetOf(std::string_view text, const ConfigEntry& at, bool shader = false)
@@ -245,6 +219,10 @@ class Compiler
             return {TargetKind::PixelTexture, index};
         if (Starts(name, "vs-t") && Integer(std::string_view(name).substr(4), index) && index < 128)
             return {TargetKind::VertexTexture, index};
+        if (Starts(name, "cs-t") && Integer(std::string_view(name).substr(4), index) && index < 128 && index != IniParameterRegister)
+            return {TargetKind::ComputeTexture, index};
+        if (Starts(name, "cs-u") && Integer(std::string_view(name).substr(4), index) && index < 8)
+            return {TargetKind::ComputeOutput, index};
         if (Starts(name, "resource")) return {TargetKind::Resource, Resource(ResolveSection(name, at.nameSpace, at.source), at.source)};
         Fail(at.source, "Unsupported resource target: " + name);
     }
@@ -253,6 +231,7 @@ class Compiler
         auto expression = ExpressionParser(value, at.source, request_.limits.expressionStack, [&](std::string_view token) -> ExprToken {
             if (token == "true") return {ExprOp::Literal, 1};
             if (token == "false") return {ExprOp::Literal, 0};
+            if (token == "null") return {ExprOp::Literal, -0.0f};
             if (!token.empty() && token[0] == '$') return {ExprOp::Variable, 0, Var(token, at, scope)};
             if (constant) Fail(at.source, "Global initializers may only use constants and declared global variables");
             Id parameter;
@@ -272,7 +251,8 @@ class Compiler
                 {"res_width", NativeValue::ResolutionWidth}, {"res_height", NativeValue::ResolutionHeight},
                 {"cursor_window_x", NativeValue::CursorWindowX}, {"cursor_window_y", NativeValue::CursorWindowY},
                 {"cursor_hotspot_x", NativeValue::CursorHotspotX}, {"cursor_hotspot_y", NativeValue::CursorHotspotY},
-                {"cursor_showing", NativeValue::CursorShowing}};
+                {"cursor_showing", NativeValue::CursorShowing}, {"cursor_x", NativeValue::CursorX}, {"cursor_y", NativeValue::CursorY},
+                {"f6_package_visible", NativeValue::PackageVisible}};
             for (const auto& operand : native)
                 if (token == operand.first)
                 {
@@ -280,6 +260,18 @@ class Compiler
                         plan_->touches_.outputMetadata = true;
                     return {ExprOp::NativeValue, 0, static_cast<Id>(operand.second)};
                 }
+            if (const auto arrow = token.find("->"); arrow != token.npos)
+            {
+                const auto target = TargetOf(token.substr(0, arrow), at);
+                const auto field = token.substr(arrow + 2);
+                constexpr std::pair<std::string_view, ResourceProperty> properties[] = {{"stride", ResourceProperty::Stride},
+                    {"width", ResourceProperty::Width}, {"height", ResourceProperty::Height},
+                    {"format", ResourceProperty::Format}, {"mips", ResourceProperty::Mips}};
+                for (const auto& property : properties) if (field == property.first)
+                    return {ExprOp::ResourceProperty, 0, static_cast<Id>(property.second), target};
+                Fail(at.source, "Unsupported resource descriptor property");
+            }
+            if (token == "dxgi_format_bc3_unorm_srgb") return {ExprOp::Literal, 78.0f};
             return {ExprOp::Filter, 0, 0, TargetOf(token, at, true)};
         }).Compile();
         if (expression.code.size() > request_.maxExpressionTokens - tokenCount_)
@@ -323,25 +315,27 @@ class Compiler
         ResourceSpec spec{section.source, name};
         std::set<std::string> keys;
         std::string type;
+        const ConfigEntry* filename = nullptr;
+        const std::filesystem::path* origin = nullptr;
         for (const auto& e : section.entries)
         {
             if (!e.hasEquals || !keys.insert(e.key).second) Fail(e.source, "Malformed/duplicate Resource property: " + e.key);
             if (e.key == "filename")
             {
+                filename = &e;
                 auto value = e.value;
                 if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
                 std::replace(value.begin(), value.end(), '\\', '/');
                 spec.filename = std::filesystem::weakly_canonical(e.source.file.parent_path() / std::filesystem::u8path(value));
-                const auto* root = request_.config->RootFor(e.source.file);
-                if (!root || root->empty()) Fail(e.source, "Resource source has no admitted package root");
+                origin = request_.config->RootFor(e.source.file);
+                if (!origin || origin->empty()) Fail(e.source, "Resource source has no admitted package root");
                 // Windows root components are case insensitive. Canonical path
                 // spelling alone need not match the INI's filename spelling.
-                auto a = root->begin(), b = spec.filename.begin();
-                for (; a != root->end(); ++a, ++b)
+                auto a = origin->begin(), b = spec.filename.begin();
+                for (; a != origin->end(); ++a, ++b)
                     if (b == spec.filename.end() || LowerAscii(PathUtf8(*a)) != LowerAscii(PathUtf8(*b)))
                         Fail(e.source, "Resource escapes its declaring package root");
                 if (b == spec.filename.end()) Fail(e.source, "Resource filename names its package root");
-                if (!std::filesystem::is_regular_file(spec.filename)) Fail(e.source, "Missing resource file", DiagnosticCode::MissingDependency);
             }
             else if (e.key == "type") type = LowerAscii(e.value);
             else if (e.key == "format") spec.format = LowerAscii(e.value);
@@ -356,12 +350,13 @@ class Compiler
         }
         if (type == "structuredbuffer")
         {
-            if (!spec.array || !spec.format.empty()) Fail(section.source, "StructuredBuffer requires exact array and no typed view format");
+            if (!spec.format.empty() || (!spec.array && (spec.filename.empty() || !spec.stride || spec.stride % 4 || spec.stride > 2048)))
+                Fail(section.source, "StructuredBuffer requires an array or a file with an aligned structure stride and no typed format");
             if (spec.filename.empty() && spec.data.empty())
             {
-                if (spec.stride != 16 || spec.array != 4096)
-                    Fail(section.source, "Only the declared stride=16,array=4096 formatter output is writable");
-                spec.kind = ResourceKind::PositionsBuffer;
+                if (!spec.stride || spec.stride % 4 || spec.stride > 2048 || std::uint64_t(spec.stride) * spec.array > 8u * 1024u * 1024u)
+                    Fail(section.source, "Writable StructuredBuffer requires aligned stride <=2048 and at most 8MiB");
+                spec.kind = spec.stride == 16 && spec.array == 4096 ? ResourceKind::PositionsBuffer : ResourceKind::WritableStructuredBuffer;
             }
             else
             {
@@ -388,6 +383,17 @@ class Compiler
             else Fail(section.source, "Unsupported Resource type: " + type);
             // Resource decoder/format validator is the next preload stage; this
             // stage neither guesses formats nor calls DDS/GPU creation routines.
+        }
+        if (filename)
+        {
+            std::error_code error;
+            const auto status = std::filesystem::status(spec.filename, error);
+            spec.absentFile = status.type() == std::filesystem::file_type::not_found &&
+                (!error || error == std::errc::no_such_file_or_directory) &&
+                spec.kind == ResourceKind::FileTexture && LowerAscii(PathUtf8(spec.filename.extension())) == ".dds" &&
+                !request_.config->host.rootIni.empty() && request_.config->IsSelectedPackage(*origin);
+            if (!std::filesystem::is_regular_file(status) && !spec.absentFile)
+                Fail(filename->source, "Missing or inaccessible resource file", DiagnosticCode::MissingDependency);
         }
         if (plan_->resources_.size() >= request_.maxResources) Fail(at, "Resource limit exceeded", DiagnosticCode::Limit);
         const Id id = static_cast<Id>(plan_->resources_.size());
@@ -452,7 +458,7 @@ class Compiler
                 const auto previous = initialResourceOrigins_.find(source.index);
                 if (previous != initialResourceOrigins_.end()) origin = previous->second;
             }
-            else
+            else if (!resource.absentFile)
             {
                 if (resource.kind == ResourceKind::PositionsBuffer)
                     Fail(entry.source, "Static initialization cannot reference a writable GPU output");
@@ -466,8 +472,10 @@ class Compiler
         plan_->initialResources_.push_back({entry.source, destination.index, origin});
     }
 
-    static bool IsMetadata(std::string_view key, ProgramKind kind)
+    bool IsMetadata(std::string_view key, ProgramKind kind) const
     {
+        if (key == "f6_original_passes" || key == "f6_skinning" || key == "f6_mesh_passes")
+            return kind == ProgramKind::TextureOverride && request_.hostApi == HostGraphicsApi::Dx12;
         if (kind == ProgramKind::ShaderRegex) return key == "shader_model" || key == "temps" || key == "filter_index";
         if (kind != ProgramKind::TextureOverride && kind != ProgramKind::ShaderOverride) return false;
         constexpr std::string_view keys[] = {"hash", "match_bind_flags", "match_usage", "match_type", "match_format", "match_first_index", "match_index_count", "match_priority", "filter_index", "allow_duplicate_hash", "override_vertex_count", "override_byte_stride", "uav_byte_stride"};
@@ -490,6 +498,32 @@ class Compiler
                 const auto r = std::from_chars(value.data(), value.data() + value.size(), spec.hash, 16);
                 if (value.size() != expected || r.ec != std::errc() || r.ptr != value.data() + value.size())
                     Fail(e.source, "Expected exact upstream " + std::to_string(expected) + "-digit hash");
+            }
+            else if (e.key == "f6_skinning")
+            {
+                if (value != "linear_blend") Fail(e.source, "Expected f6_skinning = linear_blend");
+                spec.skinnedMesh = true;
+            }
+            else if (e.key == "f6_original_passes" || e.key == "f6_mesh_passes")
+            {
+                auto& passes = e.key == "f6_original_passes" ? spec.originalPasses : spec.meshPasses;
+                std::string_view remaining(value);
+                for (;;)
+                {
+                    const auto comma = remaining.find(',');
+                    const auto pair = Trim(remaining.substr(0, comma));
+                    std::uint32_t vertex = 0, pixel = 0;
+                    const auto hex = [](const char* begin, std::uint32_t& result) {
+                        const auto parsed = std::from_chars(begin, begin + 8, result, 16);
+                        return parsed.ec == std::errc{} && parsed.ptr == begin + 8;
+                    };
+                    if (pair.size() != 17 || pair[8] != ':' || !hex(pair.data(), vertex) || !hex(pair.data() + 9, pixel) ||
+                        passes.size() == 16 || std::find(passes.begin(), passes.end(), std::pair{vertex, pixel}) != passes.end())
+                        Fail(e.source, "Expected up to 16 unique VS:PS CRC32C pairs (8 hex digits each)");
+                    passes.emplace_back(vertex, pixel);
+                    if (comma == remaining.npos) break;
+                    remaining.remove_prefix(comma + 1);
+                }
             }
             else if (e.key == "override_vertex_count" || e.key == "override_byte_stride" || e.key == "uav_byte_stride")
             {
@@ -524,9 +558,9 @@ class Compiler
                 // Deliberately exact bare flags only. +/- and numeric masks
                 // must not silently acquire the semantics of a bare flag.
                 if (spec.shader) Fail(e.source, "Shader descriptor metadata unsupported");
-                const std::pair<std::string_view, UINT> flags[] = {
-                    {"index_buffer", D3D11_BIND_INDEX_BUFFER}, {"shader_resource", D3D11_BIND_SHADER_RESOURCE},
-                    {"render_target", D3D11_BIND_RENDER_TARGET}};
+                const std::pair<std::string_view, ResourceBind> flags[] = {
+                    {"index_buffer", ResourceBind::IndexBuffer}, {"shader_resource", ResourceBind::ShaderResource},
+                    {"render_target", ResourceBind::RenderTarget}};
                 std::string_view remaining(value);
                 while (!remaining.empty())
                 {
@@ -535,10 +569,11 @@ class Compiler
                     remaining.remove_prefix(begin);
                     const auto end = remaining.find_first_of(" \t");
                     const auto token = remaining.substr(0, end);
-                    UINT bit = 0;
+                    auto bit = ResourceBind::None;
                     for (const auto& flag : flags) if (token == flag.first) bit = flag.second;
-                    if (!bit || (spec.bindFlags & bit)) Fail(e.source, "Unsupported/duplicate bare match_bind_flags token");
-                    spec.bindFlags |= bit;
+                    if (bit == ResourceBind::None || (spec.bindFlags & bit) != ResourceBind::None)
+                        Fail(e.source, "Unsupported/duplicate bare match_bind_flags token");
+                    spec.bindFlags = spec.bindFlags | bit;
                     if (end == remaining.npos) break;
                     remaining.remove_prefix(end);
                 }
@@ -546,10 +581,10 @@ class Compiler
             else if (e.key == "match_usage")
             {
                 if (spec.shader) Fail(e.source, "Shader descriptor metadata unsupported");
-                if (value == "default") spec.usage = D3D11_USAGE_DEFAULT;
-                else if (value == "immutable") spec.usage = D3D11_USAGE_IMMUTABLE;
-                else if (value == "dynamic") spec.usage = D3D11_USAGE_DYNAMIC;
-                else if (value == "staging") spec.usage = D3D11_USAGE_STAGING;
+                if (value == "default") spec.usage = ResourceUsage::Default;
+                else if (value == "immutable") spec.usage = ResourceUsage::Immutable;
+                else if (value == "dynamic") spec.usage = ResourceUsage::Dynamic;
+                else if (value == "staging") spec.usage = ResourceUsage::Staging;
                 else Fail(e.source, "Unsupported exact resource match_usage");
             }
             else if (e.key == "match_type")
@@ -561,7 +596,7 @@ class Compiler
             else if (e.key == "match_format")
             {
                 if (spec.shader || value != "r8_typeless") Fail(e.source, "Unsupported exact resource match_format");
-                spec.resourceFormat = DXGI_FORMAT_R8_TYPELESS;
+                spec.resourceFormat = ResourceFormat::R8Typeless;
             }
             else if (e.key == "match_priority")
             {
@@ -570,8 +605,11 @@ class Compiler
             }
             else if (e.key == "allow_duplicate_hash")
             {
-                if (!spec.shader || value != "overrule") Fail(e.source, "Only shader allow_duplicate_hash=overrule is supported");
-                spec.overrule = true;
+                if (!spec.shader) Fail(e.source, "allow_duplicate_hash is ShaderOverride metadata");
+                if (value == "overrule" || value == "2") spec.duplicatePolicy = ShaderDuplicatePolicy::Overrule;
+                else if (value == "true" || value == "1") spec.duplicatePolicy = ShaderDuplicatePolicy::Cooperative;
+                else if (value != "false" && value != "0")
+                    Fail(e.source, "allow_duplicate_hash requires true, false or overrule");
             }
             else
             {
@@ -582,6 +620,15 @@ class Compiler
             }
         }
         const bool descriptor = keys.count("match_bind_flags") || keys.count("match_usage") || keys.count("match_type") || keys.count("match_format");
+        if (spec.skinnedMesh && (!keys.contains("hash") || !spec.hasFirstIndex || !spec.hasIndexCount ||
+            spec.indexCountComparison != UnsignedComparison::Equal || !spec.indexCount))
+            Fail(section.source, "Skinned mesh requires an IB hash and exact source draw range");
+        if (!spec.meshPasses.empty() && !spec.skinnedMesh)
+            Fail(section.source, "f6_mesh_passes requires f6_skinning");
+        if (!spec.originalPasses.empty() && (keys.size() != 4 || !keys.contains("hash") || !spec.hasFirstIndex ||
+            !spec.hasIndexCount || spec.indexCountComparison != UnsignedComparison::Equal || !spec.indexCount || spec.indexCount % 3 ||
+            std::uint64_t(spec.firstIndex) + spec.indexCount > UINT32_MAX))
+            Fail(section.source, "Original triangle ranges require only hash, exact first/count and f6_original_passes");
         if (keys.count("hash") && descriptor)
             Fail(section.source, "Mixed hash/descriptor rules unsupported; do not silently discard predicates");
         if (!keys.count("hash"))
@@ -590,13 +637,13 @@ class Compiler
                 Fail(section.source, "Override requires an upstream hash or supported exact resource descriptor", DiagnosticCode::MissingDependency);
             if (texture2D)
             {
-                if (!keys.count("match_format") || spec.bindFlags != (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET))
+                if (!keys.count("match_format") || spec.bindFlags != (ResourceBind::ShaderResource | ResourceBind::RenderTarget))
                     Fail(section.source, "Texture2D descriptor requires implemented exact format and SRV/RTV flags");
                 spec.matchKind = OverrideMatchKind::Texture2DDescriptor;
             }
             else
             {
-                if (keys.count("match_format") || spec.bindFlags != D3D11_BIND_INDEX_BUFFER)
+                if (keys.count("match_format") || spec.bindFlags != ResourceBind::IndexBuffer)
                     Fail(section.source, "Buffer descriptor requires exact INDEX_BUFFER flags without texture format");
                 spec.matchKind = OverrideMatchKind::BufferDescriptor;
             }
@@ -716,7 +763,16 @@ class Compiler
             if (group.models.empty()) Fail(entry.source, "ShaderRegex requires a nonempty exact shader_model set");
         }
         if (!declared) Fail(section.source, "ShaderRegex is missing shader_model", DiagnosticCode::MissingDependency);
-        if (group.RequiresBytecode() && (group.models.size() != 1 ||
+        constexpr std::string_view coverageDeclaration = "dcl_resource_texture2d(float,float,float,float)t";
+        if (group.declarations.size() == 1 && pattern && replacement && !group.temps.empty() &&
+            std::all_of(group.models.begin(), group.models.end(), [](ShaderModel model) { return model == ShaderModel::PS40 || model == ShaderModel::PS50; }))
+        {
+            const auto text = outline::CompactDeclaration(group.declarations.front());
+            Id slot;
+            if (Starts(text, coverageDeclaration) && Integer(std::string_view(text).substr(coverageDeclaration.size()), slot) &&
+                slot < 128 && slot != IniParameterRegister) group.coverageTexture = slot;
+        }
+        if (group.RequiresBytecode() && group.coverageTexture == InvalidId && (group.models.size() != 1 ||
             (group.models.front() != ShaderModel::PS50 && group.models.front() != ShaderModel::VS50)))
             Fail(section.source, "Bytecode consumers require exact ps_5_0 or typed vs_5_0; other models retain model-only support");
         const bool exactOutline = outline::ExactTemplate(group);
@@ -727,7 +783,7 @@ class Compiler
                 {
                     const auto compact = outline::CompactDeclaration(declaration.raw);
                     if (vertexStage ? !vertex::Declaration(compact) :
-                        (!exactOutline && !diffuse::ExactTemplate(group) && compact !=
+                        (group.coverageTexture == InvalidId && !exactOutline && !diffuse::ExactTemplate(group) && compact !=
                             "dcl_resource_texture1d(float,float,float,float)t120"))
                         Fail(declaration.source, vertexStage ?
                             "Typed VS insertion supports only Texture1D<float4> t120 and exact immediate CB8[7]/CB12[10]/CB13[10]" :
@@ -742,6 +798,7 @@ class Compiler
 
     struct Flow
     {
+        std::array<Id, 2> begin{};
         std::array<Id, 2> branch{InvalidId, InvalidId};
         std::array<std::vector<Id>, 2> ends;
         bool hasElse = false;
@@ -782,7 +839,7 @@ class Compiler
                     Flow f;
                     for (int p = 0; p != 2; ++p)
                     {
-                        f.branch[p] = static_cast<Id>(lists[p].size());
+                        f.begin[p] = f.branch[p] = static_cast<Id>(lists[p].size());
                         Command branch; branch.source = e.source; branch.op = CommandOp::BranchFalse; branch.expressions[0] = expression;
                         Emit(lists, branch, p);
                     }
@@ -800,6 +857,16 @@ class Compiler
                         for (int p = 0; p != 2; ++p)
                         {
                             const Id end = static_cast<Id>(lists[p].size());
+                            // A phase with no commands in any branch must not
+                            // query live draw state merely to skip empty arms.
+                            if (std::all_of(lists[p].begin() + f.begin[p], lists[p].end(), [](const Command& c) {
+                                return c.op == CommandOp::BranchFalse || c.op == CommandOp::Jump;
+                            }))
+                            {
+                                commandCount_ -= end - f.begin[p];
+                                lists[p].resize(f.begin[p]);
+                                continue;
+                            }
                             if (f.branch[p] != InvalidId) lists[p][f.branch[p]].index = end;
                             for (const auto jump : f.ends[p]) lists[p][jump].index = end;
                         }
@@ -846,7 +913,7 @@ class Compiler
             else if (!key.empty() && key.front() == '$')
             {
                 if (!Variable(key)) Fail(e.source, "Unsupported variable assignment target: " + key);
-                command.op = CommandOp::Assign; command.index = Var(key, e, scope); command.expressions[0] = Expr(e.value, e, scope);
+                command.op = CommandOp::Assign; command.index = WritableVariable(key, e, scope); command.expressions[0] = Expr(e.value, e, scope);
             }
             else if (Parameter(key, command.index))
             {
@@ -863,12 +930,38 @@ class Compiler
                 const auto variable = Trim(std::string_view(value).substr(0, first));
                 const auto target = Trim(std::string_view(value).substr(first + 1, second - first - 1));
                 const auto scalar = Trim(std::string_view(value).substr(second + 1));
+                if (Starts(target, "resource"))
+                {
+                    if (!Variable(variable) || !Integer(scalar, command.constantFloat)) Fail(e.source, "Invalid private buffer scalar store");
+                    command.sourceTarget = TargetOf(target, e);
+                    const auto& resource = plan_->resources_[command.sourceTarget.index];
+                    if ((resource.kind != ResourceKind::WritableStructuredBuffer && resource.kind != ResourceKind::PositionsBuffer) ||
+                        std::uint64_t(command.constantFloat) * 4 + 4 > std::uint64_t(resource.stride) * resource.array)
+                        Fail(e.source, "store requires a declared writable structured buffer and an in-range float scalar index");
+                    command.op = CommandOp::StoreBuffer; command.index = WritableVariable(variable, e, scope);
+                    Emit(lists, command, phase); continue;
+                }
                 if (!Variable(variable) || !Starts(target, "ps-cb") ||
                     !Integer(std::string_view(target).substr(5), command.constantSlot) ||
-                    command.constantSlot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT ||
+                    command.constantSlot >= ConstantBufferSlots ||
                     !Integer(scalar, command.constantFloat) || command.constantFloat >= 16384)
                     Fail(e.source, "store requires a declared variable, PS CB slot 0..13 and float index 0..16383");
-                command.op = CommandOp::StorePixelConstant; command.index = Var(variable, e, scope);
+                command.op = CommandOp::StorePixelConstant; command.index = WritableVariable(variable, e, scope);
+            }
+            else if (key == "f6_compute_dispatch" && kind == ProgramKind::Compute)
+            {
+                const auto comma = value.find(',');
+                if (comma == value.npos || !Integer(value.substr(0, comma), command.index) || command.index >= plan_->computes_.size())
+                    Fail(e.source, "Invalid compiled compute descriptor");
+                command.op = CommandOp::Compute;
+                std::size_t begin = comma + 1;
+                for (unsigned n=0; n<3; ++n)
+                {
+                    const auto end=value.find(',',begin);
+                    if ((n<2 && end==value.npos) || (n==2 && end!=value.npos)) Fail(e.source,"Dispatch requires exactly three dimensions");
+                    command.expressions[n]=Expr(Trim(std::string_view(value).substr(begin,end==value.npos ? value.size()-begin : end-begin)),e,scope);
+                    begin=end+1;
+                }
             }
             else if (key == "run")
             {
@@ -886,6 +979,7 @@ class Compiler
                 command.op = CommandOp::Check; command.together = explicitPhase;
                 command.sourceTarget = TargetOf(value, e);
                 if (command.sourceTarget.kind == TargetKind::Null) Fail(e.source, "Cannot check null target");
+                if (IsComputeBinding(command.sourceTarget)) Touch(command.sourceTarget);
                 if (!explicitPhase) phase = -1;
             }
             else if (Starts(key, "vs-cb"))
@@ -893,7 +987,7 @@ class Compiler
                 // Real Offset cleanup is a null setter, not a resource filter,
                 // alias, CPU store or authorization to bind arbitrary buffers.
                 if (!Integer(std::string_view(key).substr(5), command.index) ||
-                    command.index >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT || value != "null")
+                    command.index >= ConstantBufferSlots || value != "null")
                     Fail(e.source, "VS constant-buffer cleanup requires an exact slot and bare null");
                 command.op = CommandOp::UnbindVertexConstant;
                 plan_->touches_.vertexConstantNulls |= std::uint32_t{1} << command.index;
@@ -912,9 +1006,13 @@ class Compiler
             {
                 command.op = CommandOp::ClearTarget;
                 command.sourceTarget = TargetOf(value, e);
-                if (command.sourceTarget.kind != TargetKind::Resource ||
-                    plan_->resources_[command.sourceTarget.index].kind != ResourceKind::Alias)
-                    Fail(e.source, "Bare clear requires a private copy_desc alias; explicit values/UAV/game targets are unsupported");
+                if (command.sourceTarget.kind != TargetKind::Resource)
+                    Fail(e.source, "Bare clear requires a private resource");
+                const auto resourceKind = plan_->resources_[command.sourceTarget.index].kind;
+                if (resourceKind == ResourceKind::WritableStructuredBuffer || resourceKind == ResourceKind::PositionsBuffer)
+                    command.op = CommandOp::ClearBuffer;
+                else if (resourceKind != ResourceKind::Alias)
+                    Fail(e.source, "Bare clear requires a private copy_desc alias or writable structured buffer");
                 plan_->touches_.clearTargets = true;
             }
             else if (key == "draw" && value == "from_caller")
@@ -1013,11 +1111,146 @@ class Compiler
                     plan_->touches_.outputReferences = true;
                 }
                 Touch(command.destination);
+                if (IsComputeBinding(command.sourceTarget)) Touch(command.sourceTarget);
             }
             if (!e.hasEquals) Fail(e.source, "Command requires '='", DiagnosticCode::InvalidSyntax);
             Emit(lists, std::move(command), phase);
         }
         if (!flow.empty()) Fail(section.source, "Missing endif", DiagnosticCode::InvalidSyntax);
+    }
+
+    std::filesystem::path StagePath(const ConfigEntry& entry)
+    {
+        auto filename = Trim(entry.value);
+        if (filename.size() >= 2 && filename.front() == '"' && filename.back() == '"') filename = filename.substr(1, filename.size() - 2);
+        std::replace(filename.begin(), filename.end(), '\\', '/');
+        const auto path = std::filesystem::weakly_canonical(entry.source.file.parent_path() / std::filesystem::u8path(filename));
+        const auto* root = request_.config->RootFor(entry.source.file);
+        if (!root || root->empty()) Fail(entry.source, "Shader source has no package authority");
+        auto part = path.begin();
+        for (const auto& directory : *root)
+        {
+            if (part == path.end() || LowerAscii(PathUtf8(directory)) != LowerAscii(PathUtf8(*part)))
+                Fail(entry.source, "Shader source escapes its declaring package root");
+            ++part;
+        }
+        if (part == path.end() || !std::filesystem::is_regular_file(path))
+            Fail(entry.source, "Missing shader source", DiagnosticCode::MissingDependency);
+        return path;
+    }
+
+    void BackbufferShader(const ConfigSection& section, std::array<std::vector<Command>, 2>& lists)
+    {
+        BackbufferShaderSpec spec; spec.source = section.source;
+        std::set<std::string> properties;
+        unsigned command = 0;
+        for (const auto& entry : section.entries)
+        {
+            const auto value = LowerAscii(Trim(entry.value));
+            const auto& key = entry.key;
+            if (!entry.hasEquals || !properties.insert(key).second) Fail(entry.source, "Duplicate or malformed backbuffer shader declaration");
+            if (key == "vs" || key == "ps") (key == "vs" ? spec.vertex : spec.pixel) = StagePath(entry);
+            else if (key == "hs" || key == "ds" || key == "gs" || key == "cs")
+            { if (value != "null") Fail(entry.source, "Backbuffer shader requires explicit null auxiliary stages"); }
+            else if (key == "blend" && value == "add src_alpha inv_src_alpha") continue;
+            else if (key == "cull" && value == "none") continue;
+            else if (key == "topology" && value == "triangle_strip") continue;
+            else if (command == 0 && key == "run" && value == "builtincommandlistunbindallrendertargets") ++command;
+            else if (command == 1 && key == "o0" && (value == "set_viewport bb" || value == "set_viewport no_view_cache bb")) ++command;
+            else if (command == 2 && key == "draw")
+            {
+                const auto comma = value.find(',');
+                if (comma == value.npos || !Integer(Trim(value.substr(0, comma)), spec.count) ||
+                    !Integer(Trim(value.substr(comma + 1)), spec.first) || !spec.count || spec.count > 65536 ||
+                    spec.first > UINT32_MAX - (spec.count - 1)) Fail(entry.source, "Invalid backbuffer vertex-ID draw range");
+                ++command;
+            }
+            else Fail(entry.source, "Unsupported scoped backbuffer shader property or command order: " + key);
+        }
+        if (command != 3 || properties.size() != 12 || spec.vertex.empty() || spec.pixel.empty())
+            Fail(section.source, "Incomplete backbuffer shader state or draw sequence");
+        Command draw; draw.source = spec.source; draw.op = CommandOp::BackbufferDraw;
+        draw.index = static_cast<Id>(plan_->backbufferShaders_.size());
+        plan_->backbufferShaders_.push_back(std::move(spec));
+        plan_->touches_.backbufferViewport = plan_->touches_.iniParameters = true;
+        Emit(lists, std::move(draw), 0);
+    }
+
+    void Compute(const ConfigSection& section, std::array<std::vector<Command>, 2>& lists)
+    {
+        ComputeSpec spec; spec.source = section.source;
+        spec.inheritsCompute = std::any_of(section.entries.begin(), section.entries.end(), [](const auto& entry) {
+            return Starts(entry.key, "cs-t") && entry.key != "cs-t0";
+        });
+        if (spec.inheritsCompute) plan_->touches_.nativeDispatch = plan_->touches_.iniParameters = true;
+        ConfigSection commands = section; commands.entries.clear();
+        unsigned flow = 0, dispatches = 0;
+        bool cs = false;
+        for (auto entry : section.entries)
+        {
+            const auto value = LowerAscii(Trim(entry.value));
+            if (entry.key == "f6_compute_dispatch") Fail(entry.source,"Reserved internal instruction");
+            if (entry.key == "cs")
+            {
+                if (cs) Fail(entry.source, "Duplicate compute stage");
+                cs = true; spec.shader = StagePath(entry);
+                continue;
+            }
+            if (entry.key == "flags")
+            {
+                if (value != "optimization_level3 all_resources_bound skip_validation" && value != "optimization_level3")
+                    Fail(entry.source, "Unsupported compute compiler flags");
+                continue; // D3DCompile keeps validation enabled; reflection proves the consumer ABI.
+            }
+            if (!spec.inheritsCompute && (entry.key == "cs-u0" || entry.key == "cs-t0" || Starts(entry.key, "cs-cb")))
+            {
+                if (flow) Fail(entry.source, "Conditional compute binding snapshots are not implemented");
+                if (entry.key == "cs-u0")
+                {
+                    if (value == "null") spec.output = InvalidId;
+                    else
+                    {
+                        if (!Starts(value, "ref ") && !Starts(value, "reference ")) Fail(entry.source, "Compute UAV requires an explicit private resource reference");
+                        const auto target = TargetOf(Trim(value.substr(value.find(' ') + 1)), entry);
+                        if (target.kind != TargetKind::Resource) Fail(entry.source, "Compute UAV is not a private resource");
+                        const auto& r=plan_->resources_[target.index];
+                        if (r.kind!=ResourceKind::WritableStructuredBuffer && r.kind!=ResourceKind::PositionsBuffer) Fail(entry.source, "Compute UAV requires a writable structured buffer");
+                        spec.output=target.index;
+                    }
+                }
+                else if (entry.key == "cs-t0")
+                {
+                    if (value == "null") spec.vertexSlot = InvalidId;
+                    else
+                    {
+                        const auto target=TargetOf(value,entry);
+                        if (target.kind!=TargetKind::VertexBuffer) Fail(entry.source,"Compute t0 requires the actual IA vertex buffer copy");
+                        spec.vertexSlot=target.index;
+                    }
+                }
+                else
+                {
+                    Id destination=InvalidId, source=InvalidId;
+                    if (!Integer(std::string_view(entry.key).substr(5),destination) || destination>=14) Fail(entry.source,"Invalid compute constant slot");
+                    if (value!="null" && (!Starts(value,"ps-cb") || !Integer(std::string_view(value).substr(5),source) || source>=14)) Fail(entry.source,"Compute constants require a real PS CB source");
+                    spec.pixelConstants[destination]=source;
+                }
+                continue;
+            }
+            if (Starts(LowerAscii(entry.raw), "if ")) ++flow;
+            if (LowerAscii(entry.raw)=="endif") { if (!flow) Fail(entry.source,"Unpaired compute flow"); --flow; }
+            if (entry.key=="dispatch")
+            {
+                if (!cs || (!spec.inheritsCompute && (spec.output==InvalidId || spec.vertexSlot==InvalidId)) || plan_->computes_.size()>=256)
+                    Fail(entry.source,"Incomplete/budget-exceeding compute Dispatch contract");
+                const auto id=plan_->computes_.size(); plan_->computes_.push_back(spec); ++dispatches;
+                entry.key="f6_compute_dispatch"; entry.value=std::to_string(id)+","+entry.value;
+            }
+            commands.entries.push_back(std::move(entry));
+        }
+        if (!cs || !dispatches) Fail(section.source,"Compute requires a real stage and Dispatch");
+        Commands(commands, ProgramKind::Compute, lists);
+        plan_->touches_.iniParameters=true;
     }
 
     void FormatText(const ConfigSection& section, std::array<std::vector<Command>, 2>& lists)
@@ -1090,11 +1323,15 @@ class Compiler
         auto value = [&](unsigned i) { return LowerAscii(Trim(section.entries[i].value)); };
         for (const unsigned i : {3u, 4u, 5u, 14u, 15u, 21u, 22u, 23u, 24u, 25u, 26u})
             if (value(i) != "null") Fail(section.entries[i].source, "RenderText requires an original explicit null stage/unbind");
-        if (value(6) != "false" || value(7) != "none" ||
-            value(8) != "add src_alpha inv_src_alpha" || value(9) != "point_list" ||
-            value(10) != "builtincommandlistunbindallrendertargets" ||
-            value(11) != "set_viewport no_view_cache bb")
-            Fail(section.source, "Unsupported RenderText raster/OM/backbuffer state");
+        for (const auto& [index, expected] : {std::pair{6u, "false"}, {7u, "none"},
+             {9u, "point_list"}, {10u, "builtincommandlistunbindallrendertargets"},
+             {11u, "set_viewport no_view_cache bb"}})
+            if (value(index) != expected)
+                Fail(section.entries[index].source, "Unsupported RenderText raster/OM/backbuffer state");
+        TextBlendSource blendSource;
+        if (value(8) == "add src_alpha inv_src_alpha") blendSource = TextBlendSource::SourceAlpha;
+        else if (value(8) == "add one inv_src_alpha") blendSource = TextBlendSource::One;
+        else Fail(section.entries[8].source, "Unsupported RenderText RGB blend; expected add src_alpha/one inv_src_alpha");
         auto draw = value(20);
         draw.erase(std::remove_if(draw.begin(), draw.end(), [](char c) { return c == ' ' || c == 9; }), draw.end());
         if (draw != "4096,0") Fail(section.entries[20].source, "RenderText requires the original point draw");
@@ -1114,7 +1351,7 @@ class Compiler
                 Fail(e.source, "Missing explicit RenderText HLSL", DiagnosticCode::MissingDependency);
             return resolved;
         };
-        RenderTextSpec spec; spec.source = section.source; spec.shader = shaderPath(0);
+        RenderTextSpec spec; spec.source = section.source; spec.shader = shaderPath(0); spec.blendSource = blendSource;
         if (shaderPath(1) != spec.shader || shaderPath(2) != spec.shader)
             Fail(section.source, "RenderText VS/GS/PS must use one declared source");
         auto resource = [&](unsigned i) {
@@ -1343,7 +1580,26 @@ class Compiler
         else if (Starts(lower, "customshader") && section.entries.size() == 4 &&
             section.entries[0].key == "cull" && section.entries[1].key == "front" &&
             section.entries[2].key == "run" && section.entries[3].key == "run") kind = ProgramKind::RasterCustom;
-        else if (Starts(lower, "customshader")) kind = ProgramKind::FormatText;
+        else if (Starts(lower, "customshader"))
+        {
+            const ConfigEntry* graphics = nullptr;
+            const ConfigEntry* compute = nullptr;
+            std::set<std::string> declared;
+            for (const auto& entry : section.entries)
+            {
+                if (entry.key != "cs" && entry.key != "vs" && entry.key != "ps" && entry.key != "gs" &&
+                    entry.key != "hs" && entry.key != "ds") continue;
+                if (!declared.insert(entry.key).second || !entry.hasEquals || Trim(entry.value).empty())
+                    Fail(entry.source, "Invalid or duplicate CustomShader stage: " + entry.key);
+                if (LowerAscii(Trim(entry.value)) == "null") continue;
+                if (entry.key == "cs") compute = &entry;
+                else if (!graphics) graphics = &entry;
+            }
+            if (graphics && compute) Fail(graphics->source, "Mixed compute/raster CustomShader is unsupported");
+            if (graphics) kind = ProgramKind::BackbufferShader;
+            else if (!compute) Fail(section.source, "Unsupported CustomShader without an active shader stage: " + section.name);
+            else kind = std::any_of(section.entries.begin(), section.entries.end(), [](const auto& e) { return e.key == "cs-t113"; }) ? ProgramKind::FormatText : ProgramKind::Compute;
+        }
         else Fail(at, "Unsupported executable section: " + name);
         if (plan_->programs_.size() >= request_.maxPrograms) Fail(at, "Program limit exceeded", DiagnosticCode::Limit);
         if (compilingPrograms_.size() >= request_.limits.callDepth) Fail(at, "Run dependency depth exceeded", DiagnosticCode::Limit);
@@ -1364,7 +1620,9 @@ class Compiler
             plan_->touches_.rasterCustom = plan_->touches_.outputMetadata = true;
         }
         if (kind == ProgramKind::ShaderRegex) ShaderRegex(section, id);
-        if (kind == ProgramKind::FormatText) FormatText(section, lists);
+        if (kind == ProgramKind::Compute) Compute(section, lists);
+        else if (kind == ProgramKind::BackbufferShader) BackbufferShader(section, lists);
+        else if (kind == ProgramKind::FormatText) FormatText(section, lists);
         else if (kind == ProgramKind::RenderText) RenderText(section, lists);
         else if (kind == ProgramKind::DebugOverlay) DebugOverlay(section, lists);
         else if (kind == ProgramKind::SoftwareMouse || kind == ProgramKind::SoftwareMouseBW) Mouse(section, kind, id, lists);
@@ -1375,87 +1633,112 @@ class Compiler
         return id;
     }
 
-    void FixedKeyCycle(const ConfigSection& section)
+    void KeyCycle(const ConfigSection& section)
     {
-        // This is the four-section original GIMIv8 KeyBindings.ini grammar, not
-        // a generic hotkey parser. An immutable declaration does not install a
-        // keyboard hook or make a persisted value safe to load/save.
-        struct Expected
-        {
-            const char* section;
-            const char* chord;
-            const char* variable;
-            const char* condition;
-            const char* declaringFile;
-            float initial;
-            bool persistent;
-            bool rootGlobal;
-        };
-        static constexpr Expected known[] = {
-            {"keytogglemods", "no_modifiers f6", "$costume_mods", nullptr, "d3dx.ini", 1, false, true},
-            {"keytoggleuserguide", "no_modifiers f12", "$show_user_guide", nullptr, "main.ini", 0, false, false},
-            {"keytogglehuntingmodeguide", "ctrl f12", "$show_hunting_mode_guide", nullptr, "main.ini", 0, false, false},
-            {"keyhidefirstrunnotification", "no_modifiers f10", "$first_run", "$first_run == 1", "main.ini", 1, true, false},
-        };
-        const auto name = LowerAscii(section.name);
-        const auto expected = std::find_if(std::begin(known), std::end(known), [&](const Expected& item) {
-            return name == item.section;
-        });
-        if (expected == std::end(known) || LowerAscii(section.nameSpace) != "gimiv8" ||
-            LowerAscii(PathUtf8(section.source.file.filename())) != "keybindings.ini")
-            Fail(section.source, "Unsupported required Key section outside the fixed original GIMIv8 KeyBindings.ini graph");
-        if (!request_.config->host.rootIni.empty())
-        {
-            const auto* authority = request_.config->RootFor(section.source.file);
-            if (!authority || *authority == request_.config->root)
-                Fail(section.source, "MOD-local Key grammar is not a native core cycle; implement its real input/scope owner before importing it");
-        }
-        // The closure scan may revisit this same immutable section.
-        if (!fixedKeySections_.insert(name).second) return;
+        if (!keySections_.insert(section.canonicalName).second) return;
+        if (plan_->keyCycles_.size() >= 256) Fail(section.source, "Key cycle limit exceeded", DiagnosticCode::Limit);
+        KeyCycleSpec cycle; cycle.source = section.source; cycle.name = section.canonicalName;
+        const auto* authority = request_.config->RootFor(section.source.file);
+        if (!authority) Fail(section.source, "Key source has no admitted package owner");
+        cycle.modLocal = request_.config->IsSelectedPackage(*authority);
         std::map<std::string, const ConfigEntry*> fields;
+        std::set<Id> assigned;
+        Scope empty(1);
         for (const auto& entry : section.entries)
         {
+            if (!entry.hasEquals && entry.raw.size() == 1 && ButtonCode(entry.raw) >= 0xba) continue;
             if (!entry.hasEquals || entry.source.file != section.source.file ||
                 !fields.emplace(entry.key, &entry).second)
-                Fail(entry.source, "Fixed GIMI Key entry is missing '=', duplicated, or from another file");
+                Fail(entry.source, "Key entry is missing '=', duplicated, or from another file");
+            if (Variable(entry.key))
+            {
+                KeyCycleAssignment assignment;
+                assignment.variable = WritableVariable(entry.key, entry, empty);
+                if (!assigned.insert(assignment.variable).second) Fail(entry.source, "Duplicate resolved Key variable");
+                const auto text = Trim(entry.value);
+                std::size_t start = 0;
+                while (start < text.size())
+                {
+                    const auto comma = text.find(',', start);
+                    auto literal = Trim(std::string_view(text).substr(start, comma == text.npos ? text.size() - start : comma - start));
+                    KeyCycleValue value;
+                    if (!literal.empty())
+                    {
+                        if (literal[0] == '+') literal.erase(0, 1);
+                        const auto result = std::from_chars(literal.data(), literal.data() + literal.size(), value.value);
+                        if (result.ec != std::errc() || result.ptr != literal.data() + literal.size() || !std::isfinite(value.value))
+                            Fail(entry.source, "Key presets require finite float literals or blank entries");
+                        value.write = true;
+                    }
+                    if (assignment.values.size() >= 256) Fail(entry.source, "Key preset limit exceeded", DiagnosticCode::Limit);
+                    assignment.values.push_back(value);
+                    if (comma == text.npos) break;
+                    start = comma + 1;
+                }
+                cycle.stages = std::max(cycle.stages, static_cast<std::uint32_t>(assignment.values.size()));
+                if (assignment.values.empty()) assignment.values.push_back({});
+                cycle.assignments.push_back(std::move(assignment));
+            }
+            else if (entry.key != "key" && entry.key != "type" && entry.key != "condition" && entry.key != "smart" && entry.key != "wrap")
+                Fail(entry.source, "Unsupported Key field: " + entry.key);
         }
-        if (fields.size() != (expected->condition ? 4u : 3u))
-            Fail(section.source, "Fixed GIMI Key cycle has missing or unsupported entries");
         const auto required = [&](std::string_view key) -> const ConfigEntry& {
             const auto found = fields.find(std::string(key));
-            if (found == fields.end()) Fail(section.source, "Fixed GIMI Key cycle is missing " + std::string(key));
+            if (found == fields.end()) Fail(section.source, "Key cycle is missing " + std::string(key));
             return *found->second;
         };
         const auto& key = required("key");
         const auto& type = required("type");
-        const auto& assignment = required(expected->variable);
-        if (LowerAscii(Trim(key.value)) != expected->chord ||
-            LowerAscii(Trim(type.value)) != "cycle" || Trim(assignment.value) != "0,1")
-            Fail(section.source, "Fixed GIMI key chord, cycle type, or value order differs from upstream");
-        Scope empty(1);
-        const Id variable = Var(expected->variable, assignment, empty);
-        const auto& declared = plan_->variables_[variable];
-        const auto resolved = expected->rootGlobal ? LowerAscii(expected->variable) :
-            VariableName(expected->variable, section.nameSpace);
-        const auto& host = request_.config->host;
-        const bool authenticRoot = expected->rootGlobal && !host.rootIni.empty() && declared.source.file == host.rootIni;
-        if (declared.name != resolved ||
-            (authenticRoot ? (declared.initial != 0 && declared.initial != 1) : declared.initial != expected->initial) ||
-            declared.persistent != expected->persistent ||
-            (expected->rootGlobal && !host.rootIni.empty() ? !authenticRoot :
-                LowerAscii(PathUtf8(declared.source.file.filename())) != expected->declaringFile))
-            Fail(assignment.source, "Fixed GIMI Key target is not its original declared global/default/persist contract");
-        KeyCycleSpec cycle;
-        cycle.source = section.source;
-        cycle.name = section.canonicalName;
-        cycle.chord = LowerAscii(Trim(key.value));
-        cycle.variable = variable;
-        if (expected->condition)
+        const auto mode = LowerAscii(Trim(type.value));
+        if (mode == "hold")
         {
-            const auto& condition = required("condition");
-            if (LowerAscii(Trim(condition.value)) != expected->condition)
-                Fail(condition.source, "Fixed first-run Key condition differs from upstream");
+            cycle.mode = KeyMode::Hold;
+            if (fields.count("smart") || fields.count("wrap") ||
+                std::any_of(cycle.assignments.begin(), cycle.assignments.end(), [](const auto& assignment) {
+                    return assignment.values.size() != 1 || !assignment.values.front().write;
+                })) Fail(type.source, "Key hold requires one finite value per variable and no cycle options");
+        }
+        else if (mode != "cycle") Fail(type.source, "Unsupported Key type: expected cycle or hold");
+        if (cycle.assignments.empty()) Fail(section.source, "Key cycle requires a writable variable preset");
+        if (!cycle.stages) Fail(section.source, "Key cycle has no presets");
+        const auto addButton = [&](std::uint8_t code, bool inverted) {
+            if (!code) Fail(key.source, "Unsupported button in Key chord");
+            if (cycle.chord.size() >= 16) Fail(key.source, "Key chord limit exceeded", DiagnosticCode::Limit);
+            if (std::any_of(cycle.chord.begin(), cycle.chord.end(), [=](const KeyButton& b) { return b.code == code; }))
+                Fail(key.source, "Repeated or contradictory Key button");
+            cycle.chord.push_back({code, inverted});
+        };
+        auto chord = LowerAscii(Trim(key.value));
+        while (!chord.empty())
+        {
+            const auto end = chord.find_first_of(" \t");
+            auto token = chord.substr(0, end);
+            chord = end == chord.npos ? std::string{} : Trim(std::string_view(chord).substr(end));
+            if (token == "no_modifiers")
+                for (const auto code : {0x10,0x11,0x12,0x5b,0x5c}) addButton(static_cast<std::uint8_t>(code), true);
+            else
+            {
+                const bool inverted = Starts(token, "no_");
+                if (inverted) token.erase(0, 3);
+                addButton(ButtonCode(token), inverted);
+            }
+        }
+        if (cycle.chord.empty()) Fail(key.source, "Key chord is empty");
+        for (const auto field : {"smart", "wrap"})
+            if (const auto found = fields.find(field); found != fields.end())
+            {
+                const auto value = LowerAscii(Trim(found->second->value));
+                if (value != "true" && value != "false" && value != "0" && value != "1")
+                    Fail(found->second->source, "Key smart/wrap requires true or false");
+                (std::string_view(field) == "smart" ? cycle.smart : cycle.wrap) = value == "true" || value == "1";
+            }
+        if (const auto found = fields.find("condition"); found != fields.end())
+        {
+            const auto& condition = *found->second;
             cycle.condition = Expr(condition.value, condition, empty);
+            for (const auto& token : plan_->expressions_[cycle.condition].code)
+                if (DrawExpressionOperand(token.op) || token.op == ExprOp::NativeValue)
+                    Fail(condition.source, "Key condition requires only variables and literals at the input boundary");
         }
         plan_->keyCycles_.push_back(std::move(cycle));
         triggerFiles_.insert(LowerAscii(PathUtf8(section.source.file)));
@@ -1465,7 +1748,8 @@ public:
     explicit Compiler(const CompileRequest& request) : request_(request) {}
     std::shared_ptr<const Plan> Compile()
     {
-        if (!request_.config || request_.entries.empty()) Fail({}, "Select an explicit configuration and component entry", DiagnosticCode::InvalidSyntax);
+        if (!request_.config || request_.package != request_.entries.empty())
+            Fail({}, "Select an explicit configuration and either component entries or package mode", DiagnosticCode::InvalidSyntax);
         if (!request_.limits.actions || !request_.limits.instructions || !request_.limits.callDepth ||
             !request_.limits.matchesPerCheck || !request_.limits.expressionStack || request_.limits.callDepth > 64 || request_.limits.expressionStack > 512)
             Fail({}, "Invalid execution limits", DiagnosticCode::Limit);
@@ -1485,14 +1769,14 @@ public:
             if (section.canonicalName == "constants")
                 for (const auto& e : section.entries)
                 {
-                    auto key = e.key;
+                    const auto& key = e.key;
+                    const GlobalDeclaration* global = nullptr;
                     if (Starts(key, "global "))
                     {
-                        key = Trim(std::string_view(key).substr(7));
-                        if (Starts(key, "persist ")) key = Trim(std::string_view(key).substr(8));
-                        if (!Variable(key)) Fail(e.source, "Invalid global declaration: " + key);
-                        const auto name = VariableName(key, e.nameSpace);
-                        if (!declarations_.emplace(name, e).second) Fail(e.source, "Duplicate global declaration: " + name);
+                        const auto declaration = ParseGlobalDeclaration(e);
+                        const auto [position, inserted] = declarations_.emplace(declaration.name, declaration);
+                        if (!inserted) Fail(e.source, "Duplicate global declaration: " + declaration.name);
+                        global = &position->second;
                     }
                     else
                     {
@@ -1500,21 +1784,17 @@ public:
                         if (!e.hasEquals || (key != "run" && !Parameter(key, scalar)))
                             Fail(e.source, "Unsupported Constants command; only globals, static IniParams and static resource initialization run are implemented");
                     }
-                    constantOrder_.push_back(&e);
+                    constantOrder_.push_back({&e, global});
                 }
         // Globals, static parameters and resource initialization calls keep
         // their original merged order. Alias snapshots do not execute a GPU
         // tape or admit dynamic Constants commands.
         initializingConstants_ = true;
-        for (const auto* entry : constantOrder_)
+        for (const auto& initializer : constantOrder_)
         {
-            auto key = entry->key;
-            if (Starts(key, "global "))
-            {
-                key = Trim(std::string_view(key).substr(7));
-                if (Starts(key, "persist ")) key = Trim(std::string_view(key).substr(8));
-                Global(VariableName(key, entry->nameSpace), entry->source);
-            }
+            const auto* entry = initializer.entry;
+            const auto& key = entry->key;
+            if (initializer.global) Global(initializer.global->name, entry->source);
             else if (key == "run") InitializeResources(*entry);
             else
             {
@@ -1535,10 +1815,12 @@ public:
         // Keep all of its real contributor files in the automatic-trigger
         // closure; accepting initial values must not drop companion captures.
         if (!plan_->initialParameters_.empty() || !plan_->initialResources_.empty())
-            for (const auto* entry : constantOrder_)
-                triggerFiles_.insert(LowerAscii(PathUtf8(entry->source.file)));
+            for (const auto& initializer : constantOrder_)
+                triggerFiles_.insert(LowerAscii(PathUtf8(initializer.entry->source.file)));
         for (const auto& file : request_.triggerFiles)
         {
+            if (!file.is_absolute() && request_.config->root.empty())
+                Fail({file, 1}, "Relative trigger files require one selected package root");
             const auto absolute = std::filesystem::weakly_canonical(file.is_absolute() ? file : request_.config->root / file);
             triggerFiles_.insert(LowerAscii(PathUtf8(absolute)));
         }
@@ -1570,24 +1852,40 @@ public:
                         ProgramOf(main->first, section.source);
                     }
                     else if (Starts(name, "customshader")) ProgramOf(section.canonicalName, section.source);
-                    else if (Starts(name, "key")) FixedKeyCycle(section);
+                    else if (Starts(name, "key")) KeyCycle(section);
                     else if (Starts(name, "resource") || Starts(name, "commandlist") || Starts(name, "include") || name == "constants") {}
                     else if (section.adaptedHost && !request_.config->host.rootIni.empty() &&
                         section.source.file == request_.config->host.rootIni) {} // every field already has an explicit native/source-tool disposition
                     else Fail(section.source, "Unsupported required dependency section: " + section.name);
                 }
         } while (previousFiles != triggerFiles_.size());
-        if (!fixedKeySections_.empty() && fixedKeySections_.size() != 4)
-            Fail({}, "Incomplete fixed original GIMI KeyBindings cycle set");
         // A misspelled trigger file must not silently drop all of its dependencies.
         for (const auto& file : triggerFiles_)
             if (std::none_of(request_.config->files.begin(), request_.config->files.end(), [&](const auto& f) {
                 return LowerAscii(PathUtf8(f.path)) == file; }))
                 Fail({std::filesystem::u8path(file), 1}, "Required trigger file was not loaded", DiagnosticCode::MissingDependency);
         std::stable_sort(plan_->overrides_.begin(), plan_->overrides_.end(), [&](const auto& a, const auto& b) {
-            return std::tie(a.shader, a.matchKind, a.hash, a.priority, plan_->programs_[a.program].name) <
-                   std::tie(b.shader, b.matchKind, b.hash, b.priority, plan_->programs_[b.program].name);
+            return std::tuple(a.shader, a.matchKind, a.hash, a.shader ? 0 : a.priority, std::string_view(plan_->programs_[a.program].name)) <
+                   std::tuple(b.shader, b.matchKind, b.hash, b.shader ? 0 : b.priority, std::string_view(plan_->programs_[b.program].name));
         });
+        const auto& overrides = plan_->overrides_;
+        for (auto first = overrides.begin(); first != overrides.end(); )
+        {
+            if (!first->shader) { ++first; continue; }
+            const auto last = std::find_if(first + 1, overrides.end(), [&](const auto& rule) { return rule.hash != first->hash; });
+            if (last - first > 1)
+            {
+                const auto unapproved = std::find_if(first, last, [](const auto& rule) {
+                    return rule.duplicatePolicy == ShaderDuplicatePolicy::Reject;
+                });
+                if (unapproved != last && std::none_of(first, last, [](const auto& rule) {
+                    return rule.duplicatePolicy == ShaderDuplicatePolicy::Overrule;
+                })) Fail(unapproved->source, "Duplicate ShaderOverride hash requires every section to opt in or any section to overrule");
+                if (static_cast<std::size_t>(last - first) > plan_->limits_.matchesPerCheck)
+                    Fail(first->source, "ShaderOverride group exceeds bounded program capacity", DiagnosticCode::Limit);
+            }
+            first = last;
+        }
         std::sort(plan_->shaderRegex_.begin(), plan_->shaderRegex_.end(), [](const auto& a, const auto& b) {
             return a.name < b.name;
         });
@@ -1631,6 +1929,9 @@ public:
             }
         plan_->nativeOnly_.resize(reach.size());
         for (Id id = 0; id < reach.size(); ++id) plan_->nativeOnly_[id] = reach[id] == 1;
+        for (Id id = 0; id < reach.size(); ++id)
+            if (plan_->programs_[id].kind == ProgramKind::BackbufferShader && (reach[id] & 2))
+                Fail(plan_->programs_[id].source, "A backbuffer CustomShader cannot run from a scene draw");
         // The GS must read exactly the Position object written by the CS, not
         // another equally shaped buffer or a separately inferred alias.
         for (const auto& render : plan_->renderText_)

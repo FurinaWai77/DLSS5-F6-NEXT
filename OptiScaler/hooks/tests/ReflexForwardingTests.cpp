@@ -16,6 +16,22 @@ int main() try
 {
     namespace forwarding = reflex::forwarding;
     constexpr auto marker=sl::PCLMarker::ePresentStart;
+    static_assert(!std::is_copy_constructible_v<reflex::OwnCallScope>);
+    static_assert(!std::is_move_constructible_v<reflex::OwnCallScope>);
+    bool ownCall = false;
+    {
+        const reflex::OwnCallScope outer(ownCall);
+        Check(ownCall, "own caller is set for native hooks");
+        try
+        {
+            const reflex::OwnCallScope nested(ownCall);
+            Check(ownCall, "nested own caller remains set");
+            throw 7;
+        }
+        catch(int) {}
+        Check(ownCall, "nested exception restores outer own caller");
+    }
+    Check(!ownCall, "outer own caller restores application identity");
     static_assert(!std::is_copy_constructible_v<forwarding::Scope>);
     Check(!forwarding::Active(marker) && !forwarding::sleeping,"initial call forwards");
     {

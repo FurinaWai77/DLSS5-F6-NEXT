@@ -8,7 +8,8 @@ param(
     [switch]$RawControl,
     [switch]$DetailRetention,
     [switch]$RequireStableNr,
-    [switch]$FrameGeneration
+    [switch]$FrameGeneration,
+    [switch]$StarRailRecovery
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -25,17 +26,22 @@ foreach ($name in @('nvngx_dlss.dll','nvngx_dlssnr.dll','nvngx.dll_dlssnr.dll'))
     $null = New-Item -ItemType HardLink -Path (Join-Path $out $name) -Target (Join-Path $runtimeRoot $name)
 }
 $streamline = Join-Path $RuntimeDirectory 'streamline'
+if ($StarRailRecovery) {
+    $FrameGeneration = $true
+    $streamline = Join-Path $RuntimeDirectory 'streamline-starrail-2.13'
+    if (!(Test-Path -LiteralPath $streamline)) { throw 'StarRail 2.13 runtime directory missing' }
+}
 if ($FrameGeneration -and (Test-Path -LiteralPath $streamline)) {
     foreach ($file in Get-ChildItem -LiteralPath $streamline -File -Recurse) {
-        $relative = [IO.Path]::GetRelativePath($RuntimeDirectory, $file.FullName)
-        $destination = Join-Path $out $relative
+        $relative = [IO.Path]::GetRelativePath($streamline, $file.FullName)
+        $destination = Join-Path (Join-Path $out 'streamline') $relative
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
         $null = New-Item -ItemType HardLink -Path $destination -Target $file.FullName
     }
 }
-$exe = Join-Path $out 'YuanShen.exe' # synthetic fixture, required by the existing process route
+$exe = Join-Path $out $(if ($StarRailRecovery) { 'StarRail.exe' } else { 'YuanShen.exe' })
 $fg = if ($FrameGeneration) { 'true' } else { 'false' }
-$nr = if ($Sentinel -or $RawControl) { 'false' } else { 'true' }
+$nr = if ($Sentinel -or $RawControl -or $StarRailRecovery) { 'false' } else { 'true' }
 $detail = if ($DetailRetention) { 'true' } else { 'false' }
 $ini = @"
 [Upscalers]
@@ -75,7 +81,7 @@ $batch = @"
 @echo off
 call "D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
 if errorlevel 1 exit /b %errorlevel%
-cl /nologo /utf-8 /std:c++20 /EHsc /Od /DF6_PRESENTATION_HOST /DNOMINMAX /I"$root/external/nvngx_dlss_sdk" "$source" /Fe:"$exe" /Fo:"$out/" /link d3d11.lib d3d12.lib dxgi.lib user32.lib
+cl /nologo /utf-8 /std:c++20 /EHsc /Od /DF6_PRESENTATION_HOST /DNOMINMAX /I"$root/external/nvngx_dlss_sdk" "$source" /Fe:"$exe" /Fo:"$out/" /link d3d11.lib d3d12.lib dxgi.lib user32.lib gdi32.lib dwmapi.lib
 exit /b %errorlevel%
 "@
 $compile = Join-Path $out 'compile.cmd'
@@ -84,18 +90,24 @@ $compile = Join-Path $out 'compile.cmd'
 if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $out 'compile.log') -Tail 20; throw 'Host compile failed' }
 $mode = if ($Sentinel) { 'present-sentinel' } elseif ($RawControl) { 'present-raw' } else { 'present' }
 if ($RequireStableNr) { $mode += '-strict' }
+if ($StarRailRecovery) { $mode = 'present-starrail-recovery' }
 $p = Start-Process -FilePath $exe -ArgumentList @('OptiScaler.dll', $mode) -WorkingDirectory $out -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput (Join-Path $out 'stdout.log') -RedirectStandardError (Join-Path $out 'stderr.log')
 $null = $p.Handle
 $complete = $p.WaitForExit(180000)
 if (!$complete) { $p.Kill(); $p.WaitForExit() } # only this disposable fixture
 $stdout = Get-Content -LiteralPath (Join-Path $out 'stdout.log') -Raw
+$verified = if ($StarRailRecovery) {
+    $stdout -match 'PASS StarRail displayed two source frames' -and
+        ((Get-Content -LiteralPath (Join-Path $out 'OptiScaler.log') -Raw) -match 'StarRail FG resumed after retained Off retry')
+} else { $stdout -match 'PASS actual presentation observation' }
 $result = [pscustomobject]@{
-    Pass=($complete -and $p.ExitCode -eq 0 -and $stdout.Contains('PASS actual presentation observation'))
+    Pass=($complete -and $p.ExitCode -eq 0 -and $verified)
     PID=$p.Id; Exit=$p.ExitCode; Timeout=(!$complete); Sentinel=[bool]$Sentinel; RawControl=[bool]$RawControl; DetailRetention=[bool]$DetailRetention; RequireStableNr=[bool]$RequireStableNr; RequestedFG=[bool]$FrameGeneration
     ArtifactSHA256=(Get-FileHash -LiteralPath (Join-Path $out 'OptiScaler.dll')).Hash
     Runtime=(Get-FileHash -LiteralPath (Join-Path $out 'nvngx_dlssnr.dll')).Hash
-    Path=$out; Scope='isolated wrapper FG-input readback; generated/display pixels unknown'
+    Path=$out
+    Scope=$(if ($StarRailRecovery) { 'isolated StarRail visible source pixels and resumed SDK Present' } else { 'isolated wrapper FG-input readback; generated/display pixels unknown' })
 }
 $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $out 'result.json')
 $result

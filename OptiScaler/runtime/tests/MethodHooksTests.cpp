@@ -98,6 +98,53 @@ void Test() {
     assert(!route.Covers(reinterpret_cast<PVOID>(First))&&!route.Covers(reinterpret_cast<PVOID>(Second)));
 }
 }
+namespace ValidatedRoute {
+struct Object;
+using Call = void(*)(Object*, int*, unsigned);
+struct Object { Call* table; Object* inner = nullptr; bool dropResource = false; };
+struct Domain {
+    static bool ValidArguments(Object*, int* resource, unsigned) { return resource != nullptr; }
+};
+unsigned observed = 0;
+unsigned nativeCalls = 0;
+void Policy(Object*, int*, unsigned);
+HookOwnership::RoutedHook<&Policy, 0, Domain> route;
+__declspec(noinline) void Native(Object*, int* resource, unsigned sub) {
+    ++nativeCalls;
+    if (resource) *resource += sub;
+}
+__declspec(noinline) void Proxy(Object* self, int* resource, unsigned sub) {
+    self->inner->table[0](self->inner, self->dropResource ? nullptr : resource, sub);
+}
+void Policy(Object* self, int* resource, unsigned sub) {
+    ++observed;
+    route(self, resource, sub);
+}
+void Test() {
+    Call nativeTable[]{ Native }, proxyTable[]{ Proxy };
+    Object native{ nativeTable }, proxy{ proxyTable, &native };
+    {
+        HookOwnership::Own::Batch batch;
+        assert(route.Add(batch, reinterpret_cast<PVOID>(Native)) == NO_ERROR);
+        assert(route.Add(batch, reinterpret_cast<PVOID>(Proxy)) == NO_ERROR);
+        assert(batch.Commit() == NO_ERROR);
+    }
+    int resource = 0;
+    Call forward = route.Forward;
+    proxy.table[0](&proxy, nullptr, 2);
+    forward(&native, nullptr, 2);
+    assert(observed == 0 && nativeCalls == 0);
+    proxy.dropResource = true;
+    proxy.table[0](&proxy, &resource, 2);
+    assert(observed == 1 && nativeCalls == 0);
+    proxy.dropResource = false;
+    proxy.table[0](&proxy, &resource, 2);
+    assert(observed == 2 && nativeCalls == 1 && resource == 2);
+    std::vector<HookOwnership::Own::Slot*> slots;
+    route.AppendSlots(slots);
+    assert(HookOwnership::Own::DetachAll(std::span<HookOwnership::Own::Slot* const>(slots)) == NO_ERROR);
+}
+}
 int main() {
     const auto thunks = []<size_t... I>(std::index_sequence<I...>) {
         return std::array<Function, sizeof...(I)>{&Thunk<I>...};
@@ -135,9 +182,16 @@ int main() {
     { HookOwnership::Own::Batch batch;
       assert(hooks.Add(batch, first, thunks) == NO_ERROR);
       assert(hooks.Add(batch, nullptr, thunks) == ERROR_INVALID_PARAMETER);
-      assert(batch.Commit() == ERROR_INVALID_PARAMETER); }
+      assert(batch.Error() == ERROR_INVALID_PARAMETER);
+      assert(batch.FailurePhase() == HookOwnership::Own::Batch::Phase::Validate);
+      assert(batch.AbortResult() == ERROR_IO_PENDING);
+      assert(batch.Commit() == ERROR_INVALID_PARAMETER);
+      assert(batch.Error() == ERROR_INVALID_PARAMETER);
+      assert(batch.FailurePhase() == HookOwnership::Own::Batch::Phase::Validate);
+      assert(batch.AbortResult() == NO_ERROR); }
     assert(!hooks.Covers(first) && First(4) == 19);
     Routed::Test();
     VoidRouted::Test();
-    std::puts("Method Hooks: distinct native/proxy targets, exact originals, nested observation, idempotence, rollback and reinstall passed");
+    ValidatedRoute::Test();
+    std::puts("Method Hooks: exact originals, nested observation, argument validation, idempotence, rollback and reinstall passed");
 }

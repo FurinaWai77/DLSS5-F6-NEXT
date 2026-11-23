@@ -17,7 +17,7 @@ inline bool IsVisiblePage(MenuPages::Page page)
     case Page::NrLayer2: return IsVisible(2u);
     case Page::NrLayer3: return IsVisible(3u);
     case Page::NrUnsorted: return IsVisible(4u);
-    default: return true;
+    default: return MenuPages::IsVisiblePage(page);
     }
 }
 

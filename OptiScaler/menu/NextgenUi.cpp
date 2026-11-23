@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include "F6Motion.h"
 #include "NextgenUi.h"
 #include "NextgenNrLayers.h"
 
@@ -43,34 +44,46 @@ const char* Label(const char* chinese, const char* english)
     return chinese;
 }
 
-bool Tab(const char* id, const char* label, bool selected, float width, float height, bool primary = false)
+bool Tab(const char* id, const char* label, bool selected, float width, float height, bool primary = false,
+         bool drawStaticSelection = true)
 {
     const ImVec2 low = ImGui::GetCursorScreenPos();
     const ImVec2 high(low.x + width, low.y + height);
     const bool clicked = ImGui::InvisibleButton(id, ImVec2(width, height), ImGuiButtonFlags_EnableNav);
+    const ImGuiID itemId = ImGui::GetItemID();
+    const bool hovered = ImGui::IsItemHovered();
+    const float selT = F6Motion::Approach(itemId ^ 0x4101u, selected ? 1.0f : 0.0f, F6Motion::kToggleSpeed);
+    const float hovT = F6Motion::Approach(itemId ^ 0x4102u, hovered ? 1.0f : 0.0f, F6Motion::kHoverSpeed);
+
     auto* draw = ImGui::GetWindowDrawList();
     const float rounding = std::min({ImGui::GetFontSize() * .28f, width * .25f, height * .25f});
-    if (selected || ImGui::IsItemHovered())
-        draw->AddRectFilled(low, high,
-            ImGui::GetColorU32(selected ? (primary ? ImGuiCol_Header : ImGuiCol_WindowBg) : ImGuiCol_HeaderHovered),
-            rounding);
-    if (selected && !primary)
-        draw->AddRect(low, high, ImGui::GetColorU32(ImGuiCol_Border), rounding);
-    if (selected && primary)
-        draw->AddLine(ImVec2(low.x + rounding, high.y - 1.0f), ImVec2(high.x - rounding, high.y - 1.0f),
-                      ImGui::GetColorU32(ImGuiCol_CheckMark), std::max(1.0f, ImGui::GetFontSize() * .11f));
-    // InvisibleButton already renders the navigation cursor and observes
-    // NavCursorVisible. A second unconditional focus border stays after a
-    // mouse takes over and makes ordinary retained focus look stuck.
+    if (drawStaticSelection && selT > 0.01f)
+    {
+        const ImVec4 targetBg = ImGui::GetStyleColorVec4(primary ? ImGuiCol_Header : ImGuiCol_WindowBg);
+        draw->AddRectFilled(low, high, ImGui::GetColorU32(F6Motion::WithAlpha(targetBg, targetBg.w * selT)), rounding);
+    }
+    if (hovT > 0.01f && !selected)
+    {
+        const ImVec4 hovBg = ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered);
+        draw->AddRectFilled(low, high, ImGui::GetColorU32(F6Motion::WithAlpha(hovBg, hovBg.w * hovT)), rounding);
+    }
+    if (drawStaticSelection && !primary && selT > 0.05f)
+    {
+        const ImVec4 border = ImGui::GetStyleColorVec4(ImGuiCol_Border);
+        draw->AddRect(low, high, ImGui::GetColorU32(F6Motion::WithAlpha(border, border.w * selT)), rounding);
+    }
 
     const ImVec2 extent = ImGui::CalcTextSize(label);
+    const float textBlend = std::max(selT, hovT * 0.7f);
+    const ImVec4 textColor = F6Motion::LerpColor(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
+                                                 ImGui::GetStyleColorVec4(ImGuiCol_Text), textBlend);
     // Large fonts and very narrow windows must not paint over neighboring tabs.
     draw->PushClipRect(low, high, true);
     draw->AddText(ImVec2(low.x + std::max(2.0f, (width - extent.x) * 0.5f),
                          low.y + (height - extent.y) * 0.5f),
-                  ImGui::GetColorU32(selected ? ImGuiCol_Text : ImGuiCol_TextDisabled), label);
+                  ImGui::GetColorU32(textColor), label);
     draw->PopClipRect();
-    if (extent.x > width - 4.0f && ImGui::IsItemHovered())
+    if (extent.x > width - 4.0f && hovered)
         ImGui::SetTooltip("%s", label);
     return clicked;
 }
@@ -92,7 +105,8 @@ void SecondaryTabs(MenuPages::Page currentPage, MenuPages::Group group, bool rev
         textWidth += widths[count++];
     }
 
-    if (count == 0) return;
+    // Single-page groups (SR, MOD, Filters) omit the secondary strip entirely for cleaner vertical space.
+    if (count <= 1) return;
     const float available = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     const float font = ImGui::GetFontSize(), height = ImGui::GetFrameHeight(), gap = std::max(1.0f, font * .16f);
     const float padding = std::clamp((available - gap * (count - 1) - textWidth) / count,
@@ -116,15 +130,43 @@ void SecondaryTabs(MenuPages::Page currentPage, MenuPages::Group group, bool rev
     ImGui::BeginChild("##secondary-strip", ImVec2(available, height + (overflow ? ImGui::GetStyle().ScrollbarSize : 0.0f)),
                        ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoBackground);
     const auto strip = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddRectFilled(strip, ImVec2(strip.x + totalWidth, strip.y + height),
-        ImGui::GetColorU32(ImGuiCol_FrameBg), font * .35f);
+    auto* draw = ImGui::GetWindowDrawList();
+    const float stripRounding = font * .35f;
+    draw->AddRectFilled(strip, ImVec2(strip.x + totalWidth, strip.y + height),
+                        ImGui::GetColorU32(ImGuiCol_FrameBg), stripRounding);
+    draw->AddRect(strip, ImVec2(strip.x + totalWidth, strip.y + height),
+                  ImGui::GetColorU32(ImGuiCol_Border), stripRounding);
+
+    // Compute selected pill geometry and glide smoothly inside the recessed strip.
+    float targetLeft = 0.0f, targetWidth = widths[0];
+    float cursor = 0.0f;
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (pages[i] == currentPage)
+        {
+            targetLeft = cursor;
+            targetWidth = widths[i];
+            break;
+        }
+        cursor += widths[i] + gap;
+    }
+    const ImGuiID pillLeftKey = ImGui::GetID("sub-pill-left") ^ (static_cast<ImGuiID>(group) << 4);
+    const ImGuiID pillWidthKey = ImGui::GetID("sub-pill-width") ^ (static_cast<ImGuiID>(group) << 4);
+    const float pillLeft = F6Motion::Approach(pillLeftKey, targetLeft, F6Motion::kTabGlideSpeed, 0.25f);
+    const float pillWidth = F6Motion::Approach(pillWidthKey, targetWidth, F6Motion::kTabGlideSpeed, 0.25f);
+    const float pillRounding = std::min({font * .28f, pillWidth * .25f, height * .25f});
+    const ImVec2 pillMin(strip.x + pillLeft + 1.0f, strip.y + 1.0f);
+    const ImVec2 pillMax(strip.x + pillLeft + pillWidth - 1.0f, strip.y + height - 1.0f);
+    draw->AddRectFilled(pillMin, pillMax, ImGui::GetColorU32(ImGuiCol_WindowBg), pillRounding);
+    draw->AddRect(pillMin, pillMax, ImGui::GetColorU32(ImGuiCol_Border), pillRounding);
+
     for (size_t i = 0; i < count; ++i)
     {
         if (i)
             ImGui::SameLine();
         ImGui::PushID(static_cast<int>(pages[i]));
         if (Tab("##secondary-tab", Label(MenuPages::Label(pages[i]), MenuPages::Info(pages[i]).english),
-                pages[i] == currentPage, widths[i], height) && pages[i] != currentPage)
+                pages[i] == currentPage, widths[i], height, false, false) && pages[i] != currentPage)
             MenuPages::RequestPage(pages[i]);
         if (revealCurrent && pages[i] == currentPage)
             ImGui::SetScrollHereX(0.5f);
@@ -221,7 +263,7 @@ void RenderHeader(MenuPages::Page currentPage)
     ImGui::PushID("nextgen-navigation");
     // Window-owned state avoids sharing remembered pages across ImGui contexts/windows.
     auto* storage = ImGui::GetStateStorage();
-    const char* keys[] = { "last-sr", "last-nr", "last-fg", "last-pro", "last-settings" };
+    const char* keys[] = { "last-sr", "last-nr", "last-fg", "last-mod", "last-filter", "last-settings" };
     static_assert(IM_ARRAYSIZE(keys) == MenuPages::kGroupCount);
     std::array<ImGuiID, MenuPages::kGroupCount> rememberedKeys {};
     for (size_t i = 0; i < rememberedKeys.size(); ++i)
@@ -240,16 +282,19 @@ void RenderHeader(MenuPages::Page currentPage)
     storage->SetFloat(fontKey, ImGui::GetFontSize());
     storage->SetInt(languageKey, static_cast<int>(English()));
 
-    const char* labels[] = { "SR", "NR", "FG", "Pro", Label("设置", "Settings") };
+    const char* labels[] = { "SR", "NR", "FG", "MOD", Label("滤镜", "Filters"), Label("设置", "Settings") };
     static_assert(IM_ARRAYSIZE(labels) == MenuPages::kGroupCount);
-    const float gap = std::max(1.0f, ImGui::GetFontSize() * .22f);
+    const float font = ImGui::GetFontSize();
+    const float gap = std::max(1.0f, font * .22f);
     const float width = std::max(1.0f, (available - gap * (MenuPages::kGroupCount - 1)) / MenuPages::kGroupCount);
+    const float tabHeight = font * 1.85f;
+    const ImVec2 barOrigin = ImGui::GetCursorScreenPos();
     for (size_t i = 0; i < MenuPages::kGroupCount; ++i)
     {
         if (i)
             ImGui::SameLine(0, gap);
         ImGui::PushID(static_cast<int>(i));
-        if (Tab("##primary-tab", labels[i], selected == static_cast<Group>(i), width, ImGui::GetFontSize() * 1.75f, true) &&
+        if (Tab("##primary-tab", labels[i], selected == static_cast<Group>(i), width, tabHeight, true, true) &&
             selected != static_cast<Group>(i))
         {
             const Group group = static_cast<Group>(i);
@@ -261,6 +306,20 @@ void RenderHeader(MenuPages::Page currentPage)
         }
         ImGui::PopID();
     }
+
+    // Gliding amber underline under the active primary tab.
+    const float rounding = std::min({font * .28f, width * .25f, tabHeight * .25f});
+    const float targetUnderlineX = static_cast<float>(selected) * (width + gap) + rounding;
+    const float targetUnderlineW = std::max(8.0f, width - 2.0f * rounding);
+    const float animatedX = F6Motion::Approach(ImGui::GetID("primary-line-x"), targetUnderlineX, F6Motion::kTabGlideSpeed, 0.25f);
+    const float animatedW = F6Motion::Approach(ImGui::GetID("primary-line-w"), targetUnderlineW, F6Motion::kTabGlideSpeed, 0.25f);
+    const float lineThickness = std::max(1.5f, font * .12f);
+    const float lineY = barOrigin.y + tabHeight - lineThickness * 0.5f;
+    ImGui::GetWindowDrawList()->AddLine(
+        ImVec2(barOrigin.x + animatedX, lineY),
+        ImVec2(barOrigin.x + animatedX + animatedW, lineY),
+        ImGui::GetColorU32(ImGuiCol_CheckMark), lineThickness);
+
     SecondaryTabs(currentPage, selected, revealCurrent);
     ImGui::PopID();
     ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * .12f));

@@ -48,6 +48,7 @@ void Verify(const std::string& source,Encoding encoding,bool stripped=false) {
     Check(p.jitterSlot==3&&p.jitterOffsetX==8&&p.jitterOffsetY==12,"derive exact CB components including zw swizzles");
     Check(p.motionUnits==Units::Uv&&p.jitterUnits==Units::Uv,"derive normalized coordinates");
     Check(p.encoding==encoding&&std::abs(p.motionScaleX+1)<1e-5f&&std::abs(p.motionScaleY+1)<1e-5f,"preserve motion decoding and previous-current sign");
+    Check(!p.hdrDeclared,"generic temporal coordinates cannot declare source HDR intent");
     Check(p.jitterScaleX==1&&p.jitterScaleY==1,"preserve current-color jitter sign");
 }
 }
@@ -75,6 +76,21 @@ int main(int argc,char** argv) {
             Check(role!=actual.recipes.end(),"captured StarRail DXBC preserves nested-branch temporal roles");
             Check(!role->jitterInResolve&&role->profile.motionScaleX==-1&&role->profile.motionScaleY==-1,"captured StarRail reprojection sign is known while raster jitter remains unknown");
             Check(actual.constantBuffers.size()==1&&actual.constantBuffers[0].slot==0&&actual.constantBuffers[0].bytes==46*16,"preserve actual declared CB extent for companion evidence");
+            Check(role->profile.hdr&&role->profile.hdrDeclared,"captured scene-radiance resolve declares HDR SR intent");
+            Check(role->colorView==DXGI_FORMAT_R11G11B10_FLOAT&&role->profile.outputSlot==0,
+                "captured radiance certificate requires its actual colour view and output target");
+            for(unsigned cycle=0;cycle<3;++cycle) {
+                const auto reloaded=analysis::Analyze(bytes.data(),bytes.size(),Stage::Pixel,0x0835130E06208EA4ull);
+                const auto again=std::find_if(reloaded.recipes.begin(),reloaded.recipes.end(),[](const auto& r){return r.profile.colorSlot==1&&r.historySlot==2&&r.profile.motionSlot==3;});
+                Check(again!=reloaded.recipes.end()&&again->profile==role->profile,"rediscovery after an input switch reconstructs the same source colour contract");
+            }
+            auto changed=bytes;changed.back()^=1;
+            Check(!analysis::ContentMatches(changed.data(),changed.size(),4384,0x0835130E06208EA4ull,0x0835130E06208EA4ull),
+                "changed bytecode cannot borrow colour intent from a claimed hash");
+            auto spoof=Compile(Shader(""));
+            const auto unknown=analysis::Analyze(spoof->GetBufferPointer(),spoof->GetBufferSize(),Stage::Pixel,0x0835130E06208EA4ull);
+            Check(std::none_of(unknown.recipes.begin(),unknown.recipes.end(),[](const auto& r){return r.profile.hdrDeclared;}),
+                "a generic floating temporal shader cannot inherit another program's HDR declaration");
         }
         const auto mrtControl=Compile("float2 main(float4 p:SV_Position):SV_Target1{clip(p.x-2);return p.xy;}");
         const auto independentSignature=analysis::Analyze(mrtControl->GetBufferPointer(),mrtControl->GetBufferSize(),Stage::Pixel,1);

@@ -34,70 +34,36 @@ inline bool EnableCheckbox(const char* label, bool* enabled)
     return MenuText::Checkbox(stable.c_str(), enabled);
 }
 
-template<class ConfigType> inline void Render(ConfigType* config)
+template<class ConfigType> inline void RenderFinalParameters(ConfigType* config)
 {
     if (!config) return;
     const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
-    RenderPreviewNotice(config);
-    MenuText::SeparatorText(tr("第一层 Look", "Layer 1 Look"));
-    if (!ImGui::CollapsingHeader(tr("第一层 Look 参数###f5Look", "Layer 1 Look parameters###f5Look"),
+    if (!ImGui::CollapsingHeader(tr("最终 Look 参数###f5Look", "Final Look parameters###f5Look"),
         ImGuiTreeNodeFlags_DefaultOpen)) return;
 
-    struct Control
-    {
-        const char* id;
-        const char* cn;
-        const char* en;
-        decltype(config->DlssNrLookStrength)* option;
-        float low, high, neutral;
-        bool unlimited = false;
-    };
-    const Control controls[] = {
-        { "LookStrength", "效果强度", "Effect strength", &config->DlssNrLookStrength, 0.00f, 2.00f, 1.00f },
-        { "LookBrighten", "提亮", "Brightening", &config->DlssNrLookBrighten, 0.00f, 2.00f, 1.00f },
-        { "LookDarken", "压暗", "Darkening", &config->DlssNrLookDarken, 0.00f, 2.00f, 1.00f },
-        { "LookColour", "色彩", "Colour", &config->DlssNrLookColour, 0.00f, 2.00f, 1.00f },
-        { "LookHue", "色相", "Hue", &config->DlssNrLookHue, 0.00f, 2.00f, 1.00f },
-        { "LookShadows", "阴影", "Shadows", &config->DlssNrLookShadows, 0.00f, 2.00f, 1.00f },
-        { "LookMidtones", "中间调", "Midtones", &config->DlssNrLookMidtones, 0.00f, 2.00f, 1.00f },
-        { "LookHighlights", "高光", "Highlights", &config->DlssNrLookHighlights, 0.00f, 2.00f, 1.00f },
-        { "LookMaxBrighten", "最大提亮", "Brightening ceiling", &config->DlssNrLookMaxBrighten, 0.00f, 4.00f, 0.00f, true },
-        { "LookMaxDarken", "最大压暗", "Darkening floor", &config->DlssNrLookMaxDarken, 0.00f, 4.00f, 0.00f, true },
-        { "LookMaxColour", "色彩软限制", "Colour soft limit", &config->DlssNrLookMaxColour, 0.00f, 2.00f, 0.00f, true },
-        { "LookTone", "大尺度光照", "Broad lighting", &config->DlssNrLookTone, 0.00f, 2.00f, 1.00f },
-        { "LookDetail", "细节", "Detail", &config->DlssNrLookDetail, 0.00f, 2.00f, 1.00f },
-        { "LookDetailRadius", "分离半径", "Separation radius", &config->DlssNrLookDetailRadius, 0.25f, 4.00f, 1.00f },
-        { "LookHalo", "亮晕抑制", "Bright halo suppression", &config->DlssNrLookHalo, 0.00f, 1.00f, 0.00f },
-        { "LookHaloBrightSide", "暗晕抑制", "Dark halo suppression", &config->DlssNrLookHaloBrightSide, 0.00f, 1.00f, 0.00f },
-    };
-    static_assert(sizeof(controls) / sizeof(controls[0]) == 16, "Keep all existing Look values reachable");
-    // Editing global Look values does not enable the effect or change its saved/default mode.
-    for (const auto& control : controls)
-    {
-        ImGui::PushID(control.id);
-        float value = control.option->value_or_default();
-        // Keep the original ###value identity under each existing control ID.
-        const std::string label = std::string(tr(control.cn, control.en)) + "###value";
-        if (MenuText::SliderFloat(label.c_str(), &value, control.low, control.high, "%.2f", ImGuiSliderFlags_AlwaysClamp,
-                                 control.unlimited ? tr("不限", "Unlimited") : nullptr) && std::isfinite(value))
-            CommitEdit(config, *control.option, std::clamp(value, control.low, control.high));
+    MenuText::TextWrapped("%s", tr("拖动滑条调整常用范围，点击数值可输入超出范围的值。",
+        "Drag within the usual range, or click the number to enter values outside it."));
+    DlssNr::LayerLook::Visit(*config, [&](unsigned i, auto& option) {
+        const auto& p = DlssNr::LayerLook::Parameters[i];
+        const std::string id = std::string("Look") + p.key;
+        ImGui::PushID(id.c_str());
+        float value = option.value_or_default();
+        const std::string label = std::string(tr(p.cn, p.en)) + "###value";
+        if (MenuText::SliderFloat(label.c_str(), &value, p.low, p.high, "%.2f", 0,
+                i >= 8u && i <= 10u ? tr("不限", "Unlimited") : nullptr) && std::isfinite(value))
+            CommitEdit(config, option, value);
         ImGui::SameLine();
-        if (MenuText::SmallButton(tr("重置###reset", "Reset###reset"), !NextgenSliderStyle::IsDefault(value, control.neutral)))
-            CommitEdit(config, *control.option, control.neutral);
+        if (MenuText::SmallButton(tr("重置###reset", "Reset###reset"), !NextgenSliderStyle::IsDefault(value, p.neutral)))
+            CommitEdit(config, option, p.neutral);
         ImGui::PopID();
-    }
+    });
 }
 
-// Layer 1 edits the real legacy final Look while per-layer mode is off.
-// Independent mode edits only the corresponding pass profile, never a second global editor.
 template<class ConfigType> inline void RenderLayer(ConfigType* config, unsigned layer, unsigned activePassCount, bool allowIndependent = true)
 {
     if (!config || layer >= std::min(activePassCount, DlssNr::MaxPassCount)) return;
     if (!allowIndependent || !config->DlssNrLayerLookMode.value_or_default())
-    {
-        if (layer == 0) Render(config);
         return;
-    }
     const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
     RenderPreviewNotice(config);
     ImGui::PushID("globalLayerLook"); ImGui::PushID(static_cast<int>(layer));
@@ -174,8 +140,8 @@ template<class ConfigType> inline void RenderLayer(ConfigType* config, unsigned 
             }
             ImGui::BeginDisabled(!local);
             float value = effective.values[i];
-            if (MenuText::SliderFloat(tr(p.cn,p.en),&value,p.low,p.high,"%.2f",ImGuiSliderFlags_AlwaysClamp) && std::isfinite(value))
-                CommitEdit(config, option, DlssNr::LayerLook::Bound(value, p));
+            if (MenuText::SliderFloat(tr(p.cn,p.en),&value,p.low,p.high,"%.2f",0) && std::isfinite(value))
+                CommitEdit(config, option, value);
             ImGui::EndDisabled();
             ImGui::SameLine();
             if (ImGui::SmallButton(tr("重置","Reset")))
@@ -193,27 +159,19 @@ template<class ConfigType> inline void RenderLayer(ConfigType* config, unsigned 
     ImGui::PopID(); ImGui::PopID();
 }
 
-template<class ConfigType> inline void RenderGlobal(ConfigType* config,unsigned /*activePassCount*/,bool allowIndependent)
+template<class ConfigType> inline void RenderGlobal(ConfigType* config, bool allowIndependent)
 {
     if (!config) return;
     RenderPreviewNotice(config);
-    if (!allowIndependent)
-    {
-        MenuText::TextWrapped("%s", NextgenUi::English()
-            ? "Per-layer Look is unavailable on this backend. Layer 1 edits the existing final Look."
-            : "此后端不支持逐层 Look；第一层编辑原有最终 Look。");
-        return;
-    }
     const auto tr=[](const char* cn,const char* en){return NextgenUi::English()?en:cn;};
     MenuText::SeparatorText(tr("Look 设置","Look settings"));
-    bool independent=config->DlssNrLayerLookMode.value_or_default();
-    if (MenuText::Checkbox(tr("逐层独立 Look###globalLayerMode","Independent per-layer Look###globalLayerMode"),&independent))
+    bool independent=allowIndependent && config->DlssNrLayerLookMode.value_or_default();
+    if (allowIndependent && MenuText::Checkbox(tr("逐层独立 Look###globalLayerMode","Independent per-layer Look###globalLayerMode"),&independent))
         CommitEdit(config, config->DlssNrLayerLookMode, independent);
-    MenuText::TextWrapped("%s",tr("第一层始终启用；其他已启用处理层可单独开关或继承参数。此设置不启用 NR 处理层。",
-        "Layer 1 is always on. Other active passes have separate enable/inheritance controls; this does not enable NR passes."));
-    MenuText::TextWrapped("%s", independent
-        ? tr("参数在各已启用层的 Look 中编辑。", "Edit Look on each active layer page.")
-        : tr("第一层 Look 使用原有全局参数并作用于最终合成；其他层不叠加独立 Look。",
-             "Layer 1 edits the legacy final Look; other passes add no independent Look."));
+    if (independent)
+        MenuText::TextWrapped("%s",tr("各处理层编辑自己的 Look，最终合成不再叠加全局 Look。",
+            "Each active layer owns its Look. Final composition does not add a global Look."));
+    else
+        RenderFinalParameters(config);
 }
 } // namespace NextgenLookControls

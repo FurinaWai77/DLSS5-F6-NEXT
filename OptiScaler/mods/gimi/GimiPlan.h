@@ -1,7 +1,7 @@
 #pragma once
 
 #include "GimiConfig.h"
-#include "GimiSkinningContract.h"
+#include "GimiResourceTypes.h"
 #include <array>
 #include <utility>
 
@@ -24,13 +24,15 @@ struct ResourceInitializer
     Id destination = InvalidId, resource = InvalidId;
 };
 enum class Phase : std::uint8_t { Pre, Post };
-enum class TargetKind : std::uint8_t { Null, Resource, VertexBuffer, IndexBuffer, PixelTexture, This, VertexShader, PixelShader, RenderTarget, DepthTarget, VertexTexture };
+enum class TargetKind : std::uint8_t { Null, Resource, VertexBuffer, IndexBuffer, PixelTexture, This, VertexShader, PixelShader, RenderTarget, DepthTarget, VertexTexture, ComputeTexture, ComputeOutput };
 struct Target
 {
     TargetKind kind = TargetKind::Null;
     Id index = 0;
 };
 inline bool operator==(Target a, Target b) noexcept { return a.kind == b.kind && a.index == b.index; }
+inline bool IsComputeBinding(Target target) noexcept
+{ return target.kind == TargetKind::ComputeTexture || target.kind == TargetKind::ComputeOutput; }
 
 // Fixed private-target contract: both TexFx faces (7 color + depth each),
 // one replacement generation per alias, and the existing eight depth-copy seats.
@@ -56,9 +58,10 @@ struct TouchMask
     bool rasterCustom = false; // exact scoped cull/front CustomShader
     bool outputReferences = false, outputSetters = false; // owning RTV/DSV only, never SRV permission
     std::uint32_t vertexConstantNulls = 0; // explicit null-only setters, no CB alias/read permission
+    bool nativeDispatch = false;
 };
 
-enum class ResourceKind : std::uint8_t { Alias, FileBuffer, FileTexture, InlineBuffer, StructuredBuffer, PositionsBuffer };
+enum class ResourceKind : std::uint8_t { Alias, FileBuffer, FileTexture, InlineBuffer, StructuredBuffer, PositionsBuffer, WritableStructuredBuffer };
 struct ResourceSpec
 {
     SourceLocation source;
@@ -72,6 +75,8 @@ struct ResourceSpec
     std::string data; // exact inline payload, decoded once at preload
     std::uint32_t array = 0;
     Id outputSlot = InvalidId; // immutable copy_desc destination seat, assigned at compilation
+    bool absentFile = false;
+    bool InitiallyNull() const noexcept { return kind == ResourceKind::Alias || absentFile; }
 };
 
 struct VariableSpec
@@ -81,15 +86,35 @@ struct VariableSpec
     float initial = 0;
     bool persistent = false;
     bool local = false; // static lexical slot shared by the program's pre/post
+    bool locked = false; // declaration initializes once; every later writer is refused
 };
-// Parsed intent only. No keyboard event or persistent file lifecycle is
-// authorized by the presence of a Key section in an immutable Plan.
+struct KeyButton
+{
+    std::uint8_t code = 0;
+    bool inverted = false;
+};
+bool KeyChordDown(const std::vector<KeyButton>&, const std::array<bool, 256>&) noexcept;
+struct KeyCycleValue
+{
+    float value = 0;
+    bool write = false; // an explicit blank preset leaves this variable alone
+};
+struct KeyCycleAssignment
+{
+    Id variable = InvalidId;
+    std::vector<KeyCycleValue> values; // an exhausted list repeats its last entry
+};
+enum class KeyMode : std::uint8_t { Cycle, Hold };
 struct KeyCycleSpec
 {
     SourceLocation source;
-    std::string name, chord;
-    Id variable = InvalidId, condition = InvalidId;
-    std::array<float, 2> values{0, 1};
+    std::string name;
+    std::vector<KeyButton> chord;
+    std::vector<KeyCycleAssignment> assignments;
+    Id condition = InvalidId;
+    std::uint32_t stages = 0;
+    KeyMode mode = KeyMode::Cycle;
+    bool smart = true, wrap = true, modLocal = true;
 };
 
 enum class ExprOp : std::uint8_t
@@ -99,22 +124,26 @@ enum class ExprOp : std::uint8_t
     Negate, Positive, Not, Add, Subtract, Multiply, Divide, FloorDivide, Modulo, Power,
     Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, And, Or,
     NativeValue, // appended: existing operand/operator IDs stay stable
-    DrawType // original physical DrawCallInfo type, not a replacement action
+    DrawType, // original physical DrawCallInfo type, not a replacement action
+    Identical, NotIdentical, // float32 bit identity; existing IDs stay stable
+    ShiftLeft, ShiftRight, BitAnd, BitXor, BitOr,
+    ResourceProperty // descriptor query only, never content/read authority
 };
 constexpr bool ExpressionOperand(ExprOp op) noexcept
-{ return op <= ExprOp::FirstInstance || op == ExprOp::NativeValue || op == ExprOp::DrawType; }
+{ return op <= ExprOp::FirstInstance || op == ExprOp::NativeValue || op == ExprOp::DrawType || op == ExprOp::ResourceProperty; }
 constexpr bool DrawExpressionOperand(ExprOp op) noexcept
-{ return (op >= ExprOp::Parameter && op <= ExprOp::FirstInstance) || op == ExprOp::DrawType; }
+{ return (op >= ExprOp::Parameter && op <= ExprOp::FirstInstance) || op == ExprOp::DrawType || op == ExprOp::ResourceProperty; }
 // Authentic native Present operands; not draw defaults or immutable IniParams.
 enum class NativeValue : std::uint8_t
 {
     Time, WindowWidth, WindowHeight, EffectiveDpi,
-    RenderTargetWidth, RenderTargetHeight, ResolutionWidth, ResolutionHeight, CursorWindowX, CursorWindowY, CursorHotspotX, CursorHotspotY, CursorShowing, Count
+    RenderTargetWidth, RenderTargetHeight, ResolutionWidth, ResolutionHeight, CursorWindowX, CursorWindowY, CursorHotspotX, CursorHotspotY, CursorShowing, CursorX, CursorY, PackageVisible, Count
 };
 static_assert(static_cast<unsigned>(NativeValue::Count) <= 16, "Native Present mask capacity");
 constexpr std::uint16_t NativeValueBit(NativeValue value) noexcept
 { return static_cast<std::uint16_t>(1u << static_cast<unsigned>(value)); }
 
+enum class ResourceProperty : std::uint8_t { Stride, Width, Height, Format, Mips };
 struct ExprToken
 {
     ExprOp op = ExprOp::Literal;
@@ -129,7 +158,7 @@ struct Expression
     std::uint32_t stack = 0;
 };
 
-enum class CommandOp : std::uint8_t { Assign, SetParameter, CopyDepth, Reference, Run, Check, Skip, DrawIndexed, Draw, BranchFalse, Jump, FormatText, RenderText, CopyDescription, ClearTarget, DrawIndexedInstanced, DrawIndexedAuto, DrawIndexedInstancedAuto, DrawFromCaller, DebugOverlay, BackbufferViewport, MouseDraw, UnbindVertexConstant, StorePixelConstant };
+enum class CommandOp : std::uint8_t { Assign, SetParameter, CopyDepth, Reference, Run, Check, Skip, DrawIndexed, Draw, BranchFalse, Jump, FormatText, RenderText, CopyDescription, ClearTarget, DrawIndexedInstanced, DrawIndexedAuto, DrawIndexedInstancedAuto, DrawFromCaller, DebugOverlay, BackbufferViewport, MouseDraw, UnbindVertexConstant, StorePixelConstant, Compute, StoreBuffer, ClearBuffer, BackbufferDraw };
 struct Command
 {
     SourceLocation source;
@@ -144,7 +173,7 @@ struct Command
 
 // An entirely empty CustomShader is a retained declaration, not a compute
 // contract. It has no state overrides, commands, GPU actions or resource uses.
-enum class ProgramKind : std::uint8_t { CommandList, TextureOverride, ShaderOverride, Present, ShaderRegex, FormatText, RenderText, RasterCustom, DebugOverlay, EmptyCustomShader, SoftwareMouse, SoftwareMouseBW };
+enum class ProgramKind : std::uint8_t { CommandList, TextureOverride, ShaderOverride, Present, ShaderRegex, FormatText, RenderText, RasterCustom, DebugOverlay, EmptyCustomShader, SoftwareMouse, SoftwareMouseBW, Compute, BackbufferShader };
 // Exact reflected models, never guessed from a shader name/hash. Unknown models
 // cannot link a model-only group. Pattern/bytecode transformation is separate.
 enum class ShaderModel : std::uint8_t { Unknown, VS40, VS41, VS50, VS51, PS40, PS41, PS50, PS51 };
@@ -172,7 +201,20 @@ struct ShaderRegexGroup
     std::vector<std::string> temps, declarations;
     bool hasFilterIndex = false;
     float filterIndex = 0;
+    Id coverageTexture = InvalidId;
     bool RequiresBytecode() const noexcept { return !patterns.empty() || !declarations.empty(); }
+};
+// A reflected compute reader contract. Each Dispatch snapshots the lexical
+// bindings; commands/locals/parameters still use the ordinary interpreter.
+// t0 is a float view of an actual IA VB, u0 a declared private structured UAV.
+struct ComputeSpec
+{
+    SourceLocation source;
+    std::filesystem::path shader;
+    Id vertexSlot = InvalidId, output = InvalidId;
+    bool inheritsCompute = false;
+    std::array<Id, 14> pixelConstants{}; // destination bN -> original PS bN
+    ComputeSpec() { pixelConstants.fill(InvalidId); }
 };
 // One qualified compute contract, not a name whitelist. The compiler accepts
 // the complete real CS declaration/bind/guard/clear/dispatch/unbind sequence.
@@ -184,16 +226,24 @@ struct FormatTextSpec
 };
 // Declarative shape of the fixed original GUI draw. Native admission still
 // requires the real paired CS output, backbuffer, state and fence path.
+enum class TextBlendSource : std::uint8_t { SourceAlpha, One };
 struct RenderTextSpec
 {
     SourceLocation source;
     std::filesystem::path shader;
     Id font = InvalidId, text = InvalidId, parameters = InvalidId, positions = InvalidId;
+    TextBlendSource blendSource = TextBlendSource::SourceAlpha;
 };
 struct DebugOverlaySpec
 {
     SourceLocation source;
     std::filesystem::path shader; // both stages, authenticated before device publication
+};
+struct BackbufferShaderSpec
+{
+    SourceLocation source;
+    std::filesystem::path vertex, pixel;
+    std::uint32_t count = 0, first = 0;
 };
 struct SoftwareMouseSpec
 {
@@ -211,6 +261,7 @@ struct Program
 };
 
 enum class OverrideMatchKind : std::uint8_t { Hash, BufferDescriptor, Texture2DDescriptor };
+enum class ShaderDuplicatePolicy : std::uint8_t { Reject, Cooperative, Overrule };
 enum class UnsignedComparison : std::uint8_t { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual };
 inline bool CompareUnsigned(std::uint32_t actual, UnsignedComparison op, std::uint32_t value) noexcept
 {
@@ -233,9 +284,9 @@ struct OverrideSpec
     bool shader = false;
     OverrideMatchKind matchKind = OverrideMatchKind::Hash;
     // Exact resource Usage/BindFlags/Format, independent of view format/content.
-    D3D11_USAGE usage = D3D11_USAGE_DEFAULT;
-    std::uint32_t bindFlags = 0;
-    DXGI_FORMAT resourceFormat = DXGI_FORMAT_UNKNOWN;
+    ResourceUsage usage = ResourceUsage::Default;
+    ResourceBind bindFlags = ResourceBind::None;
+    ResourceFormat resourceFormat = ResourceFormat::Unknown;
     bool hasFirstIndex = false;
     std::uint32_t firstIndex = 0;
     bool hasIndexCount = false;
@@ -250,8 +301,11 @@ struct OverrideSpec
     bool hasFilterIndex = false;
     float filterIndex = 0;
     std::int32_t priority = 0;
-    bool overrule = false;
+    ShaderDuplicatePolicy duplicatePolicy = ShaderDuplicatePolicy::Reject;
     BufferResizeRule resize; // creation-time only, never a draw action
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> originalPasses;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> meshPasses;
+    bool skinnedMesh = false;
 };
 
 struct ExecutionLimits
@@ -280,6 +334,8 @@ struct CompileRequest
     std::uint32_t maxResources = 8192;
     std::uint32_t maxCommands = 131072;
     std::uint32_t maxExpressionTokens = 1048576;
+    bool package = false; // require all loaded declarations, without a manual entry
+    HostGraphicsApi hostApi = HostGraphicsApi::Dx11;
 };
 
 namespace detail { class Compiler; }
@@ -299,13 +355,15 @@ class Plan final
     std::vector<ResourceInitializer> initialResources_; // ordered static Constants alias snapshots
     std::vector<ResourceSpec> resources_;
     unsigned outputAliasCount_ = 0;
-    std::vector<OverrideSpec> overrides_; // shader/match-kind/hash/priority/name ordered at Load
+    std::vector<OverrideSpec> overrides_; // kind/hash, then name (shader) or priority/name (resource)
     std::vector<ShaderRegexGroup> shaderRegex_; // canonical group-name order
     std::vector<Id> overrideIndices_;
     std::vector<Id> entries_;
     std::vector<FormatTextSpec> formatText_;
+    std::vector<ComputeSpec> computes_;
     std::vector<RenderTextSpec> renderText_;
     std::vector<DebugOverlaySpec> debugOverlays_;
+    std::vector<BackbufferShaderSpec> backbufferShaders_;
     std::vector<SoftwareMouseSpec> softwareMouse_;
     bool hideCursor_ = false;
     std::vector<std::uint8_t> nativeOnly_; // never reachable from any raster root
@@ -323,9 +381,11 @@ public:
     const auto& Overrides() const noexcept { return overrides_; }
     const auto& ShaderRegexGroups() const noexcept { return shaderRegex_; }
     const auto& Entries() const noexcept { return entries_; }
+    const auto& Computes() const noexcept { return computes_; }
     const auto& FormatTexts() const noexcept { return formatText_; }
     const auto& RenderTexts() const noexcept { return renderText_; }
     const auto& DebugOverlays() const noexcept { return debugOverlays_; }
+    const auto& BackbufferShaders() const noexcept { return backbufferShaders_; }
     const auto& SoftwareMouse() const noexcept { return softwareMouse_; }
     bool HideCursor() const noexcept { return hideCursor_; }
     bool NativeOnly(Id program) const noexcept { return program < nativeOnly_.size() && nativeOnly_[program]; }

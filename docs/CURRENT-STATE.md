@@ -1,10 +1,614 @@
 # F6 当前状态
 
+## 原神 NR 重构收尾已部署（2026-11-21，4744D887）
+
+原神用户已确认 `B0BF9909` 无可见人物拖影、效果优于旧「最终稳定」，其完整 NR 设置已归档。`4744D887` 与验收版的 NR 着色器字节码一致，在并行 MI 修复 `7D8DC1E7` 上只合入 NR 菜单整理和按需贡献读回。实验着色器没有可重复收益，未发版。合版通过 90 帧离屏回放及四路 MI 验证，已原位部署 `local/F6-ASI`，四条硬链接、原神 INI 已核对，无 `.next`。合版实机加载和显示延迟未测。[实测配置、性能对照与回执](F6-NR-CAMERA-HISTORY-20261121.md#原神实测通过的设置)
+
+## NR 场景亮度历史已原位部署（2026-11-21，1CE4CEE5）
+
+DX12 最终场景重构以半分辨率稳定 NR 相对原画的亮度，全尺寸单独验证人物移开后的遮挡。预设 A、大尺度光照 1.40 的同帧回放中，转镜远草亮度编辑波动降低 46%，新露地形及石面与当帧 NR 逐位一致；新露草仍有少量差异。相同 1600p 离屏负载，历史段 GPU 中位数从 10.19 降到 1.42 ms。`local/F6-ASI` 已核对，无 `.next`；游戏内人物拖影与端到端延迟待手测。[实现、对照与部署回执](F6-NR-COMPACT-LIGHT-20261121.md)
+
+## GIMI TBuffer 短视图修正已部署（2026-11-20，待实机）
+
+角色蒙皮不再要求原 TBuffer SRV 覆盖反射着色器声明的整个数组；仍校验真实格式、视图字节范围、所有权、代次、映射及写入覆盖。Release x64 `BC870399938575126E2B008ADECAE6031CE2C548BAE620724C4187285DB0AD1B` 通过四条 DX11 路线的 TBuffer、SO 范围与旧尾段隔离回归，共 8 项；旧 DLL 复现短视图拒绝。北京时间 14:24 原位更新 `local/F6-ASI`，安装位与原神缓存读回哈希一致；实机待验。详见[MI 实测记录](F6-MI-ROCKET-LIVE-20261119.md)。
+
+## NR 前移场景历史采样修订（候选，2026-11-19）
+
+场景历史重投影先检查深度，后检查双线性 tap 权重；零权重的远层 tap 也可能触发边缘降权，使有效同表面修正随亚像素移动变弱。现已先跳过零权重 tap，并重生成两个 DXIL 场景历史变体。未构建 DLL、未做前移回放或实机验收，因此远草明暗变化仍未确认改善，也未部署。见[问题与范围](F6-NR-FORWARD-EDGE-20261119.md)及[着色器生成回执](../build/shaders/evidence/nr-forward-edge-20261119/shader-receipt.json)。
+
+## NR 高光热调修复已部署（2026-11-19，989CBBFA）
+
+16:25 原位更新 `local/F6-ASI`。调整最终 Look 会让场景重构以当前编辑重新建立历史。真实预设 A 在同一段草地输入上分别以高光 0、2 输出了可分辨的亮部差异，放宽草层深度与严格设置重复组的远草波动接近。游戏新局的热调、草闪与人物拖尾仍待手测。[验证与对照图](F6-NR-LOOK-RESPONSE-20261119.md) · [部署回执](../build/nr-look-response-20261119/deployment-receipt.json)
+
+## NR 层数、颜色与重构职责检查（2026-11-19，F15CF291）
+
+`F15CF291` 于 15:04 原位部署。最终颜色／强度不会随模型层数重复混合；示例中的逐层同名旧键不生效。最终 Look 与逐层编辑器分开，场景时间重构不再复用最终高光上限。见[链路、验证与优化计划](F6-NR-CHAIN-OWNERSHIP-20261119.md)及[部署回执](../build/nr-chain-ownership-20261119/deployment-receipt.json)。
+
+## 加载滤镜导致 SR 断流的修复已部署（2026-11-19，ECD01848）
+
+原神 `78004` 在滤镜重载完成后失去新 SR 输出（2,282 次请求无输出，Present 继续）。修订版在托管滤镜于渲染中改变选中状态时，按实际滤镜 fence 收尾，只丢弃当帧滤镜结果，DLSS 继续读取当帧原色。Release `ECD01848` 通过真实 Neo、ReShade 和 DLSS 重载回归，17 次请求均交付当前输出，随后 MXAO 恢复使用当帧深度；完整 571 项目录也通过带深度的加载测试。部署会话从 `2C316422` 原位更新 `local/F6-ASI`，原 File ID 和四条硬链接保留，无 `.next`。用户手动新局待验收。[取证与验证](F6-BEFORESR-MXAO-20261118.md#加载滤镜后-dlss-sr-断流2026-11-19) · [部署回执](../build/filter-reload-sr-20261119/deployment-receipt.json)
+
+## 新增超分前滤镜与首次启用保存已部署（2026-11-19，2C316422）
+
+补齐 NiceGuy Lamps 和 iMMERSE ReLight 资源，沿用现有 qUINT SSR、MMJCelShader 和 DH_Anime 1.3；五项可从「加载全部滤镜」找到，默认关闭。F6 等待首次勾选后的运行时确认再保存，真核离屏验证一键启用、立即保存及新进程读回。`local/F6-ASI` 从 NR 版 `DE798BCA` 原位更新，保留 NR 修复、原 File ID 和四条硬链接，无 `.next`。合版通过三项滤镜 GPU 回归，游戏画面和性能待实机确认。[滤镜交接](F6-BEFORESR-MXAO-20261118.md) · [部署回执](../build/filter-shortlist-20261119/nr-merged-verified/deployment-receipt.json)
+
+## TAA、HUDless 与超分前回交降耗已部署（2026-11-19，D3E0F065）
+
+`local/F6-ASI` 由部署会话从 `572AE0D5` 原位更新，保留底栏帧率、MI 管线恢复和滤镜修复。复核原 File ID、四条硬链接及在位哈希，未生成 `.next`。崩铁 TAA 在共享路径下让 DX12 SR 直接读取槽内颜色、深度、运动向量；离屏 DLSS 两组连续性用例确认从第二次 Evaluate 起每帧省三次桥接复制，保留不兼容设备的上传路径。首次创建 DLSS 的耗时不再触发第二帧的额外历史重置。
+
+DLSSG 在禁用 HUDless 或光流 NR 路径上提前跳过 HUDless 上传和捕获。原神 BeforeSR 的桥接私有输入随 SR 输出一并归还 DX11，减少一次队列 signal/wait；游戏可见别名仍提前归还，50 ms 积压等待预算不变。合版通过 6 项 TAA、10 项 Neo／滤镜和 4 条 MI 路线，另有 10 组定向源码回归。实机加载、画面、FPS 和延迟待用户手测。[验证回执](../build/f6-bridge-copies-20261119/footer-bridge-verified/validation.json) · [部署回执](../build/f6-bridge-copies-20261119/footer-bridge-verified/deployment-receipt.json)
+
+## 底栏与帧率已部署（2026-11-19，572AE0D5）
+
+`local/F6-ASI` 从 `6C76BA7C` 原位更新，保留其 MI 和滤镜改动。底栏使用短读数，保存与关闭保持同行；源帧与 SDK 输出使用约 0.4 秒滚动统计，继续只消费已有观测。Release x64、18 组 ImGui 布局和点击、帧率突变及 FG 状态用例通过。四条硬链接与原文件 ID 保留，无 `.next`。下一局待确认实际加载、显示及滤镜预设读回。[验证](../build/footer-fps-20261119/verification.json) · [部署](../build/footer-fps-20261119/deployment-receipt.json) · [滤镜手测与候选](F6-BEFORESR-MXAO-20261118.md)
+
+## 滤镜预设修复与 MI 日记 46 已部署（2026-11-19，FFC05F5E）
+
+MI `EA2A3039` 先由部署会话原位安装；滤镜合版 `FFC05F5E` 保留该批 MI 改动，再原位覆盖 `local/F6-ASI`。当时四条硬链接与 File ID 保留，无 `.next`。滤镜预设可从面板或底部保存；真实 ReShade 核心确认待提交数值写盘后重开恢复。同一合版通过 10 项滤镜 GPU 回归和四条 MI 路线共 8 项验证。后续 `6C76BA7C` 合入 MI 管线恢复，原神当局核对见滤镜交接。REST 仅评估为崩铁、绝区零 UI 定位参考，未安装。[滤镜交接](F6-BEFORESR-MXAO-20261118.md#滤镜滑条预设与编译定义2026-11-19) · [部署回执](../build/filter-slider-20261119/deployment-receipt.json)
+
+## 植被修复、iMMERSE 汉化与 MI 合版已部署（2026-11-19，B12379DB）
+
+北京时间 09:51，`local/F6-ASI` 从 `7A197FC5` 原位更新至 `B12379DB`。合版保留 `96C46CE4` 的植被增量、MXAO 等待和 MI 布局修复，加入六项 iMMERSE 滤镜汉化与 MI 多 mip 纹理修复。通过 10 项 Neo/ReShade/DLSS GPU 回归、28 项 MI 回归和真实 ReShade 核心的预设保存重开检查。原文件 ID、四条硬链接和 14 项受保护文件均保持；相同字节的 `.next` 已清理。新局待验收中文菜单、MXAO 连续性、植被及 4 号位面部。[滤镜与交付记录](F6-BEFORESR-MXAO-20261118.md#immerse-汉化与植被合版2026-11-19)
+
+09:57 的原神 PID `49356` 已加载合版。至 10:01:27，8 组样本均确认两项超分前滤镜使用同帧深度并将结果交给 DLSS，仍记录三次等待超时。画面结果待用户反馈；MI 新诊断已交接给对应会话。
+
+## 原神 MXAO 等待与 MI 布局修复已合版部署（2026-11-19，8BB82A53）
+
+`local/F6-ASI` 已从 `F7A05327` 原位更新为 `8BB82A53`，四条硬链接、文件 ID 和现有预设保持，无 `.next`；保留已有 Astra NR 重构。托管 DX12 超分前滤镜在共享执行锁外等待上一批实际滤镜 fence，每批只等一次，等待预算 50 ms，超时保留本帧原色。等待中的帧仅在相关来源、设置或选中效果变更后撤销；被拒绝的竞争请求不会取消它。
+
+MI 合入 `11888159` 的输入布局生命周期修复。旧局 PID `64220` 在布局表占用 182/256 时停采（候选、匹配、执行均为 0）；新布局登记随 D3D11 对象存活，按捕获代次读取。最终同一 Release DLL 通过 10 项真实 Neo/ReShade/DLSS 回归与 40 项 MI 离屏回归，四条 MI 路线均验证了同时持有 320 个布局时的连续面部替换像素。
+
+合版后原神 PID `74472` 日志确认滤镜颜色有 7,201 个连续源帧交付 DLSS，抽样提交均匹配同帧输出和深度；后段仍记录一次 50.103 ms 的真实积压超时，随后恢复。游戏画面是否仍交替待确认。同局 MI 未再停采，目标 `60512E64` 仍无候选，待确认 4 号位何时出场及实际面部替换。[滤镜与部署记录](F6-BEFORESR-MXAO-20261118.md#原神滤镜等待与-mi-布局合版2026-11-19) · [MI 实机验收](../build/mi-layout-lifetime-20261119/live-acceptance.md)
+
+## 原神 MXAO 交替闪烁修订已部署（2026-11-19，F7A05327）
+
+用户手测 PID `59144` 时，无论 NR 开关，MXAO 与原色都交替出现。第 `2648–5686` 源帧均成功交付 SR 输出，只有 `1800/3039` 帧交付了滤镜颜色。离屏延后前一批滤镜的完成信号复现了后一帧走原色。新版在托管 DX12 BeforeSR 繁忙时等待同一实例的前一批滤镜，完成后录制当帧；空闲时不等待。合版含 Astra NR 重构和 MI 存活输入资源修复，已经原位部署并核对四条硬链接、12 项保护文件。真核积压探针、真实 MXAO 积压、Neo/F6/DLSS `10/10`、MI `36/36`、真实 NR 模型 60 帧回放已通过。实机连续生效及等待开销由用户手动新局核验。[验证与部署](F6-BEFORESR-MXAO-20261118.md#原神滤镜与原色交替2026-11-19)
+
+## 原神 MI 活对象上限修复已合版部署（2026-11-19，6F9F942C → F7A05327）
+
+`471E30DE` 实机 PID `68096` 从启动启用 MI，却在达到 4,096 个存活输入资源后停止捕获，匹配和执行仍为 0。旧 DLL 在原生和 interop 离屏负对照中复现同一停止原因。`6F9F942C` 移除输入对象计数上限，将缓冲区描述符规则移到计划加载时编译，保留实际字节预算、写入撤销和 GPU 退休检查。MI 修复已随 `F7A05327` 原位部署，合版通过全部 36 项 MI 离屏回归，四条路线均在同时持有 9,216 对纹理和 SRV 时完成面部替换像素验证。随后实机的下一处停采原因见上方布局登记记录。[断点、回归与交付](F6-MI-CLI-20261118.md#2026-11-19实机活对象上限与-mi-合版候选)
+
+## 原神 MXAO 普通启动加载修复已部署（2026-11-19，530EE69B）
+
+普通启动 PID `51728` 的五次相同启用请求反复切换预设，外部渲染目标另行编译；该局滤镜颜色交付为零。新版复用私有交换链的同格式工作缓冲，保留既有的未标注色彩模式，并让重复启用只打开 MXAO 参数。完整预设回放通过热启用、缺深度回退、保存重开与阴影读回；同一发布 DLL 通过 Neo/F6/DLSS 10 项和 MI 四路线 32 项。`local/F6-ASI` 已原位读回 `530EE69B`，保留四条硬链接，Neo 仍是 `6FAC1F11`。等用户手动测试新局和固定视角开关差异。[复现和验证](F6-BEFORESR-MXAO-20261118.md#普通启动的-mxao-加载修复2026-11-19)
+
+## 原神 MXAO 热启用与 MI 合版已原位部署（2026-11-19，471E30DE）
+
+以已装 `337F6E4C` 为底，`471E30DE` 让 F6 托管 DX12 滤镜使用独立队列，先完成预设和深度绑定再连接源帧，重载期间原始颜色直通。标准与反向深度的 ReShade 真核热启用、强制重绑、参数保存重开通过。最终同 DLL 的实际 Neo/F6/DLSS 10 项及 MI 四路线 32 项均通过。原位覆盖 `local/F6-ASI` 已核对 SHA、FileId、四条硬链接及 12 项保护文件，Neo 保持 `6FAC1F11`，无 `.next`。由用户手动新开原神，验证启用时持续出帧、同帧深度／DLSS 输出以及 MXAO 开关画面。[热启用验证与步骤](F6-BEFORESR-MXAO-20261118.md#471e30de-热启用修订)
+
+## 原神 MI 资源生命周期修复已合入（2026-11-19，71A89D43 → 471E30DE）
+
+旧版 `337F6E4C` 的普通启动局（PID `24272`）在 `03:35:14` 停在 `resource-ids`，比按 `4` 早 52 秒，匹配与执行均为 0。`71A89D43` 将资源和 SRV 的元数据交给实际 D3D 对象持有，写入撤销按对象归属，提交包仍按实际 GPU fence 释放。隔离 Release x64 与四路线 32 项 MI 回归通过；每条路线在 9,216 对纹理及 SRV 周转后都验证了面部替换像素。此改动已随 `471E30DE` 部署，尚未完成新局角色 MOD 验收。见[实机证据和合版保存点](F6-MI-CLI-20261118.md)。
+
+## 原神 MI 纹理快照预算修复候选（2026-11-19，BA07A101）
+
+`BA07A1015E83D39889BE07D7C93016BFD7298142AB07C96457B9E630FB01967D` 已通过 Release x64、四路线 16 项 MI GPU 用例和两项 MXAO SourceValues GPU 用例。纹理与非 IB 不再保存只用于创建哈希的字节；IB 仍保留索引窗口输入，真实写入仍撤销原内容。旧版 `BE563344` 在 128 MiB 对照中拒绝面部纹理，`BA07A101` 四路线均完成替换及 GPU 像素验证。移除了无读取者的 UAV 登记，并在 Present 记录全局捕获停止的首因和容量。该独立标识未部署；后续合版 `337F6E4C` 的首个停止点已在上文记录。见[验证和交接](F6-MI-CLI-20261118.md)。
+
+## 原神 MI 自主 CLI 后续：TIME 已修，实机仍被捕获器耗尽阻断（2026-11-18，BE563344）
+
+按本轮用户授权，与 F6 滤镜会话错峰完成管理员 CLI 启动、聚焦、入场、按 `4`、朝向相机与精确退出；未使用电脑控制技能。当前安装 **`BE5633442AF44B7B669AA36BEE73AB2A123DAA521D5D0181033B0FAA585637CC`**，Neo 保持 `6FAC1F11`，FileId、硬链接及 12 项保护文件保持，无 `.next`。最终 PID `45676`／FILETIME `134394805109437746` 实际枚举到该 DLL 路径和磁盘 SHA，退出 CLI、held process 和游戏 session 均确认正常结束，终态游戏数 0。
+
+DX11→DX12 的真实源 Present 现在持有 `NativePresentScope`，在第一次 interop copy 前执行 PRE，并按原始 Present／Present1 HRESULT 配对 POST；来源携带已认证游戏 HWND，隐藏交换链和 FG 输出不另造 PRE。无全局 `[Present]` 的 draw TIME 也使用同一真实快照。`86F37D9D` 及后续三轮实机不再出现 TIME 拒绝；最终日志 `timeKnown=true`。
+
+真实 PS-t0 暴露了另一项既有缺口：DEFAULT 纹理只登记元数据。现在允许写入覆盖完整、单 mip／单数组、仅 SRV、无共享等标志且带真实初始 CPU 数据的 DEFAULT 纹理复用创建哈希；原描述符与 CRC 算法保持，Update／Copy 立即撤销内容资格。RGBA8／BC7 的真实替换、写后原画恢复、无初始数据后上传仍拒绝，已在四条 DX11 路线上验证。不得把无初始数据对象的首次上传伪装为 `track_texture_updates=0` 的创建哈希。
+
+**MI 面部仍未验收。** 最终菜单仍为执行 0／匹配 0／隔离 0；入场前后捕获器明确变为 `captureExhausted=true`，随后 draw 计数冻结，而 Session 接受状态与 TIME 保持。末个未捕获纹理的创建原因是 `no-initial-data`，不是已证明的目标面部。CPU 快照接近 128 MiB；尚未记录首先耗尽的具体表／探测槽，不能把 CPU 预算直接认作全会话耗尽首因。后续需补齐资源登记生命周期、首次耗尽原因与真实上传内容见证，不能简单扩大池或放宽拒绝。
+
+`EC4FB602` 四路线 24 项最终有效宿主检查通过（其中 BC7 使用修正后的独立四项回执），旧版两个 DEFAULT 负对照失败符合预期；最终 `BE563344` 四路线 8 项 draw TIME／BC7 写入失效回归和两条 MXAO SourceValues GPU 回归通过。最终源码输入相对已核验的 1306 项清单只变更 Runtime、两项测试和生成日期头，未引入其他生产漂移。详见 [CLI 修复与验收边界](F6-MI-CLI-20261118.md) 与 [最终实机回执](../build/mi-native-pre-20261118/live-creation/receipt.json)。
+
+## 原神 MI 的 SR 恢复局：TIME／原生 PRE 拒绝（2026-11-18）
+
+F6 会话交接 PID `4812`／FILETIME `134394708090019578` 后，MI 会话核验隔离 CLI 加载 F6 `6A3941E3`＋Neo `6FAC1F11`，实际 SR／NR／SDK 输出已恢复。按 `4` 与朝向相机后，两次 MI 菜单均显示 `draw TIME requires this Session's authentic native Present PRE snapshot; complete tape rolled back`，仍为执行 0／匹配 0／隔离 0，MI 未通过实机验收。
+
+主会话与只读 Sol 复核本局冻结源码，确认 `Dx11wDx12SC` 的源路线只准备 Session，没有调用 MI `NativePresentScope::Begin`；包装层又排除 interop，绘制 TIME 的唯一 PRE 快照发布点因此未接通。共用文案仍不能排除其他条件同时失败。独立 Core observer 可在 `matched++` 前查询 TIME，0/0 不能证明面部入口已匹配。历史四路线 40 项矩阵没有 Present TIME 用例，也无直接 draw TIME 专项；现有 interop 宿主是真的 DX11→DX12，但关闭 FG，不代表本局活跃 SDK 输出及异线程。未运行新宿主、修改产品或构建部署，后续接入须保留真实源 PRE／POST 配对与所属线程／代次校验。
+
+结束前关菜单并只按一次 `F6`，Neo 颜色链已交回滤镜会话。精确停止 CLI 返回 0、游戏 session 退出码 0，进程确认退出，操作权已交还。见 [后续实测与证据](F6-MI-CLI-20261118.md) 和 [PID4812 回执](../build/mi-cli-test-20261118/sr-restored-4812/receipt.json)。
+
+## 原神 MI CLI 协作实测：组件已加载，仍为 0/0（2026-11-18）
+
+按本次用户明确授权，通过管理员 CLI 与 F6 滤镜会话错峰完成启动、精确聚焦、入场、按 `4`、短按 `S` 和精确结束。PID `37804`／创建 FILETIME `134394668464810547`，本局模块文件为 F6 `736ECA21`＋Neo `6FAC1F11`。两次菜单文字采样均为 `Loaded 1 exact component(s)`、执行 0／匹配 0／退休 0／隔离 0；没有复现旧输入 owner 隔离，面部贴图尚未验收。
+
+MI draw 入口独立于超分输入；本局无 SR 调用不能直接解释 0/0。现有证据不能区分未出现目标面部、资源哈希或原始管线元数据缺失，不据此盲改拒绝条件。精确停止 CLI 成功、进程与 FPS 宿主已退出，游戏记录退出码 1，未认定正常退出。六份保护配置 SHA256 保持；已交还滤镜会话操作权。本轮未改产品代码或部署，见 [MI CLI 实测](F6-MI-CLI-20261118.md) 和 [回执](../build/mi-cli-test-20261118/receipt.json)。
+
+## 原神超分前 MXAO 已在大世界运行（2026-11-18，BE563344 复测）
+
+安装 `BE563344` 后已补做实机回归：PID `28356` 确认进大世界后有 4 对同帧滤镜提交与 DLSS 输出交付，其中 2 对在按 `4` 后；CLI 与游戏均正常退出。格式与当帧深度验证仍通过。本局未重做开关像素对照，详见[合版复测](F6-BEFORESR-MXAO-20261118.md#be563344-合版复测)。
+
+测试便携版已原位部署 F6 `DCC10210`，Neo 保持 `6FAC1F11`。原神 PID `51252` 通过 CLI 入场，使用独立 INI 显式选择源数值模式；同帧真实执行 Launchpad、MXAO，绑定当前深度并由 DLSS 读取回写后的颜色。大世界源帧 `6379` 和重新开启后的 `17022` 均有输出交付回执；CLI 正常退出。两条 DX11 路径共 7 项 GPU 回归通过。普通启动保留原预设，F6 托管模式不需要启动器注入 HoYoShade，`Home` 不弹面板。[开启步骤与复测](F6-BEFORESR-MXAO-20261118.md)
+
+## 原神 MI 键盘采样与绘制所有权：已原位部署（2026-11-18，92873F1E）
+
+PID 47100 的截图显示 `Unsupported: GIMI input frame/owner changed; reload required`。该局日志确认 `Dx11wDx12SC` 源路线和 DLSSG 物理输出菜单，未记录触发拒绝时采样线程与绘制线程的配对，也不能确认是否发生了 HWND 变化。旧版任一条件不符都会停止整个 MI 会话。
+
+菜单线程只提交当前已选原生 Present 窗口根的键盘快照；按键事务由原渲染所有者在无开放绘制或 Present 事务时处理。无关窗口不参与，切换来源或窗口时丢弃旧快照，首个有效采样只同步按住状态，不重放旧按键。键盘采样被拒或积压不再禁用贴图匹配，GPU 所有权和退休条件不变。
+
+`local/F6-ASI` 已从 `767EEC24` 原位更新到 `92873F1E`，FileId、4 条硬链接和 6 份配置保持，无 `.next`。Release x64、217 项捕获路由检查、246 项按键解释器检查、两项负对照、同 DLL 四条 DX11 路线 40 个离屏用例及 90 帧 NR HDR 回归通过。离屏 interop 不等于实际 DLSSG 菜单路线；新局加载、面部贴图和计数仍待复测。[交付回执](../build/mi-input-authority-20261118/delivery-receipt.json)
+
+## 原神 MI 资源写入争锁：合版已原位部署（2026-11-18，767EEC24）
+
+PID 51808（`20261118-124947_YuanShen_51808`）在 `Dx11wDx12SC` 路线第 49395 行记录 `firstLoss=resource-write-contention`，匹配与执行均为 0。旧原因码无法区分正确即时上下文的 GPU 缓冲区争锁和非授权上下文写入，也无法确定具体 DX11 API。
+
+新版本将授权即时上下文内能够定位到对象的争锁统一为单资源失效，包括 GPU 缓冲区。实际写入照常转发；该对象不能再承载 MI 内容读取、SO 目标租约或生产者凭据，已准备事务需重新验证。错误上下文或线程仍隔离并记录所有权错误，命令列表和已提交 GPU 所有者的退休规则保持。
+
+从 `B82BB5C8` 的冻结源码合入，保留 NR 重构降耗。最终 DLL 通过 Release x64、203 项捕获路由检查、四条 DX11 路线 32 个 MI 离屏用例，以及压缩 Auto HDR NR 90 帧测试；两项回归负对照和 TAA/MI 写回也通过。用户手动退出后，已将 `local/F6-ASI` 从 `B82BB5C8` 原位更新到 `767EEC24`，保留 FileId、4 条硬链接和 6 份配置，无 `.next`。新局加载、面部贴图和计数仍待实机确认。[交付回执](../build/mi-resource-write-contention-20261118/delivery-receipt.json)
+
+## 原神 NR 重构降耗：已原位部署（2026-11-18，B82BB5C8）
+
+基于 `2277DFC6` 保留 MI 流输出等修复，只合入本轮 NR 源码和字节码。RTX 4060 Laptop 的合成重构 dispatch，在原神对应的 2048×1280 工作尺寸夹测中为 `13.277 → 7.981 → 12.280 ms`（旧／新／旧），不代表端到端延迟。Look 1.40、FileId、4 条硬链接和 6 份配置保持，未留下 `.next`。同一最终 DLL 的压缩 HDR 90 帧通过，Vulkan 字节码不变。固定模型输入回放的草区波动与旧版接近，草闪和游戏延迟仍待同场景新局复测。[验证细节](F6-NR-RECONSTRUCTION-COST-20261118.md) · [部署回执](../build/nr-reconstruction-cost-20261118/delivery-receipt.json)
+
+## 原神 MI 流输出记账争锁：修复已原位部署（2026-11-18，2277DFC6）
+
+PID 51308（`20261118-122610_YuanShen_51308`）在 `Dx11wDx12SC` 路线第 53693 行记录 `firstLoss=stream-binding-contention`，当时匹配与执行均为 0。日志没有记录持锁线程或真实绑定槽，不能将检测线程认作触发线程。
+
+真实 `SOSetTargets` 返回后，若正确即时上下文的 SO 记账争锁，只使 SO 游标、旧写入凭据和已准备绘制失效。普通绘制按实际空 SO 槽继续验证；非空且未认证的绑定保持原绘制。显式偏移加后续合格写入才能重新建立生产者凭据，append 不能恢复丢失的游标。命令列表、错误上下文／线程和部分提交隔离仍生效，提交资源继续按原有 GPU 退休条件留存。
+
+Release x64、197 项捕获路由检查、两个负对照、TAA/MI 写回，以及四条 DX11 路线同 DLL 的 32 个离屏用例通过。`local/F6-ASI` 已由 `FF0FB5DC` 原位更新到 `2277DFC6`，保留原 FileId、4 条硬链接及 6 份配置，无 `.next`。尚未验收新局加载和沃雅妮莎正脸，见 [交付回执](../build/mi-stream-contention-20261118/delivery-receipt.json)。
+
+## 原神 MI Map 跟踪争锁：修复已原位部署（2026-11-18，FF0FB5DC）
+
+PID 45612（`20261118-120544_YuanShen_45612`）F6 日志第 40025 行在首个匹配前记录 `firstLoss=map-tracking-contention`。该日志不能区分 Map 起始、失败清理或 Unmap 收尾，也不能认定哪条线程持锁。
+
+同一即时上下文内，能精确定位到普通资源的 Map／写入记录缺口只使该对象在本捕获代次内不可用，并使已准备的光栅事务重新验证；不重新使用旧内容，也不阻止无关资源继续参与匹配。不透明命令列表、错误上下文和 GPU 写入生产者仍按原有捕获隔离规则处理，已提交的所有者及真实退休条件不变。
+
+Release x64、175 项捕获路由检查、TAA/MI 写回和同 DLL 的四条路线 32 个离屏用例通过。`local/F6-ASI` 已由 `DCB9DACF` 原位更新到 `FF0FB5DC`，原 FileId、4 条硬链接和 6 份配置不变，无 `.next`。实机待复测，见 `build/mi-map-contention-20261118/delivery-receipt.json`。
+
+## 原神 MI 常量快照争锁：上一修复版（2026-11-18，DCB9DACF）
+
+PID 17924（`20261118-114611_YuanShen_17924`）的 F6 日志第 42531 行确认 `firstLoss=constant-write-contention`，匹配和执行均为 0。该原因由五处 CPU 快照尝试共用，无法从日志区分具体 API。现在这些尝试争锁失败只留下不可读的常量快照；前置写入失效记录、真实覆盖丢失后的隔离和已提交资源留存不变。动态常量须等原始 `Unmap` 返回并结清映射记录后才发布。
+
+Release x64 构建通过；同 DLL 四条路线 32 项离屏用例、137 项捕获路由检查和 TAA/MI 写回检查通过。旧 DLL 的动态常量绘制对照失败，新版逐帧读到预期值。`local/F6-ASI` 已由 `F780315E` 原位更新到 `DCB9DACF`，原 FileId、4 条硬链接和 6 份配置不变，无 `.next`。实机待用户复测沃雅妮莎正脸与 MI 匹配／执行计数；回执位于 `build/mi-constant-contention-20261118/delivery-receipt.json`。
+
+## 原神 MI 运行中隔离：上一诊断版（2026-11-18，F780315E）
+
+PID 27252 的沃雅妮莎面部入口已通过会话准入，但在第一次匹配前进入运行中隔离。该局只在菜单显示隔离状态，日志没有留下具体首因；不能把上一局的 `creation-hooks` 准入拒绝当成本局根因。
+
+诊断版基于 `9B5A087B` 并保留 NR 草丛改动。每个会话首次因捕获覆盖丢失而隔离时，菜单显示 `firstLoss` 的原因，日志另记录 PID、捕获和会话代次、路由槽、检测线程、会话线程及匹配／执行计数。检测线程不一定是引发丢失的线程。四条 DX11 路线共 24 个离屏用例和 104 项捕获路由检查通过，隔离和已提交资源留存规则不变。这是诊断版，不是实机贴图修复。
+
+用户手动退出后，`F780315E` 曾原位覆盖 `local/F6-ASI` 的 `9B5A087B`，保留原 FileId、4 条硬链接和 6 份配置。随后在 PID 17924 获得上述首次隔离原因。诊断版部署回执位于 `build/mi-runtime-loss-20261118-032433/deployment-final.json`。
+
+## NR 草丛重构：已原位部署（2026-11-18，9B5A087B）
+
+`local/F6-ASI` 已部署 **9B5A087B**，保留上一版 `E369798C` 的 MI 创建覆盖修复。Look 1.40 不变；真实模型离屏回放中，固定与运镜的草区波动分别降 7.0% 和 7.8%，新露石面改变量分别降 36.3% 和 16.9%。通过 30,120 项 WARP 检查、压缩 HDR 90 帧和 Vulkan 字节码一致性。硬链接与配置不变；实机闪烁、同叶细节与延迟待验收。见[草丛验证](F6-NR-GRASS-20261118.md)。
+
+## 原神 MI 的 DX11 状态重置修复（2026-11-18，DED91DDF）
+
+`local/F6-ASI` 已原位部署 `DED91DDF`。`ClearState` 现在只清除对应即时上下文的流输出绑定记录，保留已观测的资源创建历史。MI 无法加载时，日志分别记录创建钩子、上下文覆盖、覆盖丢失和容量耗尽。新 DLL 通过三游戏 26 个离屏用例和 95 项捕获路由检查。原神真实贴图在原生和 wrapped DX11 中都通过状态重置后的四帧像素对照。实机待验收。详见 [F6 交接](F6-HANDOFF.md)。
+
+## 原神 GIMI 真实组件：上一部署基线（2026-11-18，49BBEC03）
+
+`local/F6-ASI` 为 **49BBEC03**。原神的原 `d3dx.ini`、Core 和 Vodyanitsa MOD 已整包编译，面部贴图入口在同 DLL 的两种离屏 DX11 路线上加载原版 DDS、匹配、绘制并通过像素对照。82 个同 DLL 用例通过，保留 `90C4450A` 的 NR 草丛源码、现有 FileId、4 条硬链接和 5 项配置。只有原神这个 MI 组件进入游戏验收；实机加载和正确性仍待确认。崩铁继续补实际 Dispatch 的 CS 绑定，绝区零继续补 TTLib 的动态视口。[验收步骤和交付记录](F6-MI-VODYANITSA-20261118.md)。
+
+## NR 草丛光照稳定：已合入当前版本（2026-11-18，90C4450A）
+
+**90C4450A** 在 852A7236 上为实验重构增加稀疏覆盖层的光照重投影，改动已保留于 49BBEC03。运镜草地回放亮度 RMS 0.02281 → 0.00581，最终稳定为 0.00745；新露石面误差分别为 0.00146、0.00167、0.02512。该回放注入已知 NR 波动；不是游戏实测。90C4450A 的 Release、30119 项 WARP 检查、生产 DXIL 和压缩 HDR 宿主通过；Vulkan 字节码不变。原 FileId、4 条硬链接和 5 项配置哈希保持。详见[草地验证](F6-NR-GRASS-20261118.md)。
+
+## MI 公共计算与读回：已原位部署（2026-11-18，852A7236）
+
+**852A7236** 已由保留其 MI 改动的 90C4450A 接替。852A7236 Release x64 构建通过，同一 DLL 通过 78 个离屏宿主；其中绝区零原版血条在原生和互操作 DX11 均验证了 1 至 3 名角色、连续帧清零和新鲜读回。原 FileId、4 条硬链接和 5 项配置哈希保持。完整公共回归未运行，新局加载、画面和耗时待验收。
+
+三份原始 `d3dx.ini` 均可导入；当时的 GIMI 重复 shader hash 编译阻塞已由 49BBEC03 解决。SRMI 通用 `cs-t0` 和 ZZMI 动态视口仍未闭合。见 [MI 计算交付](F6-MI-COMPUTE-20261118.md)。
+
+## NR 光照历史准入重写：已合入当前部署（2026-11-18，A3FFC7D5）
+
+原神 PID 40680 的上一轮对比未通过，NR 重构仍不及最终细节稳定。A3FFC7D5 拆开光照与细纹理的历史准入，并改用组共享源样本缓存。转向夹具光照 RMS 下降 83.2%，1600p 离线 dispatch 中位 38.664 → 21.555 ms。4 条硬链接与配置已核对，新局画面和耗时待验收。详见[准入重写证据](F6-NR-LIGHTING-ADMISSION-20261118.md)。
+
+## NVFP4 精选合版：已原位部署（2026-11-17，73A73B55）
+
+**73A73B55／33,653,248 B**：以A992完整光照保存点精选NVFP4与已完成TAA输入时间修改，保留MI按键、世界相机和HDR／AutoHdr；1976输入＋37静态库＋2生成头零漂移、Release exit0。接收审查发现的未就绪层早退状态遗漏已修：准入前移至颜色／导引／timer处理之前，12场景30检查和旧位置负控通过。
+
+最终同DLL20／20宿主、16套定向公共检查及82真实DXBC检查通过；完整shared明确跳过。92权重／内核306.6MB已接到既有4个DLL加载位置，368路径SHA一致，原FileId／4条DLL硬链接／5项即时配置状态保持。本机4060仅证明新模型4/16/15拒绝且written=false；RTX50正向、游戏加载／画面／性能未验收，未改模型选择。详见[最终集成](F6-NVFP4-INTEGRATION-20261117.md)，总回执build/nvfp4-integration-20261117/delivery-receipt.json。
+
+## NR 光照与细节分离候选：已原位部署（2026-11-17，A9925EB8）
+
+**A9925EB8／33,425,408 B**，在175C0E71完整保存点合入独立光照历史，保留MI按键／世界相机／HDR。光照与细节分开稳定，严格深度／运动／原画拒绝保持，启动去偏／软拒绝样本量及材质边缘修订；每源帧完整模型，无逐帧Reset。光照使用4倍细节窗口、最多1秒，菜单已说明。名义基础88B/工作像素，实际512MiB预算与真实queue/fence/Reset退休保持。
+
+1951输入＋37静态库＋2生成头零漂移，Release exit0；30097生产HLSL、27生命周期、987物理DXIL及最终同DLL33宿主通过，保留246按键／8618语言检查。受控内部区域光照误差相对旧重构下降93.4%～98.8%，不是游戏百分比；窄图边界及旧mtime构建失败回执保留，10CF未部署。原FileId／4硬链接／5项即时配置状态保持，完整shared明确跳过。**游戏新局加载、闪烁／拖影／性能仍待用户手动验收**；模型权重与内部状态未修改。详见[光照修订](F6-NR-ILLUMINATION-HISTORY-20261117.md)，总回执build/nr-lighting-repair-20261117/delivery-receipt.json。
+
+
+## UnityUpscalerBridge REA：TAA 时间历史已吸收，未部署（2026-11-17）
+
+已用隔离 REA／Ghidra 反编译用户提供的 0.4.4，提炼成功输入时间、HUDless 捕获时点与 Unity PlayerLoop Reflex 设计。F6 新增会话内 TAA `FrameTimeDeltaInMsec`，仅在当前输出回执成功后推进时间锚点，长暂停／源帧断续时 Reset；13 项时间检查及四组相关测试通过，隔离 Release x64 exit0。未安装 ASI、部署或实机验收。原神旧局等待渲染管线、崩铁旧局缺 IL2CPP 导出，暂不能替换现有外桥／TAA；HUDless 和 Reflex 没有新增接入。来源、精确补丁与验证边界见 [REA 吸收记录](F6-UNITY-BRIDGE-REA-20261117.md)。
+
+## TAA 大世界／HDR 自动修订：已原位部署（2026-11-17，175C0E71）
+
+175C0E71／33,396,224 B，基于期间已交付78C70FC3完整MI按键保存点，保留9项并行输入，仅叠加本轮11项修改。1949输入＋37静态库＋2生成头零漂移，Release exit0；FileId／4硬链接／5项即时配置状态保持。
+
+绝区零相机校验改为元素级float32后向残差，保留资源与投影拒绝；崩铁仅对完整0835字节、角色及实际R11视图声明scene-radiance HDR intent，generic仍unknown、效果域仍SourceValues。最终同DLL13／13宿主、12564公共检查及82真实DXBC检查通过；完整shared明确跳过。未捕获绝区零后期失败CB；NR Auto宿主采用显式源契约，不能替代游戏UI关开验收。两游戏画面／性能及加载仍待手动新局验收。[修订报告](F6-TAA-WORLD-HDR-20261117.md)，总回执build/zzz-world-nr-20261117/rebase-mi-input/delivery-receipt.json。F5上游NVFP4仍由另线同步，本版未包含。
+
+## MI 公共按键处理已原位部署（2026-11-17，78C70FC3）
+
+**78C70FC3／33,393,152 B**：已原位部署，原 FileId／4 硬链接／5 项即时配置状态保持，基于 8CBC5316 完整保存点，1949 输入＋37 静态库＋2 生成头零漂移，Release exit0。
+
+移除 GIMIv8 名字／文件／固定四键限制，由公共声明表处理键盘组合键、多值／多变量 cycle、smart／wrap、条件及 Core／MOD 输入范围；焦点／菜单屏蔽、配对准入、locked 和变量／边沿／游标整体回滚保留。246 输入、8618 语言、40 adapter、186 文本 GPU、68 状态检查和最终同 DLL **118／118 合成宿主**通过，独立复核两项 P2 已修，最终具体缺陷 0。
+
+完整 Core／整包仍未支持；SRMI 已越过 Key 拒绝，当前缺宿主 `$costume_mods`，ZZMI 仍缺真实 compute／store／位运算链。物理游戏输入、加载、画面／性能未验收；完整 shared 明确跳过，无需重复空 MI 测试，独立 NR／FG 问题保留。详见[按键交付](F6-MI-INPUT-20261117.md)、[ZZMI compute 合同](F6-MI-ZZMI-COMPUTE-CONTRACT-20261117.md)，总回执 build/mi-input-20261117/delivery-receipt.json。
+
+## NR 光照闪烁：模型状态对照已完成，未部署修复（2026-11-17）
+
+用户确认20-46-26录像“仍明显闪烁”，补充主要是大尺度光照，重构有效但不足；BED画质验收未通过。隔离实测使用D119与当局同SHA模型：冻结真实颜色/深度/运动后，连续161次输入相同而模型原始输出161次不同；逐次Reset对照完全相同。仅一次Reset后仍恢复波动；普通微小变化输入下逐次Reset反而增加输出波动，不能作为产品修复。九个诊断宿主通过，仅为平面受控证据；未改生产代码或部署，保留并行8CBC5316。详见[模型光照调查](F6-NR-MODEL-LIGHTING-20261117.md)，总回执build/nr-model-lighting-20261117/receipt.json。
+
+## MI 三游戏公共入口与基础契约已原位部署（2026-11-17，8CBC5316）
+
+**8CBC5316…／33,387,520 B**：已原位部署，原FileId／4硬链接及5项即时配置保持。基于BED9894C并精选保留D1197720的TAA置灰修改；1948输入＋37静态库＋2生成头零漂移，Release exit0。
+
+Runtime／菜单按真实exe共用三游戏入口，面板名MI、兼容schema不变；全局声明统一解析并保留locked写权限，持久化按游戏隔离且跳过locked；文本按声明执行SRC_ALPHA／ONE混合，真实context／fence及状态恢复保持。
+
+最终同一DLL **112／112实际合成宿主**，8618语言／40adapter／185文本GPU／68状态／6361本地化检查通过。原神GIMI、崩铁SRMI、绝区零ZZMI完整Core仍未支持：当前首缺口分别宿主变量、Key契约和UAV store，均compiled=false／executed=false。完整shared明确跳过，真实游戏MOD／画面／性能未验收。此前PID15028“未发现异常”仅为空MI合版稳定性回归，FG Off+retain旧错误及NR画质反馈保留。[交付报告](F6-MI-MULTIGAME-20261117.md)，总回执build/mi-multigame-20261117/delivery-receipt.json。
+
+## 崩铁 TAA 常驻控件已原位部署（2026-11-17 20:49 +08，D1197720）
+
+用户手动退出后重试既有入口，D1197720／33,382,400 B已原位覆盖既有local/F6-ASI，完整SHA已核对；原FileId／4硬链接／5项即时配置SHA保持。与已安装候选完全相同的.next已清理，桥仍A845117D。TAA自动替换下FG／NR强制常驻置灰，保留原配置和最新MI／NR修订；既有Release／6361本地化检查通过，新局菜单显示及游戏效果仍待用户手动验收。回执build/taa-residency-ui-current-20261117/deployment-final.json。下方待替换记录为历史。
+
+## 审查线更新：第八批0bd40fa待精选集成（2026-11-17）
+
+第八批精简提交／父提交、推送及验证回执已核对，候选5DF1039C完整SHA一致；该隔离DLL未部署。38源码净减241行，报告中的Release／9套回归／77生产检查／947导出一致为审查线证据，接收会话未重跑。后续从当前完整保存点精选集成，核对前序后端／第七批依赖并保留MI／NR／TAA；当前安装仍D1197720，无.next。详见[第八批报告](F6-DEAD-CODE-CLEANUP-8-20261117.md)和build/dead-code-8-handoff-20261117/receipt.json。
+
+## 历史：FSR 桥交接核对／TAA 置灰重合版待替换（2026-11-17）
+
+FSR桥A845117D／1,285,632 B与部署回执和源码8984af89一致；通知中的F6为当时12031ACF，当前已由并行NR修订推进为BED9894C／33,376,256 B。桥与F6的游戏联合效果、HUDless最终来源仍待验收。
+
+当前完整保存点缺少此前TAA置灰三项界面修改，故按原用户需求保留最新MI／NR后重新合入，生成D1197720／33,382,400 B；Release exit0、6361本地化检查通过，1943输入＋37静态库零漂移。目标DLL被实际占用，D119已验证暂存.next，**安装仍BED9894C**；原FileId／4硬链接／5项即时配置SHA保持，桥A845身份保持。旧7844候选已被本轮取代，不能回填旧版。用户手动退出后运行build/taa-residency-ui-current-20261117/Deploy-Current.ps1。详见[TAA交付](F6-TAA-RESIDENCY-UI-20261117.md)和build/fsr-bridge-handoff-20261117/receipt.json。
+
+## NR 重构移动噪声修订已原位部署（2026-11-17，BED9894C）
+
+用户补充原神 PID69628／20-21-27 录像，确认此前仍有闪烁，旧版画质验收未通过。本轮修复移动结构上的亚像素历史限制导致降噪失效：从已验证原画／NR邻域估计各通道信号，补偿可信插值损失，再进行时域降噪。沿用细节保留深度／运动及用户翻转选项；严格拒绝与真实queue／fence退休保持，无新纹理、dispatch或等待。
+
+最终 **BED9894C…／33,376,256 B** 已原位覆盖既有 local/F6-ASI；原FileId、4硬链接及5项即时配置SHA保持，无.next。基于期间已部署12031ACF完整MI保存点合版，1943输入＋37静态库＋2生成头零漂移，Release exit0，保留并行MI／Reflex／FG／模型修改。
+
+同一最终DLL **20／20宿主**通过，生产HLSL13581、26生命周期及物理生产DXIL329检查通过；17Hz结构叠加噪声测试中，移动交替噪声误差比约0.01522、随机噪声约0.3357，均为合成结果。先前TAA首帧失败负控及回执保留；最终继承MI保存点宿主自身GPU预热完成同步，未放宽产品Busy或逐帧断言。完整shared明确跳过。**新候选的游戏加载、闪烁改善、残影和性能仍待用户手动验收。** 详见[F6 NR稳定性修订](F6-NR-RECONSTRUCTION-STABILITY-20261117.md)，总回执build/nr-reconstruction-severe-20261117/delivery-receipt.json。下方为历史阶段。
+
+## MI 有序执行候选已原位部署（2026-11-17，12031ACF）
+
+**12031ACF…／33,373,184 B**：已原位部署，原 FileId／4 条硬链接及5项即时配置SHA保持。保留期间并行6321ECD3的NR移动细节、皮肤／AutoMask、FG身份和Reflex修改；1943输入＋37静态库＋2生成头零漂移，干净生产编译及最终重链接exit0。
+
+单一VM采用有界Frame／PC／调用栈，在真实效果／原始边界后继续求值；语义journal按成功前缀提交，同一retained packet追加owner，新参数reader只追加上传，真实所属context／fence退休和partial quarantine保持。后段拒绝不重放原draw。
+
+最终同一DLL **48／48实际图形宿主**、8540语言＋40 adapter及85输出观测检查通过；正常有序query均after effect，后段失败保留前缀像素，TAA／NR／HDR／压缩回归通过。完整shared明确跳过。**本版游戏加载／画面／性能、完整三游戏Core及Rocket整包仍未验收／未完成**；此前PID73040空MI“未发现异常”仅为常规回归，不覆盖独立NR画质反馈。详情见[F6 MI有序执行报告](F6-MI-ORDERED-20261117.md)，总回执build/mi-ordered-20261117/delivery-receipt.json。
+
+## 崩铁 TAA 常驻控件置灰：已构建，待替换（2026-11-17，7844ECB2）
+
+按用户最新要求，TAA 自动替换模式下将“强制 FG 常驻”和“强制 NR 常驻”置灰，添加中英文原因提示；保留配置和原有非 TAA 可用条件。以已部署6321完整保存点仅改3项界面输入，Release exit0，本地化6361检查通过。目标DLL实际被占用，7844ECB2候选已验证写入同目录.next，**安装DLL仍为6321ECD3，尚未原位替换**。原FileId／4硬链接／5项即时配置身份保持。用户手动退出后重跑同一部署入口；游戏内显示待验收。详见[F6 TAA常驻控件交付](F6-TAA-RESIDENCY-UI-20261117.md)。
+
+## 皮肤结构与运行反馈合版已部署（2026-11-17，6321ECD3）
+
+**6321ECD3…／33,367,040 B** 已原位覆盖既有 local/F6-ASI；原 FileId、4 条硬链接、5 项即时配置身份保持，无 .next。基于期间并行已部署 C485253F 完整保存点，保留 NR 移动细节、MI／HDR／Look 后精选合入本轮修复；1943 输入＋37 静态库＋2 生成头零漂移，Release exit0。
+
+模型皮肤结构依赖同层 AutoMask；编辑时同步启用，保存／切页／关闭统一提交 pending。只查看页面不改写已有数值。最终同一 DLL 实际物理 GPU 测试：mask-on 1～20 全整数、mask-off 1／2／5／10／20、重复及崩铁预设，共31；另 HDR／压缩三种状态3、原生DX11 SR Hook4，共38支持路线通过。崩铁预设20相对2的平均RGB差0.042473／最大0.316650，完整像素及对比图已保存；这是离线人像模型响应，不是游戏人物验收。
+
+修复FG输出观测的虚基类身份不一致；原神auto压缩所读局实际关闭，新增实际pack／model／unpack记录。Reflex设备／重入／并发修复已合入，**没有证明GPU前等待或游戏延迟降低**。实际ImGui25、输出观测85、shader13556、生命周期26等通过；原生DX11 HDR NR未执行，失败回执保留，不计入通过。完整shared及游戏加载／像素／性能待验收。详见[交付报告](F6-SKIN-REFLEX-FEEDBACK-20261117.md)、build/reflex-scene-feedback-20261117/delivery-current.json。
+
+已收到并行SR后端线9f0962c／1cbd3be交接；其8CCD18AF独立候选未部署，未纳入本轮6321合版。后续须以当前完整保存点精选集成，不直接覆盖该候选DLL。下方各部署为历史时点。
+
+## NR重构移动细节修订（2026-11-17，C485253F）
+
+**C485253F…／33,336,832 B**：已原位覆盖既有 local/F6-ASI；原 FileId、4 条硬链接和 5 项即时配置 SHA 保持，无 .next。保留并行DADD1CF7的MI精确比较修改，1937输入＋37静态库＋2生成头保存点零漂移，Release exit0。
+
+用户首版崩铁PID65164转视角闪烁、原神PID73040三模式对比效果不佳，已记为未通过。修订重复双线性反馈对移动细节的累积平滑，按已验证原画／NR结构限制亚像素历史贡献；历史拒绝播种fresh，保留深度／运动拒绝及原有配置。未增加纹理／dispatch／等待。
+
+24移动合成场景保留93.43%—97.06%对比，最坏波动2.01个百分点；默认正向3组从首版49.6%—59.6%提升到96.89%—97.06%。生产HLSL13556检查、26生命周期case、2旧缺陷mutation、物理生产DXIL329检查及最终DLL20宿主通过；完整shared显式跳过。**新候选游戏画质／加载／性能待用户下一次手动复验。** [详细反馈与交付](F6-NR-RECONSTRUCTION-MOTION-20261117.md)，总回执build/nr-reconstruction-pan-20261117/delivery-receipt.json。下方按各历史时点理解。
+
+## MI 精确比较候选合版已原位部署（2026-11-17，DADD1CF7）
+
+当前 **DADD1CF7…／33,337,856 B** 已原位覆盖既有 local/F6-ASI；FileId／4 条硬链接／5 项即时配置身份保持，无.next。检测并行 NR 重构 4B6D0AC3 后，以其完整保存点隔离合入本轮 6 项生产及 4 项测试输入；1937 输入＋37 静态库＋2 生成头零漂移，Release exit 0。保留 NR／HDR／Look、TAA 和已部署 MI 参数。
+
+表达式解析独立成纯语言模块，共享诊断；`===/!==` 按 float32 位模式比较，`null` 为负零，保持资源 filter、Unknown 回滚、eager 逻辑和 native PRE／POST 准入。仅两个解释器 TU 使用 Precise，语言 suite 用优化精确浮点验证。最终同一 DLL **44／44 实际宿主**、8500＋40 公共检查通过；HDR 90 帧开／关 87 帧有实际贡献，压缩重构执行确认。完整 shared 明确跳过。
+
+用户上一版 PID98928 反馈“未发现异常”，已存档；FG Off+retain 状态错误恢复但未修复，空 MI 输入不证明 MOD 效果。**本版游戏加载／画面／性能尚未验收，完整三游戏 Core 仍未支持。** 固定 Core 复查原神已越过资源比较拒绝，仍缺宿主依赖；星铁 RenderText、绝区零 locked 等缺口保留。无需反复测试相同空输入基线。[交付报告](F6-MI-EXPRESSIONS-20261117.md)，总回执 `build/mi-expression-20261117/delivery-receipt.json`。下方部署按各历史时点理解。
+
+## NR重构(实验性)已原位部署（2026-11-17，4B6D0AC3）
+
+当前 **4B6D0AC3…／33,337,856 B** 已原位覆盖既有 local/F6-ASI；FileId／4条硬链接／5项即时配置身份保持，无.next。保留并行已部署8AA915E5的MI动态参数19项差异，精选合入ResolvedScene网格与完整unpack条件；1935输入＋37静态库＋2生成头保存点零漂移，Release exit0。
+
+神经渲染 → 多帧NR复用 新增 **NR重构(实验性)**，默认关闭。对有符号NR修改量做保边空间滤波、严格深度/运动/原画拒绝、短历史重构与Antilag；每源帧完整模型，关闭恢复旧复用设置。支持DX12及DX11→DX12、HDR和已完成unpack的压缩输出；Vulkan保留既有功能，本实验不支持。基础历史56B/工作像素，继续执行512MiB预算与真实queue/fence/Reset退休。
+
+同一最终DLL **20/20宿主**通过；WARP生产函数13484检查＋2项mutation、26个历史生命周期case、物理NVIDIA生产DXIL329检查通过。随机噪声MSE降低89.69%，稳定单像素线对比保留99.69%，突变第二源帧误差0.0008008；均为合成测试。HDR相同90帧输入开/关87帧有实际RGB差异，alpha/source保持。完整shared回归显式跳过。
+
+**游戏画质、残影、耗时和新局加载身份仍待用户手动验收。** 建议首次使用默认0.85/0.45/100ms/0.75；拖尾缩短历史或提高响应，偏软降低空间降噪。未修改启动器/profile或操作游戏。详见[实现与验收边界](F6-NR-RECONSTRUCTION-20261117.md)，总回执 `build/nr-reconstruction-20261117/delivery-receipt.json`。以下部署为各历史时点。
+
+## MI 动态参数首批候选已原位部署（2026-11-17，8AA915E5）
+
+当前 **8AA915E5…／33,241,600 B** 已原位部署既有 local/F6-ASI；FileId／4 硬链接／5 项即时配置身份保持，.next=false。以 C90E8B52 完整保存点隔离覆盖 14 项 MI 生产及 5 项测试输入，保留并行 HDR／NR／Look 与创建修复，1932 输入＋37 静态库＋2 生成头零漂移，Release exit 0。
+
+参数由有限值域枚举改成统一 CPU 已提交图像＋packet reader 快照，动态 TIME／PRE／POST 保持顺序、revision 与真实 fence 退休；64 是同时 reader 容量。纯 CPU native POST 不消耗 GPU reader，不受 active predicate 影响；公共写入拒绝 NaN／Inf。最终同一 DLL **38／38 宿主**、8330＋40 公共检查、WARP／硬件各 4100 参数图像／25133 检查通过，完整 shared 明确跳过。
+
+用户已完成本版原神测试：PID98928／8e5d37c，反馈“未发现异常”；创建拒绝未重现，SR／NR／FG 有成功记录。FG Off+retain 再次 eErrorInvalidState 后真实 queue/fence drain 与 FreeResources=eOk 恢复，独立问题未修复。MI 输入为空，不是 MOD 效果验收；加载内存 SHA／退出码未知。证据 `build/mi-parameters-20261117/game-98928/post-deployment-game.json`。
+
+**本轮仍是动态参数首批候选，完整三游戏 Core／Rocket SetTextures 整包、有序效果 VM、通用 compute／keys 尚未完成。** 本版用户回归已完成，继续开发；不要求反复测试相同空输入基线或配置已知不支持整包。详见[实现、测试与交付报告](F6-MI-PARAMETERS-20261117.md)，总回执 `build/mi-parameters-20261117/delivery-receipt.json`。下方部署均为各历史时点。
+
+## D3D11 创建入口路由修复已部署（2026-11-17，C90E8B52）
+
+当前 **C90E8B52…／33,260,544 B** 已原位部署既有 local/F6-ASI；原 FileId、4 条硬链接和 5 项即时配置／状态 SHA 保持，无 `.next`。以并行已部署 91E0D994 的完整保存点合入本轮 2 项产品文件及配套测试，保留该版 TAA／NR／HDR／Look 与清理，未带入共享 WIP。
+
+七类资源创建入口统一按真实实现保存 original，覆盖判断与卸载同步，保留嵌套 Buffer 的实际／未知初始化。旧源码在第二种实现上可复现 `0x10DD`，新版生产提取回归及 **36／36 同一最终 DLL 宿主**、4 组公共回归通过；Release exit 0，1929 输入＋37 静态库＋2 生成头零漂移。创建拒绝日志新增阶段／方法／Win32／abort 结果。
+
+**这不是完整 MI Core 交付；原局三次拒绝的实际阶段仍未知，新版游戏加载、画面与性能待用户手动新局。** 先测原神正常进入场景、转视角与菜单、既有 SR／NR／FG，无需配置已知不支持的 Rocket 整包。详见[修复与交付报告](F6-D3D11-CREATION-ROUTING-20261117.md)及 `build/mi-creation-routing-20261117/delivery-receipt.json`。下方部署均按历史时点理解。
+
+## 崩铁 HDR 细节反馈与 Look 输入合版已部署（2026-11-17 15:07:39 +08）
+
+当前 **91E0D994…／33,230,336 B** 已原位覆盖既有 local/F6-ASI；原FileId、4条硬链接及5项即时配置／状态SHA保持，无.next。保留已部署MI S2并合入da9b028／744a191精简，未带入共享WIP或第五批精简。
+
+全局／逐层16项Look允许数值输入超拖动范围，INI精确往返、继承及GPU上传均保留；全部模型层皮肤结构和最终皮肤细节／颜色范围-1～20。崩铁HDR自动曝光细节历史改在最终Resolve后使用固定场景域，独立compute避免新增主shader候选的宿主挂起；真实queue／fence／Reset、fresh回退与guide门保持。显式HUDless消费及相机／TAA guide整理已合入，真实游戏HUDless来源仍未知。
+
+Release exit0；同一最终DLL **33／33实际受控宿主**通过，Look输入／保存178项及生产HLSL738项、TAA／历史／HUDless／MI定向检查通过。HDR工作224×224→输出256×256历史开／关90帧对照，83帧出现实际RGB贡献；完整shared明确跳过。1927输入＋37静态库保存点零漂移。
+
+**游戏新局加载、崩铁细节效果／残影及性能仍待用户手动验收。** 未修改启动器设置、profiles或操作游戏；桥由Neo另行管理，未随本版部署。详见[交付报告](F6-TAA-DETAIL-LOOK-20261117.md)，总回执build/taa-detail-feedback-20261117/delivery-receipt.json。下方为各历史阶段。
+
+## MI S2 基础绘制与 TAA 共存候选已部署（2026-11-17 06:15:35 UTC）
+
+当前 **ED86AD4D…／33,257,984 B** 已原位覆盖既有 `local/F6-ASI`；原 FileId、四条硬链接、五项即时配置／状态 SHA 保持，无 `.next`。基于上一轮 S0／S1 隔离来源精选合入实际 raster 边界，未整树带入共享 WIP。MI 场景绘制统一进入 TAA／consumer／最终绑定观察与 depth，原请求不重复记账；内部 provider context-state 回调在 MI 锁外排除重复绑定，修复联测 terminate。
+
+同一最终 DLL **32／32 实际宿主**通过，覆盖 16 绘制对照、2 partial-submit 禁止重放、4 MI＋DLSS TAA、4 early／late 创建历史、6 普通 TAA；7 定向公共 suite 为 **10354 项检查＋Detours 回归**，完整 shared 显式跳过。Release exit 0，1927 源／构建输入＋37 静态库及生成头冻结。
+
+**这是 S2 基础测试候选，完整三游戏 Core 仍未支持，游戏自动早期接入、加载身份、画面与性能仍待用户手动验收。** 安装配置中的 MI INI／组件仍为空，由用户设置后手动重开。证据与测试步骤见 [MI S2 部署报告](F6-MI-S2-20261117.md)，总回执 `build/mi-raster-20261117/delivery-receipt.json`。下方均为各历史阶段。
+
+## MI S0／S1 首批候选已验证，未部署（2026-11-17）
+
+已抽出无 Windows／图形 SDK 头的生产语言／VM、逻辑资源类型与宿主设置映射，保留 DX11 descriptor 完整 flags 匹配。92 项 compiler／VM、40 项 adapter／生产候选匹配、93 项创建内容路由与 Present 来源回归通过。最终隔离 Release **8E976BCF…／33,255,424 B** 的 early／late × native／wrapped 四组真实 DLL 宿主通过：晚接入旧对象仍 Unknown，未来创建正确登记。
+
+三游戏固定公开 Core 包及 shader／数据已保存并核 SHA；21／4／16 份 Core INI 加载成功，但三者均在现有能力边界编译失败、未执行。S0 的代表 Mod、语义差分与真实游戏自动早接入仍待完成，S2 实际绘制事务尚未实现。**本候选没有部署或游戏验收，不替换下方已部署版本记录。** 来源、验证与下一工作见 [MI 实施记录](F6-MI-S0-S1-20261117.md)。
+
+## FG 输出 FPS、状态、Reflex 与英文合版已部署（2026-11-17 12:06:52 +08）
+
+当前 F6 **4E8D796F…／33,251,328 B** 已原位覆盖既有 local/F6-ASI；FileId／四条硬链接／五项即时配置与状态SHA保持，无.next。以EE231043保存点完整隔离合入本轮FPS/状态/Reflex/英文、TAA E2A6的28项精选差异及精简8cd99b9/237f2ce两批，保留D78D私有DXGI与原生RenderOwnerScope。MI模型替换及后续未冻结精简不属于本版。
+
+监控新增源API Hz及真实SDK总输出FPS（含FG），未知不按请求倍率推算；统一生产快照解决TAA/未知倍率误报关闭，过期样本不续命。source Reflex等待移至本调用释放Present/provider guard之后，Native ZZZ以真实sdkFrame绑定可选lease；generic UI allocator补真实Busy计时，GPU/fence/FG准入/用户cap保持。英文2104词条／2233项UI字面量／7负控通过。
+
+最终隔离Release exit0，1921源＋37静态库1958项零漂移，2生成元数据单列；11公共定向suite、SDK采样/observer/source scheduling与**10/10同一DLL实际宿主**通过，覆盖packed全尺寸/恢复/NR、崩铁continuity/source返回及两DX11后端SR前滤镜。完整shared回归显式跳过，基线静态问题保留，非全套通过。
+
+**游戏新局加载、实际FG显示、Reflex降幅、NR/FG残影、崩铁Auto色块及ZZZ低精度/深度运动仍待用户手动验收。** 本版没有新游戏性能结论。最终总回执 build/f6-monitor-reflex-en-20261117/delivery-receipt.json；[实现、来源及验证报告](F6-MONITOR-REFLEX-EN-20261117.md)。下方为各历史阶段。
+
+## TAA HDR 数值域、后处理回放与 FG 方向合版已部署（2026-11-17 08:02 +08）
+
+当前 F6 **EE231043…／33,230,848 B** 已原位部署既有 `local/F6-ASI`；原 FileId、四条硬链接、五项即时配置与状态 SHA 保持，无 `.next`。以已装 D78D 的完整源码保存点合版，保留私有 DXGI 隔离与原生 RenderOwnerScope；冻结 1912 项源文件和 37 静态库，最终 1949 项零漂移。共享 root 的其他 WIP 未带入。
+
+修复 Auto／直通颜色在降分辨率残差合成中裁到单位范围、导致模型零编辑仍改色的问题；R11 内部 NR 工作面改用 FP16，原格式回写保持。TAA 的 HDR 声明与未知 transfer 分开记录；FG 已准备 guides 仍应用三项独立方向设置，producer 事实在执行 guard 内、推进帧前发布。五种实际后处理程序新增独立高分辨率 GPU oracle。
+
+最终同一 DLL **13/13 实际宿主**通过；HDR GPU **648 项零失败**，五种 consumer **40 组／3346 项、最大像素差 0**，公共定向 **12600 项＋17 组**通过。共享回归的两个旧问题均在 D78D 保存点复现：旧 HEAD 函数比较失效、source pacing CPU fixture 缺少声明；其余共享尾部通过，不能报完整公共全套通过。
+
+**实际游戏加载身份未知；Auto 色块、崩铁 0.6 最终清晰度、FG 方向和绝区零 TAA／大世界挂起仍待用户手动验收。** 未新增游戏性能结论。完整身份、保存点与证据见 [本轮报告](F6-TAA-FG-HDR-20261117.md)。下方为历史阶段。
+
+## 历史：SR 前滤镜私有交换链隔离与原生设置边界已部署（2026-11-17 07:26 +08）
+
+当前 F6 **D78DB7E3…／33,225,216 B** 已原位部署既有 local/F6-ASI；FileId／四条硬链接／五项即时配置与状态SHA保持，非.next。以580D冻结基线集成7项生产cpp与私有调用header，源码保存点1909项／37静态库；并行HDR、NR、FG与FactoryHookTarget未封版修改未混入。
+
+修复滤镜owned factory／隐藏交换链进入公共DXGI路由、覆盖游戏互操作归属的问题；私有同步调用直通原始入口并排除后置observer，真实提交与完成退休保持。另补齐原生DX11 SR的既有RenderOwnerScope，解除滤镜设置依赖先发生普通Wrapped Present的隐式条件。
+
+最终同一DLL **10/10实际DLL宿主**及六个公共定向suite通过，Release exit0。四种SR／public factory组合均唯一公共interop owner、零额外plain／wrapped接管，三阶段12连续当前像素正确。580D两条旧版负控虽像素通过，均检测到额外plain=1、wrapped=1；不能只靠像素证明公共归属。完整共享回归显式跳过，游戏新局加载、滤镜画面、SR+NR+FG、HDR与性能仍待手动验收。MI交给Astra；TAA并行HDR成果待另行合入。详见[私有边界与验证报告](F6-BEFORESR-PRIVATE-BOUNDARY-20261117.md)。下方为历史阶段。
+
+## 历史：崩铁 TAA 全尺寸回放与 NGX 连续性修订已部署（2026-11-17 05:51 +08）
+
+当前 F6 **580DC4D9…／33,222,144 B** 已原位部署既有 local/F6-ASI；原FileId／四条硬链接／16项即时保护SHA保持，无.next。在已装59B3基线上只合入本轮10项TAA修改，保留BeforeSR/FSR并行成果；冻结1904项源与37静态库，编译输入零漂移。
+
+崩铁PID75672仍没有fullsize交付。实际PS6CA/VSF1CE剥离RDEF导致旧回放漏存CB与LUT，现从DXBC声明冻结资源并保留精确程序、当前常量、几何及EVENT认证。候选暂缺不再销毁NGX实例；有效当前输入恢复时reset，已学真实consumer尺寸独立于全局screen，消费者失败不降回低尺寸重建。
+
+最终同一DLL **12/12实际宿主**、矩阵/声明负控**154项**及**10771项定向公共检查**通过，Release exit0。low continuity为1 Create/58 Evaluate/0 Release；fullsize仅真实256→427尺寸变化重建一次，之后同handle；NR长间断前后各18帧当前fullsize输出与恢复recording通过。完整共享回归显式跳过，既有编译警告保留。
+
+**崩铁0.6游戏清晰度、技能期间及恢复画面、NR颜色和绝区零TAA/挂起仍待实机验收。** 本版没有新的游戏加载/内存SHA或性能证据；缺当前合法输入时保留实例但不使用旧帧Evaluate。详见[连续性与全尺寸报告](F6-STAR-RAIL-CONTINUITY-20261117.md)。下方为历史阶段。
+
+## 历史：独立 SR 前滤镜与 FSR 最终集成已部署（2026-11-17 04:33 +08）
+
+当前 F6 **59B3AF6F…／33,208,320 B** 已原位部署既有 local/F6-ASI，保留原 FileId／四条硬链接，16 项即时保护身份保持，无 .next；FSR 诊断桥保持 **6E608FA6…**。以已装 5CEA 保存点隔离合入本轮 31 路径，最终 1901 项源／37 静态库零漂移，未部署共享 root 的后续 WIP。
+
+F6 自有 TAA／普通 NGX BeforeSR 描述已接通公共路线；崩铁和绝区零的实现不依赖 FSR。原生 DX11 与 DX11-w-DX12 的 R11G11B10／FP16／FP32 六项实际 TAA→ReShade→vendor DLSS 像素验证通过，最终九项 NGX／Neo 联合回归及六项公共定向 suite 通过，Release exit0。浮点保留源数值；原生 DX11 当前只支持 F6 管理的 soleRuntime，external／natural 路线尚未接通。Vulkan 原生和 Vulkan-w-DX12 保留编译及接口闭合，本轮没有新增其 BeforeSR 执行。
+
+**三游戏新局加载、滤镜画面、NR／FG、延迟与残影仍待实机验收。** Rocket 三游戏子智能体调查已归档：菜单 owner 在 interop 交付失败后残留，shader hook 0x10DD 单独记录；两项生产修复均未实施。绝区零30952明确加载，71468缺同局加载证据，不能混用旧日志。
+
+详见 [独立滤镜交付](F6-BEFORESR-INDEPENDENT-20261117.md)、[FSR 集成](F6-FSR-INTEGRATION-20261117.md) 与 [Rocket 三游戏调查](F6-ROCKET-THREE-GAME-20261117.md)。下方为历史阶段。
+
+## 历史：崩铁 NR 坐标与最终尺寸链路／绝区零挂起跟进已部署（2026-11-17 03:19 +08）
+
+当前 F6 **5CEA5C6A…／33,176,064 B** 已原位部署既有 `local/F6-ASI`，FileId／四条硬链接／16项即时保护SHA保持，无 `.next`。基于ABDA隔离加入本轮33项修改，冻结1897项源；共享root的并行工作保留，用户配置、profiles、ASI、选择和游戏状态未改。
+
+崩铁PID63092低分辨率SR正常但fullsize为0：旧consumer VS白名单现改为保序、无损字面量与实际几何认证，保留原后处理UV／shader及真实EVENT退休。TAA已准备的depth/MV不再重复native翻转，picture-aligned与optical-flow权限分开。绝区零PID55284的auto实际落FSR2且无current receipt，现按TAA创建身份和明确DX12 DLSS偏好解析后端；实际source-device后端绑定适配先建交换链时序。Shared DX11 guides交还改为运输契约，冻结方向贯穿预检/SetResource；null Map后继AV加入口保护。
+
+最终DLL **20/20实际宿主**通过：DLSS 256→427，正常/反UV/真实后处理回放，source NR深度及反馈，StarRail.exe身份与当前显式dlss_12，原生DLSS、source/Present切换及绝区零packed恢复/负控。定向 **12547检查＋7组**通过，Release exit0；既有警告及完整公共runner旧基线异常单列。
+
+**实机仍待验收：颜色首次翻转层尚未定位，崩铁0.6最终清晰度、绝区零TAA与大世界挂起尚未关闭。** DEVICE_HUNG发生在null Map AV之前，不能以入口修复证明挂起已治好。后续自然新局按本局PID/加载身份读取实际fullsize与ConsumerScope证据；FG已接纳运输与性能仍须实机。详见[本轮报告](F6-TAA-NR-ZZZ-20261117.md)。下方为历史状态。
+
+## 历史：TAA 等待链回归修复已部署（2026-11-17 01:45 +08）
+
+用户最新实测确认上一版仍失败：绝区零 PID57012 与崩铁 PID57688 均曾选中 ready 候选，但没有 TAA evaluate／consumer delivered。绝区零实际为 2544×1584 TAA 目标与 2560×1600 screen；旧版仅凭尺寸差无条件等待全尺寸 consumer，阻断了原本可用的同尺寸 SR。崩铁也卡在等待链，且任何 compute 调度都会取消整条 pending。
+
+现已按 profile 明确输出路线：先保持当前目标的 SR 回写，观察到真实、完整的放大链后才在后续帧延后；每一帧仍独立认证资源、程序、覆盖与几何。无关 compute 只检查实际 UAV 写入，不再整链取消；不透明命令仍撤销。失败 Present 撤销观察权限但保留旧 context 身份，换设备恢复须正常退休旧 Session；provider 尺寸变化在改写输出纹理前判断。
+
+当前 **ABDA7D82…／33,155,072 B** 已原位部署既有 local/F6-ASI，FileId／四条硬链接／16 项即时保护 SHA 保持，无 .next。最终实际 DLL 两 DX11 后端 **9＋8 例通过**；定向 **10672 检查＋7 组**通过，Release exit0。原生、DX11-w-DX12 两路线均覆盖 16 像素尺寸差、全尺寸回放、无关 compute、opaque 取消、packed 恢复与源 NR；SR→Present NR→SR 的切换前后各 18 帧连续正确。
+
+**新的游戏加载、崩铁 0.6 清晰度／NR guides、绝区零 TAA 与稳定性／性能仍待用户手动新局验收。** PID57012 的 device hung／d3d11.dll AV 原因尚未证实；最终宿主通过不等于该崩溃已修。完整公共 runner 的旧基线脚本异常仍保留。详见[本轮报告](F6-TAA-REGRESSION-20261117.md)。下方为历史状态。
+
+## 历史：崩铁全尺寸SR／绝区零TAA部署（2026-11-17 00:37 +08）
+
+当前F6 **D7E49266…／33,145,344 B** 已原位部署至既有local/F6-ASI；FileId／四条硬链接／16项即时保护SHA保持，无.next。独立构建已合入前一F036的NR／预览修复；外部桥D970EADB…保持，未改配置、profiles、选择、数据库或游戏状态。
+
+崩铁0.6旧路线的1536×960同尺寸DLAA已扩展为真实较大consumer驱动的全尺寸SR，保留原低TAA/history/MRT副作用及实际EVENT退休；静态VB失效后可非阻塞恢复。绝区零已接入实际AE相机与B12 resolve、packed motion、同owner jitter门。最终DLL两DX11后端 **4＋5例宿主通过**，含全尺寸像素、AE/B12恢复、source NR及SR/NR往返；定向10649检查和7组通过，Release exit0。完整公共runner受旧HEAD基线脚本异常阻断，不能报全套通过。
+
+**本版游戏实际加载、0.6清晰度、NR深度/运动、绝区零TAA及性能仍待用户手动新局验收。** 完整身份、保存点、回执及边界见[本轮报告](F6-TAA-FULLSIZE-ZZZ-20261117.md)。下方部署与“未实现”等文字为各历史时点。
+
+## SR 前 ReShade 颜色认证已部署（2026-11-16 23:27 +08）
+
+桥 **D970EADB…／1,261,568 B** 已原位覆盖既有候选DLL；FileID／一条硬链接／九项即时保护SHA保持，无.next，Fsr2TraceColorProducers仍1。F6保持并行NR线当前 **F036E363…／33,085,440 B**，本轮未写F6 DLL或改配置、选择、profiles、数据库及游戏状态。
+
+已按真实producer程序、当前CPU常量及整图写入自动认证一次sRGB，独立于诊断采集；未知仍拒绝滤镜。精确15文件合并，其他132项保持，147项源冻结。三个全新构型完整编译0警告错误，完整CTest **104/94/69**，最终诊断／正式ON各四项实际F6+Core+NVIDIA SR联合 **8/8**；512→384→512六帧逐像素证明滤镜在SR前被消费。
+
+**本轮已部署，尚待用户手动新局核对加载、滤镜画面及NR/FG组合／开销；不宣称延迟、残影或闪烁改善。** 详见[本轮交付](F6-BEFORESR-TRANSFER-20261116.md)。桥部署回执位于 Neo-FSR-Bridge/build-neo-release/producer-transfer-srgb-20261116/deployment.json；下方安装身份均为历史时点。
+
+## 原神 NR 时域降噪与预览已部署（2026-11-16 22:17 +08）
+
+当前磁盘 F6 **F036E363…／33,085,440 B** 已原位部署既有 local/F6-ASI；FileID、4 硬链接与16项即时保护SHA保持，无.next，桥仍 **9A129782…**。完整保留并行3D72的八项产品修复，未修改用户配置、选择、profiles或操作游戏。
+
+已重写有符号残差时域估计：移除逐通道亮峰选择，采用快速／独立慢均值、RGB二阶矩、历史整形与启动预热；raw保持当前帧，长短先验单次合成。native模型guides按当前颜色相位准备，历史原始单位／相位及真实queue/fence/Reset不变。预览补SourceOutput私有DIRECT权限、纯模型／最终答案直接采样与Present侧逐slot进度。
+
+Release exit0；最终生产HLSL **8383检查0失败**，原出生／相邻raw两类负控、16套定向公共回归与shared tail、19运行时场景、实体NVIDIA GPU嵌入DXIL两例各329检查、最终实际DLL两DX11后端3＋3例通过。**本版游戏加载、严重闪烁／转视角发白／残影及性能仍待用户手动新局；不调低最终历史稳定，不把合成降噪比当游戏改善。** 旧PID39776的模型中位28.77ms仍为主要已观察成本，本轮不宣称延迟降低。详见[实现、研究与交付](F6-NR-TEMPORAL-PREVIEW-20261116.md)及 `build/nr-temporal-preview-20261116/deployment-verified.json`。下方安装身份为历史时点；崩铁全尺寸SR与绝区零TAA仍未完成。
+
+## 崩铁 NR 回源修复已部署／绝区零仍无替换（2026-11-16 21:37 +08）
+
+当前磁盘 F6 **3D728BC2…／33,060,864 B** 已原位部署既有 local/F6-ASI；FileId、4硬链接与16项即时保护SHA保持，无.next。修复Present→源NR的退休入口和SR Apply过渡context误判；最终独立产品Release exit0、7套定向回归、两DX11后端实际DLL 6+3例、真实shader68检查通过。菜单Apply的实际游戏重建、加载、画面与性能尚未验收。
+
+**崩铁0.6仍为1536×960 DLAA再放大，未实现全尺寸SR；绝区零PID39836仍121候选／0 ready，TAA替换未完成。** 最新采样改为真实输出签名、typed view及同owner的raster→temporal联合记录，真实B12两后端均1 seed+7 joined；这是诊断验证，不是游戏支持成功。PID39684第一次NR停写比首次SR Apply早11.39秒，不能混为同一触发。
+
+本次由已部署A695源码保存点合入8个本轮产品文件形成独立构建，源码观察0漂移；共享树另一轮NR时域／预览WIP未混入交付且保留。不要以共享build/out或当前dirty树代替本版来源。报告：[本轮修复与未完成项](F6-NR-SR-APPLY-ZZZ-JOINED-20261116.md)，总回执：build/taa-sr-apply-20261116/delivery/receipt.json。下方安装身份和验收状态均按历史时点理解。
+
+## 原神 PID728：反馈退休与复制等待修复已部署（2026-11-16 19:55 +08）
+
+最终 F6 **A6950905…／33,043,968 B** 与共享桥 **9A129782…／1,195,520 B** 已原位部署既有目标，FileID、4/1 硬链接保持，无 .next；15 项即时保护 SHA 不变，Fsr2TraceColorProducers 仍为 1。保留并行 4512 的 NR/ZZZ 产品改动，未改用户配置或操作游戏。
+
+本局确认旧 SR feature 停止 Evaluate 而未 Release，使已 GPU 完成的三代 recording 未 Reset，反馈长期 pending=3；现由真实 owner/fence 闭合闲置记录。复制路径分离 allocator/texture 槽，写前保留共享 reader GPU Wait，减少不必要的 CPU 槽等待；桥默认停用首帧/600 周期同步像素诊断。实际双代像素及去 Wait 负控、19 history 场景、七组选定公共回归及共享 tail、最终 F6 实际 DLL 3+3 例、最终桥三配置 104/93/69 与四联合全部通过。
+
+**本版游戏加载、延迟和反馈画面尚待用户手动新局；NR 模型约 30ms 成本仍在。SR 前滤镜仍受真实 producer transfer unknown 阻塞，本轮未放宽准入。** 详见[本轮报告](F6-GENSHIN-LATENCY-FEEDBACK-20261116.md)及 `build/genshin-latency-feedback-728-20261116/deployment-verified.json`。下方 4512、CF0 等部署均为历史时点，不能作为当前磁盘身份。
+
+## 崩铁 NR 关闭状态已核实／绝区零采集修复已部署（2026-11-16 19:29 +08）
+
+最新F6 **4512362E…／33,043,968 B** 已原位部署既有local/F6-ASI；FileId／4硬链接／12项即时保护SHA保持，无.next。崩铁PID1704明确记录NR enabled=false，3300次TAA当前输出回写不能作为NR执行证明；截图源0表示尚无观测，旧界面误显示“缺失”。现在区分关闭、尚未观测、实际资源状态，保留上次完成及独立反馈开关。没有修改用户配置或操作游戏。
+
+绝区零PID31108仍84候选／0 ready／0 SR，唯一CB全unknown。已修复无关draw耗掉producer帧窗口及unknown首样本后不能及时采实际写入的问题，两个DX11后端延后producer实测通过；**绝区零TAA替换仍未完成**。Release exit0，最终实际DLL 5+3例、定向测试与真实shader62项通过；完整公共套件未全跑，本版游戏加载、NR画面与性能未验收。
+
+完整证据和接续见[本轮报告](F6-NR-DIAGNOSTICS-ZZZ-CAPTURE-20261116.md)、`build/taa-new-runs-20261116/delivery/receipt.json`。最终产物固定于 `delivery/product-final/`；共享build/out已由并行构建更新，不能替代4512交付。源码保存点1236项；构建前后存在4项已记录漂移，不能声称隔离构建或零漂移。下方CF0及其他部署均为历史时点。
+
+## 星铁0.6源尺寸NR／绝区零诊断：已原位部署（2026-11-16 18:52 +08）
+
+最新F6 **CF0D8860…／33,035,264 B** 已原位覆盖既有local/F6-ASI；FileId／4硬链接／即时12保护SHA保持，无.next。星铁PID43228已证实14100次当前DLAA输出，1536×960与Present2560×1600的NR guide错配改为同次SR源尺寸NR，持续细节历史与写回mutation收据已修。绝区零精确B12建立完整same-draw/producer诊断，尚缺新局raster jitter与运动契约，**仍不授权替换**。
+
+最终Release、实际DLL两后端7例、真实shader62、source NR/feedback与晚切换补采通过；星铁抗锯齿观感根因、两游戏本版加载/画面/性能仍待用户手动新局。完整身份、修复与接续见[本轮交付](F6-TAA-ZZZ-SOURCE-NR-20261116.md)，证据在 `build/taa-zzz-adapt-20261116/delivery/`。下文安装与待测结论均为各历史阶段；保留并行原神桥交付，不恢复配置。
+
+
+## 原神 PID44888：候选误识别修复已原位部署（2026-11-16）
+
+用户本局反馈仍闪烁、帧数有改进；日志/实际 shader 证实普通照明 Draw 误入动态 FSR 识别。现统一校验六输入角色、双输出/历史关系与 render/display 令牌，缓存每次重验；错误 Draw 在接管与消费令牌前原样返回，重排/1:1保留。未添加场景绑定或 motion49 猜测解码。
+
+18:48:15 +08:00，桥 **CF7DF084…／1,195,008 B** 已原位覆盖既有 candidate-before-sr-ao，FileId／链接保持，无.next；F6仍 **2C6A1530…／4硬链接**。最终诊断100/100、正式ON90/90、OFF69/69与当前F6四例4/4通过，12轮真实DLL像素/令牌正控及旧727负控闭合。部署前保留了两份外部更新的崩铁INI，重新采集的9项基线前后不变，trace1保持。
+
+**新桥实际加载、闪烁/帧时间和SR前滤镜游戏画面仍待用户手动新局；producer transfer仍unknown。** 本轮没有改变F6产品或FG/NR退休语义；详见[本轮报告](F6-GENSHIN-FLICKER-20261116.md)，下方为并行TAA及历史阶段记录。
+
+## 星铁 PID31040：TAA成功局已确认，性能只读审计（2026-11-16）
+
+用户确认最新崩铁成功。本局主PS083513自动选择，末次采样 **9900 matches／9900 attempts／9900 current_outputs，copied_back=true**；安装仍为 **2C6A1530…**，会话与完整日志已固定，加载内存SHA为UNKNOWN。NR已完成68个GPU采样，总区间中位35.50ms、model27.84ms；这些是inclusive elapsed，不是独占算力或显示FPS。
+
+已确认公共优化入口：TAA＋DX11-w-DX12八次整纹理复制、普通draw事务分配/锁、Resolve/Probe重复状态读取及高频DEBUG。尚未实施或改配置。完整身份、样本和边界见[性能审计](F6-TAA-PERFORMANCE-20261116.md)，证据在`build/taa-performance-31040-20261116/`。下方“待新局”仅代表各历史交付时点。
+
+## 星铁 PID38396：实际深度覆盖判定已原位部署（2026-11-16）
+
+最新安装 **2C6A1530FC494A680EA58909DC4E0E08844125D5735AB57BD2E6B9CE6C7986A7**／33,011,200 B／mtime UTC `2026-11-16T07:23:11.2363497Z`。15:28:37 +08:00 **DEPLOYED_IN_PLACE** 至既有 local/F6-ASI，FileId／4 硬链接／重新采集的12项保护 SHA 保持，无 .next；保留并行产品修改，未改配置、选择或操作游戏。
+
+用户手动新局 PID38396 仍为116 candidate／116 analysis／0 ready／0 selection／0 evaluate，但有16条真实 projection jitter 到 owner_frame4500；主 PS0835 本次明确被 depth/stencil-tested guard 拒绝。29份 resolve 记录无ds0是无DSV强线索，旧采集缺行不能授权。新生产判定直接读实际 OM DSV＋state：无附件或深度／双面模板无条件比较允许；有筛选的 LESS/EQUAL 等仍拒绝，原draw的DS副作用和MRT/history保持。
+
+共用快照补齐显式dsv_bound/valid、view/subresource、完整DS descriptor和coverage；修正原因限频漏报，仍保留300帧上限。Release exit0／39秒；最终实际DLL **DX11-w-DX12 29／29、native DX11 27／27**，新三正例各18帧SR，read-only LESS 320原帧／0SR，timed91帧；旧4E48两无DSV正例均18原帧／0SR负控。自动224／投影141真实回放／shader50真实resolve／Pass WARP9725与共享尾部通过。1,722项输入仅构建生成日期头改变，构建后到部署0漂移。宿主NR/FG关闭，未重测native vendor Shutdown1历史失败，未跑全部公共套件。
+
+**该最终 DLL 的游戏加载、候选恢复、动态画面及性能仍未验收。** 详见[本轮报告](F6-TAA-DEPTH-COVERAGE-20261116.md)、`build/taa-starrail-run-38396-20261116/receipt.json`。以下部署均为各阶段历史。
+
+## 星铁 PID54276：投影 jitter 已接入并原位部署（2026-11-16）
+
+最新安装为固定 DLL `4E48CC0DF41D8D6E65C7FD5FA9E120E13BE4B27DCC6E9152B179912A564A0B76`／33,009,152 B／mtime UTC `2026-11-16T06:09:40.0375403Z`。14:16 +08:00 已 **DEPLOYED_IN_PLACE** 至既有 `local/F6-ASI`，原 FileId、4 硬链接和新采集基线的12项保护SHA保持，无 `.next`；保留并行原神释放修复与其他 dirty 产品改动，未改配置或启动器选择。
+
+用户手动新局 PID54276 仍是117 candidate／117 analysis／0 ready／0 selection／0 evaluate，但本次四段采样已闭合真实投影 jitter：30份已知运动常量，21份同帧直接场景VP＋3份model组合比较，逆投影偏移与实际场景光栅位移相差不超过0.000103像素。新增按完整实际PS／VS字节身份识别的独立每帧来源，校验当前相机矩阵、CB写入、owner／配置代次、motion／depth资源与typed view；仅原Draw／DrawIndexed返回后可用，多相机、未知或过期输入拒绝。运行来源独立于35秒诊断窗口，原GPU退休条件保持。
+
+Release exit0／83秒；固定实际DLL DX11-w-DX12 **25／25**、原生DX11 **23／23**，其中新投影正例连续18帧、长时正例91帧均真实SR回写，四类负例均保留原TAA／history且0 SR。旧 `3BE7F606…` DLL同例18原帧／0 SR按预期失败。自动WARP217／投影45及实际矩阵回放141／shader46及真实resolve50／事务314、HookOwnership／MethodHooks与共享尾部通过。未跑全部公共套件；原生vendor Shutdown1旧失败未重测，宿主NR／FG关闭。
+
+**尚无本版星铁新局加载、真实SR回写、动态相机画面或性能验收。** 不把矩阵数学、绑定关系、CPU返回或宿主回读当作游戏像素／最后写者／GPU完成证明。源码为共享dirty树快照，1719项所列构建输入前后无漂移，2份生成身份头在构建后另行固定。交付与下一步见 [投影适配报告](F6-TAA-PROJECTION-20261116.md) 和 `build/taa-starrail-run-54276-20261116/receipt.json`；下方部署身份均为各自阶段。
+
+## 原神 PID50264：卡顿链修复与滤镜采集最终部署（2026-11-16）
+
+UTC08:02:30 将最终桥 `727BDF6D…`／1,190,400 B **DEPLOYED_IN_PLACE** 至既有 `candidate-before-sr-ao/FSR-neo-AO.dll`，原 FileId/链接保持、无 `.next`，九项配置/核心SHA及 `Fsr2TraceColorProducers=1` 保持。F6 保留并行星铁线当前 `2C6A1530…`／33,011,200 B，四硬链接保持；已用该实际安装字节重新跑最终联合，本线没有覆盖旧F6。
+
+继承固定500ms释放修复、同Draw实际depth/motion SRV及provider变更前输入拒绝，移除按尺寸/可读布局猜选DSV。新增一次性实际VS/PS/CS输入view/资源/sampler/OM状态，实际原Draw/Dispatch返回及Copy/Clear/Update覆盖失配采集；不持有输入纹理引用、不读纹理内容、不增加场景绑定表。EVENT仅退休常量副本，CPU返回不是GPU完成，Map/Resolve/间接/Context1等未观察范围明确列出。
+
+最终三构型实编exit0、77/72/56次CXX、编译器/LNK警告错误0，product map独立DllMain均归主CPP；诊断 **98/98**、正式ON **88/88**、OFF **69/69** 通过。最终727桥＋当前2C F6的release/caller-sRGB/neo-guide-reject/neo-unknown **4/4**通过；有效实例当前像素/三尺寸代次和仅初始provider switch保持。独立A469项/B520项、旧A类和实际DLL四入口各3轮绿色像素正确但旧writer仍真、新B正确拒绝的负控已固定。详见[本局报告](F6-GENSHIN-STUTTER-20261116.md)。
+
+**真实producer transfer与第二实例motion编码仍unknown；SR前滤镜、大世界卡顿/NR闪烁改善和本版实际加载仍待用户手动新局。** 不把宿主/部署当游戏验收。新局采集由最终727桥自动取得，用户无需手动绑定场景资源。FSR保持本轮产品冻结，待新局证据后再推进编码契约。
+
+## BeforeSR 联合验证与桥诊断原位部署（2026-11-16）
+
+与FSR聊天完成生产查询fixture及真实Neo/F6/managed真核/SR联测：最终控制9/9（1正7负及真实旧桥控制）；新桥诊断B330DF14…和正式ON655346A3…实际DLL两例均通过，每例6帧、512→384→512、当前两色完整内部区域RGB±5，unknown被明确拒绝而SR继续输出。最终三套F6均固定并行线已安装3BE7F606…／32,997,888B的副本（早期控制为62CB，不混淆），本线未修改或重编部署F6产品。测试源码冻结、唯一主INI与选择保持、具体回执见[联合报告](F6-BEFORESR-JOINT-20261116.md)。
+
+FSR已于13:19 +08:00将B330诊断桥原位覆盖既有candidate-before-sr-ao/FSR-neo-AO.dll，FileId／链接／INI保持。原神12:19 PID33628仍是external provider_missing失败局；当前游戏专用OptiScaler开关为False（DB晚于该局，不回填历史）。用户须手动启用实际F6，并为采集设置Fsr2TraceColorProducers=1。**真实game transfer仍unknown，SR前滤镜未获游戏验收**；不改设置、不操控游戏、不放宽准入，下方TAA身份由并行线保持。
+
+## 2026-11-16 续接：PID42720 新局采集窗口修复并已部署
+
+用户手动完成了新的星铁测试。固定运行证据在 `build/taa-starrail-run-42720-20261116/`：PID **42720**，日志 SHA256 `4B807DEB086BEB6EF4B3891C85D709FDB0D2CEA6EE8D14A36D64D066E43CD9E6`，本局仍为 **117 candidate／117 analysis／0 ready／0 selection／0 evaluate**。真实 `PS0835130E06208EA4` 的颜色、history、motion、depth 绑定关系保持；运动资源与 TAA `t3` 的对象/view 关联已确认，但仍不能证明最后写者、像素内容或 GPU 完成。跨样本矩阵相等仍不能推出 jitter 为零，场景光栅 jitter 仍 UNKNOWN。
+
+本轮修复了三项采集状态问题：公共 DrawObservation 帧号改为独立 Present 序号，不再依赖从未执行的 SR 计数；采集改为首个目标后的 0／5／15／30 秒四段、每段最多 8 个连续源帧；常量记录绑定 CPU `write_serial`，未知样本带掩码保存，不再静默丢弃。光栅槽位淘汰保留同帧去重 ledger，着色器分析和异步证据提交分离，队列拒绝可在下一采集 checkpoint 重试；原 draw 返回后先封口观察 consumer，再执行 TAA 后续工作。
+
+最终构建产物：`build/taa-starrail-run-42720-20261116/fix/artifact/OptiScaler.dll`，SHA256 `3BE7F60616B45D588C08E63DC7900C17874B7395478F1DDDEF7A9A1F1ABDAD5C`，32,997,888 B，Release exit 0。定向 WARP 217／shader 46／TAA pass 314，HookOwnership／MethodHooks 及共享尾部通过；真实 DLL DX11-w-DX12 **19／19**、原生 DX11 **18／18**，四段定时宿主采集 **6／8／8／8** 通过，旧 `62CB0C23…` DLL 的新采集负控按预期失败。
+
+已按约定原位部署至既有 `local/F6-ASI`：安装 SHA256 同为 `3BE7F606…`，FileId `0x000000000000000000020000001b42ff`，4 条硬链接保持，无 `.next`；12 项受保护内容的当前 SHA 与上一固定回执相同。该交付只证明采集和宿主路径，**不证明星铁已经进入 SR，也不证明 jitter 或画面质量**。下一步仍由用户手动新局后读取 PID、加载身份、temporal／raster 记录，继续闭合真实 jitter。
+
+## BeforeSR 本线更新：生产者绑定取证已合入共享桥，未部署（2026-11-16）
+
+Neo 保存点 `ff1b443` 已补 shader／实际输出 view／GPU CB 快照与 SDK 消费锁存；真实输出的后续覆盖独立跟踪，修正旧追踪表漏记 OM UAV 写入导致的错误匹配。最终诊断 DLL 七项回归全通过（定向218检查、真实DLL普通与覆盖负例、BeforeSR／AO），旧 DLL 在新覆盖宿主中按预期失败；正式 NGX ON／OFF 均实编并核对诊断裁剪、大小及 DllMain。七文件已同步共享桥，保留并行 dirty；固定129项构建输入与共享树一致。详见 [取证交付](F6-BEFORESR-PRODUCER-CAPTURE-20261116.md)。
+
+本批未部署 DLL、修改用户设置或操作游戏，未研究崩铁 TAA；下节并行线继续维护安装身份。**原神 producer transfer 仍 unknown，游戏 BeforeSR 滤镜仍未打通／验收**，绑定字节完整不等于像素编码认证。
+
+## 当前：TAA 场景光栅关联采集已原位部署（2026-11-16）
+
+已修正前版只采到 resolve 伴随 VS 的覆盖缺口：复用公共 DrawObservation 增加独立 TaaEvidence consumer，对实际 TAA 输入关联的颜色／motion／唯一原生 depth 资源采集场景 draw，不再受全屏 3／4／6 顶点和单实例过滤限制。`raster/` 保存实际 PS／VS、声明 CB 范围与 known 掩码、typed view／mip／array、draw 参数、owner frame／epoch 和完成状态。记录只在原 draw 返回后提交；资源匹配仍只是绑定关系，不证明像素写入、最后写者或 GPU 完成，也不授权替换。候选配额为真实 temporal 保留位置，失败入队不消耗成功样本。
+
+最终 DLL SHA256 `62CB0C23FB594CCF3405BE6F7E877E2313E4EA722E8D4848536C8B5B3F7BC9B2`／32,993,792 B／mtime UTC `2026-11-16T04:13:16.1486005Z`，Release exit0／34秒，已 **DEPLOYED_IN_PLACE** 至既有 `local/F6-ASI`。原 FileId 和 4 条硬链接保持，核对的 12 项保护 SHA 不变，无 `.next`。源码为共享 dirty 树快照；1703 项构建输入前后仅生成的 resource_build_date.h 变化，部署前无进一步漂移，未将本批冒称独立提交。
+
+固定最终 DLL：DX11-w-DX12 **19／19**、原生 DX11 普通 **18／18**；新增例证明关联的 indexed instanced 场景 VS 精确导出、连续 owner frame 与当帧 CB stamp 一致，缺 jitter 仍保留18帧原 TAA／辅助 history、0 SR。旧安装 DLL 在同类取证例中按预期失败。自动 WARP89、shader46、事务 WARP314，以及 HookOwnership／MethodHooks 定向与 runner 共享尾部通过；未跑全部公共套件，原生 vendor Shutdown1 既有失败未重测，宿主 NR／FG 关闭。
+
+本次核对的星铁日志仍为旧 PID311924／相同 SHA，没有部署后的新局或真实 jitter。**星铁自动替换仍未成功**。后续读取用户手动新局的 temporal／raster，闭合 motion 资源关联及真实光栅 jitter，不猜零或矩阵布局。交付、最终字节测试、源码保存点及部署前后证据在 `build/taa-raster-evidence-20261116/receipt.json`；详见 [TAA说明](F6-TAA-INPUT.md) 与 [星铁研究](F6-STAR-RAIL-TAA-20261116.md)。下方均为历史阶段。
+
+## 当前：真实星铁 TAA 已识别，光栅 jitter 仍缺证据（2026-11-16）
+
+PID311924 的新日志已固定：Replace开启、107个候选、107项analysis和107份DXBC，0 ready／selection／evaluate。真实 `PS0835130E06208EA4` 确认为t1当前色、t2历史色、t3 UV运动（historyUV=UV-motion）、t0深度邻域；未在resolve中使用可识别的jitter。已修正分支合流丢失history依赖，并将已识别重投影与可替换的完整输入分开；缺jitter仍拒绝，不填零或猜布局。新增自动伴随VS／CPU常量已知掩码／资源编号取证，详见[TAA说明](F6-TAA-INPUT.md)与[真实着色器研究](F6-STAR-RAIL-TAA-20261116.md)。
+
+新DLL SHA256 `799D9A155B12DC35B6301057B6D094917942CBDB5A6E0AA93181913B5DD45138`／32,964,608B／mtime UTC `2026-11-16T02:22:26.1236005Z`，Release exit0／87秒，已 **DEPLOYED_IN_PLACE** 至既有local/F6-ASI；原FileId及本次部署前现存4条硬链接保持，12保护SHA不变、无.next。前一并行批记载6条，不能将历史数量覆盖本次实际4条；本批未改变链接集合。部署前安装为并行 `C20AD1FC…`；已比对 `d563259` 的产品差异，除本批TAA／VS采集／词条及project注册外，只有非产品test fixture差异，NR单写者等产品修改保持。本产物是共享dirty树快照，不能冒称独立d563259提交产物。
+
+固定实际DLL：DX11-w-DX12全套18／18、原生DX11本批选测5／5；真实目标DXBC回归50、shader合成46、自动WARP43、事务WARP314和本地化runtime6181通过。缺jitter的实际DLL例验证完整CPU常量、known掩码及精确VS导出；保留18帧原TAA／辅助history且0 SR。整体UI源码词条检查仍因其他并行内容缺译失败，未跑完整公共回归、未重测原生vendor Shutdown1旧失败。NR／FG宿主关闭，游戏回写／画面／性能未验收。
+
+交付 `build/taa-starrail-failure-20261116/run-311924/delivery/`；1706项构建输入前后只有脚本生成的resource_build_date.h变化，构建后产品无漂移，85文件源码快照及patch保留。下一次用户手动新局读取temporal资源关联与连续常量，不重做REA，不改用户设置，不操作游戏。下方均为各阶段历史。
+
+## 当前交付：源输出 NR 已原位部署；BeforeSR 编码仍阻塞（2026-11-16）
+
+独立保存点 `d563259`／分支 `codex/f6-source-nr-before-sr-20261116` 的正式 DLL 已 **DEPLOYED_IN_PLACE** 至既有 `local/F6-ASI`：SHA256 `C20AD1FC10D496800866B5618A9A1A5924F20BAA44B9D45B15F0B60121F1DDA8`，32,947,200 B，FileId 与 6 条硬链接保持，核对的 12 项保护文件不变，无 `.next`。完整保留下面 TAA 采集修正版的固定快照；未调查 TAA、未改用户设置或操控游戏。
+
+原神 NR 只在成功当前 SR 输出上录制，经原 CopyBack 返回游戏后期／HUD；删除独立 Present NR 写者，修正 Resize 时新 token 被旧代次退休快照误收的问题。严格像素两组各 3520 检查／19 源／16 次真实 NR 写入／3 次 Resize 后恢复通过；Release、正式 DLL 15／15 及定向＋共享公共回归通过。实际生成帧、显示画面及游戏闪烁／残影仍未验收。TAA 兼容原生 compute 首次一帧未替换，原失败保留，同候选单项重跑和已部署对照均通过，原因未确定。
+
+HoYoShade 单 runtime 的真核中灰 sRGB、局部写回、正／反 Z MXAO 及当前深度法线更新通过。Neo `44c437b` 修复 AO 实际 UNORM view 缺失，NGX ON 81／81、OFF 66／66及旧 DLL 负控通过；本轮桥未部署，保留并行桥工作。**原神上游 producer transfer 仍 unknown，游戏 BeforeSR 继续明确拒绝，不能称 SR 前滤镜已打通。** 详见[本轮报告](F6-SOURCE-NR-BEFORESR-20261116.md)；下方 TAA 用户失败仍有效，旧部署身份仅指各自阶段。
+
+## 当前：崩铁 TAA 自动替换未成功；采集修正版已部署（2026-11-16）
+
+用户手测反馈无 DLSS。已固定 PID314288 日志：103 个不同候选，`TAA analysis/selection/evaluate/input` 均为0；没有进入实际超分创建。安装字节核对仍为 `4571F10E…`，加载内存字节未知。旧版没有记录空recipes／Program缺失原因，不能断言该局具体解析失败类型。
+
+已修正 `ClassLinkage != nullptr` 导致 PS／CS DXBC 不被采集的确定缺陷；旧实际DLL负控两项均0／18 SR，新版两项18／18 SR及辅助history正确。新增所有候选的限频解析日志、具体未支持指令、自动后台 DXBC／反汇编／绑定证据，面板显示数量及诊断目录。不更改替换准入、GPU退休、原TAA／history或用户配置。
+
+最终DLL `551CCFF9F80605E0AB9D20899B402B9BA00E6F9B7B4962DCE5F48388B054D477`／32,947,200B，mtime UTC `2026-11-16T01:27:05.8894412Z`，Release exit0／81秒。实际DLL DX11-w-DX12 18／18、原生DX11普通17／17，shader39／自动WARP39和本地化runtime6175通过；完整UI源码词条检查因其他并行UI缺译仍失败，未改该并行内容，原生vendor Shutdown1既有失败未重测。
+
+**DEPLOYED_IN_PLACE** 至既有 `local/F6-ASI`，FileId、6硬链接和核对的12项文件SHA保持，无.next；未改用户配置或操控游戏。证据统一在 `build/taa-starrail-failure-20261116/delivery/`。真实崩铁目标DXBC仍未取得，不能把采集修正或宿主通过当作星铁已可用。下一步读取用户手动新局的自动诊断，不重做REA或要求猜profile。操作及本轮边界见 [TAA输入说明](F6-TAA-INPUT.md)。
+
+下方为历史阶段，不覆盖上述失败结论。
+
+## 历史：TAA 自动替换与用户候选选择已部署（2026-11-16）
+
+按用户最新目标完成无需手填 profile 的 D3D11 TAA／TAAU 自动分析与替换，复用普通 NGX SR／NR／FG 输入链。超分页面现为关闭／发现／自动替换，候选下拉框支持自动选择或按 PS／CS＋完整指纹固定；`*` 表示已推导并通过实际输入检查。缺 jitter／深度证据、候选消失或输入变化时保留原 TAA，不用旧帧补造输入；切换候选遵守旧 provider 的实际 GPU 退休。高级显式 profile 仍可选。
+
+Release x64 exit0／150 秒。已用固定 DLL 跑实际两后端矩阵 **15／15＋14／14**，shader 分析38、自动 WARP39、生产 transaction WARP314、HookOwnership／MethodHooks 和本地化6163通过；完整公共套件未重跑，NR／FG 在宿主中关闭。原生显式 vendor Shutdown1 既有 `_nvngx+0x44e54` AV 未修复，不能计作通过。
+
+**DEPLOYED_IN_PLACE** 至既有 `local/F6-ASI`，SHA256 `4571F10E3B6B6F831C1B7964D82E0295D6540D55D396BC0B805C3481B4DEB2B6`，32,939,520 B，mtime UTC `2026-11-16T00:14:23.2284390Z`。原 FileId、6 硬链接和核对的12项文件哈希保持，无 `.next`，未修改安装配置／启动器选项或查询、操控游戏。源码是 `e9c1d0e` 基础的 dirty 快照，当前身份以 `build/taa-auto-delivery-20261116/source-identity.json`、固定 artifact 和 `receipt.json` 为准，不把并行保存点当作本次提交。
+
+下一步由用户手动重新启动游戏并选择自动替换／自动选择，再确认新局加载身份与 `TAA analysis`／`TAA evaluate`。此前崩铁 `PS 0835130E06208EA4` 只是观察候选，新版星铁适配、NR／FG 画面与性能仍未验收。操作与边界见 [TAA 输入说明](F6-TAA-INPUT.md)。以下全部为各阶段历史记录，其中“当前”“最新”只指当时阶段，不覆盖本节。
+
+## 历史：TAA 显式 profile 首版已原位部署（2026-11-16）
+
+本任务新增独立 D3D11 TAA／TAAU 输入源，将冻结的当前颜色、原生 motion／depth 和真实 CB jitter 接入普通 NGX 后端；默认 Off，超分页面可选择发现／替换，必须显式 profile，未附已确认的星铁预设。按实现路由修复了实际 context state 切换造成的隔帧失效，保留原 TAA 及辅助 history 写入、当次输出回执和真实 GPU 退休条件。
+
+最终 DLL `FA906DC0…`／32,888,320 B，Release exit0。独立实际 DLL：DX11-w-DX12 9／9、原生 DX11 普通 8／8；原生显式 vendor Shutdown1 仍在既有 `_nvngx+0x44e54` 失败，单列保留。WARP314、Hook／GIMI 及选定公共回归通过。按用户“请部署”授权，**DEPLOYED_IN_PLACE** 至既有 `local/F6-ASI`，FileId 与 6 条硬链接保持，12 项受保护文件哈希未变，无 `.next`；本任务未改安装配置、启动器选择或操控游戏。当前安装身份以本节为准，下方为此前阶段记录；本候选的源码身份以 TAA 固定快照为准，不据此宣称并行 `f88e219` 保存点已合入。星铁绑定、NR／FG 实际效果与性能仍未验收。说明和回执见 [TAA 输入实验](F6-TAA-INPUT.md)、`build/taa-delivery-20261116/receipt.json` 及其 `deployment/` 子目录。
+
 ## 最新：单 runtime BeforeSR 已部署，NR 闪烁仍未修复（2026-11-16）
 
 独立产品保存点 `f88e219`，测试保存点 `87843d8`；Release x64、真实 DLL 九例及外部核心先加载组均通过，完整公共回归 exit 0（工作树存在并行修改，身份边界见报告）。已向既有 `local/F6-ASI` 原位部署，SHA256 `F37A8ECB414F6652D6CC42F0C6444A9F4DC1B749E2E9E5CCB237E8A8669141CD`，6 条硬链接、FileId 和 12 项受保护内容保持，无 `.next`。自管模式仅一个 DX12 效果 runtime，真实颜色／深度／Launchpad-MXAO／reload／resize 宿主通过；游戏效果尚未验收。
 
 NR 重复 Present 覆盖成品已用真模型像素复现，严格保持红测仍失败；缺最终内容版本，不交付猜测性重放。Neo 输入编码仍 unknown，游戏 BeforeSR/MXAO 仍有独立阻点。并行 TAA 实现未纳入本批；崩铁只读研究不能确认 TAAU。交付及后续条件见 [本批报告](D:/CODE/DLSS5_NEXT-workers/f6-rewrite/docs/F6-SINGLE-RUNTIME-DELIVERY-20261116.md)。下方为历史记录，长期性能继续暂停。
+
+## 最新：Neo Present 入口修复已复核，游戏待验收（2026-11-16）
+
+Neo 已复现真实 Present 恢复 context Draw／DrawIndexed 槽，旧 `50BA73C1…` 两项 provider 负控均失败；新 `682FB302…` 在 Present／Present1 返回前按需恢复入口。已只读核对两项 provider 连续输出、真实 F6 ForHwnd 矩阵8/8及AO硬件4/4。此前本会话8+4项控制没有覆盖 Present，其通过不排除该故障。Neo 已更新原 AO 候选目录的 `FSR-neo-AO.dll`（755200B、SHA256 `682FB302C5FDDF1CAE2DB37586D0B011B39EB127FFB9D6E92598F98E5C52D413`），同目录现为 `external`；本会话未改产品／用户配置或再次部署。安装 F6 仍 `3de4270`／`B81F992E…`，BeforeSR候选 `7f15810` 仍未部署。新局游戏接入、深度／MXAO、残影与性能仍待各自验收，长期性能任务保持暂停。原PID210300／268808证据、旧负控及新回执见 [本次报告](D:/CODE/DLSS5_NEXT-workers/f6-rewrite/docs/F6-NEO-INGRESS-20261116.md)。
+
+## 最新：typeless BeforeSR 候选，未部署（2026-11-15）
+
+产品保存点 `7f15810`；Release x64 和真核颜色／局部写回／深度／Launchpad-MXAO 已通过，固定文件与完整回归见 [本批报告](D:/CODE/DLSS5_NEXT-workers/f6-rewrite/docs/F6-TYPELESS-BEFORESR-20261115.md)。统一本次生产者准入和 typed-view 契约，保留未知／HDR、资源／代次及实际 queue／fence／Reset 边界。**BUILT_NOT_DEPLOYED**：安装仍为 F6 `3de4270`／桥 `13617E0F…`，六硬链接保持，无 `.next`，没有推送或配置修改。
+
+用户已确认崩溃由错误插件导致，当前正常，停止崩溃调查；这一反馈不作为 DLSS／MXAO 验收。无 ReShade 接入、实机深度／MXAO、残影及性能仍各自待证，长期性能任务保持暂停。下方均为此前阶段记录，不能覆盖本节。
+
+接手入口：[2026-11-15 交接快照](D:/CODE/DLSS5_NEXT-workers/f6-rewrite/docs/F6-HANDOFF-20261115.md)，集中记录版本身份、证据边界、未解决项与后续排查顺序。
 
 ## 当前：桥缓存工厂与 ReShade 预览修复已部署（2026-11-15）
 
@@ -245,7 +849,7 @@ F6 现在用可嵌套线程 scope 与本局观察到的内部 flag 共同区分�
 - 修复私有 runtime 首次 preset reload 前写深度宏导致 `MXAO_USE_LAUNCHPAD_NORMALS=1` 丢失的问题；等待真实 reload、核对有效定义，避免反射 graph 计数触发重复编译。LAUNCHPAD → MXAO 首批在私有 scratch 预热 IPC，保留实际 completion fence，随后才允许写回 SR 输入。缺深度 / 错帧不写回。
 - 内置 GIMI 独立开发提交 `a76896977d3e28a4e58bd71f45dcd261d5bebc8b` 已集成为 `06b0724`。主树补齐 native device / context / swapchain 源代次、晚 HWND 登记、选源与确认共用 owner 锁、可撤销 token，以及嵌套 proxy → native 的 shader / factory 观察。辅助链只退休，不能冒充游戏源；interop global PRE / POST 仍未支持。
 - Loader 保留 Win32 / native 原参数、实际初始化状态、last-error / NTSTATUS；仅成功 Hook 才记 applied，目标模块 pin，失败由单个延时 worker 重试。修复 FSR3 重复安装和 OTA 角色漏观察；新增 queue-create / interop / hidden DX11 创建边界日志，为 Rocket 新局定位提供证据。
-- 保留 SR / NR / FG、普通 FSR、DX11 / DX12 / DX11-w-DX12 / Vulkan / Vulkan-w-DX12，以及真实 queue / fence、Reset、资源退休和 quarantine。崩铁 SR 对象缓存仍由用户自备 `NgxFeatureCache.asi` 负责。
+- 保留 SR / NR / FG、普通 FSR、DX11 / DX12 / DX11-w-DX12 / Vulkan / Vulkan-w-DX12，以及真实 queue / fence、Reset、资源退休和 quarantine。
 
 LAUNCHPAD 为本机 MXAO 提供基础 / 平滑法线，需要当前深度。它也能按请求估计图像光流；F6 当前没有读取其 flow，也没有向 ReShade 发布游戏 motion semantic。API20 可反射该纹理，但图像光流不能直接当成 SR / FG 的游戏几何运动矢量。完整范围与路径限制见 [兼容性评估](F6-RESHADE-COMPATIBILITY.md)。
 

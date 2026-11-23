@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "NvApiHooks.h"
 #include <dlssnr/DlssNrNative.h>
+#include <dlssnr/NrNvfp4.h>
 #include <NvApiDriverSettings.h>
 
 #include "State.h"
@@ -229,7 +230,8 @@ void* __stdcall NvApiHooks::hkNvAPI_QueryInterface(unsigned int InterfaceId)
     // presets belong to the external FG owner in this mode. Returning null for
     // a Reflex query would disable it, so forward to the real function table.
     if (State::Instance().externalFrameGeneration)
-        return DlssNrNative::WrapNvapi(InterfaceId,o_NvAPI_QueryInterface ? o_NvAPI_QueryInterface(InterfaceId) : nullptr);
+        return DlssNr::Nvfp4::WrapNvapi(InterfaceId, DlssNrNative::WrapNvapi(
+            InterfaceId, o_NvAPI_QueryInterface ? o_NvAPI_QueryInterface(InterfaceId) : nullptr));
 
     if (!o_NvAPI_QueryInterface)
         if (Config::Instance()->UseFakenvapi.value_or_default())
@@ -296,7 +298,7 @@ void* __stdcall NvApiHooks::hkNvAPI_QueryInterface(unsigned int InterfaceId)
 
     // LOG_DEBUG("counter: {} functionPointer: {:X}", qiCounter, (size_t)functionPointer);
 
-    return DlssNrNative::WrapNvapi(InterfaceId,functionPointer);
+    return DlssNr::Nvfp4::WrapNvapi(InterfaceId, DlssNrNative::WrapNvapi(InterfaceId, functionPointer));
 }
 
 // Requires HMODULE to make sure nvapi is loaded before calling this function
@@ -312,6 +314,7 @@ void NvApiHooks::Hook(HMODULE nvapiModule)
     }
 
     LOG_DEBUG("Trying to hook NvApi");
+    DlssNr::Nvfp4::SetLog([](const char* line) { LOG_INFO("DLSS-NR NVFP4: {}", line ? line : ""); });
 
     o_NvAPI_QueryInterface =
         (PFN_NvApi_QueryInterface) KernelBaseProxy::GetProcAddress_()(nvapiModule, "nvapi_QueryInterface");

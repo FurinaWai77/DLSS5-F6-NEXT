@@ -5,6 +5,7 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#include <d3d11.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -15,9 +16,12 @@
 #include <DirectXMath.h>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <iterator>
 using Microsoft::WRL::ComPtr;
+#include "MenuScrollProbe.inl"
 
 void Require(bool value,const char* operation) {
     if(!value) throw std::runtime_error(operation);
@@ -126,23 +130,33 @@ struct Sdk final {
 
 struct Window final {
     HWND handle=nullptr;
-    explicit Window(bool visible) {
+    explicit Window(bool visible, bool menu) {
         WNDCLASSW wc{}; wc.lpfnWndProc=DefWindowProcW; wc.hInstance=GetModuleHandleW(nullptr);
         wc.lpszClassName=L"F6SdkInputProbe"; RegisterClassW(&wc);
         handle=CreateWindowExW(0,wc.lpszClassName,L"F6 standalone SDK input probe",WS_POPUP,
-            0,0,1920,1080,nullptr,nullptr,wc.hInstance,nullptr);
+            0,0,menu?1024:1920,menu?576:1080,nullptr,nullptr,wc.hInstance,nullptr);
         Require(handle!=nullptr,"create isolated hidden window");
         if(visible) {
             // Manual opt-in only. Do not take focus or synthesize any input.
             ShowWindow(handle,SW_SHOWNOACTIVATE);
             std::puts("MANUAL_FOCUS_REQUIRED click the standalone probe window; no game is launched");
         }
+        if(menu) {
+            ShowWindow(handle,SW_RESTORE);
+            RECT area{};
+            if(SystemParametersInfoW(SPI_GETWORKAREA,0,&area,0))
+                SetWindowPos(handle,HWND_TOPMOST,area.left+24,area.top+24,1024,576,SWP_SHOWWINDOW);
+            const auto activated=SetForegroundWindow(handle);
+            UpdateWindow(handle);
+            std::printf("MENU_WINDOW visible=%u foreground=%u requested=%u\n",IsWindowVisible(handle)!=FALSE,
+                GetForegroundWindow()==handle,activated!=FALSE);
+        }
     }
     ~Window() {if(handle) DestroyWindow(handle);}
 };
 
 struct Probe final {
-    static constexpr UINT Width=1920,Height=1080;
+    const UINT Width,Height;
     static constexpr D3D12_RESOURCE_STATES Readable=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE|
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     Sdk& sdk;
@@ -159,8 +173,10 @@ struct Probe final {
     HANDLE event=nullptr;
     sl::DLSSGOptions options;
     bool visible=false;
-    Probe(Sdk& value,IDXGIFactory6* factory,ID3D12Device* hardware,bool show)
-        :sdk(value),window(show),device(hardware),visible(show) {
+    const MenuMotion menu;
+    Probe(Sdk& value,IDXGIFactory6* factory,ID3D12Device* hardware,bool show,MenuMotion mode)
+        :Width(mode==MenuMotion::None?1920:1024),Height(mode==MenuMotion::None?1080:576),
+         sdk(value),window(show,mode!=MenuMotion::None),device(hardware),visible(show),menu(mode) {
         D3D12_COMMAND_QUEUE_DESC q{};
         Hr(device->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)),"create presenting queue");
         Hr(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"create host completion fence");
@@ -183,7 +199,7 @@ struct Probe final {
         CreateInput(hudless,DXGI_FORMAT_R8G8B8A8_UNORM,2);
         sl::ReflexOptions reflex; reflex.mode=sl::ReflexMode::eLowLatency;
         Sl(sdk.setReflex(reflex),"enable actual SDK Reflex");
-        options.mode=sl::DLSSGMode::eOn;options.numFramesToGenerate=1;
+        options.mode=mode==MenuMotion::Off?sl::DLSSGMode::eOff:sl::DLSSGMode::eOn;options.numFramesToGenerate=1;
         options.numBackBuffers=2;options.colorWidth=Width;options.colorHeight=Height;
         options.mvecDepthWidth=Width;options.mvecDepthHeight=Height;
         options.colorBufferFormat=DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -216,8 +232,8 @@ struct Probe final {
             "actual host/present queue completion");
     }
     unsigned Run() {
-        unsigned consumed=0;
-        const uint32_t frames=visible?120:24;
+        unsigned consumed=0, extra=0, focused=0;
+        const uint32_t frames=menu!=MenuMotion::None?MenuPattern::Frames:visible?120:24;
         if(visible) {
             const auto deadline=GetTickCount64()+45000;
             while(GetForegroundWindow()!=window.handle && GetTickCount64()<deadline) {
@@ -227,6 +243,15 @@ struct Probe final {
             if(GetForegroundWindow()!=window.handle) {
                 std::puts("PROBE_LEVEL=NO_FOCUSED_PRESENT manual_focus_timeout=true game_test=false"); return 0;
             }
+        }
+        std::unique_ptr<MenuDisplayProbe> display;
+        if(menu!=MenuMotion::None) {
+            const auto limit=GetTickCount64()+12000;
+            while(GetForegroundWindow()!=window.handle && GetTickCount64()<limit) {
+                MSG message{};while(PeekMessageW(&message,window.handle,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}
+                Sleep(20);
+            }
+            display=std::make_unique<MenuDisplayProbe>(window.handle);
         }
         ComPtr<IUnknown> previousFence;
         UINT64 previousTarget=0;
@@ -249,8 +274,46 @@ struct Probe final {
                 list->ClearRenderTargetView(View(slot),color,0,nullptr);
                 Transition(resource,D3D12_RESOURCE_STATE_RENDER_TARGET,initial);
             };
-            clear(depth.Get(),0,z,Readable);clear(motion.Get(),1,zero,Readable);clear(hudless.Get(),2,picture,Readable);
-            clear(back.Get(),3,picture,D3D12_RESOURCE_STATE_PRESENT);
+            clear(depth.Get(),0,z,Readable);
+            if(menu==MenuMotion::None) {
+                clear(motion.Get(),1,zero,Readable);clear(hudless.Get(),2,picture,Readable);
+                clear(back.Get(),3,picture,D3D12_RESOURCE_STATE_PRESENT);
+            } else {
+                const float dark[]{0.04f,0.05f,0.07f,1}, band[]{0.16f,0.17f,0.2f,1};
+                const float white[]{0.94f,0.94f,0.94f,1}, marker[]{1,0,1,1};
+                const auto paint=[&](ID3D12Resource* r,UINT slot,D3D12_RESOURCE_STATES before) {
+                    Transition(r,before,D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    const auto rect=[&](const float* color,int l,int t,int right,int bottom) {
+                        const D3D12_RECT box{l,t,right,bottom};list->ClearRenderTargetView(View(slot),color,1,&box);
+                    };
+                    list->ClearRenderTargetView(View(slot),dark,0,nullptr);
+                    for(int row=0;row<10;++row) rect(band,25,38+50*row,999,68+50*row);
+                    rect(dark,30,MenuPattern::TrackY,994,MenuPattern::TrackY+MenuPattern::TrackHeight);
+                    for(int row=0;row<6;++row) {
+                        const int left=MenuPattern::Position(frame),top=MenuPattern::TrackY+row*45;
+                        for(size_t k=0;k<std::size(MenuPattern::Strokes);++k) {
+                            const int x=left+MenuPattern::Strokes[k],w=MenuPattern::Widths[k];
+                            rect(white,x,top,x+w,top+20);
+                            if(k%3==0) rect(white,x+w,top+11,x+w+6,top+15);
+                        }
+                    }
+                    rect(marker,7,MenuPattern::InkY-4,16,MenuPattern::InkY+5);
+                    rect(marker,Width-17,MenuPattern::InkY-4,Width-7,MenuPattern::InkY+5);
+                    Transition(r,D3D12_RESOURCE_STATE_RENDER_TARGET,before);
+                };
+                paint(hudless.Get(),2,Readable);paint(back.Get(),3,D3D12_RESOURCE_STATE_PRESENT);
+                Transition(motion.Get(),Readable,D3D12_RESOURCE_STATE_RENDER_TARGET);
+                list->ClearRenderTargetView(View(1),zero,0,nullptr);
+                if(menu==MenuMotion::Exact&&!MenuPattern::Jump(frame)) {
+                    const float displacement[]{-float(MenuPattern::Step),0,0,0};
+                    for(int row=0;row<6;++row) {
+                        const int left=MenuPattern::Position(frame),top=MenuPattern::TrackY+row*45;
+                        const D3D12_RECT moving{left-3,top-2,left+206,top+21};
+                        list->ClearRenderTargetView(View(1),displacement,1,&moving);
+                    }
+                }
+                Transition(motion.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,Readable);
+            }
             sl::Constants c;
             using namespace DirectX;
             const auto projection=XMMatrixPerspectiveFovRH(1.0f,float(Width)/Height,0.1f,1000.0f);
@@ -262,7 +325,7 @@ struct Probe final {
             c.cameraNear=0.1f;c.cameraFar=1000;c.cameraFOV=1;c.cameraAspectRatio=float(Width)/Height;
             c.depthInverted=sl::Boolean::eFalse;c.cameraMotionIncluded=sl::Boolean::eTrue;
             c.motionVectors3D=sl::Boolean::eFalse;c.motionVectorsDilated=sl::Boolean::eTrue;
-            c.reset=frame==1?sl::Boolean::eTrue:sl::Boolean::eFalse;
+            c.reset=(menu==MenuMotion::None?frame==1:MenuPattern::Jump(frame))?sl::Boolean::eTrue:sl::Boolean::eFalse;
             Sl(sdk.constants(c,*token,sl::ViewportHandle(0)),"same-frame constants");
             sl::Resource resources[]{sl::Resource(sl::ResourceType::eTex2d,depth.Get(),Readable),
                 sl::Resource(sl::ResourceType::eTex2d,motion.Get(),Readable),sl::Resource(sl::ResourceType::eTex2d,hudless.Get(),Readable)};
@@ -303,10 +366,17 @@ struct Probe final {
             if(result==S_OK && query==sl::Result::eOk && state.status==sl::DLSSGStatus::eOk && SUCCEEDED(qi) &&
                sameDevice && progressed && completed!=UINT64_MAX) ++consumed;
             if(progressed) {previousFence=currentFence;previousTarget=target;}
+            if(GetForegroundWindow()==window.handle) ++focused;
+            if(result==S_OK && query==sl::Result::eOk && state.numFramesActuallyPresented>1)
+                extra+=state.numFramesActuallyPresented-1;
             Sl(sdk.marker(sl::PCLMarker::ePresentEnd,*token),"Present end");
-            if(visible) Sleep(16); // synthetic source cadence only; never a game latency measurement
+            if(display) display->Poll(45,Width);
+            else if(visible) Sleep(16); // synthetic source cadence only; never a game latency measurement
         }
         Drain();
+        if(display) std::printf("MENU_RESULT mode=%d source_frames=%u focused=%u sdk_extra=%u sdk_consumed=%u "
+            "pixel_frames=%u source_grid=%u midpoint_grid=%u other=%u accumulated_skips=%u\n",static_cast<int>(menu),
+            frames,focused,extra,consumed,display->accepted,display->source,display->midpoint,display->other,display->skippedDesktopFrames);
         std::printf("PROBE_LEVEL=REAL_PRESENT frames=%u nonzero_owning_observations=%u hidden_window=%s queue_separated=false game_test=false\n",frames,consumed,visible?"false":"true");
         return consumed;
     }
@@ -330,7 +400,11 @@ struct Probe final {
 int wmain(int argc,wchar_t** argv) {
     try {
         std::setvbuf(stdout,nullptr,_IONBF,0);
-        Require(argc==3 || (argc==4 && std::wstring(argv[3])==L"--visible"),"expected runtime directory, output and optional --visible");
+        Require(argc==3 || argc==4,"expected runtime directory, output and optional probe mode");
+        const std::wstring arg=argc==4?argv[3]:L"";
+        const auto menu=arg==L"--menu-off"?MenuMotion::Off:arg==L"--menu-zero"?MenuMotion::Zero:
+            arg==L"--menu-exact"?MenuMotion::Exact:MenuMotion::None;
+        Require(arg.empty()||arg==L"--visible"||menu!=MenuMotion::None,"unsupported probe mode");
         const auto runtime=std::filesystem::absolute(argv[1]);
         const auto output=std::filesystem::absolute(argv[2]);
         // Proxies are released before SDK shutdown; its DLL remains loaded
@@ -369,9 +443,9 @@ int wmain(int argc,wchar_t** argv) {
             state.numFramesToGenerateMax,state.minWidthOrHeight,state.inputsProcessingCompletionFence,
             static_cast<unsigned long long>(state.lastPresentInputsProcessingCompletionFenceValue));
         Sl(result,"real SDK capability state");
-        Probe probe(sdk,factory.Get(),device.Get(),argc==4);
+        Probe probe(sdk,factory.Get(),device.Get(),arg==L"--visible",menu);
         const auto observations=probe.Run();
-        return observations?0:4;
+        return observations||menu==MenuMotion::Off?0:4;
     } catch(const std::exception& error) {
         std::fprintf(stderr,"FAIL real SDK probe: %s (last_error=%lu)\n",error.what(),GetLastError());
         return 1;

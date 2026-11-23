@@ -23,6 +23,7 @@ def block(text, start, end):
 
 output = block(wrapper, "// FG output Reflex ownership begin", "// FG output Reflex ownership end")
 cap = block(source, "// FG source Reflex ownership begin", "// FG source Reflex ownership end")
+final_cap = block(source, "// FG final cap admission begin", "// FG final cap admission end")
 assert "if (!providerOutput)" in output
 assert "StarRail" not in output and "State::Instance()" not in output
 assert "_providerOutput = framegen::final_output::CaptureProviderOutputBinding(_real, _device);" in wrapper
@@ -43,6 +44,9 @@ assert "if (!providerOutput) XellHooks::update();" in wrapper
 assert wrapper.count("if (!_providerOutput && !State::Instance().reflexLimitsFps") == 2
 assert source.index("auto presentExecution =") < source.index("const bool dispatched=fg->Present();") < source.index(cap)
 assert source.index(cap) < source.index("HookCpuTiming::WallSample starRailSdkWall;")
+assert source.index("PrepareStarRailPresent(true, &starRailDispatchedFrame)") < source.index(final_cap)
+assert source.index(final_cap) < source.index("HookCpuTiming::WallSample starRailSdkWall;")
+assert "const bool fgPacingAfterPresent = fgPacingAdmitted();" in source
 assert "auto pacingExecution = fg->GuardExecution(FGExecutionScope::Lifecycle);" in (
     ROOT / "OptiScaler/hooks/Reflex_Hooks.cpp").read_text(encoding="utf-8-sig")
 print("PASS FG Reflex creation binding and source/SDK ordering checks", flush=True)
@@ -53,7 +57,8 @@ fixture = (HERE / "fg_reflex_ownership.cpp").read_text(encoding="utf-8-sig")
 with tempfile.TemporaryDirectory(prefix=".fg-reflex-cpu-", dir=HERE) as temporary:
     directory = Path(temporary)
     cpp = directory / "fixture.cpp"
-    cpp.write_text(fixture.replace("// INSERT_OUTPUT_REFLEX", output).replace("// INSERT_SOURCE_REFLEX", cap), encoding="utf-8")
+    cpp.write_text(fixture.replace("// INSERT_OUTPUT_REFLEX", output).replace("// INSERT_SOURCE_REFLEX", cap)
+                   .replace("// INSERT_FINAL_CAP", final_cap), encoding="utf-8")
     exe = directory / "fixture.exe"
     batch = directory / "compile.cmd"
     batch.write_text(

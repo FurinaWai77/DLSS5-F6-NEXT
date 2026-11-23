@@ -11,7 +11,9 @@ param(
     [switch]$Relink,
     [ValidateRange(1, 64)]
     [int]$Jobs = [Math]::Min(8, [Environment]::ProcessorCount),
-    [string]$IntermediateRoot
+    [string]$IntermediateRoot,
+    [string]$OutputRoot,
+    [string]$DirectStorageSdkRoot
 )
 
 Set-StrictMode -Version Latest
@@ -20,6 +22,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 $root = $PSScriptRoot
 $build = Join-Path $root 'build'
+if ($OutputRoot) { $build = [IO.Path]::GetFullPath($OutputRoot) }
 $intermediate = $build
 if (![string]::IsNullOrWhiteSpace($IntermediateRoot)) {
     $intermediate = Join-Path ([IO.Path]::GetFullPath($IntermediateRoot)) 'standard'
@@ -76,6 +79,11 @@ try {
         '/fileLogger', "/fileLoggerParameters:LogFile=$log;Verbosity=normal;Encoding=UTF-8"
     )
     if ($Relink) { $buildArguments += '/p:Link_MinimalRebuildFromTracking=false' }
+    if ($DirectStorageSdkRoot) {
+        $storageHeaders = Join-Path ([IO.Path]::GetFullPath($DirectStorageSdkRoot)) 'native/include'
+        if (!(Test-Path -LiteralPath (Join-Path $storageHeaders 'dstorage.h') -PathType Leaf)) { throw 'DirectStorage SDK 1.3: native/include/dstorage.h not found' }
+        $buildArguments += "/p:MiDirectStorageInclude=$storageHeaders"
+    }
     Write-Host "Building Release x64 with $Jobs compiler workers"
     Push-Location -LiteralPath $root
     try {

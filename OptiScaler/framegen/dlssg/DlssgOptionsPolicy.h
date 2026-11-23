@@ -71,6 +71,15 @@ inline bool Same(const sl::ReflexOptions& a, const sl::ReflexOptions& b)
 inline bool Running(const sl::DLSSGOptions& o) { return o.mode != sl::DLSSGMode::eOff; }
 inline bool Running(const sl::ReflexOptions& o) { return o.mode != sl::ReflexMode::eOff; }
 
+inline sl::DLSSGOptions StarRailRetainedPauseOptions(sl::DLSSGOptions options)
+{
+    options.mode = sl::DLSSGMode::eOff;
+    options.numFramesToGenerate = sl::DLSSGOptions{}.numFramesToGenerate;
+    options.dynamicTargetFrameRate = 0.0f;
+    options.flags |= sl::DLSSGFlags::eRetainResourcesWhenOff;
+    return options;
+}
+
 inline sl::ReflexOptions ProviderReflexOptions(bool boost)
 {
     sl::ReflexOptions options {};

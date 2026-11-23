@@ -2,6 +2,7 @@
 #include <inputs/taa/TaaTemporalEvidenceDx11.h>
 #include <inputs/taa/TaaPassDx11.h>
 #include <inputs/taa/TaaSelection.h>
+#include <shaders/dlssnr/DlssNr_ColourEncoding.h>
 #include <cstdio>
 #include <stdexcept>
 
@@ -62,6 +63,30 @@ int main() {
         Check(bool(resolved.profile),"real bound views and observed CB complete the automatic contract");
         Check(resolved.profile->colorSlot==9&&resolved.profile->depthSlot==5&&resolved.profile->motionSlot==7,"typed views eliminate scalar-as-current-color false candidates");
         Check(!resolved.profile->depthInverted&&resolved.profile->jitterOffsetX==8&&resolved.profile->jitterOffsetY==12,"native depth convention and CB-relative jitter offsets");
+        // Apply a source certificate to the already proven temporal recipe.
+        // Exact captured-byte authority is tested in TaaShaderAnalysisTests;
+        // here test its typed bindings and independent rediscovery after gaps.
+        auto declared=analyzed;
+        const auto role=std::find_if(declared.recipes.begin(),declared.recipes.end(),[](const auto& r){return r.profile.colorSlot==9&&r.historySlot==11;});
+        Check(role!=declared.recipes.end(),"identified colour fixture has a proven temporal recipe");
+        auto radiance=*role;radiance.profile.hdr=radiance.profile.hdrDeclared=true;radiance.colorView=DXGI_FORMAT_R11G11B10_FLOAT;
+        declared.recipes={radiance};
+        Check(!automatic::Resolve(context.Get(),Stage::Pixel,declared).profile,"identified HDR intent cannot borrow an incompatible source view");
+        auto radianceTexture=texture(DXGI_FORMAT_R11G11B10_FLOAT,D3D11_BIND_SHADER_RESOURCE);
+        ComPtr<ID3D11ShaderResourceView> radianceView;Hr(device->CreateShaderResourceView(radianceTexture.Get(),nullptr,&radianceView));
+        for(unsigned cycle=0;cycle<3;++cycle) {
+            bind(9,radianceView.Get());
+            const auto current=automatic::Resolve(context.Get(),Stage::Pixel,declared);
+            Check(current.profile&&current.profile->hdr&&current.profile->hdrDeclared,"returning identified input reconstructs current HDR intent");
+            Check(DlssNrColourEncoding::Resolve(0,current.profile->hdr,true,current.profile->hdrDeclared).LinearHdr(),
+                "NR Auto selects HDR from this source declaration");
+            bind(9,nullptr);Check(!automatic::Resolve(context.Get(),Stage::Pixel,declared).profile,"a source gap cannot retain HDR authority without its current colour");
+            bind(9,colorView.Get());
+            const auto unknown=automatic::Resolve(context.Get(),Stage::Pixel,analyzed);
+            Check(unknown.profile&&!unknown.profile->hdrDeclared,"another floating source cannot inherit the previous HDR declaration");
+            Check(!DlssNrColourEncoding::Resolve(0,unknown.profile->hdr,true,unknown.profile->hdrDeclared).flagKnown,
+                "unknown input remains unknown to NR Auto after the source switch");
+        }
         ComPtr<ID3D11RenderTargetView> rtv;Hr(device->CreateRenderTargetView(target.Get(),nullptr,&rtv));ID3D11RenderTargetView* rt=rtv.Get();context->OMSetRenderTargets(1,&rt,nullptr);
         ComPtr<ID3D11DepthStencilState> noDepth;D3D11_DEPTH_STENCIL_DESC ds{};ds.DepthFunc=D3D11_COMPARISON_ALWAYS;Hr(device->CreateDepthStencilState(&ds,&noDepth));context->OMSetDepthStencilState(noDepth.Get(),0);
         D3D11_VIEWPORT vp{0,0,16,16,0,1};context->RSSetViewports(1,&vp);context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

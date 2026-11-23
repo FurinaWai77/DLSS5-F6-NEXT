@@ -725,11 +725,6 @@ static bool EnsureD3D12Device(ID3D12GraphicsCommandList* cmdList)
     return true;
 }
 
-static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdList,
-                                               const NVSDK_NGX_Handle* InFeatureHandle,
-                                               NVSDK_NGX_Parameter* InParameters,
-                                               PFN_NVSDK_NGX_ProgressCallback InCallback);
-
 static NVSDK_NGX_Result TryCreateOptiFeature(ID3D12GraphicsCommandList* InCmdList, NVSDK_NGX_Feature InFeatureID,
                                              NVSDK_NGX_Parameter* InParameters, NVSDK_NGX_Handle** OutHandle)
 {
@@ -1084,8 +1079,11 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_GetFeatureRequirements(
 static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdList,
                                                const NVSDK_NGX_Handle* InFeatureHandle,
                                                NVSDK_NGX_Parameter* InParameters,
-                                               PFN_NVSDK_NGX_ProgressCallback InCallback)
+                                               PFN_NVSDK_NGX_ProgressCallback InCallback,
+                                               const DlssNr::UpscaleSource* nrSource, bool rayReconstruction,
+                                               ID3D12Resource*& recordedOutput)
 {
+    recordedOutput = nullptr;
     State& state = State::Instance();
     const Config& cfg = *Config::Instance();
     const uint32_t handleId = InFeatureHandle->Id;
@@ -1175,9 +1173,11 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
         }
     }
 
-    // Phase one returned above after successful preflight; it must never
-    // Evaluate the old native handle whose ownership has just been released.
-    D3D12Hooks::SetRootSignatureTracking(false);
+    if (!feature)
+    {
+        D3D12Hooks::SetRootSignatureTracking(true);
+        return NVSDK_NGX_Result_FAIL_FeatureNotFound;
+    }
 
     // Fallback to FSR 2.1.2 if feature failed to initialize and user didn't explicitly request it
     if (!feature->IsInited() && cfg.Dx12Upscaler.value_or_default() != Upscaler::FSR21)
@@ -1195,30 +1195,23 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
 
     state.currentFeature = feature;
 
+    // Rebuild/skip paths above must not record NR work against an unused input.
+    if (nrSource)
+        DlssNr::EvaluateBeforeUpscale(InCmdList, InParameters, nullptr, 0, rayReconstruction, *nrSource);
+    D3D12Hooks::SetRootSignatureTracking(false);
+
     // Prepare upscaling inputs
-    auto* nativeGuideOwner=dynamic_cast<DLSSG_Dx12*>(state.currentFG);
-    const auto fgSource=UpscalerInputsDx12::UpscaleStart(InCmdList, InParameters, feature);
-    const auto colourSource=nativeGuideOwner && state.currentFG==nativeGuideOwner ?
-        nativeGuideOwner->CurrentUpscalerColourSource() : DLSSG_Dx12::UpscalerColourSourcePtr{};
+    const auto fgInputs = UpscalerInputsDx12::UpscaleStart(InCmdList, InParameters, feature, feature->FrameCount());
     FSR3FG::SetUpscalerInputs(InCmdList, InParameters, feature);
 
     // Evaluate the feature
     bool evalSuccess = false;
     {
         ScopedSkipHeapCapture skip {};
-        evalSuccess = feature->Evaluate(InCmdList, InParameters);
+        evalSuccess = feature->Evaluate(InCmdList, InParameters, &recordedOutput);
     }
-    ID3D12Resource* actualOutput=nullptr;
-    if (fgSource)
-    {
-        if (InParameters->Get(NVSDK_NGX_Parameter_Output,&actualOutput)!=NVSDK_NGX_Result_Success)
-            InParameters->Get(NVSDK_NGX_Parameter_Output,(void**)&actualOutput);
-        if (auto* fg=dynamic_cast<DLSSG_Dx12*>(state.currentFG); fg && fg==nativeGuideOwner && fg->TracksNativeGuides())
-            fg->CompleteNativeGuideSource(InCmdList,fgSource,actualOutput,evalSuccess);
-    }
-    // Capture the current successful write, never the contents preceding SR.
-    // CompleteNativeGuideSource first certifies this exact selected transaction.
-    UpscalerInputsDx12::UpscaleEnd(InCmdList, InParameters, feature,evalSuccess,colourSource,actualOutput);
+    if (!evalSuccess) recordedOutput = nullptr;
+    UpscalerInputsDx12::UpscaleEnd(InCmdList, InParameters, feature, recordedOutput, fgInputs);
 
     if (!evalSuccess)
     {
@@ -1255,6 +1248,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
         LOG_ERROR("InCmdList is null");
         return NVSDK_NGX_Result_Fail;
     }
+    if (!InParameters)
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
 
     const uint32_t handleId = InFeatureHandle->Id;
     LOG_DEBUG("EvaluateFeature - Handle: {}, CmdList: {:p}", handleId, (void*) InCmdList);
@@ -1385,16 +1380,13 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
 
     const auto nrSourceAttempt = nrUpscale
         ? DlssNr::BeginZzzFinishedPictureSource(InCmdList, InParameters, nrSource) : 0;
-    if (nrUpscale)
-        DlssNr::EvaluateBeforeUpscale(InCmdList, InParameters, nullptr, 0, rayReconstruction, nrSource);
+    ID3D12Resource* recordedOutput = nullptr;
+    const auto optiResult = TryEvaluateOptiFeature(InCmdList, InFeatureHandle, InParameters, InCallback,
+        nrUpscale ? &nrSource : nullptr, rayReconstruction, recordedOutput);
+    const bool currentOutput = optiResult == NVSDK_NGX_Result_Success && recordedOutput;
 
-    // OptiScaler internal handling
-    const NVSDK_NGX_Result optiResult = TryEvaluateOptiFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
-
-    // Same pass, for OptiScaler's own upscalers rather than native DLSS.
-    DlssNr::CompleteZzzFinishedPictureSource(nrSourceAttempt, InCmdList, InParameters,
-                                          nrSource, optiResult == NVSDK_NGX_Result_Success);
-    if (optiResult == NVSDK_NGX_Result_Success && nrUpscale)
+    DlssNr::CompleteZzzFinishedPictureSource(nrSourceAttempt, InCmdList, InParameters, nrSource, currentOutput);
+    if (currentOutput && nrUpscale)
         DlssNr::EvaluateAfterUpscale(InCmdList, InParameters, nullptr, rayReconstruction, 0, nrSource);
 
     evaluateObservation.Result(optiResult);

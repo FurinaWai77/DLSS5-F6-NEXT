@@ -57,9 +57,9 @@ bool IFeature_Dx12::Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCo
 }
 
 bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters,
-                            ID3D12Resource** recordedOutput)
+                            ID3D12Resource** recordedOutput, OutputPolicy outputPolicy)
 {
-    const EvaluateContext context { this, InCommandList, std::nullopt, false, recordedOutput };
+    const EvaluateContext context { this, InCommandList, std::nullopt, false, recordedOutput, outputPolicy };
     return EvaluateWithContext(InCommandList, InParameters, context);
 }
 
@@ -180,6 +180,10 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
     // Order is important as that's the order of shader dispatch
     std::vector<ShaderPass> pipeline;
     bool passSetupFailed = false;
+    const auto rejectPassSetup = [&] {
+        outputGridPasses = false;
+        passSetupFailed = passSlot.has_value() || context.outputPolicy == OutputPolicy::RequireCompleteChain;
+    };
 
     if (useOutputScaling)
     {
@@ -193,7 +197,7 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
                       OutputScaler->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, passSlot);
                       return OutputScaler->Buffer(passSlot);
                   }
-                  if (passSlot || context.recordedOutput) passSetupFailed = true;
+                  rejectPassSetup();
                   return nullptr;
               },
 
@@ -232,7 +236,7 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
                       RCAS->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, passSlot);
                       return RCAS->Buffer(passSlot);
                   }
-                  if (passSlot || context.recordedOutput) passSetupFailed = true;
+                  rejectPassSetup();
                   return nullptr;
               },
 
@@ -299,7 +303,7 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
                       Magnifier->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, passSlot);
                       return Magnifier->Buffer(passSlot);
                   }
-                  if (passSlot || context.recordedOutput) passSetupFailed = true;
+                  rejectPassSetup();
 
                   return nullptr;
               },
@@ -342,6 +346,14 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
         ID3D12Resource* output;
         ~RestoreOutput() { params->Set(NVSDK_NGX_Parameter_Output, output); }
     } restoreOutput { InParameters, paramOutput };
+
+    if (context.recordedOutput)
+    {
+        ID3D12Resource* bound = nullptr;
+        if (!currentTarget || InParameters->Get(NVSDK_NGX_Parameter_Output, &bound) != NVSDK_NGX_Result_Success ||
+            bound != currentTarget)
+            return false;
+    }
 
     UpscalerTime->Start(InCommandList, context.recordingSlot);
 

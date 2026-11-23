@@ -125,31 +125,30 @@ void ObserveCompiled(CompiledDefinitions& compiled, reshade::api::effect_runtime
     } catch (...) { compiled = {}; }
 }
 Result InspectDirections(const CompiledDefinitions& compiled,reshade::api::effect_runtime* runtime,
-    const Selection::Source& source,bool reversed,bool flipped,ReloadCounter counter) noexcept
+    const Selection::Source& source,bool reversed,bool flipped,bool canTransform,ReloadCounter counter) noexcept
 {
     if(!runtime || !source.valid || !counter || compiled.runtime!=runtime || !compiled.reload ||
         counter(runtime)!=compiled.reload)return {};
-    for(const auto& effect:source.effects)if(effect.enabled) {
-        const auto found=std::find_if(compiled.effects.begin(),compiled.effects.end(),[&](const auto& e){return e.name==effect.key;});
-        if(found==compiled.effects.end() || !found->known || found->reversed!=reversed || found->flipped!=flipped)return {};
+    const CompiledDefinitions::Effect* direction = nullptr;
+    for (const auto& effect : source.effects) if (effect.enabled) {
+        const auto found = std::find_if(compiled.effects.begin(), compiled.effects.end(),
+            [&](const auto& value) { return value.name == effect.key; });
+        if (found == compiled.effects.end() || !found->known ||
+            (direction && (found->reversed != direction->reversed || found->flipped != direction->flipped))) return {};
+        direction = &*found;
     }
-    return {Outcome::Ready};
+    if (!direction) return {};
+    const auto transform = ToDirection(reversed, flipped, direction->reversed, direction->flipped);
+    return canTransform || transform == Transform::None ? Result{Outcome::Ready, false, transform} : Result{};
 }
 Result InspectCurrent(const CompiledDefinitions& compiled, reshade::api::effect_runtime* runtime, const Selection::Source& source,
-                      const Access* input, ReloadCounter counter) noexcept
+                      const Access* input, bool beforeSr, ReloadCounter counter) noexcept
 {
     try {
-        if (!runtime || !source.valid || !input || !input->reader || !input->resource ||
-            !input->directionKnown || !Compatible(input->resource->GetDesc(), *input) ||
-            !input->reader->Validate(*input) || !counter || compiled.runtime != runtime || !compiled.reload ||
-            counter(runtime) != compiled.reload) return {};
-        for (const auto& effect : source.effects) if (effect.enabled) {
-            const auto found = std::find_if(compiled.effects.begin(), compiled.effects.end(),
-                [&](const auto& value) { return value.name == effect.key; });
-            if (found == compiled.effects.end() || !found->known || found->reversed != input->reversed ||
-                found->flipped != input->yFlipped) return {};
-        }
-        return {Outcome::Ready};
+        if (!input || !input->reader || !input->resource || !Compatible(input->resource->GetDesc(), *input) ||
+            !input->reader->Validate(*input)) return {};
+        return InspectDirections(compiled, runtime, source, input->reversed, input->yFlipped,
+            beforeSr && !input->validityPaired && input->typedFormat == DXGI_FORMAT_R32_FLOAT, counter);
     } catch (...) { return {}; }
 }
 Result Project(State& state, reshade::api::effect_runtime* runtime, uint64_t generation,

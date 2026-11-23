@@ -157,7 +157,7 @@ void DepthStencilChecks(Fixture& f,PassDx11& pass) {
         ComPtr<ID3D11DepthStencilView> view;Hr(f.device->CreateDepthStencilView(texture.Get(),&vd,&view));
         ID3D11RenderTargetView* targets[]{f.targetRtv.Get(),f.auxRtv.Get()};f.context->OMSetRenderTargets(2,targets,bound?view.Get():nullptr);
         const float clear[]{.05f,.15f,.25f,1};f.context->ClearRenderTargetView(f.targetRtv.Get(),clear);f.context->ClearRenderTargetView(f.auxRtv.Get(),clear);
-        const bool began=pass.Begin(f.profile,f.Call(),true);Check(began==accept,"effective DS coverage admission");
+        const bool began=pass.Begin(f.profile,f.Call());Check(began==accept,"effective DS coverage admission");
         if(!accept)Check(pass.Error()==(mode==7||mode==8?"depth-tested TAA draw":"stencil-tested TAA draw"),"specific bound-test rejection");
         f.Original();unsigned evaluations=0;
         if(began)Check(pass.Finish([&](const Frame& frame){++evaluations;f.context->CopyResource(frame.output,f.sentinel.Get());return true;}),"DS-equivalent SR copyback");
@@ -196,18 +196,23 @@ void ProfileChecks() {
 int main() {
     try {
         ProfileChecks();Fixture f;PassDx11 pass(f.device.Get(),f.context.Get());
-        Check(!pass.Begin(f.profile,f.Call(),true),"no guessed or GPU-readback jitter");
+        Check(!pass.Begin(f.profile,f.Call()),"no guessed or GPU-readback jitter");
         f.Jitter();
         for(const auto stage:{Stage::Pixel,Stage::Compute})for(const auto size:{16u,32u})for(const bool accept:{false,true}) {
             f.profile.stage=stage;f.Resize(size);f.Bind();f.Jitter();
-            Check(pass.Begin(f.profile,f.Call(),!accept),pass.Error().c_str());
+            Check(pass.Begin(f.profile,f.Call()),pass.Error().c_str());
+            f.CheckState(); // Begin must restore the game before its original TAA command
             f.Original();
             // Mutating a source after Begin must not change the frozen SR input.
             const auto changed=f.Texture(16,DXGI_FORMAT_R32G32B32A32_FLOAT,{.9f,.9f,.9f,1},4);
             f.context->CopyResource(f.sources[0].Get(),changed.Get());
+            const auto changedDepth=f.Texture(16,DXGI_FORMAT_R32_FLOAT,{.05f,0,0,0},1);
+            const auto changedMotion=f.Texture(16,DXGI_FORMAT_R32G32_FLOAT,{.8f,.7f,0,0},2);
+            f.context->CopyResource(f.sources[1].Get(),changedDepth.Get());
+            f.context->CopyResource(f.sources[2].Get(),changedMotion.Get());
             const bool result=pass.Finish([&](const Frame& frame) {
                 Check(frame.renderWidth==16&&frame.outputWidth==size,"TAA and TAAU extents");
-                Check(frame.jitterX==.25f&&frame.jitterY==-.5f&&frame.reset==!accept,"current jitter and reset preserved");
+                Check(frame.jitterX==.25f&&frame.jitterY==-.5f,"current jitter preserved");
                 Check(std::abs(f.Read(frame.color)[0]-.1f)<1e-5f,"pre-TAA color snapshot");
                 Check(std::abs(f.Read(frame.depth)[0]-.75f)<1e-5f,"real depth decoded");
                 auto motion=f.Read(frame.motion);Check(std::abs(motion[0]-4)<1e-5f&&std::abs(motion[1]-12)<1e-5f,"motion units and axis signs decoded");
@@ -218,20 +223,24 @@ int main() {
             Check(std::abs(f.Read(f.aux.Get())[0]-.3f)<1e-5f,"original auxiliary history preserved");f.Drain(pass);
             const auto restored=f.Texture(16,DXGI_FORMAT_R32G32B32A32_FLOAT,{.1f,.2f,.3f,1},4);
             f.context->CopyResource(f.sources[0].Get(),restored.Get());
+            const auto restoredDepth=f.Texture(16,DXGI_FORMAT_R32_FLOAT,{.75f,0,0,0},1);
+            const auto restoredMotion=f.Texture(16,DXGI_FORMAT_R32G32_FLOAT,{.125f,-.25f,0,0},2);
+            f.context->CopyResource(f.sources[1].Get(),restoredDepth.Get());
+            f.context->CopyResource(f.sources[2].Get(),restoredMotion.Get());
         }
         DepthStencilChecks(f,pass);
         f.profile.stage=Stage::Compute;f.Bind();f.Jitter();
-        auto partial=f.Call();partial.groupsX=1;Check(!pass.Begin(f.profile,partial,false),"partial dispatch rejected");
-        constants::OpaqueWrite();Check(!pass.Begin(f.profile,f.Call(),false),"opaque deferred writes invalidate jitter");
-        f.Jitter(std::numeric_limits<float>::quiet_NaN(),0);Check(!pass.Begin(f.profile,f.Call(),false),"nonfinite jitter rejected");
+        auto partial=f.Call();partial.groupsX=1;Check(!pass.Begin(f.profile,partial),"partial dispatch rejected");
+        constants::OpaqueWrite();Check(!pass.Begin(f.profile,f.Call()),"opaque deferred writes invalidate jitter");
+        f.Jitter(std::numeric_limits<float>::quiet_NaN(),0);Check(!pass.Begin(f.profile,f.Call()),"nonfinite jitter rejected");
         f.Jitter();f.profile.encoding=Encoding::SignedSquare;
         const float unrelated[4]{1,2,3,4};const D3D11_BOX box{0,0,0,16,1,1};
         constants::Updated(f.context.Get(),f.jitter.Get(),0,&box,unrelated,D3D11_COPY_DISCARD);
-        Check(!pass.Begin(f.profile,f.Call(),false),"DISCARD partial updates invalidate untouched jitter");
+        Check(!pass.Begin(f.profile,f.Call()),"DISCARD partial updates invalidate untouched jitter");
         f.Jitter();
-        Check(pass.Begin(f.profile,f.Call(),true),pass.Error().c_str());f.Original();
+        Check(pass.Begin(f.profile,f.Call()),pass.Error().c_str());f.Original();
         Check(pass.Finish([&](const Frame& frame){const auto v=f.Read(frame.motion);Check(v[0]<0&&v[1]>0,"signed-square motion decoder executes");f.context->CopyResource(frame.output,f.sentinel.Get());return true;}),"packed decoder output");f.Drain(pass);
-        Check(pass.Begin(f.profile,f.Call(),true),"abandoned capture begins");pass.Abandon();f.Drain(pass);
+        Check(pass.Begin(f.profile,f.Call()),"abandoned capture begins");pass.Abandon();f.Drain(pass);
         // Ignore INFO/WARNING messages about the fixture's deliberately unused
         // bindings; ERROR/CORRUPTION from production capture/restore must be zero.
         for(UINT64 i=0;i<f.debug->GetNumStoredMessagesAllowedByRetrievalFilter();++i) {

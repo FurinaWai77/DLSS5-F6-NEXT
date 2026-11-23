@@ -9,7 +9,8 @@ param(
     [string]$Artifact,
     [ValidatePattern('^(?:official/F6|local/[A-Za-z0-9_-]+)$')]
     [string]$BuildId = 'official/F6',
-    [string]$InstallationRoot = 'D:/APPS/test/TEST/HoYoShadeHub_Portable_1.4.5.0_x64_Full'
+    [string]$InstallationRoot = 'D:/APPS/test/TEST/HoYoShadeHub_Portable_1.4.5.0_x64_Full',
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedInstalledSha256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -32,6 +33,11 @@ try {
     $source.Position = 0
     $artifactHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($source))
     $source.Position = 0
+    $nextPath = $destination + '.next'
+    $pendingMatches = $ExpectedInstalledSha256 -and [IO.File]::Exists($nextPath)
+    if ($pendingMatches -and (Get-FileHash -LiteralPath $nextPath).Hash -ne $artifactHash) {
+        throw 'A different pending DLL exists; integrate the pending change before deploying.'
+    }
     # Open, never Create/rename/replace: the selected file object must survive.
     # Actual file contention decides staging; process names are irrelevant.
     try {
@@ -41,8 +47,10 @@ try {
         # ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION / ERROR_USER_MAPPED_FILE.
         # Permission, missing-file and storage failures remain errors.
         if ($nativeError -notin @(32, 33, 1224)) { throw }
-        $nextPath = $destination + '.next'
-        if (![StringComparer]::OrdinalIgnoreCase.Equals($artifactPath, $nextPath)) {
+        if ($ExpectedInstalledSha256 -and (Get-FileHash -LiteralPath $destination).Hash -ne $ExpectedInstalledSha256) {
+            throw 'Installed DLL changed; rebuild from its source before staging.'
+        }
+        if (!$pendingMatches -and ![StringComparer]::OrdinalIgnoreCase.Equals($artifactPath, $nextPath)) {
             # Publish only a complete, verified sidecar; retain an older .next on failure.
             $temporaryPath = $nextPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
             try {
@@ -57,7 +65,7 @@ try {
                     }
                 } finally { $pending.Dispose() }
                 [IO.File]::SetLastWriteTimeUtc($temporaryPath, $artifactTime)
-                [IO.File]::Move($temporaryPath, $nextPath, $true)
+                [IO.File]::Move($temporaryPath, $nextPath, !$ExpectedInstalledSha256)
             } finally {
                 if ([IO.File]::Exists($temporaryPath)) { [IO.File]::Delete($temporaryPath) }
             }
@@ -78,6 +86,11 @@ try {
     }
     $restored = $false
     try {
+        if ($ExpectedInstalledSha256 -and
+            [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($target)) -ne $ExpectedInstalledSha256) {
+            throw 'Installed DLL changed; rebuild from its source before deploying.'
+        }
+        $target.Position = 0
         $null = [IO.Directory]::CreateDirectory($backupRoot)
         $backup = [IO.File]::Open($backupPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try {

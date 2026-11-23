@@ -7,9 +7,13 @@
 #include <runtime/GameIdentity.h>
 #include <wrapped/wrapped_swapchain.h>
 #include <framegen/FinalOutputEndpoint.h>
+#include <framegen/StarRailMenuEvidence.h>
 #include <framegen/dlssg/StarRailF5DsPolicy.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
+#include <inputs/taa/TaaInputDx11.h>
+#include <inputs/FG/Upscaler_Inputs_Dx11wDx12.h>
 #include <resource_tracking/GenericDepth_Dx11.h>
+#include <mods/gimi/GimiRuntime.h>
 
 #include <with_dx12/with_dx12.h>
 #include <with_dx12/dx11_with_dx12_sync.h>
@@ -25,6 +29,10 @@ namespace { auto& presentationProbe = F6PresentationProbe::observer; }
 extern "C" __declspec(dllexport) void WINAPI F6_Test_SetPresentationProbe(F6PresentationProbe::Observe observer)
 {
     presentationProbe = observer; // installed by the single-threaded isolated host
+}
+extern "C" __declspec(dllexport) void WINAPI F6_Test_SetStarRailRecoveryFault(F6PresentationProbe::InjectStarRailFault fault)
+{
+    F6PresentationProbe::starRailFault = fault;
 }
 #endif
 
@@ -189,6 +197,68 @@ HRESULT PreparePresenterResize(IDXGISwapChain* fgSwapChain, UINT bufferCount, UI
     return S_OK;
 }
 } // namespace
+
+struct Dx11wDx12SC::GameHudlessCopies {
+    struct Slot {
+        ComPtr<ID3D11Texture2D> source,shared;
+        ComPtr<ID3D12Resource> opened;
+        DLSSG_Dx12::UpscalerColourSourcePtr identity;
+        bool flip=false;
+    };
+    std::vector<Slot> slots;
+};
+void Dx11wDx12SC::_CopyGameHudlessDx11(UINT slot)
+{
+    // Only an upload issued on this Present can feed the DX12 copy. Keep the
+    // allocation and its source pinned until the existing reader fence allows reuse.
+    if (_gameHudlessCopies && slot < _gameHudlessCopies->slots.size())
+        _gameHudlessCopies->slots[slot].identity.reset();
+    auto* owner=dynamic_cast<DLSSG_Dx12*>(_fg);
+    if(!owner||State::Instance().currentFG!=owner||!_copyFence||!DLSSG_Dx12::AllowsHudless())return;
+    const auto input=UpscalerInputsDx11wDx12::GameHudlessFor(owner->CurrentUpscalerColourSource());
+    if(!input.resource)return;
+    if(!_gameHudlessCopies)_gameHudlessCopies=std::make_unique<GameHudlessCopies>();
+    auto& slots=_gameHudlessCopies->slots;
+    if(slots.empty())slots.resize(_sharedDx11BackBufferCopies.size());
+    if(slot>=slots.size()||slot>=_sharedTextureReaderValues.size())return;
+    // The existing reverse GPU Wait permits reuse, not COM release or format
+    // replacement. An optional HUDless can wait for actual copy completion.
+    const auto completed=_copyFence->GetCompletedValue();
+    if(completed==UINT64_MAX||completed<_sharedTextureReaderValues[slot])return;
+    auto& copy=slots[slot];
+    D3D11_TEXTURE2D_DESC d{};input.resource->GetDesc(&d);
+    ComPtr<ID3D11Device> device;input.resource->GetDevice(&device);
+    if(ComIdentity::Get(device.Get())!=ComIdentity::Get(_dx11Device)||d.SampleDesc.Count!=1||
+       d.MipLevels!=1||d.ArraySize!=1||d.Width!=State::Instance().currentSwapchainDesc.BufferDesc.Width||
+       d.Height!=State::Instance().currentSwapchainDesc.BufferDesc.Height)return;
+    D3D11_TEXTURE2D_DESC old{};if(copy.shared)copy.shared->GetDesc(&old);
+    if(!copy.shared||old.Width!=d.Width||old.Height!=d.Height||old.Format!=d.Format) {
+        ComPtr<ID3D11Texture2D> shared;ComPtr<ID3D12Resource> opened;
+        d.BindFlags=D3D11_BIND_SHADER_RESOURCE;d.Usage=D3D11_USAGE_DEFAULT;d.CPUAccessFlags=0;
+        d.MiscFlags=D3D11_RESOURCE_MISC_SHARED|D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        if(FAILED(_dx11Device->CreateTexture2D(&d,nullptr,&shared)))return;
+        ComPtr<IDXGIResource1> dxgi;HANDLE handle=nullptr;
+        if(FAILED(shared.As(&dxgi))||FAILED(dxgi->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ,nullptr,&handle)))return;
+        const auto result=_dx12Device->OpenSharedHandle(handle,IID_PPV_ARGS(&opened));CloseHandle(handle);
+        if(FAILED(result))return;
+        copy.shared=std::move(shared);copy.opened=std::move(opened);
+    }
+    copy.source=input.resource;copy.identity=input.source;copy.flip=input.flip;
+    _dx11Context->CopyResource(copy.shared.Get(),copy.source.Get());
+    // Included in the existing DX11 Signal/Flush -> DX12 queue Wait.
+}
+void Dx11wDx12SC::_CopyGameHudlessDx12(UINT slot,ID3D12GraphicsCommandList* list)
+{
+    if(!_gameHudlessCopies||slot>=_gameHudlessCopies->slots.size())return;
+    auto& copy=_gameHudlessCopies->slots[slot];
+    auto source = std::move(copy.identity);
+    if (!source) return;
+    auto* owner=dynamic_cast<DLSSG_Dx12*>(_fg);
+    if(owner&&State::Instance().currentFG==owner&&source==owner->CurrentUpscalerColourSource())
+        owner->CaptureGameHudless(source,list,copy.opened.Get(),D3D12_RESOURCE_STATE_COMMON,copy.flip);
+    // This read shares the backbuffer copy's allocator, queue, signal and the
+    // reverse DX11 writer wait. FG consumes its separate native capture.
+}
 
 Dx11wDx12SC::Dx11wDx12SC(IDXGISwapChain* real, IDXGISwapChain4* fgSC, ID3D11Device* pDevice, HWND hWnd, UINT flags,
                          bool sourceFrameLatencyOwner, std::optional<UINT> applicationFlags)
@@ -471,6 +541,22 @@ bool Dx11wDx12SC::StarRailF5DsTransport() const
 
 HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
 {
+    return PresentImpl(SyncInterval, Flags, false);
+}
+
+HRESULT Dx11wDx12SC::PresentImpl(UINT SyncInterval, UINT Flags, bool present1)
+{
+    gimi::runtime::NativePresentScope modPresent;
+    const auto result = PresentFrame(SyncInterval, Flags, present1, modPresent);
+    // Every actual source return pairs once, including a failed HRESULT.
+    // An exception instead cancels the scope; hidden/FG calls never own it.
+    modPresent.Returned(this, SyncInterval, Flags, present1, result);
+    return result;
+}
+
+HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
+                                gimi::runtime::NativePresentScope& modPresent)
+{
     const bool starRailF5DsTransport=StarRailF5DsTransport();
     if(_sourceFrameLatencyOwner && !(Flags&DXGI_PRESENT_TEST) &&
        (State::Instance().frameCount<8 || State::Instance().frameCount%600==0))
@@ -542,6 +628,11 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
     if (!_modSourceRegistered)
         _modSourceRegistered=GenericDepthDx11::RegisterModPresentSource(_real,_handle);
 
+    // Source identity stays on the raw chain; window/RT facts and the actual
+    // return belong to this game-facing invocation. PRE must precede copies.
+    const auto modSource = GenericDepthDx11::PrepareModPresent(_real);
+    modPresent.Begin(modSource, this, SyncInterval, Flags, present1);
+
     if (!_InitInteropObjects())
         return DXGI_ERROR_DEVICE_REMOVED;
 
@@ -577,6 +668,7 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
     // otherwise. Runs here, before FG takes the frame: this is the only present this game gets once Dx11wDx12SC
     // exists, so it is also where the D3D11 depth finder's own frame close has to happen (NativeMotionDx11::
     // OnFGPresent does that), same placement rule Story F used on the D3D12 side.
+    framegen::star_rail_menu::BeginSource(starRailF5DsTransport && taa::OwnsInput());
     if (!DlssNr::UsesSourceOutput())
     {
         native::nrfilter::OpticalInputScope inputSource(_real, _dx11Device);
@@ -706,6 +798,7 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
         presentationProbe(&sample);
     }
 #endif
+    framegen::star_rail_menu::SourceScope menuEvidence(starRailF5DsTransport ? _fgSwapChain : nullptr);
     auto result = _fgSwapChain->Present(SyncInterval, Flags);
 
     fgPresentCpu.Finish();
@@ -764,6 +857,9 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::HookResizeBuffers(UINT BufferCount, UINT 
     HoYoShade::BridgeSourceResize sourceResize(this);
     if (!ModuleLifetime::CleanupAllowed()) return DXGI_ERROR_WAS_STILL_DRAWING;
     if ((_sourceCopyUncertain.load(std::memory_order_acquire) || native::nrfilter::HasUncertainCopy(_nrCopyAllocatorFenceValues))) return DXGI_ERROR_WAS_STILL_DRAWING;
+    const auto modResize = GenericDepthDx11::PrepareModPresentSourceResize(_modSourceRegistered ? _real : nullptr);
+    if (FAILED(modResize.Result())) return modResize.Result();
+
     if (const auto failure = _fgResizeStatus.RecoveryFailure(Config::Instance()->FGSkipResizeBuffers.value_or_default());
         FAILED(failure)) return failure;
 
@@ -822,6 +918,8 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::HookResizeBuffers(UINT BufferCount, UINT 
 
     HRESULT realResult = _real != nullptr ? _real->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags)
                                           : DXGI_ERROR_DEVICE_REMOVED;
+    sourceResize.Complete(realResult);
+    if (_modSourceRegistered) GenericDepthDx11::ModPresentSourceResized(_real, realResult);
 
     HRESULT fgResult = DXGI_ERROR_DEVICE_REMOVED;
 
@@ -934,7 +1032,7 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present1(UINT SyncInterval, UINT Flags,
                                                 const DXGI_PRESENT_PARAMETERS* pPresentParameters)
 {
     UNREFERENCED_PARAMETER(pPresentParameters);
-    return Present(SyncInterval, Flags);
+    return PresentImpl(SyncInterval, Flags, true);
 }
 
 BOOL STDMETHODCALLTYPE Dx11wDx12SC::IsTemporaryMonoSupported(void)
@@ -1079,6 +1177,9 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::ResizeBuffers1(UINT BufferCount, UINT Wid
     if ((_sourceCopyUncertain.load(std::memory_order_acquire) || native::nrfilter::HasUncertainCopy(_nrCopyAllocatorFenceValues))) return DXGI_ERROR_WAS_STILL_DRAWING;
     if (_real3 == nullptr) return ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
 
+    const auto modResize = GenericDepthDx11::PrepareModPresentSourceResize(_modSourceRegistered ? _real : nullptr);
+    if (FAILED(modResize.Result())) return modResize.Result();
+
     if (const auto failure = _fgResizeStatus.RecoveryFailure(Config::Instance()->FGSkipResizeBuffers.value_or_default());
         FAILED(failure)) return failure;
 
@@ -1138,6 +1239,8 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::ResizeBuffers1(UINT BufferCount, UINT Wid
 
     HRESULT realResult =
         _real3->ResizeBuffers1(BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask, ppPresentQueue);
+    sourceResize.Complete(realResult);
+    if (_modSourceRegistered) GenericDepthDx11::ModPresentSourceResized(_real, realResult);
 
     HRESULT fgResult = DXGI_ERROR_DEVICE_REMOVED;
 
@@ -1663,6 +1766,7 @@ bool Dx11wDx12SC::_CopyDx11BackBufferToShared(UINT index, CopySlotAdmission& adm
     }
 
     sourceTexture->Release();
+    _CopyGameHudlessDx11(copySlot);
     return true;
 }
 
@@ -1895,6 +1999,7 @@ bool Dx11wDx12SC::_CopyDx11SharedToDx12FGBackBuffer(UINT dx11Index, CopySlotAdmi
 
     _openedDx11BackBufferStates[textureSlot] = D3D12_RESOURCE_STATE_COMMON;
 
+    _CopyGameHudlessDx12(textureSlot,_copyCommandLists[copySlot]);
     // Same upload wait, copy list and completion as final PresentColor.
     result = _copyCommandLists[copySlot]->Close();
     if (FAILED(result))
@@ -2173,6 +2278,7 @@ void Dx11wDx12SC::_ReleaseInteropBackBuffers()
         SafeCloseHandle(handle);
 
     _openedDx11BackBufferStates.clear();
+    _gameHudlessCopies.reset(); // reached only after the existing actual interop drain
     _openedDx11BackBuffers.clear();
     _sharedDx11BackBufferCopies.clear();
     _sharedTextureReaderValues.clear();

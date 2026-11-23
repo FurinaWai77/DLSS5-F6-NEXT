@@ -169,15 +169,9 @@ class MenuCommon
     inline static bool _isInited = false;
     inline static bool _isUWP = false;
 
-    // mipmap calculations
-    inline static bool _showMipmapCalcWindow = false;
+    // mipmap override state (manual numeric override lives in Diagnostics)
     inline static bool _showHudlessWindow = false;
     inline static float _mipBias = 0.0f;
-    inline static float _mipBiasCalculated = 0.0f;
-    inline static uint32_t _mipmapUpscalerQuality = 0;
-    inline static float _mipmapUpscalerRatio = 0;
-    inline static uint32_t _displayWidth = 0;
-    inline static uint32_t _renderWidth = 0;
 
     inline static UINT64 _frameCount = 0;
 
@@ -268,7 +262,6 @@ class MenuCommon
     static void RenderKeybindSettings(RenderMenuContext& ctx);
     static void RenderMainMenuGraphs(RenderMenuContext& ctx);
     static void RenderMainMenuBottomBar(RenderMenuContext& ctx);
-    static void RenderMipmapBiasWindow(RenderMenuContext& ctx, ImGuiWindowFlags flags);
     static void RenderHudlessResourcesWindow(RenderMenuContext& ctx, ImGuiWindowFlags flags);
 
     static void UpdateManualInput(HWND targetHwnd);

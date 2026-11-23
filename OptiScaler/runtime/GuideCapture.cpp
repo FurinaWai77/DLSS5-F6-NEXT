@@ -159,10 +159,11 @@ bool Decode(Batch& b){
     const D3D12_RANGE range{0,bytes};void* data=nullptr;
     if(FAILED(b.readback->Map(0,&range,&data))||!data)return false;
     const auto* v=static_cast<const float*>(data);
-    im.colour.resize(count);im.depth.resize(count);im.motion.resize(count);im.contribution.resize(count);
+    im.colour.resize(im.colourPresent?count:0);im.depth.resize(count);im.motion.resize(count);im.contribution.resize(count);
     size_t valid=0,changed=0;
     for(size_t i=0;i<count;++i){
-        im.colour[i]={v[i*8],v[i*8+1],v[i*8+2],v[i*8+3]};im.depth[i]=v[i*8+4];
+        if(im.colourPresent)im.colour[i]={v[i*8],v[i*8+1],v[i*8+2],v[i*8+3]};
+        im.depth[i]=v[i*8+4];
         im.motion[i]={v[i*8+5],v[i*8+6]};const float delta=v[i*8+7];im.contribution[i]=delta;
         if(std::isfinite(delta)&&delta>=0){++valid;if(delta>ContributionThreshold)++changed;}
     }

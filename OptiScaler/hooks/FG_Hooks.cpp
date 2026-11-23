@@ -1,6 +1,9 @@
 #include "pch.h"
+#include <mods/zzmi/ZzmiDx12.h>
+#include <framegen/StarRailMenuEvidence.h>
 #include <runtime/F6InputPolicy.h>
 #include <runtime/SourcePresent.h>
+#include <menu/PresentQueue.h>
 #include <runtime/ModuleLifetime.h>
 #include <runtime/D3D12DeviceIdentity.h>
 #include <runtime/ComIdentity.h>
@@ -200,8 +203,16 @@ void PublishStarRailFgTiming(bool on) noexcept
             [](DWORD tid,const char* name,const char* path,const HookCpuTiming::Values& v,
                int64_t hz,unsigned deferred,uint64_t refused,bool enabled) {
                 using namespace HookCpuTiming;
-                if(std::string_view(name)!="FgSdkPresent" && std::string_view(name)!="FgReflexSleep")return;
+                const std::string_view stage(name);
                 const auto us=[&](uint64_t ticks){return hz>0?double(ticks)*1000000.0/double(hz):-1.0;};
+                if (stage == "MiRaster" || stage == "MiDispatch" || stage == "MiDispatchWrites")
+                {
+                    LOG_INFO("SRMI CPU hook wall: pid={} thread={} work={} enabled={} calls={} samples={} stride={} avgUs={} maxUs={} clockFailed={}",
+                        GetCurrentProcessId(),tid,name,enabled,v[Calls],v[Samples],Stride,
+                        v[Samples]?us(v[Total])/double(v[Samples]):-1.0,v[Samples]?us(v[TotalMax]):-1.0,v[ClockFailed]);
+                    return;
+                }
+                if (stage != "FgSdkPresent" && stage != "FgReflexSleep") return;
                 LOG_INFO("R725 FG API wall: pid={} thread={} type={} path={} enabled={} calls={} samples={} stride=64 wall_avg_us={} wall_sampled_max_us={} clock_failed={} deferred_rows={} refused_threads={} cumulative=true wall_not_cpu_busy=true not_gpu_time=true inclusive_not_additive=true sdk_present_includes_callbacks=true",
                     GetCurrentProcessId(),tid,name,path,enabled,v[Calls],v[Samples],
                     v[Samples]?us(v[Total])/double(v[Samples]):-1.0,v[Samples]?us(v[TotalMax]):-1.0,
@@ -958,16 +969,12 @@ void FGHooks::RegisterMenuOutput(IDXGISwapChain* swapchain, IUnknown* device, HW
 {
     if (swapchain == nullptr || device == nullptr || hWnd == nullptr)
         return;
-    ID3D12CommandQueue* queue = nullptr;
-    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || queue == nullptr)
-        return; // Hidden D3D11 swapchains never claim menu output ownership.
-    IUnknown* realQueue = nullptr;
-    if (!Util::CheckForRealObject(__FUNCTION__, queue, &realQueue))
-        realQueue = queue;
+    const auto queue = MenuPresent::ResolveQueue(device);
+    if (!queue)
+        return;
     std::lock_guard lock(menuOutputMutex);
     if (auto identity = MenuOutputIdentity(swapchain); identity != nullptr)
-        menuOutputs[identity] = { realQueue, hWnd };
-    queue->Release(); // The wrapped owner, not this non-owning registry, controls lifetime.
+        menuOutputs[identity] = { queue.Get(), hWnd };
 }
 
 void FGHooks::UnregisterMenuOutput(IDXGISwapChain* swapchain)
@@ -1276,6 +1283,8 @@ HRESULT FGHooks::hkResizeBuffers(IDXGISwapChain* This, UINT BufferCount, UINT Wi
     std::unique_lock lifetime(fgLifetimeMutex, std::try_to_lock);
     if (!lifetime.owns_lock() || !fgOwner || fgOwner->quarantined || fgOwner->pin != This || State::Instance().isShuttingDown)
         return DXGI_ERROR_WAS_STILL_DRAWING;
+    zzmi::OverlayResize zzmiResize(This);
+    if (FAILED(zzmiResize.Result())) return zzmiResize.Result();
     auto fgDx12 = State::Instance().currentFG;
     if (!fgDx12 || fgOwner->provider != fgDx12) return DXGI_ERROR_WAS_STILL_DRAWING;
     auto lifecycleExecution = fgDx12 != nullptr ? fgDx12->GuardExecution(FGExecutionScope::Lifecycle) : FGExecutionGuard {};
@@ -1489,6 +1498,8 @@ HRESULT FGHooks::hkResizeBuffers1(IDXGISwapChain3* This, UINT BufferCount, UINT 
     std::unique_lock lifetime(fgLifetimeMutex, std::try_to_lock);
     if (!lifetime.owns_lock() || !fgOwner || fgOwner->quarantined || fgOwner->pin != This || State::Instance().isShuttingDown)
         return DXGI_ERROR_WAS_STILL_DRAWING;
+    zzmi::OverlayResize zzmiResize(This);
+    if (FAILED(zzmiResize.Result())) return zzmiResize.Result();
     auto fgDx12 = State::Instance().currentFG;
     if (!fgDx12 || fgOwner->provider != fgDx12) return DXGI_ERROR_WAS_STILL_DRAWING;
     auto lifecycleExecution = fgDx12 != nullptr ? fgDx12->GuardExecution(FGExecutionScope::Lifecycle) : FGExecutionGuard {};
@@ -1855,6 +1866,11 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     if (willPresent && state.swapchainInteropApi == SwapchainInteropApi::None && gameQueue != nullptr &&
         state.currentD3D12Device != nullptr && !VkPresentBridge::OutputActive())
     {
+        if (proxySourceOwner.Owns() && state.swapchainApi == DX12 && zzmi::NeedsPresent())
+        {
+            Microsoft::WRL::ComPtr<ID3D12Device> source;
+            if (SUCCEEDED(gameQueue->GetDevice(IID_PPV_ARGS(&source)))) zzmi::Present(source.Get(), gameQueue, _hwnd);
+        }
         if (NativeMotionDx12::OnFGPresent(This, gameQueue, state.currentD3D12Device) != HoYoShade::ConsumerAccess::Safe)
             return E_FAIL; // no FG Prepare/NR/provider/overlay/real Present on unsafe color
     }
@@ -2098,6 +2114,12 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         !VkPresentBridge::OutputActive() && config->DlssNrEnabled.value_or_default() &&
         config->DlssNrFinishedPicture.value_or_default() && !config->DlssNrRunBeforeSr.value_or_default() &&
         !config->DlssNrDeferredDlss.value_or_default();
+    const auto drawZzmiOverlay = [&] {
+        return proxySourceOwner.Owns() && state.swapchainApi == DX12 && gameQueue &&
+            !VkPresentBridge::OutputActive() && (!pPresentParameters || !pPresentParameters->DirtyRectsCount) &&
+            zzmi::DrawOverlay(This, gameQueue, _hwnd);
+    };
+    bool zzmiOverlayWritten = false;
     if (fgPresentAdmitted || zzzNrSourcePresent)
     {
         if (fgPresentAdmitted && state.activeFgInput == FGInput::FSRFG)
@@ -2114,6 +2136,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         if (HoYoShade::ColorConsumers(This) != HoYoShade::ConsumerAccess::Safe) return E_FAIL;
         if (colourOwner && state.currentFG==colourOwner)
             colourOwner->JoinUpscalerFinalColour(colourSource,This,gameQueue,finishedPicture);
+        zzmiOverlayWritten = drawZzmiOverlay();
         if (fgPresentAdmitted && !starRailSourceFallback)
         {
             // Latch this transaction before Dispatch/vendor callbacks can
@@ -2175,6 +2198,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     }
     else if (willPresent && fg != nullptr)
     {
+        zzmiOverlayWritten = drawZzmiOverlay();
         LOG_TRACE("FGHooks::FGPresent: FG feature exists but is inactive/paused; pass-through present only");
     }
 
@@ -2182,7 +2206,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     // All DLSSG physical outputs may run on an SDK worker while this source
     // holds continuity inside SDK Present. Update once here after Dispatch has
     // applied its count, including Off/paused release, never from that worker.
-    if (willPresent && !state.externalFrameGeneration && This == state.currentFGSwapchain &&
+    if (willPresent && !starRailF5DsScheduling && !state.externalFrameGeneration && This == state.currentFGSwapchain &&
         state.activeFgOutput == FGOutput::DLSSG && executionOwner != nullptr && state.currentFG == fg &&
         dynamic_cast<DLSSG_Dx12*>(fg) != nullptr)
         ReflexHooks::update(fgPacingActive(), state.swapchainInteropApi == SwapchainInteropApi::VkwDx12);
@@ -2273,7 +2297,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     DXGI_PRESENT_PARAMETERS overlayPresentParameters {};
     const DXGI_PRESENT_PARAMETERS* effectivePresentParameters = pPresentParameters;
     bool overlayScrollSuppressed = false;
-    if (overlayResult.OverlayWritten && pPresentParameters != nullptr && pPresentParameters->DirtyRectsCount == 0 &&
+    if ((overlayResult.OverlayWritten || zzmiOverlayWritten) && pPresentParameters != nullptr && pPresentParameters->DirtyRectsCount == 0 &&
         (pPresentParameters->pScrollRect != nullptr || pPresentParameters->pScrollOffset != nullptr))
     {
         overlayPresentParameters = *pPresentParameters;
@@ -2290,14 +2314,35 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     UINT64 starRailDispatchedFrame = 0;
     if (!starRailSourceFailed && starRailDlssg)
     {
-        const bool pacingBeforeAdmission = fgPacingActive();
         const auto admission = starRailDlssg->PrepareStarRailPresent(true, &starRailDispatchedFrame);
         const bool newlySuppressed = !starRailSourceFallback &&
             admission == DLSSG_Dx12::StarRailPresent::NativeFallback;
         starRailSourceFailed = admission == DLSSG_Dx12::StarRailPresent::Failed;
         starRailSourceFallback = admission == DLSSG_Dx12::StarRailPresent::NativeFallback;
-        if (starRailF5DsScheduling ? pacingBeforeAdmission != fgPacingActive() : newlySuppressed)
+        if (!starRailF5DsScheduling && newlySuppressed)
             ReflexHooks::update(fgPacingActive(), false);
+    }
+    // FG final cap admission begin
+    const auto fgPacingAdmitted = [&] {
+        return (!starRailF5DsScheduling || starRailDispatchedFrame != 0) && fgPacingActive();
+    };
+    if (starRailF5DsScheduling)
+        ReflexHooks::update(fgPacingAdmitted(), false);
+    // FG final cap admission end
+    if (starRailF5DsScheduling)
+    {
+        const auto raster = framegen::star_rail_menu::SourceScope::Take(This);
+        if (raster.epoch)
+        {
+            const unsigned outcome = starRailSourceFailed ? 3 : starRailSourceFallback ? 2 : starRailDispatchedFrame ? 1 : 0;
+            static thread_local unsigned lastOutcome = UINT_MAX;
+            if (outcome != lastOutcome || raster.frame % 60 == 0)
+                LOG_INFO("StarRail menu FG evidence: tick={} sc={} epoch={} frame={} fg_frame={} admission={} sync={} flags={:X} "
+                    "depth_bound_draws={} no_depth_bound_draws={} opaque_writes={} last_no_depth_ps={:016X} last_no_depth_vs={:016X}",
+                    GetTickCount64(), static_cast<void*>(This), raster.epoch, raster.frame, starRailDispatchedFrame, outcome,
+                    SyncInterval, Flags, raster.depthBound, raster.noDepthBound, raster.opaqueWrites, raster.lastFlatPs, raster.lastFlatVs);
+            lastOutcome = outcome;
+        }
     }
     // Dispatch has now applied this source's Reflex options, including after
     // startup/recovery. Use its admitted frame, not FrameCount after callbacks.
@@ -2345,6 +2390,10 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     const bool sampleSourcePacing=sourcePacingScope.Owns() &&
         (!lastSourcePacingSample || sourcePacingNow-lastSourcePacingSample>=5000);
     if(sampleSourcePacing)lastSourcePacingSample=sourcePacingNow;
+    const auto sourceCallSequence = sourcePacingScope.Sequence();
+    const auto* sourcePacingProvider = sampleSourcePacing ? dynamic_cast<DLSSG_Dx12*>(fg) : nullptr;
+    const auto sourceProviderIdentity = sourcePacingProvider
+        ? sourcePacingProvider->PacingOwner() : dlssg::options::ProviderOwner{};
     const auto sourcePacingTick=[&]() noexcept {return sampleSourcePacing?HookCpuTiming::Tick():int64_t{0};};
     int64_t sourceSdkBegin=0,sourceSdkEnd=0,sourceReflexBegin=0,sourceReflexEnd=0,
         sourceLimiterBegin=0,sourceLimiterEnd=0;
@@ -2361,6 +2410,9 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                     starRailSdkCpu.emplace(CallerCpuTrace::Op::FgSdkPresent, This, sourcePacingTokenFrame,
                                           pacingPresentFrame, Flags);
                 sourceSdkBegin=sourcePacingTick();
+                const auto recoveryPresent = starRailDlssg && state.currentFG == starRailDlssg ?
+                    starRailDlssg->CaptureStarRailRecoveryPresent(This, Flags, starRailSourceFallback,
+                        starRailDispatchedFrame) : DLSSG_Dx12::StarRailRecoveryPresent{};
                 const auto apiResult = pPresentParameters == nullptr
                     ? o_FGSCPresent(This, SyncInterval, Flags)
                     : o_FGSCPresent1((IDXGISwapChain1*) This, SyncInterval, Flags, effectivePresentParameters);
@@ -2371,6 +2423,8 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                     starRailSdkCpu->Stop();
                     starRailSdkCpu->Result(static_cast<uint32_t>(apiResult));
                 }
+                if (recoveryPresent.frame && state.currentFG == starRailDlssg)
+                    starRailDlssg->CompleteStarRailRecoveryPresent(recoveryPresent, apiResult);
                 SetLastError(apiLastError);
                 return apiResult;
             },&starRailSdkWall);};
@@ -2569,7 +2623,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     // Teardown can itself deactivate the provider. Snapshot scheduling only
     // after that boundary, while its guard/FG mutex are still held. No provider
     // pointer is dereferenced for pacing after those guards are released.
-    const bool fgPacingAfterPresent = fgPacingActive();
+    const bool fgPacingAfterPresent = fgPacingAdmitted();
     const auto fgPacingGeneratedFrames = fgPacingAfterPresent ? fg->GetInterpolatedFrameCount() : 0;
     // All provider reads stay inside the existing guard, after teardown. The
     // optional scope epoch is its real Present epoch, never a fabricated provider epoch.
@@ -2725,7 +2779,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         const auto wallMs=[&](int64_t begin,int64_t end) {
             return frequencyKnown && begin>0 && end>=begin?1000.0*double(end-begin)/double(hz.QuadPart):-1.0;
         };
-        LOG_INFO("F6 source pacing: pid={} thread={} sc={:X} present_entry={} provider_known={} provider_frame={} token_frame={} original_token_lease={} fg_active={} applied_generated_snapshot={} reflex_sleep={} explicit_limiter={} cap_fps={} reflex_cap={} native_cap={} xell_cap={} sdk_call_known={} sdk_result={} sdk_wall_ms={:.4f} present_tail_ms={:.4f} post_sdk_to_marker_ms={:.4f} cleanup_ms={:.4f} decision_unlock_ms={:.4f} reflex_called={} reflex_result={} reflex_wall_ms={:.4f} limiter_called={} limiter_wall_ms={:.4f} sdk_begin_qpc={} sdk_end_qpc={} marker_end_qpc={} cleanup_end_qpc={} unlock_end_qpc={} reflex_begin_qpc={} reflex_end_qpc={} limiter_begin_qpc={} limiter_end_qpc={} tail_end_qpc={} qpc_hz={} source_role=direct_dlss wait_boundary=after_fg_mutex_and_execution_unlock observation_only=true cpu_wall_not_gpu_time=true inclusive_not_additive=true generated_identity=UNKNOWN report_frame_join=UNKNOWN",
+        LOG_INFO("F6 source pacing: pid={} thread={} sc={:X} present_entry={} provider_known={} provider_frame={} token_frame={} original_token_lease={} fg_active={} applied_generated_snapshot={} reflex_sleep={} explicit_limiter={} cap_fps={} reflex_cap={} native_cap={} xell_cap={} sdk_call_known={} sdk_result={} sdk_wall_ms={:.4f} present_tail_ms={:.4f} post_sdk_to_marker_ms={:.4f} cleanup_ms={:.4f} decision_unlock_ms={:.4f} reflex_called={} reflex_result={} reflex_wall_ms={:.4f} limiter_called={} limiter_wall_ms={:.4f} sdk_begin_qpc={} sdk_end_qpc={} marker_end_qpc={} cleanup_end_qpc={} unlock_end_qpc={} reflex_begin_qpc={} reflex_end_qpc={} limiter_begin_qpc={} limiter_end_qpc={} tail_end_qpc={} qpc_hz={} source_call_sequence={} provider_instance={} provider_epoch={} provider_queue={:X} source_role=direct_dlss wait_boundary=after_fg_mutex_and_execution_unlock observation_only=true cpu_wall_not_gpu_time=true inclusive_not_additive=true generated_identity=UNKNOWN report_frame_join=UNKNOWN",
             GetCurrentProcessId(),GetCurrentThreadId(),(uintptr_t)This,pacingPresentFrame,pacingProviderKnown,pacingProviderFrame,
             sourcePacingTokenFrame,leaseValid,pacingDecision.fgActive,pacingDecision.generatedFrames,pacingDecision.reflexSleep,
             pacingDecision.frameLimit,pacingCapFps,reflexOwnsCap,nativeOwnsCap,xellOwnsCap,sourceSdkBegin>0 && sourceSdkEnd>=sourceSdkBegin,starRailSdkResult,
@@ -2733,7 +2787,8 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
             wallMs(sourceMarkerEnd,sourceCleanupEnd),wallMs(sourceCleanupEnd,sourceUnlockEnd),
             sourceReflexCalled,sourceReflexResult,wallMs(sourceReflexBegin,sourceReflexEnd),sourceLimiterCalled,wallMs(sourceLimiterBegin,sourceLimiterEnd),
             sourceSdkBegin,sourceSdkEnd,sourceMarkerEnd,sourceCleanupEnd,sourceUnlockEnd,sourceReflexBegin,sourceReflexEnd,
-            sourceLimiterBegin,sourceLimiterEnd,sourceTailEnd,frequencyKnown?hz.QuadPart:0);
+            sourceLimiterBegin,sourceLimiterEnd,sourceTailEnd,frequencyKnown?hz.QuadPart:0,
+            sourceCallSequence,sourceProviderIdentity.instance,sourceProviderIdentity.lifecycle,sourceProviderIdentity.queue);
         SetLastError(savedError);
     }
     LOG_DEBUG("Present finished");

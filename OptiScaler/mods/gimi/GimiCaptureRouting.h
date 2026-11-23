@@ -6,6 +6,68 @@
 
 namespace gimi::runtime
 {
+enum class CaptureLoss : std::uint8_t
+{
+    None,
+    ExecuteCommandList,
+    FinishCommandList,
+    SwapDeviceContextState,
+    TrackingDisabled,
+    ContextHooks,
+    CreationHooks,
+    StreamOutputHooks,
+    StreamBindingContention,
+    StreamDrawContention,
+    StreamClearContention,
+    StreamOwner,
+    StreamBinding,
+    StreamPartialOwner,
+    MapContention,
+    MapOwnership,
+    WriteContention,
+    WriteOwnership,
+    RasterContention,
+    RasterThread,
+    InputException,
+    DeviceException,
+    CreationException,
+    PresentException,
+    RasterException,
+};
+
+constexpr const char* CaptureLossName(CaptureLoss loss) noexcept
+{
+    switch (loss)
+    {
+    case CaptureLoss::None: return "none";
+    case CaptureLoss::ExecuteCommandList: return "ExecuteCommandList";
+    case CaptureLoss::FinishCommandList: return "FinishCommandList";
+    case CaptureLoss::SwapDeviceContextState: return "SwapDeviceContextState";
+    case CaptureLoss::TrackingDisabled: return "tracking-disabled";
+    case CaptureLoss::ContextHooks: return "context-hooks";
+    case CaptureLoss::CreationHooks: return "creation-hooks";
+    case CaptureLoss::StreamOutputHooks: return "SOSetTargets-hook";
+    case CaptureLoss::StreamBindingContention: return "stream-binding-contention";
+    case CaptureLoss::StreamDrawContention: return "stream-draw-contention";
+    case CaptureLoss::StreamClearContention: return "stream-clear-contention";
+    case CaptureLoss::StreamOwner: return "stream-context-or-thread";
+    case CaptureLoss::StreamBinding: return "stream-binding-not-observed";
+    case CaptureLoss::StreamPartialOwner: return "partial-stream-submission-owner";
+    case CaptureLoss::MapContention: return "map-tracking-contention";
+    case CaptureLoss::MapOwnership: return "map-context-thread-or-state";
+    case CaptureLoss::WriteContention: return "resource-write-contention";
+    case CaptureLoss::WriteOwnership: return "resource-write-context-or-thread";
+    case CaptureLoss::RasterContention: return "raster-contention";
+    case CaptureLoss::RasterThread: return "raster-thread-changed";
+    case CaptureLoss::InputException: return "input-exception";
+    case CaptureLoss::DeviceException: return "device-capture-exception";
+    case CaptureLoss::CreationException: return "creation-observer-exception";
+    case CaptureLoss::PresentException: return "present-exception";
+    case CaptureLoss::RasterException: return "raster-exception";
+    }
+    return "unknown";
+}
+
 // Non-owning ingress identity. Only compare these keys; the owner mutex and
 // retained Capture still authorize every registry/GPU access. Generations are
 // unique, increasing IDs, including when a device/context pointer is reused.
@@ -24,14 +86,27 @@ public:
     // Creation observations are provisional until the selected native Present
     // confirms a device. This is a CPU capture budget, not a GPU packet pool.
     static constexpr unsigned Capacity = 4;
+    // One word publishes the lost generation and its first cause together.
+    static constexpr std::uint64_t MaxGeneration = UINT64_MAX >> 8;
 private:
+    static constexpr unsigned ReasonBits = 8;
     struct Slot
     {
         std::atomic<std::uint64_t> generation{0}, lost{0};
         std::atomic<std::uintptr_t> device{0}, context{0};
+        std::atomic<std::uint64_t> resourceGaps{0}, streamGaps{0};
+        std::atomic<std::uint32_t> immediateThread{0};
     };
     std::array<Slot, Capacity> slots_{};
     std::atomic<unsigned> selected_{0};
+    void NoteGap(CaptureRoute route, std::atomic<std::uint64_t>& epoch, CaptureLoss reason) noexcept
+    {
+        if (!Current(route)) return;
+        auto previous = epoch.load(std::memory_order_relaxed);
+        while (previous != UINT64_MAX && !epoch.compare_exchange_weak(previous, previous + 1,
+            std::memory_order_release, std::memory_order_relaxed)) {}
+        if (previous >= UINT64_MAX - 1) Lose(route, reason);
+    }
 public:
     // Publication/clear have one writer under the existing owner mutex. Zero
     // closes the short publication interval. Acquire pointer loads ensure that
@@ -43,6 +118,7 @@ public:
         slot.generation.store(0, std::memory_order_release);
         slot.device.store(route.device, std::memory_order_release);
         slot.context.store(route.context, std::memory_order_release);
+        slot.immediateThread.store(0, std::memory_order_release);
         slot.generation.store(route.generation, std::memory_order_release);
     }
     void Clear() noexcept
@@ -83,24 +159,53 @@ public:
         return {};
     }
     bool Current(CaptureRoute route) const noexcept { return route && Read(route.slot) == route; }
-    // A delayed failure from an old callback cannot poison a replacement or
-    // overwrite a newer failure. No retry loop/owner lock on ordinary reads.
-    void Lose(std::uint64_t generation, unsigned index) noexcept
+    // An exact resource gap invalidates already prepared raster work without
+    // revoking other resources in the capture. Never reset a reused slot.
+    void NoteResourceGap(CaptureRoute route, CaptureLoss reason) noexcept
+    { NoteGap(route, slots_[route.slot].resourceGaps, reason); }
+    std::uint64_t ResourceGapEpoch(unsigned slot) const noexcept
+    { return slots_[slot].resourceGaps.load(std::memory_order_acquire); }
+    void SetImmediateThread(CaptureRoute route, std::uint32_t thread) noexcept
+    { if (Current(route)) slots_[route.slot].immediateThread.store(thread, std::memory_order_release); }
+    bool ImmediateOwner(CaptureRoute route, std::uintptr_t context, std::uint32_t thread) const noexcept
     {
-        auto& slot = slots_[index];
-        auto lost = slot.lost.load(std::memory_order_relaxed);
-        while (lost < generation && !slot.lost.compare_exchange_weak(
-            lost, generation, std::memory_order_release, std::memory_order_relaxed)) {}
+        const auto owner = slots_[route.slot].immediateThread.load(std::memory_order_acquire);
+        return route.context == context && (!owner || owner == thread);
     }
-    void Lose(std::uint64_t generation) noexcept { Lose(generation, selected_.load(std::memory_order_acquire)); }
-    void Lose(CaptureRoute route) noexcept { Lose(route.generation, route.slot); }
-    void Lose() noexcept { Lose(Read()); }
-    void LoseAll() noexcept
-    { for (unsigned index = 0; index < Capacity; ++index) Lose(Read(index)); }
+    void NoteStreamGap(CaptureRoute route, std::uintptr_t context, std::uint32_t thread, CaptureLoss reason) noexcept
+    {
+        if (!ImmediateOwner(route, context, thread)) Lose(route, CaptureLoss::StreamOwner);
+        else NoteGap(route, slots_[route.slot].streamGaps, reason);
+    }
+    std::uint64_t StreamGapEpoch(unsigned slot) const noexcept
+    { return slots_[slot].streamGaps.load(std::memory_order_acquire); }
+    // First writer wins within a generation. A delayed writer from a
+    // superseded generation can never overwrite a newer failure.
+    void Lose(std::uint64_t generation, unsigned index, CaptureLoss reason) noexcept
+    {
+        if (!generation || reason == CaptureLoss::None) return;
+        auto& slot = slots_[index];
+        const auto failure = (generation << ReasonBits) | static_cast<std::uint8_t>(reason);
+        auto lost = slot.lost.load(std::memory_order_relaxed);
+        while ((lost >> ReasonBits) < generation && !slot.lost.compare_exchange_weak(
+            lost, failure, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+    void Lose(CaptureRoute route, CaptureLoss reason) noexcept { Lose(route.generation, route.slot, reason); }
+    void LoseAll(CaptureLoss reason) noexcept
+    {
+        for (unsigned index = 0; index < Capacity; ++index) Lose(Read(index), reason);
+    }
+    CaptureLoss FirstLoss(CaptureRoute route) const noexcept
+    {
+        if (!route) return CaptureLoss::None;
+        const auto lost = slots_[route.slot].lost.load(std::memory_order_acquire);
+        return (lost >> ReasonBits) == route.generation ? static_cast<CaptureLoss>(static_cast<std::uint8_t>(lost))
+                                                        : CaptureLoss::None;
+    }
     // Callers already holding a Capture use its immutable generation. In the
     // raster/constant-reader path this is one atomic load, with no COM query.
     bool Lost(std::uint64_t generation, unsigned index) const noexcept
-    { return generation && slots_[index].lost.load(std::memory_order_acquire) >= generation; }
+    { return generation && (slots_[index].lost.load(std::memory_order_acquire) >> ReasonBits) >= generation; }
     bool Lost(CaptureRoute route) const noexcept { return Lost(route.generation, route.slot); }
     bool Lost() const noexcept
     {

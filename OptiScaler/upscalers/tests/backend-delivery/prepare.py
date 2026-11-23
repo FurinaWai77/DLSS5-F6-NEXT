@@ -18,6 +18,8 @@ def read(name):
 
 dx11 = read("OptiScaler/upscalers/IFeature_Dx11.cpp")
 dx12 = read("OptiScaler/upscalers/IFeature_Dx12.cpp")
+vk = read("OptiScaler/upscalers/IFeature_Vk.cpp")
+vk_bridge = read("OptiScaler/upscalers/IFeature_VkwDx12.cpp")
 provider = read("OptiScaler/upscalers/FeatureProvider_Dx11.cpp")
 header = read("OptiScaler/upscalers/FeatureProvider_Dx11.h")
 menu = read("OptiScaler/menu/menu_common.cpp")
@@ -57,6 +59,14 @@ for name, source, marker in tails:
     begin = source.index(marker)
     end = source.index("\n}\n", begin)
     (out / name).write_text(source[begin:end], encoding="utf-8")
+guard_begin = vk.index("    struct RestoreOutput")
+guard_end = vk.index("\n\n", guard_begin)
+tail_begin = vk.index("    // Write target back into the params")
+tail_end = vk.index("\n}\n", tail_begin)
+(out / "VkDeliveryProduction.inl").write_text(
+    vk[guard_begin:guard_end] + "\n" + vk[tail_begin:tail_end], encoding="utf-8")
+(out / "VkBridgeDeliveryProduction.inl").write_text(
+    function(vk_bridge, "FeatureEvaluation IFeature_VkwDx12::Evaluate("), encoding="utf-8")
 (out / "Dx11RebuildProduction.inl").write_text(
     function(provider, "bool FeatureProvider_Dx11::ChangeFeature("), encoding="utf-8")
 (out / "Dx11FallbackProduction.inl").write_text(
@@ -68,6 +78,8 @@ backends = [
     "fsr2/FSR2Feature_Dx11", "fsr2/FSR2Feature_Dx12",
     "fsr2_212/FSR2Feature_Dx12_212", "fsr31/FSR31Feature_Dx11",
     "xess/XeSSFeature_Dx11", "xess/XeSSFeature_Dx12", "ffx/FFXFeature_Dx12",
+    "dlss/DLSSFeature_Vk", "dlssd/DLSSDFeature_Vk", "ffx/FFXFeature_Vk",
+    "fsr2/FSR2Feature_Vk", "fsr2_212/FSR2Feature_Vk_212", "xess/XeSSFeature_Vk",
 ]
 for backend in backends:
     source = read(f"OptiScaler/upscalers/{backend}.cpp")
@@ -80,6 +92,7 @@ for backend in backends:
     assert "Result" in executable or "result" in executable, backend
     # All deferred rebuild returns are explicit and cannot be mistaken for output.
     for branch in executable.split("return FeatureEvaluation::NoOutput;")[:-1]:
-        assert "changeBackend[" in branch[-220:], backend
+        prefix = branch[-220:]
+        assert "changeBackend[" in prefix or ("_Vk" in backend and "DisableReactiveMask.set_volatile_value(true)" in prefix), backend
 (out / "extraction.json").write_text(json.dumps(inputs, indent=2) + "\n", encoding="utf-8")
-print("PASS extracted production DX11/DX12 delivery, full DX11 rebuild and 11 provider result contracts")
+print(f"PASS extracted production DX11/DX12/Vulkan delivery, Vulkan bridge, full DX11 rebuild and {len(backends)} provider result contracts")

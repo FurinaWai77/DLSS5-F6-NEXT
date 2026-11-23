@@ -16,7 +16,10 @@ main = (ROOT / "OptiScaler/dllmain.cpp").read_text(encoding="utf-8-sig")
 attach = main[main.index("BOOL APIENTRY DllMain"):]
 worker = main[main.index("DWORD WINAPI getGpuInfo"):main.index("BOOL APIENTRY DllMain")]
 selection = main[main.index("void LoadAsiPlugins()"):main.index("// nvapi64.dll")]
+compatibility = main[main.index("static const wchar_t* GetAsiPluginSkipReason"):
+                     main.index("// Only configuration is captured in the loader callout.")]
 assert "AsiPluginStartup::Configure(" in selection
+assert "}, GetAsiPluginSkipReason);" in selection
 assert "PluginPath.value_or" in selection and "LateAsiPluginsDelay.value_or_default" in selection
 assert "AsiPluginStartup::Initialize();" not in attach
 assert "AsiPluginStartup::WorkerUnavailable();" in attach
@@ -163,6 +166,19 @@ host = r'''
 #include <thread>
 #include <vector>
 
+enum class VendorId { Intel, Nvidia };
+constexpr unsigned NV_GPU_ARCHITECTURE_GB200 = 0x1b0;
+struct FixtureGpu {
+    VendorId vendorId;
+    bool softwareAdapter;
+    struct { unsigned architecture_id; } nvidiaArchInfo;
+};
+struct IdentifyGpu {
+    inline static std::vector<FixtureGpu> gpus;
+    static const auto& getAllGpus() { return gpus; }
+};
+''' + compatibility + r'''
+
 std::array<std::atomic<unsigned>, 16> entries {}, patches {};
 std::atomic<unsigned> checks { 0 }, unsafe { 0 }, patched { 0 }, lateThreads { 0 }, probes { 0 };
 std::atomic<bool> block { false }, entered { false }, releaseEntry { false };
@@ -240,7 +256,14 @@ try {
     } else {
         if (scenario == L"preloaded" || scenario == L"preloaded-hardlink" || scenario == L"preloaded-other")
             Check(LoadLibraryW((directory.parent_path() / L"preloaded.dll").c_str()) != nullptr, "preload fixture");
-        AsiPluginStartup::Configure(directory, scenario == L"late-zero" ? -1 : 1, Patched);
+        if (scenario == L"mfg-blackwell")
+            IdentifyGpu::gpus = { {VendorId::Intel, false, {0}},
+                                  {VendorId::Nvidia, false, {NV_GPU_ARCHITECTURE_GB200}} };
+        if (scenario == L"mfg-ada")
+            IdentifyGpu::gpus = { {VendorId::Nvidia, false, {0x190}},
+                                  {VendorId::Nvidia, false, {NV_GPU_ARCHITECTURE_GB200}} };
+        AsiPluginStartup::Configure(directory, scenario == L"late-zero" ? -1 : 1, Patched,
+                                    GetAsiPluginSkipReason);
         Check(!AsiPluginStartup::AwaitGraphicsStartup(1), "configured queue initially pending");
         if (scenario == L"worker-failure") {
             AsiPluginStartup::WorkerUnavailable(); RunWorker();
@@ -280,7 +303,14 @@ try {
             Check(AsiPluginStartup::AwaitGraphicsStartup(20), "terminal queue permits SDK's own support check");
             RunWorker(); // Queue and late batch must remain once-only.
             AsiPluginStartup::Configure(assets, 0, Patched); // Selection is immutable after attach.
-            if (scenario == L"normal") {
+            if (scenario == L"mfg-blackwell") {
+                Check(GetModuleHandleW(L"MFGUnlocker.ASI") == nullptr && entries[1] == 0,
+                      "Blackwell excludes the file before module load");
+                Check(lateThreads == 0 && entries[6] == 0, "Blackwell excludes the delayed file too");
+                Check(entries[2] == 1, "unrelated ASI remains enabled");
+            } else if (scenario == L"mfg-ada" || scenario == L"mfg-unknown") {
+                Check(entries[1] == 1 && entries[2] == 1, "existing plugin behavior without preferred Blackwell");
+            } else if (scenario == L"normal") {
                 Check(entries[1] == 1 && entries[2] == 1 && entries[3] == 0, "multiple arbitrary plugins and optional entry");
                 Check(patches[1] == 1 && patches[2] == 1 && patches[3] == 1 && patched == 2,
                       "PatchResult true/false and patch-only plugin preserved");
@@ -381,6 +411,10 @@ with tempfile.TemporaryDirectory(prefix="asi-plugin-startup-") as temp:
 
     scenarios = {
         "disabled": {"A.asi": 1},
+        "mfg-blackwell": {"MFGUnlocker.ASI": 1, "MFGUnlocker-LoadLate.asi": 6,
+                          "UnityUpscalerBridge.asi": 2},
+        "mfg-ada": {"MFGUnlocker.asi": 1, "UnityUpscalerBridge.asi": 2},
+        "mfg-unknown": {"MFGUnlocker.asi": 1, "UnityUpscalerBridge.asi": 2},
         "normal": {"A.asi": 1, "B.ASI": 2, "optional.asi": 3, "ignored.dll": 6},
         "failures": {"A.asi": 4, "B.asi": 5, "C.asi": 10, "D.asi": None, "E.asi": 2},
         "missing": {}, "empty": {}, "invalid": {"bad.asi": None},

@@ -40,6 +40,7 @@ class BridgeSourceResize final {
 public:
     explicit BridgeSourceResize(const void*) noexcept;
     ~BridgeSourceResize();
+    void Complete(HRESULT realResult) noexcept;
     BridgeSourceResize(const BridgeSourceResize&) = delete;
     BridgeSourceResize& operator=(const BridgeSourceResize&) = delete;
 };
@@ -103,12 +104,16 @@ SelectionCacheStatus ReadSelectionCache(reshade::api::effect_runtime*) noexcept;
 // and callbacks; no fabricated SDK object or alternate product loader.
 bool ConnectHost(HMODULE self, const char* config, Stage stage, bool soleRuntime = false) noexcept;
 void EnableHost(bool enabled) noexcept;
+void SetBeforeSrWaitHook(void(*hook)() noexcept) noexcept;
 // Supplies pre-Present facts from a real runtime and its live native chain.
 // This tests placement and pixels, not the backend's event dispatch order.
 bool BeforePresent(reshade::api::effect_runtime*, IDXGISwapChain*) noexcept;
 }
 #endif
 bool Selected(Stage stage) noexcept;
+enum class BeforeSrUnknownTransfer { Reject, NeoRgba8SourceValues };
+// Set once from the F6-managed ReShade INI. External runtimes keep the default.
+BeforeSrUnknownTransfer ManagedBeforeSrUnknownTransfer() noexcept;
 // Same-call admission hint for the real native producer, before splitting its
 // recording. Uses the accepted core and this bound source's executable
 // selection. It grants no submission authority; RenderStage rechecks all facts.
@@ -204,6 +209,7 @@ struct ColorEndpoint
     bool stateKnown = false, sdr = false;
     ColorContract::DeclaredInput declaredInput; // exact BeforeSR source/view/transport, same call only
     ColorMode colorMode = ColorMode::TransferQualified;
+    bool requiresNeoSourceValues = false; // Unknown transfer admitted by the managed opt-in.
     // Scheduling device entry and exact source buffer, NOT an SDK native
     // device alias. A synchronous typed proof resolves the resource owner.
     uint64_t naturalDevice = 0, naturalBackbuffer = 0;
@@ -275,11 +281,15 @@ struct StageResult
     bool Uncertain() const noexcept { return attempt.state == SubmissionState::RecordedOrUncertain; }
 };
 StageResult RenderStage(const ColorEndpoint& endpoint) noexcept;
+// Called after the DX11-to-DX12 DLSS submission and its output handoff succeeded.
+void ReportBeforeSrDlssOutput(const StageResult&, const ColorEndpoint&,
+    ID3D12Resource* output, uint64_t fenceValue) noexcept;
 // Same-context native transaction. The caller temporarily supplies Color() to
 // vendor SR. Destruction seals the EVENT after that final SR read, never before.
 class BeforeSrDx11 final {
     OwnedRuntime::Lease lease_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> color_;
+    uint64_t stream_ = 0, frame_ = 0, recorded_ = 0;
 public:
     BeforeSrDx11(ID3D11DeviceContext*,const interop::BeforeSrInput*,uint64_t stream) noexcept;
     ~BeforeSrDx11();

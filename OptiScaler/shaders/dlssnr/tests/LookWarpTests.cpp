@@ -58,7 +58,7 @@ struct Image
     const Pixel& At(UINT x, UINT y) const { return pixels.at(static_cast<size_t>(y) * width + x); }
     const Pixel& Probe() const { return At(kProbeX, kProbeY); }
 };
-using Inputs = std::array<Image, 6>;
+using Inputs = std::array<Image, 8>;
 
 bool Near(float a, float b)
 {
@@ -148,7 +148,7 @@ struct DispatchResult
 // their full-precision oracle. Copyback uses a separate, exact-format resource.
 struct TextureStorage
 {
-    std::array<DXGI_FORMAT, 6> inputs;
+    std::array<DXGI_FORMAT, 8> inputs;
     DXGI_FORMAT output = DXGI_FORMAT_R32G32B32A32_FLOAT;
     bool copyback = false;
     TextureStorage() { inputs.fill(DXGI_FORMAT_R32G32B32A32_FLOAT); }
@@ -242,14 +242,22 @@ public:
         // declaration. All production branch bodies/resources remain intact.
         // The unspecialized multi-mode CS faults this Windows WARP build on
         // first dispatch; these are the same mode-14 and resolve pixel paths.
-        for (unsigned mode : {0u, 1u, 2u, 14u})
+        for (unsigned mode : {0u, 1u, 2u, 12u, 14u, 15u, 16u, 18u, 20u, 21u})
         {
+            const auto modePath = mode >= 15u ? shaderPath.parent_path() / "dlssnr_scene_history.hlsl" : shaderPath;
             auto specialized = text;
-            const auto anchor = specialized.find("float SkinColourWeight(");
+            if (mode >= 15u)
+            {
+                std::ifstream file(modePath, std::ios::binary);
+                if (!file) throw std::runtime_error("Cannot read scene-history HLSL");
+                specialized.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+            }
+            const auto anchor = mode >= 15u ? specialized.find("[numthreads(") : specialized.find("float SkinColourWeight(");
             if (anchor == std::string::npos) throw std::runtime_error("Production mode anchor missing");
-            specialized.insert(anchor, "#define gMode " + std::to_string(mode) + "u\n");
+            specialized.insert(anchor, "#define gLayerLookUiMask gLayerLookFlags\n#define gMode " +
+                                        std::to_string(mode) + "u\n");
             ComPtr<ID3DBlob> code, errors;
-            const auto pathText = shaderPath.string();
+            const auto pathText = modePath.string();
             const auto result = D3DCompile(specialized.data(), specialized.size(), pathText.c_str(), nullptr,
                 D3D_COMPILE_STANDARD_FILE_INCLUDE, "CSMain", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
             if (FAILED(result) && errors)
@@ -276,9 +284,9 @@ public:
             std::cout << "First production dispatch, mode=" << constants.Mode << std::endl;
             reportedFirstDispatch = true;
         }
-        std::array<ComPtr<ID3D11Texture2D>, 6> textures;
-        std::array<ComPtr<ID3D11ShaderResourceView>, 6> views;
-        std::array<ID3D11ShaderResourceView*, 6> rawViews {};
+        std::array<ComPtr<ID3D11Texture2D>, std::tuple_size_v<Inputs>> textures;
+        std::array<ComPtr<ID3D11ShaderResourceView>, std::tuple_size_v<Inputs>> views;
+        std::array<ID3D11ShaderResourceView*, std::tuple_size_v<Inputs>> rawViews {};
         for (size_t i = 0; i < inputs.size(); ++i)
         {
             const auto& input = inputs[i];
@@ -337,7 +345,7 @@ public:
 
         DispatchResult result;
         result.primary = Readback(outputs[0].Get());
-        if (constants.Mode == DlssNrMode_Encode)
+        if (constants.Mode == DlssNrMode_Encode || constants.Mode == DlssNrMode_HistoryScene)
             result.colourDepth = Readback(outputs[1].Get());
         return result;
     }
@@ -378,7 +386,7 @@ private:
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    std::array<ComPtr<ID3D11ComputeShader>, 15> shaders;
+    std::array<ComPtr<ID3D11ComputeShader>, DlssNrMode_LightVisibilityInspect + 1> shaders;
     ComPtr<ID3D11SamplerState> sampler;
     bool reportedFirstDispatch = false;
 };
@@ -622,6 +630,222 @@ Image Pattern(bool answer)
         }
     return out;
 }
+struct RegionConfig
+{
+    template <typename T> struct Option { T v; T value_or_default() const { return v; } };
+    Option<bool> DlssNrSkinProtection{true}, DlssNrSkinFaithful{false}, DlssNrShowSkinMask{false},
+        DlssNrSkinToneEnabled{true};
+    Option<float> DlssNrSkinDetail{1}, DlssNrSkinColour{1}, DlssNrEnvironmentDetail{1}, DlssNrEnvironmentColour{1};
+};
+
+void OutsideRangeAndSkin(Fixture& f, Checks& checks)
+{
+    using namespace DlssNr::LayerLook;
+    for (float strength : {-2.0f, 3.5f})
+    {
+        auto c = Settings(0, true);
+        Profile p; p.enabled = true;
+        for (unsigned i=0; i<Parameters.size(); ++i) p.values[i] = Parameters[i].neutral;
+        p.values[0] = Sanitize(strength, Parameters[0]);
+        DlssNrLook::Fill(c, p);
+        checks.Expect(c.LookStrength == strength, "outside rail reaches production GPU constants");
+        const float expected = .25f * std::exp2(strength);
+        checks.ImageEquals(Layer(f, Image({.25f,.25f,.25f,.37f}), Image({.5f,.5f,.5f,.37f}), c),
+            Image({expected,expected,expected,.37f}), "outside rail has unclamped shader contribution");
+    }
+    RegionConfig cfg;
+    const Image base({.3f,.2f,.1f,.37f}), model({.36f,.24f,.12f,.37f});
+    auto c = Settings(0, true); c.Mode = DlssNrMode_Resolve; c.OriginalIsGameColour = 1;
+    c.ShowSkinMask = 1; c.SkinProtection = 1;
+    const float mask = f.Run({base,model,base,Image(),Image(),Image()}, c).primary.Probe().r;
+    checks.Expect(mask > .9f, "skin fixture selects the actual production colour mask");
+    for (float value : {-1.0f, 10.0f, 20.0f})
+    {
+        cfg.DlssNrSkinDetail.v = value; cfg.DlssNrSkinColour.v = value;
+        DlssNrLook::FillRegions(c, cfg);
+        checks.Expect(c.SkinDetail == value && c.SkinColour == value, "skin -1..20 reaches shared backend constants");
+        const float factor = 1 + mask * (value - 1);
+        const Pixel expected{.3f + .06f*factor,.2f + .04f*factor,.1f + .02f*factor,.37f};
+        checks.PixelEquals(f.Run({base,model,base,Image(),Image(),Image()}, c).primary.Probe(),
+            expected, "skin extended range changes actual resolved pixels");
+        checks.Expect(DlssNr::Profiles::BoundedSkinScalar(value) == value, "model skin scalar preserves extended range");
+    }
+}
+
+void FaithfulSkin(Fixture& f, Checks& checks)
+{
+    constexpr std::array<Pixel, 6> palette {{
+        {.90f, .76f, .68f, .37f}, // pale skin
+        {.56f, .40f, .28f, .37f}, // warm wood: no material identity can be inferred from RGB
+        {.90f, .91f, .94f, .37f}, // cool white
+        {.41f, .49f, .18f, .37f}, // vegetation
+        {.08f, .04f, .02f, .37f}, // very dark warm colour
+        {.92f, .38f, .08f, .37f}, // saturated orange
+    }};
+    constexpr Pixel recoloured {.18f, .42f, .53f, .37f};
+    const auto luminance = [](Pixel p) { return .2126 * p.r + .7152 * p.g + .0722 * p.b; };
+    Image sdrMask;
+    for (bool sdr : {true, false})
+    {
+        auto c = Settings(2, sdr); // Replace cleanly isolates region composition from the transfer blend.
+        c.Mode = DlssNrMode_Resolve;
+        c.WhitePoint = sdr ? 1.0f : 2.5f;
+        const auto scene = [&](Pixel rgb) {
+            if (sdr) return rgb;
+            return Pixel{static_cast<float>(SrgbLight(rgb.r) * c.WhitePoint),
+                         static_cast<float>(SrgbLight(rgb.g) * c.WhitePoint),
+                         static_cast<float>(SrgbLight(rgb.b) * c.WhitePoint), rgb.a};
+        };
+        const auto proxy = [&](Pixel rgb) {
+            if (sdr) return rgb;
+            return Pixel{static_cast<float>(Storage(SrgbLight(rgb.r), c.ReversibleMode, sdr)),
+                         static_cast<float>(Storage(SrgbLight(rgb.g), c.ReversibleMode, sdr)),
+                         static_cast<float>(Storage(SrgbLight(rgb.b), c.ReversibleMode, sdr)), rgb.a};
+        };
+        const auto light = [&](Pixel rgb) {
+            if (!sdr) return rgb;
+            return Pixel{static_cast<float>(SrgbLight(rgb.r)), static_cast<float>(SrgbLight(rgb.g)),
+                         static_cast<float>(SrgbLight(rgb.b)), rgb.a};
+        };
+        Image source, base, answer(proxy(recoloured));
+        for (UINT y = 0; y < kHeight; ++y)
+            for (UINT x = 0; x < kWidth; ++x)
+            {
+                const auto rgb = palette.at(x / 4);
+                source.At(x, y) = scene(rgb);
+                base.At(x, y) = proxy(rgb);
+            }
+        const Inputs input {base, answer, source, Image(), Image(), Image()};
+        const auto run = [&] { return f.Run(input, c).primary; };
+        const auto baseline = run();
+        RegionConfig cfg;
+        cfg.DlssNrSkinFaithful.v = true;
+        cfg.DlssNrSkinProtection.v = false;
+        DlssNrLook::FillRegions(c, cfg);
+        checks.ImageExact(run(), baseline, "faithful preference is dormant when region controls are off");
+        cfg.DlssNrSkinProtection.v = true;
+        cfg.DlssNrShowSkinMask.v = true;
+        DlssNrLook::FillRegions(c, cfg);
+        const auto mask = run();
+        checks.Expect(mask.At(2, 4).r / c.WhitePoint > .97f && mask.At(6, 4).r / c.WhitePoint > .90f,
+            "Oklab mask selects pale skin and can include similarly coloured material");
+        checks.Expect(mask.At(10, 4).r == 0 && mask.At(14, 4).r == 0 && mask.At(18, 4).r == 0 &&
+            mask.At(22, 4).r / c.WhitePoint < .30f, "white, green, deep shadow and saturated orange are rejected or downweighted");
+        if (sdr) sdrMask = mask;
+        else for (UINT x = 2; x < kWidth; x += 4)
+            checks.Expect(Near(mask.At(x, 4).r / c.WhitePoint, sdrMask.At(x, 4).r),
+                "HDR normalized-light mask matches the equivalent SDR colour");
+
+        cfg.DlssNrShowSkinMask.v = false;
+        DlssNrLook::FillRegions(c, cfg);
+        const Pixel faithful = light(run().At(2, 4));
+        const Pixel original = light(source.At(2, 4));
+        const Pixel unprotected = light(baseline.At(2, 4));
+        const auto edit = [&](Pixel p) { return std::log2(luminance(p) / luminance(original)); };
+        const auto chromaError = [&](Pixel p) { return std::abs(p.r / luminance(p) - original.r / luminance(original)); };
+        checks.Expect(chromaError(faithful) < .30 * chromaError(unprotected) && edit(faithful) < -.05 &&
+            std::abs(edit(faithful)) < .70 * std::abs(edit(unprotected)),
+            "faithful skin retains most source chromaticity and some NR light change");
+        checks.PixelEquals(run().At(10, 4), baseline.At(10, 4), "eye-white fixture keeps the normal NR edit");
+
+        cfg.DlssNrSkinToneEnabled.v = false;
+        cfg.DlssNrSkinDetail.v = 2.0f;
+        DlssNrLook::FillRegions(c, cfg);
+        const float atTwo = static_cast<float>(edit(light(run().At(2, 4))));
+        cfg.DlssNrSkinDetail.v = 20.0f;
+        DlssNrLook::FillRegions(c, cfg);
+        const Pixel stronger = light(run().At(2, 4));
+        checks.Expect(edit(stronger) < atTwo - .10 && edit(stronger) > -1.06 && chromaError(stronger) < .0002,
+            "skin light 2 to 20 changes pixels within the soft limit while the colour toggle preserves chromaticity");
+        cfg.DlssNrSkinDetail.v = 0.0f;
+        DlssNrLook::FillRegions(c, cfg);
+        checks.PixelEquals(run().At(2, 4), source.At(2, 4), "both skin edit strengths off restore original RGBA");
+    }
+}
+
+void ResolvePreservesModelLighting(Fixture& fixture, Checks& checks)
+{
+    const Image source({.4f,.4f,.4f,.37f});
+    auto settings = Settings(0, true);
+    settings.Mode = DlssNrMode_Resolve;
+    for (float value : {.1f,.4f,.41f,.8f})
+    {
+        const Image model({value,value,value,.9f});
+        const auto inputs = FinalInputs(source, model, settings);
+        checks.PixelEquals(fixture.Run(inputs,settings).primary.Probe(), {value,value,value,.37f},
+                           "resolve retains the signed model edit and source alpha");
+    }
+    const Image grass({.10f,.42f,.20f,.37f});
+    for (const float green : {.11f,.78f})
+    {
+        const Image model({.10f,green,.20f,.9f});
+        const auto inputs = FinalInputs(grass, model, settings);
+        checks.PixelEquals(fixture.Run(inputs,settings).primary.Probe(), {.10f,green,.20f,.37f},
+                           "resolve retains a strong single-channel grass edit");
+    }
+}
+
+void CompositionOwnership(Fixture& fixture, Checks& checks)
+{
+    const Image source({.25f,.25f,.25f,.37f}), model({.5f,.5f,.5f,.7f});
+    auto settings = Settings(0, true);
+    settings.LookStrength = .5f;
+    const auto layer = Layer(fixture, source, model, settings);
+    settings.Mode = DlssNrMode_Resolve;
+    const auto resolve = [&](const Image& answer) {
+        return fixture.Run(FinalInputs(source, answer, settings), settings).primary;
+    };
+    const auto globalOnly = resolve(model);
+    checks.PixelEquals(globalOnly.Probe(), {std::sqrt(.125f),std::sqrt(.125f),std::sqrt(.125f),.37f},
+        "single half-strength global Look in the final working domain");
+    settings.LookMode = 0;
+    checks.ImageEquals(resolve(layer),globalOnly,"consumed layer Look is not repeated by resolve");
+    const Image colour({.15f,.48f,.20f,.7f});
+    const auto fullColour = resolve(colour);
+    settings.ColourStrength = 0;
+    const auto mono = resolve(colour).Probe();
+    checks.Expect(std::abs(mono.r-mono.g)<kEpsilon && std::abs(mono.g-mono.b)<kEpsilon &&
+        std::abs(fullColour.Probe().r-fullColour.Probe().g)>.1f, "composed colour follows its final slider");
+    settings.TransferStrength = 0;
+    checks.ImageEquals(resolve(colour),source,"zero transfer keeps the source at neutral colour");
+    settings.ReversibleMode = 2;
+    const auto replace = resolve(colour);
+    settings.ColourStrength = 2; settings.TransferStrength = 2;
+    checks.ImageExact(resolve(colour),replace,"replace ignores both composed-only sliders");
+}
+
+void HighlightResponse(Fixture& fixture, Checks& checks)
+{
+    for (const bool passthrough : {false, true})
+    {
+        auto settings = Settings(2, passthrough);
+        for (const float luminance : {0.18f, 0.75f})
+        {
+            const auto gray = [&](float value) {
+                const auto code = static_cast<float>(Storage(value, 2, passthrough));
+                return Image({code, code, code, .37f});
+            };
+            const auto source = gray(luminance);
+            for (const float modelGain : {0.8f, 1.0f, 1.2f})
+            {
+                const auto answer = gray(luminance * modelGain);
+                for (const float highlights : {0.f, 1.f, 2.f})
+                {
+                    settings.LookHighlights = highlights;
+                    settings.Mode = DlssNrMode_Resolve;
+                    const auto amount = 1.f + (highlights - 1.f) * luminance * luminance;
+                    const auto expected = luminance * std::pow(modelGain, amount);
+                    const Pixel expectedPixel{expected, expected, expected, .37f};
+                    checks.PixelEquals(fixture.Run(FinalInputs(source, answer, settings), settings).primary.Probe(),
+                        expectedPixel, "final highlights scale only the existing edit in the source brightness zone");
+                    checks.PixelEquals(Decode(Layer(fixture, source, answer, settings), settings).Probe(),
+                        expectedPixel, "per-layer highlights scale the edit in working light");
+                }
+            }
+        }
+    }
+}
+
 void AnalyticAndEndpoints(Fixture& f, Checks& checks)
 {
     for (bool passthrough : {false, true}) for (unsigned mode = 0; mode < 8; ++mode)
@@ -706,7 +930,7 @@ void LayerFinalParity(Fixture& f, Checks& checks)
     // Exercise the existing mode-14 mask branch with an explicitly supplied
     // same-size fixture texture. This is no authorization for a runtime mask.
     auto c = Settings(2, false); c.Mode = DlssNrMode_LayerLook; c.LookStrength = 0;
-    c.LayerLookUiMask = 1;
+    c.LayerLookFlags = DlssNrLayerLook_ProtectUi;
     checks.ImageEquals(f.Run(LayerInputs(base, answer, Image({1,0,0,0})), c).primary, answer,
                        "explicit protected pixels preserve pre-Look answer");
     checks.ImageEquals(f.Run(LayerInputs(base, answer, Image()), c).primary, base,
@@ -812,6 +1036,237 @@ void ExposureIndependentHistory(Fixture& f, Checks& checks)
     }
 }
 
+void FusedLayerFeedback(Fixture& f, Checks& checks)
+{
+    Image base({.25f, .5f, .75f, .4f}), raw({.52f, .67f, .34f, .125f}), mask({0, 0, 0, 1});
+    for (unsigned y = 0; y < kHeight; ++y)
+        for (unsigned x = 0; x < kWidth; ++x)
+        {
+            const auto px = static_cast<float>(x), py = static_cast<float>(y);
+            base.At(x, y).r = .06f + .0751f * px;
+            raw.At(x, y) = {-.18f + .1207f * px, .42f + .151f * py, .63f - .0397f * px, .1f + .045f * px};
+            mask.At(x, y).r = (x + y) % 2 ? 1.f : 0.f;
+        }
+    raw.At(1, 0).r = std::numeric_limits<float>::infinity();
+    raw.At(3, 0).g = std::nanf("");
+    base.At(4, 0).g = std::nanf("");
+    for (auto format : {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT})
+    {
+        TextureStorage storage;
+        storage.output = storage.inputs[0] = storage.inputs[1] = format;
+        for (unsigned look = 0; look < 4; ++look)
+        {
+            auto c = Settings(2, look == 3);
+            c.Mode = DlssNrMode_LayerLook;
+            if (look == 1) c.LookStrength = 0;
+            if (look >= 2) { c.LookTone = 1.4f; c.LookDetail = .75f; c.LookHalo = .4f; }
+            for (const bool protectUi : {false, true})
+            {
+                c.LayerLookFlags = protectUi ? static_cast<uint32_t>(DlssNrLayerLook_ProtectUi) : 0u;
+                const auto looked = f.Run({raw, base, Image(), Image(), mask, Image()}, c, storage).primary;
+                for (float feedback : {0.0f, .47f, 1.0f})
+                {
+                    auto clamp = c;
+                    clamp.Mode = DlssNrMode_ClampProxy;
+                    clamp.PassFeedback = feedback;
+                    const auto expected = f.Run({looked, base, Image(), Image(), Image(), Image()}, clamp, storage).primary;
+                    auto fused = c;
+                    fused.PassFeedback = feedback;
+                    fused.LayerLookFlags |= DlssNrLayerLook_Feedback;
+                    if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) fused.LayerLookFlags |= DlssNrLayerLook_FeedbackHalf;
+                    const auto actual = f.Run({raw, base, Image(), Image(), mask, Image()}, fused, storage).primary;
+                    if (format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                        checks.ImageExact(actual, expected, "fused Look preserves typed half write, mask, feedback and alpha");
+                    else
+                        checks.ImageEquals(actual, expected, "fused float Look and feedback match separate passes");
+                }
+            }
+        }
+    }
+}
+
+void SceneDomainHistory(Fixture& f, Checks& checks)
+{
+    using namespace DlssNrHistoryExposure;
+    auto c = Settings(0, false); c.Mode = DlssNrMode_HistoryScene;
+    Input domain; domain.feedback = domain.sourceOutput = domain.finishedPicture = true;
+    auto encode = c; encode.Mode = DlssNrMode_Encode;
+    checks.Expect(SceneDomain(domain, encode), "finished linear HDR admits post-resolve scene history");
+    domain.spatial = true;
+    checks.Expect(SceneDomain(domain, encode), "packed HDR is a post-unpack scene history candidate");
+    domain.linearHdr = false; encode.Passthrough = 1;
+    checks.Expect(SceneDomain(domain, encode), "packed passthrough uses the post-resolve scene grid too");
+    domain.linearHdr = true; domain.spatial = false; encode.Passthrough = 0;
+    checks.Expect(!Independent(domain, encode), "HDR never bypasses the ordinary proxy exposure gate");
+    for (unsigned n=0; n<8; ++n)
+    {
+        auto d=domain; auto e=encode;
+        switch(n) {case 0:d.sourceOutput=false;break;case 1:d.beforeUpscale=true;break;
+        case 2:d.nativePreSr=true;break;case 3:d.feedback=false;break;case 4:d.compare=1;break;
+        case 5:d.debug=1;break;case 6:e.Passthrough=1;break;case 7:d.preExposure=0;break;}
+        checks.Expect(!SceneDomain(d,e), "unsupported placement retains refusal");
+    }
+    Image raw, current;
+    for (UINT y=0;y<kHeight;++y) for (UINT x=0;x<kWidth;++x)
+    {
+        raw.At(x,y)={.1f+x*.07f,.02f+y*.11f,.15f+((x+2*y)%9)*2.f,1};
+        current.At(x,y)={.07f+x*.071f,.01f+y*.107f,.18f+((x+2*y)%9)*2.1f,.15f+x*.02f};
+    }
+    c.Width=kWidth/2; c.Height=kHeight/2;
+    TextureStorage half; half.output=DXGI_FORMAT_R16G16B16A16_FLOAT;
+    Image expectedRaw, expectedFresh;
+    const float exposures[]{.125f,8.f,0.f,std::nanf(""),std::numeric_limits<float>::infinity()};
+    for (unsigned n=0;n<5;++n)
+    {
+        c.UseExposureWhitePoint=1; c.WhitePoint=1+n*7.f; c.DebugScale=c.WhitePoint;
+        const auto key=SceneEncoding(c);
+        auto reference=c;reference.WhitePoint=1;reference.DebugScale=1;
+        const auto referenceKey=SceneEncoding(reference);
+        checks.Expect(std::memcmp(&key,&referenceKey,sizeof(key))==0,"HDR debug white point cannot reset scene-domain history");
+        const Image exposure({exposures[n],0,0,1},1,1);
+        const auto pair=f.Run({raw,current,raw,Image(),exposure,Image()},c,half);
+        if (!n) {expectedRaw=pair.primary;expectedFresh=pair.colourDepth;}
+        else {
+            checks.ImageExact(pair.primary,expectedRaw,"scene raw ignores changing/invalid internal exposure");
+            checks.ImageExact(pair.colourDepth,expectedFresh,"resolved scene ignores changing/invalid internal exposure");
+        }
+        auto compose=c;compose.Mode=DlssNrMode_HistoryCompose;compose.Width=kWidth;compose.Height=kHeight;
+        checks.ImageExact(f.Run({pair.colourDepth,pair.colourDepth,current,Image(),exposure,Image()},compose).primary,
+            current,"zero history delta preserves full-resolution pixels and alpha exactly");
+    }
+    auto sample = c;
+    sample.sceneDepth = {0,0,kWidth,kHeight,0,0,1,.03f};
+    Image sampleRaw({},kWidth,kHeight), sampleFresh({},kWidth,kHeight), sampleDepth({.25f,0,0,0},kWidth,kHeight);
+    for (UINT y=0;y<kHeight;++y) for (UINT x=0;x<kWidth;++x)
+    {
+        sampleRaw.At(x,y)={.1f+.02f*x,.2f+.01f*y,.3f+.005f*(x+y),1};
+        sampleFresh.At(x,y)={.2f+.01f*x,.1f+.02f*y,.4f+.003f*(x+y),1};
+    }
+    sampleDepth.At(4,4).r=.9f;
+    TextureStorage sampleStorage;
+    const auto admitted=f.Run({sampleRaw,sampleFresh,sampleRaw,sampleDepth,Image(),Image()},sample,sampleStorage);
+    auto averageTap=[](const Image& image)
+    {
+        Pixel result{};
+        for (const auto [x,y] : {std::pair{5u,4u},std::pair{4u,5u},std::pair{5u,5u}})
+        {
+            const auto value=image.At(x,y);
+            result.r+=value.r/3;result.g+=value.g/3;result.b+=value.b/3;
+        }
+        return Pixel{std::log2(1+result.r),std::log2(1+result.g),std::log2(1+result.b),1};
+    };
+    checks.PixelEquals(admitted.primary.At(2,2),averageTap(sampleRaw),
+        "scene-domain downsample renormalizes same-depth taps");
+    checks.PixelEquals(admitted.colourDepth.At(2,2),averageTap(sampleFresh),
+        "scene-domain source and model use identical depth support");
+    sample.Width=8; sample.Height=8;
+    sampleDepth=Image({.25f,0,0,0},kWidth,kHeight);
+    const auto exactWeights=f.Run({sampleRaw,sampleFresh,sampleRaw,sampleDepth,Image(),Image()},sample,sampleStorage);
+    sampleDepth.At(8,4).r=.9f;
+    const auto zeroWeightEdge=f.Run({sampleRaw,sampleFresh,sampleRaw,sampleDepth,Image(),Image()},sample,sampleStorage);
+    checks.PixelEquals(zeroWeightEdge.primary.At(2,2),exactWeights.primary.At(2,2),
+        "zero-weight depth taps cannot switch scene samples");
+    checks.PixelEquals(zeroWeightEdge.colourDepth.At(2,2),exactWeights.colourDepth.At(2,2),
+        "zero-weight depth taps preserve paired source samples");
+    auto compose=c; compose.Mode=DlssNrMode_HistoryCompose;compose.Width=kWidth;compose.Height=kHeight;
+    compose.sceneDepth={0,0,kWidth,kHeight,0,0,1,.03f};
+    compose.MaxRatio=2.f;
+    auto compact=compose; compact.Mode=DlssNrMode_LightCompose; compact.ColourStrength=.08f;
+    compact.SceneMotionTolerance=64.f;
+    Image source({.25f,.5f,.75f,1}), surface({.2f,.5f/1.5f,.75f/1.75f,.40f},kWidth/2,kHeight/2);
+    Image light({.02f,.8f,0,1},kWidth/2,kHeight/2), depthNow({.4f,0,0,0});
+    compact.GuideWidth=kWidth; compact.GuideHeight=kHeight; compact.MvScaleX=compact.MvScaleY=1;
+    auto seed=compact; seed.Mode=DlssNrMode_LightVisibilitySeed;
+    auto prior=f.Run({surface,light,current,depthNow,source,Image(),Image()},seed).primary;
+    Image motion, common({},kWidth/2,kHeight/2);
+    TextureStorage visibilityStorage;
+    visibilityStorage.inputs[5] = visibilityStorage.inputs[7] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const auto compactResult=[&](unsigned mode = DlssNrMode_LightCompose) {
+        auto params=compact; params.Mode=mode;
+        return f.Run({surface,light,current,depthNow,source,prior,motion,common},params,visibilityStorage).primary;
+    };
+    Image scaled=current;
+    for (auto& pixel:scaled.pixels) {pixel.r*=std::exp2(.02f);pixel.g*=std::exp2(.02f);pixel.b*=std::exp2(.02f);}
+    checks.ImageEquals(compactResult(),scaled,"compact compose keeps exact current RGB proportions, fine texture and alpha in HDR");
+    for (auto& pixel:depthNow.pixels) pixel.r=.35f;
+    compact.sceneDepth.tolerance=.4f;
+    checks.ImageExact(compactResult(),current,"wide depth tolerance cannot put a coherent foreground's light onto revealed ground");
+    for (auto& pixel:light.pixels) pixel.a=17.f;
+    checks.ImageEquals(compactResult(),scaled,"only witnessed thin-layer depth support carries brightness across grass");
+    auto nearLeaves=prior;
+    for (auto& pixel:prior.pixels) pixel.a=.55f;
+    for (auto& pixel:surface.pixels) pixel.a=.35f;
+    for (auto& pixel:light.pixels) pixel.a=865.f;
+    compact.sceneDepth.tolerance=.20f;
+    checks.ImageExact(compactResult(),current,"the previous depth limit vetoes the wider grass layering");
+    compact.sceneDepth.tolerance=.40f;
+    checks.ImageEquals(compactResult(),scaled,"the new limit uses the encoded local depth span at full resolution");
+    prior=std::move(nearLeaves);
+    for (auto& pixel:surface.pixels) pixel.a=.40f;
+    for (auto& pixel:light.pixels) pixel.a=17.f;
+    prior.At(kProbeX,kProbeY)={8,0,0,.70f};
+    checks.PixelEquals(compactResult().Probe(),current.Probe(),"subpixel foreground missing on the compact grid vetoes the full-resolution correction");
+    for (auto& pixel:source.pixels) pixel={.7f,.02f,.01f,1};
+    checks.ImageExact(compactResult(),current,"different source material cannot inherit the grass correction");
+    for (auto& pixel:source.pixels) pixel={.25f,.5f,.75f,1};
+    for (auto& pixel:depthNow.pixels) pixel.r=.40f;
+    for (auto& pixel:light.pixels) pixel.a=1.f;
+    for (const auto& cameraChange : {std::array{16.f,0.f}, std::array{0.f,-6.f}})
+    {
+        const float shiftX=cameraChange[0], shiftY=cameraChange[1];
+        prior=f.Run({surface,light,current,depthNow,source,Image(),Image({-shiftX,-shiftY,0,0})},seed).primary;
+        for (auto& cell:common.pixels) cell={shiftX,shiftY,1,0};
+        checks.PixelEquals(compactResult().Probe(),scaled.Probe(),"whole-pixel visibility survives common camera deceleration");
+        prior.At(kProbeX,kProbeY).r+=.75f;
+        compact.SceneMotionTolerance=.25f;
+        checks.PixelEquals(compactResult().Probe(),current.Probe(),"tight motion threshold vetoes a local mismatch at full resolution");
+        checks.PixelEquals(compactResult(DlssNrMode_LightVisibilityInspect).Probe(),{1,0,1,1},"full-size debug marks a local motion mismatch purple");
+        compact.SceneMotionTolerance=64.f;
+        checks.PixelEquals(compactResult().Probe(),scaled.Probe(),"relaxed motion threshold applies to the authenticated local error");
+        prior.At(kProbeX,kProbeY)={-shiftX,-shiftY,prior.Probe().b,.44f};
+        checks.PixelEquals(compactResult().Probe(),current.Probe(),"same-colour foreground cannot transfer residual to newly exposed ground at maximum depth");
+        checks.PixelEquals(compactResult(DlssNrMode_LightVisibilityInspect).Probe(),{.63f,.2f,.025f,1},"debug distinguishes final foreground veto from motion mismatch");
+        motion.At(kProbeX,kProbeY).r=std::nanf("");
+        checks.PixelEquals(compactResult().Probe(),current.Probe(),"invalid motion keeps the full-resolution pixel fresh");
+        checks.PixelEquals(compactResult(DlssNrMode_LightVisibilityInspect).Probe(),{.82f,.82f,.82f,1},"invalid motion is not a purple threshold rejection");
+        motion.At(kProbeX,kProbeY).r=0.f;
+    }
+    auto fused=expectedFresh;for(auto& p:fused.pixels){p.r+=.02f;p.g-=.01f;p.b+=.03f;}
+    const auto corrected=f.Run({expectedFresh,fused,current,Image(),Image(),Image()},compose).primary;
+    Image expected=current;
+    for (auto& p:expected.pixels) {p.r=(1+p.r)*std::exp2(.02f)-1;p.g=(1+p.g)*std::exp2(-.01f)-1;
+        if (p.g<0) p.g=-(std::exp2(-std::log2(1+p.g))-1);p.b=(1+p.b)*std::exp2(.03f)-1;}
+    // For these inputs the green logarithm remains nonnegative.
+    checks.ImageEquals(corrected,expected,"nonzero history delta reaches full-resolution resolved HDR");
+    for (bool reverse : {false, true})
+    {
+        auto depth=Image({.3f,0,0,0});
+        auto edge=expectedFresh;
+        for (UINT row=0;row<kHeight;++row) for (UINT col=0;col<kWidth;++col)
+            depth.At(col,row).r=((col<kWidth/2) != reverse) ? .3f : .7f;
+        for (UINT row=0;row<kHeight/2;++row) for (UINT col=0;col<kWidth/4;++col)
+            edge.At(col,row).r+=.08f;
+        const auto out=f.Run({expectedFresh,edge,current,depth,Image(),Image()},compose).primary;
+        checks.PixelEquals(out.At(kWidth/2,kHeight/2),current.At(kWidth/2,kHeight/2),"rejected layer stays fresh after upsampling");
+        checks.Expect(out.At(kWidth/2-1,kHeight/2).r>current.At(kWidth/2-1,kHeight/2).r,"same-layer correction survives at the edge");
+    }
+    checks.Expect(corrected.Probe().r>current.Probe().r && corrected.Probe().b>current.Probe().b,
+        "stored detail can contribute when the fresh model edit disappears");
+    auto bad=fused;for(auto& p:bad.pixels)p.r=std::nanf("");
+    checks.ImageExact(f.Run({expectedFresh,bad,current,Image(),Image(),Image()},compose).primary,current,
+        "nonfinite history never changes the resolved output");
+    // A uniform HDR field tests the inverse well above SDR, without a pole.
+    for (float value : {.001f,.25f,1.f,16.f,2048.f})
+    {
+        Image hdr({value,value,value,.375f});
+        auto pair=f.Run({hdr,hdr,hdr,Image(),Image(),Image()},c,half);
+        auto plus=pair.colourDepth;for(auto& p:plus.pixels){p.r+=.01f;p.g+=.01f;p.b+=.01f;}
+        const auto out=f.Run({pair.colourDepth,plus,hdr,Image(),Image(),Image()},compose).primary;
+        const float wanted=(1+value)*std::exp2(.01f)-1;
+        checks.PixelEquals(out.Probe(),{wanted,wanted,wanted,.375f},"finite reversible scene correction "+std::to_string(value));
+    }
+}
+
 int main(int argc, char** argv)
 {
     try
@@ -824,13 +1279,11 @@ int main(int argc, char** argv)
         if (negative)
         {
             source = ReadSource(std::filesystem::path(__FILE__).parent_path().parent_path() / "precompile/dlssnr.hlsl");
-            const auto start = source.find("        float3 workingBase = LayerLookToWorking(base);");
-            const auto end = source.find("        return;", start);
-            if (start == std::string::npos || end == std::string::npos)
+            const std::string good = "ApplyNonNeutralLook(workingBase, LayerLookToWorking(restored), uv, 1.0, true)";
+            const auto start = source.find(good);
+            if (start == std::string::npos)
                 throw std::runtime_error("Negative-control production layer anchors missing");
-            source.replace(start, end-start,
-                "        float3 looked = ApplyLookEdit(base, restored, uv, 1.0, true);\n"
-                "        gTarget[id.xy] = float4(CubeScaleResidual(base, SanitizeFinite3(looked, base)), raw.a);\n");
+            source.replace(start, good.size(), "ApplyNonNeutralLook(base, restored, uv, 1.0, true)");
             std::cout << "NEGATIVE CONTROL: old encoded-domain layer math restored in production CSMain\n";
         }
         Fixture current(source);
@@ -838,15 +1291,26 @@ int main(int argc, char** argv)
         {
             ExposureIndependentHistory(current,checks);return checks.Finish();
         }
+        if (argc>1 && std::string(argv[1])=="--scene-history")
+        {
+            SceneDomainHistory(current,checks);return checks.Finish();
+        }
         if (rangeOnly)
         {
             HdrRangeIdentity(current, checks);
             return checks.Finish();
         }
+        OutsideRangeAndSkin(current, checks);
         AnalyticAndEndpoints(current, checks);
         if (!negative)
         {
+            FaithfulSkin(current, checks);
+            FusedLayerFeedback(current, checks);
             ExposureIndependentHistory(current, checks);
+            SceneDomainHistory(current, checks);
+            ResolvePreservesModelLighting(current, checks);
+            CompositionOwnership(current, checks);
+            HighlightResponse(current, checks);
             LayerFinalParity(current, checks);
             CurrentSourceResolve(current, checks);
             HdrRangeIdentity(current, checks);

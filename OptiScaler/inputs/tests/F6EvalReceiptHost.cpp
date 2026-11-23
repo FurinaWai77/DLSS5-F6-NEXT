@@ -222,7 +222,8 @@ int wmain(int argc, wchar_t** argv)
     const std::wstring_view mode(argv[2]);
     const bool neoCaller = mode.starts_with(L"before-sr-caller-");
     const bool filtered = !neoCaller || mode == L"before-sr-caller-srgb";
-    const bool managed = neoCaller || mode == L"before-sr-managed" || mode == L"before-sr-managed-default";
+    const bool packagedCas = mode == L"before-sr-managed-cas";
+    const bool managed = neoCaller || packagedCas || mode == L"before-sr-managed" || mode == L"before-sr-managed-default";
     const bool preloaded = mode == L"before-sr-preloaded";
     const bool typeless = managed || preloaded || mode == L"before-sr-typeless" || mode == L"before-sr-auto" || mode == L"before-sr-default";
     const bool beforeSr = mode == L"before-sr" || typeless ||
@@ -246,6 +247,11 @@ int wmain(int argc, wchar_t** argv)
         NeoBeforeSrHost::Run(mode);
 #endif
 #if defined(F6_PRESENTATION_HOST)
+    if (mode == L"present-starrail-recovery")
+    {
+        PresentationHost::Run(module, false, false, false, true);
+        ExitProcess(0);
+    }
     if (mode == L"present" || mode == L"present-sentinel" || mode == L"present-strict" || mode == L"present-sentinel-strict" || mode == L"present-raw" || mode == L"present-raw-strict")
     {
         PresentationHost::Run(module, mode == L"present-sentinel" || mode == L"present-sentinel-strict",
@@ -398,8 +404,10 @@ int wmain(int argc, wchar_t** argv)
                 static_cast<void*>(frame.output.Get()), static_cast<unsigned>(status),
                 static_cast<unsigned long long>(receipt.provider_frame), size, ++n);
             auto expectedRgb = rgb;
-            if (managed && filtered) expectedRgb[0] += 128; // Probe adds exactly 32/255 before SR.
-            if (!frame.CheckPixels(context.Get(), expectedRgb, skipped, !managed || !filtered)) {
+            // The Probe adds 32/255. The packaged CAS preserves flat colors.
+            if (managed && filtered && !packagedCas) expectedRgb[0] += 128;
+            const bool pixels = frame.CheckPixels(context.Get(), expectedRgb, skipped, !managed || !filtered);
+            if (!pixels || (packagedCas && !filteredStages.load())) {
                 Check(GetTickCount64() < deadline, "managed core compiled and actually filtered the current input");
                 Sleep(10); continue;
             }

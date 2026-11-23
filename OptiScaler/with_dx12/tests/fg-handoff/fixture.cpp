@@ -274,10 +274,11 @@ interop::SharedInputReadRef InputOwner(Warp& w) {
     input->stream=8; input->generation=9; input->frame=10;
     return input;
 }
-void BeforeSrInputOwner(bool missingWait=false) {
+void BeforeSrInputOwner(bool missingWait=false, bool filterAlreadyDone=false) {
     Warp w;++scenarios;
     w.Write(1);Hr(w.context4->Signal(w.ready11.Get(),1));w.context->Flush();
-    Hr(w.client->Wait(w.ready12.Get(),1));Hr(w.client->Wait(w.gate.Get(),1));
+    Hr(w.client->Wait(w.ready12.Get(),1));
+    if (!filterAlreadyDone) Hr(w.client->Wait(w.gate.Get(),1));
     auto input=InputOwner(w);
     Check(input->Current()&&!input->CanOverwrite(),"new BeforeSR reader reserves shared input contents");
     auto depth=HoYoShade::Depth::FromBridge(input,Width,Height,true);
@@ -290,9 +291,14 @@ void BeforeSrInputOwner(bool missingWait=false) {
     Check(depth.reader->BindCompletion(w.uiDone.Get(),1)&&input->BindCompletion(w.uiDone.Get(),1),"depth and color share the same actual owned completion");
     Check(!input->CanOverwrite(),"CPU submission return cannot release blocked reader");
     Check(!input->BindCompletion(w.uiDone.Get(),2),"a different tail cannot replace the bound completion");
+    if (filterAlreadyDone) {
+        Wait(w.uiDone.Get(),1);
+        Check(!input->CanOverwrite(),"completed BeforeSR filter does not release the still-needed SR input");
+        Hr(w.client->Wait(w.gate.Get(),1)); // SR tail is still queued on the provider's consumer queue.
+    }
     Check(missingWait?Dx11WithDx12::MissingWriterWait(w.client.Get()):Dx11WithDx12::SyncDx12ToDx11(w.client.Get()),"actual shared-fence handback succeeds");
     Check(input->ReturnedAfterGpuWait()&&input->CanOverwrite(),"queued GPU Wait permits ordered writer without a CPU stall");
-    Check(w.uiDone->GetCompletedValue()==0,"permission is ordering, not invented GPU completion");
+    Check(w.uiDone->GetCompletedValue()==(filterAlreadyDone?1u:0u),"handback orders the consumer without waiting on the CPU");
     w.Write(2);Hr(w.context4->Signal(w.ready11.Get(),3));w.context->Flush();
     HANDLE e=CreateEventW(nullptr,FALSE,FALSE,nullptr);Check(e!=nullptr,"create writer event");
     Hr(w.ready12->SetEventOnCompletion(3,e));
@@ -375,6 +381,6 @@ int main(int argc,char** argv) {
     else if(std::strcmp(mode,"--negative-guides")==0)Pixels(false,true);
     else if(std::strcmp(mode,"--negative-handback")==0)Pixels(true,true,true);
     else if(std::strcmp(mode,"--negative-input-handback")==0)BeforeSrInputOwner(true);
-    else {QueueIdentity();Pixels(true,true);Pixels(true,false);Pixels(true,true,false,true);Pixels(true,false,false,true);Pixels(true,true,false,true,true);Failures();SourceValidationAndQueueChange();BeforeSrInputOwner();BeforeSrOwnerRefusals();}
+    else {QueueIdentity();Pixels(true,true);Pixels(true,false);Pixels(true,true,false,true);Pixels(true,false,false,true);Pixels(true,true,false,true,true);Failures();SourceValidationAndQueueChange();BeforeSrInputOwner();BeforeSrInputOwner(false,true);BeforeSrOwnerRefusals();}
     std::printf("PASS %u scenarios, %u checks; actual WARP queue/pixel handoff; SDK/game/FPS untested\n",scenarios,checks);
 }

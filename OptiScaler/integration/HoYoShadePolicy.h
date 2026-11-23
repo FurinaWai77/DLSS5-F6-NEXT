@@ -24,7 +24,7 @@ enum class Reason : unsigned
     Capacity, ExecutionUnverified, FinalEndpointUnavailable, UnsupportedFormat, StateUnknown,
     FenceUnavailable, InternalFailure, ProducerUnsubmitted, ColorSpaceUnknown,
     ExtentMismatch, NaturalUnavailable, NaturalFrameConsumed, GeneratedUnavailable, SelectionUnavailable, SelectionPending,
-    RequiredDepthUnavailable, EffectOrderInvalid, EffectInputsPending, Count
+    RequiredDepthUnavailable, EffectOrderInvalid, EffectInputsPending, EffectBatchPending, CoreBundleInvalid, Count
 };
 inline const char* Text(Reason reason) noexcept
 {
@@ -40,7 +40,7 @@ inline const char* Text(Reason reason) noexcept
         "natural-runtime-unavailable-or-ambiguous", "natural-frame-already-consumed",
         "generated-output-endpoint-unavailable", "natural-selection-source-unavailable",
         "selected-effects-not-ready", "selected-effects-require-current-depth", "launchpad-mxao-order-or-input-invalid",
-        "launchpad-mxao-input-warmup" };
+        "launchpad-mxao-input-warmup", "previous-effect-batch-still-pending", "dll-relative-hoyoshade-bundle-invalid" };
     static_assert(sizeof(names) / sizeof(*names) == static_cast<unsigned>(Reason::Count));
     const auto index = static_cast<unsigned>(reason);
     return index < static_cast<unsigned>(Reason::Count) ? names[index] : "unknown";

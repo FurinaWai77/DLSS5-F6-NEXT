@@ -16,6 +16,7 @@ class DlssNrGpuTime
   public:
     enum class Point : unsigned { EncodeBegin, EncodeEnd, ModelBegin, ModelEnd, HistoryEnd, ResolveEnd };
     static constexpr unsigned PointCount = 6, IntervalCount = PointCount + 1;
+    enum class SceneHistory : unsigned { Absent, NotRecorded, Detail, Stabilization, Reconstruction };
     struct Evidence
     {
         UINT64 beginTicks = 0, endTicks = 0, queueHz = 0, sequence = 0;
@@ -27,6 +28,8 @@ class DlssNrGpuTime
         double beginQpcUs = 0.0, endQpcUs = 0.0;
         bool intervalsKnown = false;
         std::array<double, IntervalCount> intervalsMs {};
+        SceneHistory sceneHistory = SceneHistory::Absent;
+        double sceneHistoryMs = 0.0; // subset of resolve_ms, not an extra partition
     };
     struct Counters
     {
@@ -53,8 +56,11 @@ class DlssNrGpuTime
         bool collected = false, resetNotified = false;
         bool profile = false, profileResolved = false;
         unsigned points = 0;
+        bool sceneBegin = false;
+        SceneHistory sceneHistory = SceneHistory::Absent;
     };
     static constexpr unsigned Count = 8;
+    static constexpr unsigned SceneQuery = 2 + PointCount;
     const unsigned stride;
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
     Resource readback;
@@ -119,6 +125,17 @@ class DlssNrGpuTime
                                 double(tick - previous) * 1000.0 / double(s.frequency) : 0.0;
                             previous = tick;
                         }
+                        if (evidence.intervalsKnown && s.sceneHistory != SceneHistory::Absent)
+                        {
+                            const auto sceneBegin = data[base + SceneQuery], sceneEnd = data[base + SceneQuery + 1];
+                            const auto historyEnd = data[base + 2 + static_cast<unsigned>(Point::HistoryEnd)];
+                            const auto resolveEnd = data[base + 2 + static_cast<unsigned>(Point::ResolveEnd)];
+                            if (sceneBegin >= historyEnd && sceneEnd >= sceneBegin && sceneEnd <= resolveEnd)
+                            {
+                                evidence.sceneHistory = s.sceneHistory;
+                                evidence.sceneHistoryMs = double(sceneEnd - sceneBegin) * 1000.0 / double(s.frequency);
+                            }
+                        }
                     }
                     evidence.reflexFrame = s.reflexFrame;
                     evidence.timelineDevice = s.timelineDevice;
@@ -158,7 +175,7 @@ class DlssNrGpuTime
 
   public:
     DlssNrGpuTime(ID3D12Device* device, [[maybe_unused]] const char* name, bool profile = false)
-        : stride(profile ? 2 + PointCount : 2)
+        : stride(profile ? SceneQuery + 2 : 2)
     {
         D3D12_QUERY_HEAP_DESC queryDesc { D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count * stride, 0 };
         if (FAILED(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)))) return;
@@ -211,6 +228,7 @@ class DlssNrGpuTime
             // the first three and every 64th real NR dispatch are profiled.
             s.profile = stride > 2 && dispatch && (dispatch <= 3 || dispatch % 64 == 0);
             s.points = 0; s.profileResolved = false;
+            s.sceneBegin = false; s.sceneHistory = SceneHistory::Absent;
             recording = (int) i;
             cmd->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * stride);
             return;
@@ -232,6 +250,22 @@ class DlssNrGpuTime
         s.points |= 1u << index;
     }
 
+    // Optional pair inside Resolve. Only a completed pair on this recording
+    // is read, so legacy, blocked and early-return paths never use stale ticks.
+    void MarkSceneHistory(ID3D12GraphicsCommandList* cmd, SceneHistory end = SceneHistory::Absent)
+    {
+        if (recording < 0) return;
+        auto& s = samples[recording];
+        if (!s.profile || s.points != (1u << static_cast<unsigned>(Point::ResolveEnd)) - 1u ||
+            s.sceneHistory != SceneHistory::Absent || s.sceneBegin != (end != SceneHistory::Absent)) return;
+        ID3D12GraphicsCommandList* real = nullptr;
+        auto* identity = Util::CheckForRealObject(__FUNCTION__, cmd, (IUnknown**)&real) ? real : cmd;
+        if (identity != s.commands) return;
+        cmd->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, unsigned(recording) * stride + SceneQuery + s.sceneBegin);
+        s.sceneBegin = true;
+        s.sceneHistory = end;
+    }
+
     void End(ID3D12GraphicsCommandList* cmd)
     {
         if (recording < 0) return;
@@ -247,7 +281,8 @@ class DlssNrGpuTime
         s.profileResolved = s.profile && s.points == (1u << PointCount) - 1u;
         // Missing/failed/early-return stages never resolve unwritten queries.
         if (s.profileResolved)
-            cmd->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 2, PointCount,
+            cmd->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 2,
+                                 PointCount + (s.sceneHistory != SceneHistory::Absent ? 2 : 0),
                                  readback.Get(), (base + 2) * sizeof(UINT64));
         samples[i].ended = true;
         recording = -1;

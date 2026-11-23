@@ -4,6 +4,8 @@
 #include "with_dx12.h"
 #include <upscalers/CallerCpuTrace.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
+#include <inputs/taa/TaaSharedInputsDx11.h>
+#include <runtime/GuideCapture.h>
 
 #define ASSIGN_DESC(dest, src)                                                                                         \
     dest.Width = src.Width;                                                                                            \
@@ -87,6 +89,7 @@ interop::SharedInputReadRef Dx11WithDx12::AcquireUpscalerInputRead(ID3D12Command
         input->color = UpscalerResourceCache.Color.Dx12Resource; input->depth = UpscalerResourceCache.Depth.Dx12Resource;
         input->color11 = UpscalerResourceCache.Color.SharedTexture; input->depth11 = UpscalerResourceCache.Depth.SharedTexture;
         input->sourceColor11 = UpscalerResourceCache.Color.SourceTexture; input->sourceDepth11 = UpscalerResourceCache.Depth.SourceTexture;
+        input->context = Dx11DeviceContext;
         input->queue = queue; input->ready = fence; input->readyValue = ready;
         input->cacheFrame = LastPreparedUpscalerFrameId; input->stream = stream; input->generation = generation; input->frame = frame;
         InputRead = input; return input;
@@ -325,6 +328,8 @@ bool Dx11WithDx12::ResetUpscalerResourceCache(bool releaseSyncResources)
     ReleaseSharedResource(&UpscalerResourceCache.Color);
     ReleaseSharedResource(&UpscalerResourceCache.Mv);
     ReleaseSharedResource(&UpscalerResourceCache.Depth);
+    for (auto& entry : StagedInputs) ReleaseSharedResource(&entry);
+    UpscalerResourceCache.DirectTaaInputs = false;
     ReleaseSharedResource(&UpscalerResourceCache.Reactive);
     ReleaseSharedResource(&UpscalerResourceCache.Exposure);
 
@@ -434,7 +439,7 @@ bool Dx11WithDx12::Init(ID3D11Device* dx11Device, ID3D11DeviceContext* dx11Conte
 }
 
 bool Dx11WithDx12::CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTURE2D_RESOURCE_C* OutResource,
-                                         bool InCopy, bool InDepth, bool InDontUseNTShared)
+                                         bool InCopy, bool InDepth, bool InDontUseNTShared, bool forcePrivateCopy)
 {
     std::lock_guard cacheLock(InputReadMutex);
     if (FgGuideWritesBlocked.load(std::memory_order_acquire) || !CanWriteUpscalerInputs() ||
@@ -452,8 +457,8 @@ bool Dx11WithDx12::CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTU
     originalTexture->GetDesc(&sourceDesc);
     const auto sourceDescCache = CaptureDesc(sourceDesc);
 
-    const bool sourceHasLegacyShared = (sourceDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED) != 0;
-    const bool sourceHasNTShared = (sourceDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != 0;
+    const bool sourceHasLegacyShared = !forcePrivateCopy && (sourceDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED) != 0;
+    const bool sourceHasNTShared = !forcePrivateCopy && (sourceDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != 0;
 
     if (!sourceHasLegacyShared && !sourceHasNTShared && !InDontUseNTShared)
     {
@@ -702,7 +707,7 @@ bool Dx11WithDx12::CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTU
 
 bool Dx11WithDx12::PrepareTextureFrom11To12(const std::string& name, ID3D12Device* dx12Device, ID3D11Resource* resource,
                                             D3D11_TEXTURE2D_RESOURCE_C* shared, bool copy, bool depth,
-                                            bool dontUseNTShared, UINT64 frameId)
+                                            bool dontUseNTShared, UINT64 frameId, bool forcePrivateCopy)
 {
     std::lock_guard cacheLock(InputReadMutex);
     if (FgGuideWritesBlocked.load(std::memory_order_acquire) || !CanWriteUpscalerInputs()) return false;
@@ -736,7 +741,7 @@ bool Dx11WithDx12::PrepareTextureFrom11To12(const std::string& name, ID3D12Devic
         return true;
     }
 
-    if (!CopyTextureFrom11To12(resource, shared, copy, depth, dontUseNTShared))
+    if (!CopyTextureFrom11To12(resource, shared, copy, depth, dontUseNTShared, forcePrivateCopy))
     {
         LOG_ERROR("{} D3D11 to D3D12 copy/prepare failed", name);
         return false;
@@ -875,7 +880,7 @@ bool PrepareCachedResource(const char* name, CallerCpuTrace::Op prepareOp,
                            const NVSDK_NGX_Parameter* parameters, const char* paramName,
                            Dx11WithDx12::D3D11_TEXTURE2D_RESOURCE_C* cacheEntry, bool copy, bool depth, bool required,
                            bool dontUseNTShared, UINT64 frameId, ID3D12Device* dx12Device, bool* missing,
-                           UINT64 slot = UINT64_MAX)
+                           UINT64 slot = UINT64_MAX, bool forcePrivateCopy = false)
 {
     if (missing != nullptr)
         *missing = false;
@@ -904,7 +909,7 @@ bool PrepareCachedResource(const char* name, CallerCpuTrace::Op prepareOp,
     CallerCpuTrace::Scope prepareCpu(prepareOp, cacheEntry, reinterpret_cast<uint64_t>(cacheEntry->Dx11Handle),
                                      frameId, slot);
     const bool prepared = Dx11WithDx12::PrepareTextureFrom11To12(name, dx12Device, resource, cacheEntry, copy, depth,
-                                                               dontUseNTShared, frameId);
+                                                               dontUseNTShared, frameId, forcePrivateCopy);
     prepareCpu.Finish(prepared, true);
     return prepared;
 }
@@ -914,7 +919,8 @@ Dx11WithDx12::PrepareResourcesResult Dx11WithDx12::PrepareUpscalerResources(cons
                                                                             ResourceMask mask, UINT frameIndex,
                                                                             UINT64 frameId, bool dontUseNTShared,
                                                                             bool reactiveRequired,
-                                                                            bool syncAfterPrepare)
+                                                                            bool syncAfterPrepare, bool taaInput,
+                                                                            const taa::SharedInputsDx11* taaSlot)
 {
     PrepareResourcesResult result = {};
     // FG owns the outer execution interval everywhere it can call shared-input
@@ -955,28 +961,71 @@ Dx11WithDx12::PrepareResourcesResult Dx11WithDx12::PrepareUpscalerResources(cons
     bool ok = true;
     bool missing = false;
 
-    if (CheckMask(mask, ResourceMask::Color))
+    using Shared = taa::SharedInputsDx11;
+    const auto exactInput = [&](const char* key, Shared::Index index) {
+        ID3D11Resource* resource = nullptr;
+        return GetNgxD3D11Resource(parameters, key, &resource) && resource == (*taaSlot)[index].producer.Get();
+    };
+    // The normal DLSSG guide owner gives the slot back to this exact context.
+    // Other FG consumers and capture modes keep the independent upload cache.
+    const auto& state = State::Instance();
+    const bool directTaa = taaInput && taaSlot && taaSlot->Matches(Dx12Device) &&
+        CheckMask(mask, ResourceMask::Color) && CheckMask(mask, ResourceMask::Depth) && CheckMask(mask, ResourceMask::Mv) &&
+        (!state.currentFG || state.activeFgInput != FGInput::Upscaler ||
+            (guideOwner && !GuideCapture::NeedsOpenFgGuideRecording())) &&
+        exactInput(NVSDK_NGX_Parameter_Color, Shared::Color) &&
+        exactInput(NVSDK_NGX_Parameter_Depth, Shared::Depth) &&
+        exactInput(NVSDK_NGX_Parameter_MotionVectors, Shared::Motion);
+    if (cache.DirectTaaInputs != directTaa) {
+        D3D11_TEXTURE2D_RESOURCE_C* entries[] { &cache.Color, &cache.Depth, &cache.Mv };
+        for (unsigned i = 0; i < StagedInputs.size(); ++i) {
+            if (!directTaa) ReleaseSharedResource(entries[i]); // The pass still owns these views.
+            std::swap(*entries[i], StagedInputs[i]);
+        }
+        cache.DirectTaaInputs = directTaa;
+    }
+    if (directTaa) {
+        const auto bind = [&](D3D11_TEXTURE2D_RESOURCE_C& entry, Shared::Index index) {
+            const auto& pair = (*taaSlot)[index];
+            if (entry.Dx12Resource != pair.consumer.Get()) {
+                ReleaseSharedResource(&entry);
+                entry.SharedTexture = entry.SourceTexture = pair.producer.Get();
+                entry.Dx12Resource = pair.consumer.Get();
+                entry.Dx12Resource->AddRef();
+                entry.Desc = entry.SourceDesc = CaptureDesc(pair.desc);
+                entry.OpenedDx12Device = Dx12Device;
+            }
+            entry.LastPreparedFrame = frameId;
+        };
+        bind(cache.Color, Shared::Color);
+        bind(cache.Depth, Shared::Depth);
+        bind(cache.Mv, Shared::Motion);
+    }
+
+    if (!directTaa && CheckMask(mask, ResourceMask::Color))
     {
         missing = false;
         ok &= PrepareCachedResource("Color", CallerCpuTrace::Op::SrPrepareColor, parameters, NVSDK_NGX_Parameter_Color,
-                                    &cache.Color, true, false, true, dontUseNTShared, frameId, Dx12Device, &missing);
+                                    &cache.Color, true, false, true, dontUseNTShared, frameId, Dx12Device, &missing,
+                                    UINT64_MAX, taaSlot != nullptr);
         result.MissingColor = missing;
     }
 
-    if (CheckMask(mask, ResourceMask::Mv))
+    if (!directTaa && CheckMask(mask, ResourceMask::Mv))
     {
         missing = false;
         ok &= PrepareCachedResource("MotionVectors", CallerCpuTrace::Op::SrPrepareMv, parameters,
-                                    NVSDK_NGX_Parameter_MotionVectors, &cache.Mv, true, false, true, dontUseNTShared,
-                                    frameId, Dx12Device, &missing);
+                                    NVSDK_NGX_Parameter_MotionVectors, &cache.Mv, true, false, true, dontUseNTShared || taaInput,
+                                    frameId, Dx12Device, &missing, UINT64_MAX, taaSlot != nullptr);
         result.MissingMv = missing;
     }
 
-    if (CheckMask(mask, ResourceMask::Depth))
+    if (!directTaa && CheckMask(mask, ResourceMask::Depth))
     {
         missing = false;
         ok &= PrepareCachedResource("Depth", CallerCpuTrace::Op::SrPrepareDepth, parameters, NVSDK_NGX_Parameter_Depth,
-                                    &cache.Depth, true, true, true, dontUseNTShared, frameId, Dx12Device, &missing);
+                                    &cache.Depth, true, true, true, dontUseNTShared, frameId, Dx12Device, &missing,
+                                    UINT64_MAX, taaSlot != nullptr);
         result.MissingDepth = missing;
     }
 
@@ -1025,9 +1074,29 @@ Dx11WithDx12::PrepareResourcesResult Dx11WithDx12::PrepareUpscalerResources(cons
         UpscalerFrameIndex = outputIndex;
         LastPreparedUpscalerFrameId = frameId;
         LastPreparedUpscalerMask = mask;
+        if (taaInput) {
+            static unsigned reported = 0;
+            const unsigned mode = directTaa ? 2 : 1;
+            if (reported != mode) {
+                reported = mode;
+                LOG_INFO("TAA DX11 bridge inputs: mode={} copies={} frame={}",
+                    directTaa ? "shared-slot" : "staged", directTaa ? 0 : 3, frameId);
+            }
+        }
     }
 
     return result;
+}
+
+bool Dx11WithDx12::ReturnUpscalerInputReadToDx11(const interop::SharedInputReadRef& read)
+{
+    std::lock_guard cacheLock(InputReadMutex);
+    if (!read || InputRead != read || !read->Current() || !read->context || !read->queue ||
+        Dx11DeviceContext != read->context.Get() || Dx12CommandQueue != read->queue.Get() ||
+        UpscalerResourceCache.frameId != read->cacheFrame ||
+        !SyncDx12ToDx11(read->queue.Get())) return false;
+    read->context->Flush();
+    return read->ReturnedAfterGpuWait();
 }
 
 bool Dx11WithDx12::CopyUpscalerOutputToDx11(const OutputCopy& expected, bool writeTarget)

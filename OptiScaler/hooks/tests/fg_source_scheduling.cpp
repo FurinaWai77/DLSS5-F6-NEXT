@@ -150,9 +150,22 @@ void SourcePolicy()
     SourcePacingScope callback(true);
     SourcePacingScope physical(false);
     Check(source.Owns() && !callback.Owns() && !physical.Owns(),"one source owns policy across synchronous callbacks");
+    Check(source.Sequence()!=0 && callback.Sequence()==0 && physical.Sequence()==0,
+        "only the admitted source gets a diagnostic call identity");
     bool workerOwns=true;
     std::thread worker([&]{SourcePacingScope generated(false);workerOwns=generated.Owns();});worker.join();
     Check(!workerOwns,"independent SDK output worker gets no source policy authority");
+    uint64_t serials[4]{};
+    std::thread workers[4];
+    for (unsigned i=0;i<4;++i) workers[i]=std::thread([&,i]{
+        SourcePacingScope workerSource(true);
+        serials[i]=workerSource.Sequence();
+    });
+    for (auto& thread:workers) thread.join();
+    for (unsigned i=0;i<4;++i) {
+        Check(serials[i]>source.Sequence(),"parallel source identities advance the process sequence");
+        for (unsigned j=0;j<i;++j) Check(serials[i]!=serials[j],"parallel calls have distinct identities");
+    }
 }
 
 void CounterIntervals()

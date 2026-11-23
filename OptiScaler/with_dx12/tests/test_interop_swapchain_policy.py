@@ -40,7 +40,13 @@ check("args.flags = desc.Flags" in adapter and "activeFgOutput == FGOutput::XeFG
 check("flags, desc.Flags)" in adapter and "Dx11InteropSwapchain::Matches(desc, args, width, height)" in adapter,
       "adaptation and unchanged detection share the same actual presenter descriptor")
 
-present = body("HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(")
+for entry, use_present1 in (("Present", "false"), ("Present1", "true")):
+    check(f"PresentImpl(SyncInterval, Flags, {use_present1})" in
+          body(f"HRESULT STDMETHODCALLTYPE Dx11wDx12SC::{entry}("),
+          f"{entry} goes through the shared interop Present")
+check("PresentFrame(SyncInterval, Flags, present1, modPresent)" in body("HRESULT Dx11wDx12SC::PresentImpl("),
+      "the shared Present invokes the checked frame implementation")
+present = body("HRESULT Dx11wDx12SC::PresentFrame(")
 failure = present.index("_fgResizeStatus.Failure()")
 check(failure < present.index("_InitInteropObjects()") < present.index("_CopyDx11BackBufferToShared("),
       "failed resize blocks all interop allocations/copies")
@@ -68,6 +74,11 @@ for method, native_call in (
     check(resize.index("PrepareForSwapchainChange()") < resize.index("_WaitForCopyQueueIdle()") <
           resize.index("_ReleaseInteropBackBuffers()") < resize.index(native_call),
           f"{method}: real provider and interop drains still precede resource release/native resize")
+    check(resize.index("PrepareModPresentSourceResize(_modSourceRegistered ? _real : nullptr)") <
+          resize.index("if (FAILED(modResize.Result())) return modResize.Result();") <
+          resize.index("_ReleaseInteropBackBuffers()") < resize.index(native_call) <
+          resize.index("ModPresentSourceResized(_real, realResult)"),
+          f"{method}: the raw chain drains MI owners before teardown and publishes the native result")
     check("_fgResizeStatus.Complete(realResult, fgResult, !skipFgResize && _fgSwapChain != nullptr)" in resize,
           f"{method}: only the actual resize result changes presenter validity")
     check(resize.index("if (SUCCEEDED(realResult))\n") < resize.index("_RefreshCachedSwapchainDesc();", resize.index("LOG_DEBUG(\"Dx11wDx12SC")),

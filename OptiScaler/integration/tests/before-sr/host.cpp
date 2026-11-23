@@ -5,12 +5,17 @@
 #include <integration/HoYoShadeNaturalAssociation.h>
 #include <integration/HoYoShadeApi.h>
 #include <integration/HoYoShadeDepth.h>
+#include <integration/HoYoShadeEditor.h>
+#include <integration/HoYoShadeOwnedRuntime.h>
 #include <d3d11_4.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <filesystem>
+#include <fstream>
 #include <cstdio>
+#include <atomic>
+#include <chrono>
 #include <stdexcept>
 #include <thread>
 #include <cstring>
@@ -19,7 +24,7 @@ using Microsoft::WRL::ComPtr;
 namespace api = reshade::api;
 unsigned checks = 0;
 constexpr unsigned Width = 192, Height = 128;
-void Check(bool ok, const char* message) { ++checks; if (!ok) throw std::runtime_error(message); }
+void Check(bool ok, const char* message) { std::atomic_ref{checks}.fetch_add(1, std::memory_order_relaxed); if (!ok) throw std::runtime_error(message); }
 void Hr(HRESULT hr, const std::source_location& at = std::source_location::current()) { if (FAILED(hr)) { std::printf("HRESULT %08lx at %s:%u %s\n", hr, at.file_name(), at.line(), at.function_name()); throw std::runtime_error("WARP operation failed"); } }
 template<class Function> Function Export(HMODULE module, const char* name) {
     auto value = reinterpret_cast<Function>(GetProcAddress(module, name)); Check(value != nullptr, name); return value;
@@ -61,6 +66,7 @@ struct Host {
     unsigned char alpha = 255, red = 32;
     bool ownedFormatsTyped = true;
     unsigned ownedFormatObservations = 0;
+    unsigned privateTargetFrames = 0, externalTargetFrames = 0;
     unsigned pattern = 0; ComPtr<ID3D12Fence> done;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; uint64_t serial = 0;
     api::effect_runtime* natural = nullptr;
@@ -129,7 +135,7 @@ struct Host {
     }
     ~Host() { HoYoShade::ForgetBridgeSource(this); if (natural) destroy(natural); if (window) DestroyWindow(window); }
     void Begin() { Hr(allocator->Reset()); Hr(list->Reset(allocator.Get(), nullptr)); }
-    void Submit() {
+    void Submit(bool wait = true) {
         const auto closed=list->Close();
         if(FAILED(closed) && info) {
             for(UINT64 i=0;i<info->GetNumStoredMessages();++i){SIZE_T size=0;info->GetMessage(i,nullptr,&size);std::vector<unsigned char> bytes(size);auto* message=reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
@@ -138,9 +144,9 @@ struct Host {
         Hr(closed);
         ID3D12CommandList* commands[]{list.Get()}; queue->ExecuteCommandLists(1, commands);
         Hr(queue->Signal(done.Get(), ++serial));
-        Wait(done.Get(), serial);
+        if (wait) Wait(done.Get(), serial);
     }
-    void Upload() {
+    void Upload(bool wait = true) {
         unsigned char* mapped = nullptr; Hr(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped)));
         for (unsigned y = 0; y < Height; ++y) for (unsigned x = 0; x < Width; ++x) {
             auto* p = mapped + y * footprint.Footprint.RowPitch + x * 4;
@@ -160,13 +166,19 @@ struct Host {
             src.pResource = depthUpload.Get(); src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
             dst.pResource = depth[pattern & 1].Get(); list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         }
-        Submit();
+        Submit(wait);
     }
-    unsigned Read() {
+    void QueueRead(bool wait) {
         Begin(); D3D12_TEXTURE_COPY_LOCATION src{}, dst{}; src.pResource = color.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         dst.pResource = readback.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint = footprint;
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-        Submit();
+        Submit(wait);
+    }
+    unsigned Read() {
+        QueueRead(true);
+        return ReadPixels();
+    }
+    unsigned ReadPixels() {
         unsigned char* mapped = nullptr; Hr(readback->Map(0, nullptr, reinterpret_cast<void**>(&mapped))); const auto red = mapped[0];
         for (unsigned y = 0; y < Height; ++y) for (unsigned x = 0; x < Width; ++x) {
             auto* p = mapped + y * footprint.Footprint.RowPitch + x * 4;
@@ -193,6 +205,8 @@ struct Host {
     void ObserveTextures(api::effect_runtime* runtime, api::resource_view rtv) {
         if (!rtv.handle || runtime->get_device()->get_api() != api::device_api::d3d12 ||
             runtime->get_device()->get_native() != reinterpret_cast<uint64_t>(device.Get())) return;
+        if (runtime->get_device()->get_resource_from_view(rtv) == runtime->get_current_back_buffer()) ++privateTargetFrames;
+        else ++externalTargetFrames;
         if (typelessInput) {
             const auto desc = runtime->get_device()->get_resource_desc(runtime->get_current_back_buffer());
             ownedFormatsTyped &= desc.texture.format == api::format::r8g8b8a8_unorm;
@@ -228,13 +242,16 @@ struct Host {
         readback->Unmap(0,nullptr); Check(nonzero>Width*Height,"LP normals contain real GPU data");
         return hash;
     }
+    unsigned MxaoDarkenedPixels(unsigned sourceRed) {
+        unsigned char* mapped=nullptr; Hr(readback->Map(0,nullptr,reinterpret_cast<void**>(&mapped))); unsigned darkened=0;
+        for(unsigned y=0;y<Height;++y)for(unsigned x=0;x<Width;++x){const auto r=mapped[y*footprint.Footprint.RowPitch+x*4];darkened+=r<sourceRed;}
+        readback->Unmap(0,nullptr);
+        std::printf("MXAO darkened=%u source_red=%u\n", darkened, sourceRed);
+        return darkened;
+    }
     void CheckMxaoPixels() {
-        Begin(); D3D12_TEXTURE_COPY_LOCATION src{},dst{}; src.pResource=color.Get(); src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dst.pResource=readback.Get(); dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint=footprint;
-        list->CopyTextureRegion(&dst,0,0,0,&src,nullptr); Submit();
-        unsigned char* mapped=nullptr; Hr(readback->Map(0,nullptr,reinterpret_cast<void**>(&mapped))); unsigned changed=0;
-        for(unsigned y=0;y<Height;++y)for(unsigned x=0;x<Width;++x){const auto r=mapped[y*footprint.Footprint.RowPitch+x*4];changed+=r!=32;}
-        readback->Unmap(0,nullptr); Check(changed>0,"actual MXAO changes SR input pixels with supplied depth");
+        QueueRead(true);
+        Check(MxaoDarkenedPixels(red)>0,"actual MXAO darkens SR input pixels with supplied depth");
     }
     void CheckDepthPixels(bool reversed = false) {
         Begin(); D3D12_TEXTURE_COPY_LOCATION src{}, dst{}; src.pResource = color.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -279,8 +296,8 @@ struct Host {
         std::printf("natural suppression=%d worker=%d red=%u\n", suppressed, worker, expected); std::fflush(stdout);
     }
     enum class Input { Normal, MissingDepth, WrongFrame, WrongFormat, ReverseZ, UnknownColor,
-        WrongColorResource, WrongColorFrame, WrongColorView, MissingColorDeclaration };
-    HoYoShade::StageResult Filter(uint64_t frame, Input fixture = Input::Normal) {
+        WrongColorResource, WrongColorFrame, WrongColorView, MissingColorDeclaration, NeoSourceValues };
+    HoYoShade::StageResult Filter(uint64_t frame, Input fixture = Input::Normal, bool wait = true) {
         HoYoShade::BeginBeforeSrSource(context.Get(), 1);
         HoYoShade::NaturalAssociation::Source::Scope source(HoYoShade::CaptureBridgeSource(device11.Get(), 1));
         Check(source.Get() != nullptr, "current source proof"); HoYoShade::BindNaturalSource(source.Get());
@@ -306,6 +323,15 @@ struct Host {
             if (fixture == Input::WrongColorResource) endpoint.declaredInput.color = upload.Get();
             if (fixture == Input::WrongColorFrame) ++endpoint.declaredInput.frame;
         }
+        if (fixture == Input::NeoSourceValues) {
+            const auto storage = color->GetDesc().Format;
+            endpoint.sdr = false;
+            endpoint.colorMode = HoYoShade::ColorMode::SourceValuesBeforeSr;
+            endpoint.requiresNeoSourceValues = true;
+            endpoint.declaredInput = HoYoShade::ColorContract::DeclaredInput::Bind(
+                HoYoShade::ColorContract::ResolveInput(storage, DXGI_FORMAT_R8G8B8A8_UNORM, storage,
+                    HoYoShade::ColorContract::Domain::SourceValues), endpoint);
+        }
         std::shared_ptr<TestDepthReader> reader;
         if (useDepth && fixture != Input::MissingDepth) {
             auto& input = endpoint.depth; input.resource = depth[pattern & 1].Get(); input.typedFormat = DXGI_FORMAT_R32_FLOAT;
@@ -319,9 +345,9 @@ struct Host {
             if (fixture == Input::WrongFrame) ++input.frame;
         }
         auto result = HoYoShade::RenderStage(endpoint);
-        if (result.Submitted()) Wait(result.completion.fence.Get(), result.completion.value);
-        if (result.depthAvailable) Check(reader && reader->completion && !reader->quarantined &&
-            reader->completion->GetCompletedValue() >= reader->completedValue, "real depth reader completion");
+        if (wait && result.Submitted()) Wait(result.completion.fence.Get(), result.completion.value);
+        if (result.depthAvailable) Check(reader && reader->completion == result.completion.fence && !reader->quarantined &&
+            reader->completedValue == result.completion.value, "real depth reader completion");
         std::printf("attempt=%llu reason=%s submitted=%d effects=%d\n", frame, HoYoShade::Text(result.reason), result.Submitted(), result.EffectsExecuted()); std::fflush(stdout);
         return result;
     }
@@ -339,6 +365,148 @@ void RuntimeDestroy(api::effect_runtime*) { --liveRuntimes; ++destroys; }
 void RuntimeReload(api::effect_runtime* r) { if (r == managedRuntime) ++managedReloads; }
 Host* observedHost = nullptr;
 void Finished(api::effect_runtime* runtime,api::command_list*,api::resource_view rtv,api::resource_view) { if(observedHost) observedHost->ObserveTextures(runtime,rtv); }
+
+ID3D12Fence* nextBatchGate = nullptr;
+HRESULT SignalBehindGate(ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t value) {
+    if (auto* gate = std::exchange(nextBatchGate, nullptr)) {
+        const auto hr = queue->Wait(gate, 1);
+        if (FAILED(hr)) return hr;
+    }
+    return queue->Signal(fence, value);
+}
+
+enum class BacklogCase { Callback, Timeout, CompetingFrame, BridgeResize, ResizeRejected, ColorModeChanged };
+HANDLE waitingForBatch = nullptr;
+void NotifyWaitingForBatch() noexcept { SetEvent(waitingForBatch); }
+bool changedDuringSignal = false;
+HRESULT ChangeColorModeAtSignal(ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t value) {
+    changedDuringSignal = HoYoShade::Editor::SetSourceValues(false);
+    return queue->Signal(fence, value);
+}
+
+void CheckBacklog(Host& host, uint64_t frame, bool mxao, BacklogCase test = BacklogCase::Callback) {
+    if (host.info) host.info->ClearStoredMessages();
+    ComPtr<ID3D12Fence> gate;
+    Hr(host.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+    ComPtr<ID3D12CommandAllocator> readAllocators[2];
+    for (auto& allocator : readAllocators)
+        Hr(host.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+    auto uploadAllocator = host.allocator;
+    auto firstReadback = host.readback;
+    D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_READBACK;
+    const auto desc = firstReadback->GetDesc();
+    ComPtr<ID3D12Resource> secondReadback;
+    Hr(host.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+        nullptr, IID_PPV_ARGS(&secondReadback)));
+
+    const auto observed = host.privateTargetFrames;
+    const auto savedPattern = host.pattern;
+    const auto savedRed = host.red;
+    const unsigned char firstRed = mxao ? 156 : 41;
+    const unsigned char secondRed = mxao ? 204 : 83;
+    host.red = firstRed;
+    host.pattern = 0;
+    host.Upload(); // The existing upload slot is now free for the second producer.
+    HoYoShade::OwnedRuntime::Testing::SetHooks({.signal = SignalBehindGate});
+    nextBatchGate = gate.Get();
+    const auto first = host.Filter(frame, Host::Input::Normal, false);
+    HoYoShade::OwnedRuntime::Testing::SetHooks({});
+    nextBatchGate = nullptr;
+    Check(first.EffectsExecuted() && !first.completion.IsComplete(), "first filter batch in flight behind its real fence");
+    host.allocator = readAllocators[0];
+    host.QueueRead(false);
+    host.allocator = uploadAllocator;
+    host.red = secondRed;
+    host.pattern = 1;
+    host.Upload(false);
+    const bool timeout = test == BacklogCase::Timeout;
+    const bool revoked = test == BacklogCase::BridgeResize || test == BacklogCase::ColorModeChanged;
+    bool changedWhileWaiting = false;
+    std::unique_ptr<void, decltype(&CloseHandle)> waiting(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    Check(bool(waiting), "backlog overlap event");
+    bool overlapped = false;
+    HoYoShade::StageResult competing;
+    std::jthread release;
+    if (!timeout) {
+        waitingForBatch = waiting.get();
+        HoYoShade::Testing::SetBeforeSrWaitHook(NotifyWaitingForBatch);
+        release = std::jthread([&] {
+            overlapped = WaitForSingleObject(waiting.get(), 1000) == WAIT_OBJECT_0;
+            if (overlapped) {
+                if (test == BacklogCase::CompetingFrame)
+                    competing = host.Filter(frame + 2, Host::Input::Normal, false);
+                else if (test == BacklogCase::BridgeResize || test == BacklogCase::ResizeRejected) {
+                    HoYoShade::BridgeSourceResize resize(&host);
+                    resize.Complete(test == BacklogCase::BridgeResize ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING);
+                } else if (test == BacklogCase::ColorModeChanged) {
+                    changedWhileWaiting = HoYoShade::Editor::SetSourceValues(true) && HoYoShade::Editor::SetSourceValues(false);
+                } else {
+                    // A producer submit callback must return before the gate
+                    // signals, even while the next Evaluate is waiting.
+                    ID3D12CommandList* lists[]{host.list.Get()};
+                    HoYoShade::NotifyNativeSubmit(host.queue.Get(), 1, lists);
+                }
+            }
+            gate->Signal(1);
+        });
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto second = host.Filter(frame + 1, Host::Input::Normal, false);
+    const auto secondMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    double repeatMs = 0;
+    if (timeout) {
+        const auto repeatStart = std::chrono::steady_clock::now();
+        const auto repeat = host.Filter(frame + 2, Host::Input::Normal, false);
+        repeatMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - repeatStart).count();
+        Hr(gate->Signal(1));
+        Check(!repeat.Submitted() && !repeat.Uncertain() && repeat.reason == HoYoShade::Reason::EffectBatchPending,
+            "an already timed-out batch is still in flight");
+        Check(secondMs < 180 && repeatMs < 40, "an overdue batch spends one bounded wait, then only polls");
+    } else {
+        release.join();
+        HoYoShade::Testing::SetBeforeSrWaitHook(nullptr);
+        waitingForBatch = nullptr;
+        Check(overlapped, "interleaving ran during the unlocked GPU wait");
+        if (test == BacklogCase::ColorModeChanged) Check(changedWhileWaiting, "color mode toggles twice during wait");
+        if (test == BacklogCase::CompetingFrame)
+            Check(!competing.Submitted() && !competing.Uncertain() &&
+                competing.reason == HoYoShade::Reason::EffectBatchPending,
+                "competing request never acquires the in-flight instance");
+    }
+    host.allocator = readAllocators[1];
+    host.readback = secondReadback;
+    host.QueueRead(true);
+    const unsigned b = mxao ? host.MxaoDarkenedPixels(secondRed) : host.ReadPixels();
+    host.readback = firstReadback;
+    const unsigned a = mxao ? host.MxaoDarkenedPixels(firstRed) : host.ReadPixels();
+    host.allocator = uploadAllocator;
+    host.red = savedRed;
+    host.pattern = savedPattern;
+    std::printf("backlog pixels: mxao=%d case=%u frame_A=%u frame_B=%u wait_ms=%.3f repeat_ms=%.3f\n",
+        mxao, static_cast<unsigned>(test), a, b, secondMs, repeatMs);
+    if (timeout || revoked) {
+        Check(a == unsigned(firstRed) + 32 && b == secondRed && !second.Submitted() && !second.Uncertain() &&
+            second.reason == (revoked ? HoYoShade::Reason::SelectionPending : HoYoShade::Reason::EffectBatchPending),
+            "timeout or revoked admission leaves the second source untouched");
+        host.Upload();
+        Check(host.Filter(frame + 3).EffectsExecuted() && host.Read() == unsigned(host.red) + 32,
+            "current source recovers on the next completed batch");
+    } else {
+        Check(second.EffectsExecuted() && host.privateTargetFrames == observed + 2 &&
+            (mxao ? first.depthAvailable && second.depthAvailable && a > 0 && b > 0
+                  : a == unsigned(firstRed) + 32 && b == unsigned(secondRed) + 32),
+            "backlog preserves both independently filtered source frames");
+    }
+    if (host.info) for (UINT64 i = 0; i < host.info->GetNumStoredMessages(); ++i) {
+        SIZE_T size = 0;
+        Hr(host.info->GetMessage(i, nullptr, &size));
+        std::vector<unsigned char> bytes(size);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+        Hr(host.info->GetMessage(i, message, &size));
+        if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) std::fprintf(stderr, "%s\n", message->pDescription);
+        Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, "backlog has no D3D12 validation error");
+    }
+}
 enum class OrderPolicy { Allow, VetoOwned, RewriteOwned };
 OrderPolicy orderPolicy = OrderPolicy::Allow;
 unsigned vetoedOrders = 0, rewrittenOrders = 0;
@@ -348,12 +516,247 @@ bool ChangeOrder(api::effect_runtime* runtime, size_t count, api::effect_techniq
     if (orderPolicy == OrderPolicy::RewriteOwned) { ++rewrittenOrders; std::swap(techniques[0], techniques[1]); }
     return false;
 }
+std::filesystem::path EditorSavePath(const std::filesystem::path& root) {
+    return root / "editor-state" / "filters" / "editor-saved.ini";
+}
+void CheckEditor(Host& host, const std::filesystem::path& root, bool reopen) {
+    namespace E = HoYoShade::Editor;
+    constexpr const char* mxao = "MartysMods_MXAO.fx";
+    constexpr const char* amount = "MXAO_SSAO_AMOUNT";
+    constexpr const char* quality = "MXAO_GLOBAL_SAMPLE_QUALITY_PRESET";
+    constexpr const char* aoType = "MXAO_AO_TYPE";
+    constexpr const char* normalsMode = "MXAO_USE_LAUNCHPAD_NORMALS";
+    const auto saved = EditorSavePath(root);
+    const auto text = [](const std::filesystem::path& path) {
+        std::ifstream file(path, std::ios::binary); return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto original = text(root / "preset.ini");
+    // A bright source exposes lower-strength profiles without changing their
+    // user-supplied effect parameters or the geometry used in this fixture.
+    if (original != "Techniques=\n") host.red = 192;
+    uint64_t frame = 0;
+    const auto tick = [&](Host::Input input = Host::Input::Normal) {
+        host.Upload();
+        auto result = host.Filter(++frame, input);
+        Check(!result.Uncertain() && !result.attempt.naturalSuppressed, "editor retains sole runtime ownership");
+        return result;
+    };
+    const auto until = [&](auto predicate, const char* label) {
+        const uint64_t deadline = GetTickCount64() + 65000;
+        for (;;) {
+            (void)E::Read();
+            const auto result = tick();
+            auto editor = E::Read();
+            if (predicate(editor, result)) return editor;
+            if (GetTickCount64() >= deadline || editor.result == E::Result::Rejected ||
+                editor.result == E::Result::IoError || editor.result == E::Result::NoEffects || editor.result == E::Result::LoadTimeout) {
+                std::fprintf(stderr, "editor action outcome=%u available=%d busy=%d catalog=%d\n",
+                    unsigned(editor.result), editor.available, editor.busy, editor.view && editor.view->catalogReady);
+                Check(false, label);
+            }
+            Sleep(10);
+        }
+    };
+    const auto ready = [](const auto& editor, const auto&) { return editor.view && !editor.busy; };
+    const auto request = [&](E::Status editor, E::Action action, const char* effect = "", const char* name = "",
+                             bool enabled = false, int direction = 0, E::Value value = {}, const char* text = "") {
+        Check(E::Request({action, editor.view->lifetime, editor.view->topology, effect, name, text,
+            std::move(value), direction, enabled}), "editor accepts a revision-qualified command");
+        return until(ready, "editor finishes the requested command");
+    };
+    const auto parameter = [](const E::Status& status, std::string_view name) -> const E::Uniform& {
+        for (const auto& item : status.view->uniforms) if (item.name == name) return item;
+        throw std::runtime_error(std::string(name) + " was not reflected by the real core");
+    };
+    const auto checkMetadata = [&](const E::Status& editor) {
+        const auto& q = parameter(editor, quality);
+        Check(q.widget == "combo" && q.label == "Sample Quality" && q.category == "Global" && !q.tooltip.empty() &&
+            q.choices == std::vector<std::string>{"Low", "Medium", "High", "Very High", "Ultra", "Extreme", "IDGAF"},
+            "core reflects all seven named options in index order, without an empty final option");
+        const auto& help = parameter(editor, "HELP1");
+        Check(help.choices.empty() && help.help.find("MXAO_USE_LAUNCHPAD_NORMALS") != std::string::npos,
+            "core reflects documentation without treating it as a selectable option");
+    };
+    const auto definition = [](const E::Status& status, std::string_view name) -> const E::Definition& {
+        for (const auto& item : status.view->definitions) if (item.name == name) return item;
+        throw std::runtime_error(std::string(name) + " was not discovered in the selected effect");
+    };
+    const auto liveDefinition = [&](const char* name) -> std::optional<std::string> {
+        char value[64]{}; size_t length = sizeof(value);
+        if (managedRuntime->get_preprocessor_definition_for_effect(mxao, name, value, &length) && length < sizeof(value))
+            return value;
+        return {};
+    };
+    const auto intensity = [&](const E::Status& editor) { return std::get<std::vector<float>>(parameter(editor, amount).value).at(0); };
+    const auto qualityIndex = [&](const E::Status& editor) { return std::get<std::vector<int32_t>>(parameter(editor, quality).value).at(0); };
+    const auto filtered = [&] {
+        return until([](const auto& editor, const auto& result) {
+            return editor.view && editor.view->catalogReady && !editor.busy && result.techniques == 2 && result.depthAvailable && result.EffectsExecuted();
+        }, "current depth is used by both ordered effects");
+    };
+    const auto checkPrivateQueue = [&] {
+        Check(managedRuntime && managedRuntime->get_hwnd() == nullptr &&
+            managedRuntime->get_command_queue()->get_native() != reinterpret_cast<uint64_t>(host.queue.Get()),
+            "managed runtime has no window and does not borrow the SR/FG queue");
+    };
+    if (reopen) {
+        const auto editor = request(filtered(), E::Action::SelectEffect, mxao);
+        Check(editor.sourceValues, "saved colour policy loaded on new process startup");
+        checkMetadata(editor);
+        Check(intensity(editor) == 0.5f && qualityIndex(editor) == 2, "saved slider and combo index restored by the real core");
+        Check(definition(editor, aoType).defaultValue == "0" && !definition(editor, aoType).overrideValue &&
+            !liveDefinition(aoType) && definition(editor, normalsMode).overrideValue == "1" && liveDefinition(normalsMode) == "1",
+            "the cleared override stays cleared and the selected normal definition survives another process");
+        host.CheckMxaoPixels();
+        checkPrivateQueue();
+    } else {
+        auto editor = until(ready, "editor available from ordinary empty preset");
+        Check(editor.available && !editor.view->catalogReady && host.Read() == host.red, "empty preset leaves the source unchanged");
+        checkPrivateQueue();
+        Check(E::Request({E::Action::EnableMxao}), "queue MXAO preset from empty catalog");
+        editor = filtered();
+        Check(editor.sourceValues && editor.view->mxaoSelected, "one-click MXAO selects the pair and Neo source values");
+        host.CheckMxaoPixels();
+        Check(host.privateTargetFrames >= 2 && host.externalTargetFrames == 0,
+            "warmup and actual filter use the owned swapchain target without an external permutation");
+        const auto reloadCount = managedReloads;
+        editor = request(editor, E::Action::EnableMxao);
+        Check(editor.result == E::Result::Applied && managedReloads == reloadCount,
+            "repeat enable preserves the live preset and already compiled effects");
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto result = tick();
+            Check(result.EffectsExecuted() && result.depthAvailable && managedReloads == reloadCount,
+                "repeat enable keeps delivering current depth without reloading");
+        }
+        const auto missing = tick(Host::Input::MissingDepth);
+        Check(!missing.Submitted() && missing.reason == HoYoShade::Reason::RequiredDepthUnavailable &&
+            host.Read() == host.red, "a real missing depth frame preserves the source");
+        Check(tick().EffectsExecuted(), "next certified depth frame resumes MXAO without a reload");
+        // A pending producer must not get pulled into the preset reload's
+        // CPU wait. The gate opens only after the request returns, or via the
+        // watchdog to let the prior shared-queue implementation fail cleanly.
+        ComPtr<ID3D12Fence> releaseProducer;
+        Hr(host.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&releaseProducer)));
+        Hr(host.queue->Wait(releaseProducer.Get(), 1));
+        host.Begin(); host.Submit(false);
+        Check(E::Request({E::Action::Reload}), "enqueue hot reload while the consumer queue is busy");
+        const auto reloadsBefore = managedReloads;
+        const auto whileBlocked = [&](uint64_t gate, auto&& action) {
+            std::atomic<bool> watchdogFired{false};
+            std::jthread watchdog([&](std::stop_token stop) {
+                const auto deadline = GetTickCount64() + 3000;
+                while (!stop.stop_requested() && GetTickCount64() < deadline) Sleep(5);
+                watchdogFired.store(!stop.stop_requested());
+                releaseProducer->Signal(gate);
+            });
+            action(watchdogFired);
+            const bool producerStillBlocked = host.done->GetCompletedValue() < host.serial;
+            watchdog.request_stop(); watchdog.join();
+            return producerStillBlocked && !watchdogFired.load();
+        };
+        bool bypassed = true;
+        const bool reloadedWhileBlocked = whileBlocked(1, [&](const auto& watchdogFired) {
+            do {
+                const auto pendingReload = host.Filter(++frame, Host::Input::Normal, false);
+                bypassed &= !pendingReload.Uncertain() && !pendingReload.EffectsExecuted();
+                Sleep(5);
+            } while (managedReloads == reloadsBefore && !watchdogFired.load());
+        });
+        Check(reloadedWhileBlocked && bypassed && managedReloads > reloadsBefore,
+            "live preset reload bypasses the busy SR/FG queue");
+        Wait(host.done.Get(), host.serial);
+        editor = filtered();
+        // The effect queue may read only after the producer; the consumer
+        // copy below depends on the queued return wait, without a CPU wait on
+        // the effect fence in the fixture. Force a real descriptor rebind.
+        managedRuntime->update_texture_bindings("DEPTH", {0}, {0});
+        Hr(host.queue->Wait(releaseProducer.Get(), 2));
+        host.Upload(false);
+        const auto produced = host.serial;
+        HoYoShade::StageResult orderedFrame;
+        bool filterPending = false;
+        const bool reboundWhileBlocked = whileBlocked(2, [&](const auto&) {
+            orderedFrame = host.Filter(++frame, Host::Input::Normal, false);
+            filterPending = orderedFrame.completion.fence &&
+                orderedFrame.completion.fence->GetCompletedValue() < orderedFrame.completion.value;
+        });
+        Check(reboundWhileBlocked, "rebinding current depth returns before the producer fence");
+        Wait(host.done.Get(), produced); // safe to reuse the producer allocator; not the effect completion
+        Check(orderedFrame.EffectsExecuted() && orderedFrame.depthAvailable, "two-queue frame binds current depth");
+        Check(filterPending, "filter submission has not passed the producer fence");
+        host.CheckMxaoPixels();
+        const auto normals = host.ReadNormals();
+        host.pattern = 1;
+        editor = filtered();
+        host.CheckMxaoPixels();
+        Check(host.ReadNormals() != normals, "Launchpad follows the changed current depth");
+        editor = request(editor, E::Action::Move, mxao, "MartysMods_MXAO", true, -1);
+        Check(editor.result == E::Result::Applied && !tick().EffectsExecuted() && host.Read() == host.red,
+            "invalid Launchpad order bypasses filter output");
+        editor = request(editor, E::Action::Move, mxao, "MartysMods_MXAO", true, 1);
+        editor = request(editor, E::Action::Toggle, mxao, "MartysMods_MXAO", false);
+        Check(editor.result == E::Result::Applied && tick().techniques < 2 && host.Read() == host.red,
+            "turning MXAO off preserves input pixels");
+        editor = request(editor, E::Action::SelectEffect, mxao);
+        checkMetadata(editor);
+        editor = request(editor, E::Action::Set, mxao, quality, false, 0, std::vector<int32_t>{2});
+        Check(editor.result == E::Result::Applied && qualityIndex(editor) == 2, "edit the selected combo index while MXAO is disabled");
+        const auto queueIntensity = [&](float value) {
+            return E::Request({E::Action::Set, editor.view->lifetime, editor.view->topology,
+                mxao, amount, "", std::vector<float>{value}});
+        };
+        const auto& slider = parameter(editor, amount);
+        Check(slider.widget == "drag" && slider.min == 0.0 && slider.max == 1.0,
+            "MXAO intensity declares a bounded drag control");
+        Check(queueIntensity(0.2f) && queueIntensity(0.9f) && queueIntensity(0.5f),
+            "successive slider values are accepted before the next render");
+        const auto pending = E::Read();
+        Check(pending.busy && pending.uniformEdit && pending.uniformEdit->name == amount &&
+            std::get<std::vector<float>>(pending.uniformEdit->value) == std::vector<float>{0.5f},
+            "the live editor sees the newest pending value");
+        Check(E::SavePreset() == E::SaveResult::Pending && !std::filesystem::exists(saved),
+            "save can be requested before the slider is applied and does not publish old data");
+        editor = until(ready, "editor applies the latest slider value");
+        Check(editor.result == E::Result::Applied && !editor.uniformEdit && intensity(editor) == 0.5f,
+            "the real core publishes the last slider value while MXAO is disabled");
+        Check(E::ReadPresetSave() == E::SaveResult::Saved && text(saved).find("MXAO_SSAO_AMOUNT = 0.5") != std::string::npos &&
+            text(saved).find("MXAO_GLOBAL_SAMPLE_QUALITY_PRESET = 2") != std::string::npos,
+            "disabled effect parameters are written under the original shader keys");
+        editor = request(editor, E::Action::Toggle, mxao, "MartysMods_MXAO", true);
+        Check(definition(editor, aoType).defaultValue == "0" && definition(editor, normalsMode).defaultValue == "0" &&
+            definition(editor, normalsMode).overrideValue == "1" && liveDefinition(normalsMode) == "1",
+            "both named MXAO fields expose source defaults and the current effect-scoped override");
+        const auto beforeEdit = text(saved);
+        Check(E::Request({E::Action::SetDefinition, editor.view->lifetime, editor.view->topology, mxao, aoType, "1"}),
+            "queue a change to a discovered compile definition");
+        Check(E::SavePreset() == E::SaveResult::Pending && text(saved) == beforeEdit,
+            "saving a compile definition waits for compilation");
+        editor = filtered();
+        Check(E::ReadPresetSave() == E::SaveResult::Saved && editor.result == E::Result::Applied &&
+            definition(editor, aoType).overrideValue == "1" && liveDefinition(aoType) == "1" && intensity(editor) == 0.5f &&
+            text(saved).find("MXAO_AO_TYPE=1") != std::string::npos,
+            "successful recompile publishes the new definition and retains live uniforms");
+        editor = request(editor, E::Action::SetDefinition, mxao, aoType);
+        Check(editor.result == E::Result::Applied && !definition(editor, aoType).overrideValue && !liveDefinition(aoType),
+            "clearing a definition removes only the effect override in the real core");
+        Check(E::SavePreset() == E::SaveResult::Saved && text(saved).find("MXAO_USE_LAUNCHPAD_NORMALS=1") != std::string::npos &&
+            text(saved).find("MXAO_AO_TYPE=") == std::string::npos, "settled values save without waiting for another frame");
+        Check(text(root / "preset.ini") == original, "original launcher preset was not edited");
+    }
+    host.Begin(); host.Submit(); HoYoShade::RetirePhysicalOutput(1);
+    Check(liveRuntimes == 0 && peakRuntimes == 1, "private runtime retires on its queue");
+    std::printf("PASS BeforeSR editor reopen=%d frames=%llu checks=%u\n", reopen, frame, checks);
+}
 int main(int argc, char** argv) {
     try {
         Check(argc >= 2 && argc <= 4, "sandbox path argument");
         const bool single = argc >= 3 && std::string_view(argv[2]).starts_with("single-");
         const bool singleDepth = single && std::string_view(argv[2]) == "single-depth";
-        const bool singleMxao = single && std::string_view(argv[2]) == "single-mxao";
+        const bool unassistedMxao = single && std::string_view(argv[2]) == "single-mxao-unassisted";
+        const bool singleMxao = unassistedMxao || (single && std::string_view(argv[2]) == "single-mxao");
+        const bool backlog = single && std::string_view(argv[2]) == "single-backlog";
+        const bool reopenEditor = single && std::string_view(argv[2]) == "single-editor-reopen";
+        const bool editor = reopenEditor || (single && std::string_view(argv[2]) == "single-editor");
         const bool singleSelection = single && std::string_view(argv[2]) == "single-selection";
         const bool depthMode = argc >= 3 && std::string_view(argv[2]) == "depth";
         const bool cacheMode = argc >= 3 && std::string_view(argv[2]) == "selection-cache";
@@ -369,6 +772,8 @@ int main(int argc, char** argv) {
         auto core = LoadLibraryW((root / "HoYoShade/ReShade64.dll").c_str());
         if (!core) std::printf("LoadLibrary error %lu\n", GetLastError());
         Check(core != nullptr, "load sandbox pinned core");
+        if (editor || backlog) Check(HoYoShade::Testing::PrepareHostEditor((root / "ReShade.ini").string().c_str(), root.string().c_str(),
+            EditorSavePath(root).string().c_str()), "prepare the normal managed editor with a sandbox save path");
         Check(HoYoShade::Testing::ConnectHost(GetModuleHandleW(nullptr), (root / (single ? "ReShade.ini" : "natural.ini")).string().c_str(), HoYoShade::Stage::BeforeSr, single), "real API20 identity handshake");
         auto subscribe = Export<HoYoShade::CoreApi::RegisterEvent>(core, "ReShadeRegisterEvent");
         if (single) {
@@ -376,7 +781,7 @@ int main(int argc, char** argv) {
             subscribe(reshade::addon_event::destroy_effect_runtime, reinterpret_cast<void*>(RuntimeDestroy));
             subscribe(reshade::addon_event::reshade_reloaded_effects, reinterpret_cast<void*>(RuntimeReload));
         }
-        Host host(core, root / (single ? "ReShade.ini" : "natural.ini"), depthMode || launchpadMode || singleDepth || singleMxao, typelessInput, !single);
+        Host host(core, root / (single ? "ReShade.ini" : "natural.ini"), depthMode || launchpadMode || singleDepth || singleMxao || editor, typelessInput, !single);
         host.partialInput = partialInput;
         host.reversedInput = reversedInput;
         if (typelessInput && !host.useDepth) host.alpha = 91;
@@ -389,6 +794,7 @@ int main(int argc, char** argv) {
         auto registerEvent=Export<HoYoShade::CoreApi::RegisterEvent>(core,"ReShadeRegisterEvent");
         registerEvent(reshade::addon_event::reshade_finish_effects,reinterpret_cast<void*>(Finished));
         if (cacheMode) registerEvent(reshade::addon_event::reshade_reorder_techniques,reinterpret_cast<void*>(ChangeOrder));
+        if (editor) { CheckEditor(host, root, reopenEditor); return 0; }
         if (single) {
             unsigned executed = 0;
             uint64_t firstNormals = 0;
@@ -400,18 +806,46 @@ int main(int argc, char** argv) {
                 if (!result.EffectsExecuted()) { Sleep(10); continue; }
                 if (singleDepth) { Check(result.depthAvailable, "current DEPTH bound"); host.CheckDepthPixels(reversedInput); }
                 else if (singleMxao) {
-                    Check(result.depthAvailable && result.techniques == 2, "ordered Launchpad and MXAO");
+                    Check(result.depthAvailable && result.techniques == (unassistedMxao ? 1 : 2),
+                        "MXAO uses current F6 depth with or without Launchpad");
                     host.CheckMxaoPixels();
-                    const auto normals = host.ReadNormals();
-                    if (executed) Check(normals != firstNormals, "single-runtime LP normals follow the current changed depth");
-                    else firstNormals = normals;
-                    std::printf("single MXAO depth_pattern=%u normals=%llx\n", host.pattern, normals);
+                    if (!unassistedMxao) {
+                        const auto normals = host.ReadNormals();
+                        if (executed) Check(normals != firstNormals, "single-runtime LP normals follow the current changed depth");
+                        else firstNormals = normals;
+                        std::printf("single MXAO depth_pattern=%u normals=%llx\n", host.pattern, normals);
+                    }
                 }
                 else if (partialInput) host.CheckPartialColor();
                 else Check(host.Read() == (singleSelection ? 128u : 64u), "probe changed every current SR input pixel exactly once");
                 ++executed;
             }
             Check(executed == 2, "two filtered source pictures without a DX11 donor");
+            if (backlog) {
+                CheckBacklog(host, 100, false);
+                CheckBacklog(host, 200, false, BacklogCase::Timeout);
+                CheckBacklog(host, 300, false, BacklogCase::CompetingFrame);
+                CheckBacklog(host, 400, false, BacklogCase::BridgeResize);
+                CheckBacklog(host, 500, false, BacklogCase::ResizeRejected);
+                CheckBacklog(host, 600, false, BacklogCase::ColorModeChanged);
+                Check(HoYoShade::Editor::SetSourceValues(true), "opt in before admission");
+                host.Upload();
+                HoYoShade::OwnedRuntime::Testing::SetHooks({.signal = ChangeColorModeAtSignal});
+                const auto admitted = host.Filter(700, Host::Input::NeoSourceValues);
+                HoYoShade::OwnedRuntime::Testing::SetHooks({});
+                Check(changedDuringSignal && admitted.Submitted() && !admitted.Uncertain() && admitted.EffectsExecuted() &&
+                    host.Read() == unsigned(host.red) + 32, "policy edit at submit cannot revoke committed color");
+                host.Upload();
+                const auto denied = host.Filter(701, Host::Input::NeoSourceValues);
+                Check(!denied.Submitted() && !denied.Uncertain() && host.Read() == host.red,
+                    "a previously admitted Neo color record cannot use an opt-in after it is turned off");
+                host.Upload();
+                Check(host.Filter(702).EffectsExecuted() && host.Read() == unsigned(host.red) + 32,
+                    "the next declared SDR frame still records after the opt-in is turned off");
+                std::printf("PASS real-core BeforeSR backlog: %u checks\n", checks);
+                return 0;
+            }
+            if (singleMxao && !unassistedMxao) CheckBacklog(host, 100, true);
             if (!singleDepth && !singleMxao && !singleSelection && !partialInput) {
                 Check(managedRuntime != nullptr, "observed single color runtime");
                 const auto probe = managedRuntime->find_technique("Probe.fx", "Probe");
@@ -496,7 +930,8 @@ int main(int argc, char** argv) {
                 }
                 if (!reversedInput) {
                     host.Upload(); auto reversed = host.Filter(199, Host::Input::ReverseZ);
-                    Check(!reversed.depthAvailable, "compiled direction mismatch never binds depth");
+                    Check(reversed.depthAvailable && reversed.EffectsExecuted(), "current BeforeSR depth adapts to the compiled Z direction");
+                    if (singleDepth) host.CheckDepthPixels(true);
                 }
                 if (singleDepth) {
                     const auto beforeReload = managedReloads;
@@ -514,7 +949,9 @@ int main(int argc, char** argv) {
                         Sleep(10);
                     }
                     host.reversedInput = !host.reversedInput;
-                    host.Upload(); Check(!host.Filter(699).depthAvailable, "old direction rejected after compile generation changes");
+                    host.Upload(); const auto adapted = host.Filter(699);
+                    Check(adapted.depthAvailable && adapted.EffectsExecuted(), "other source direction adapts after real reload");
+                    host.CheckDepthPixels(host.reversedInput);
                 }
             }
             Check(dx11Inits == 0 && dx12Inits == 1 && liveRuntimes == 1, "both native devices, one real runtime");
@@ -526,7 +963,8 @@ int main(int argc, char** argv) {
                 {
                     HoYoShade::BridgeSourceResize resize(&host);
                     DXGI_SWAP_CHAIN_DESC1 desc{}; Hr(host.chain->GetDesc1(&desc));
-                    Hr(host.chain->ResizeBuffers(desc.BufferCount, Width + 8, Height + 4, desc.Format, desc.Flags));
+                    const auto hr = host.chain->ResizeBuffers(desc.BufferCount, Width + 8, Height + 4, desc.Format, desc.Flags);
+                    resize.Complete(hr); Hr(hr);
                 }
                 const auto end = GetTickCount64() + 60000;
                 for (unsigned f = 800;; ++f) {
