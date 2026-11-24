@@ -376,3 +376,69 @@
      1. 故障队列的 **Last Completed Auto-Breadcrumb Op** 与 **First Incomplete Command List 名称/指针**（同时给 `ZZMI` 的 `preparation->list` / `snapshot->list` 和 `DLSSG` 的自建命令列表打 `SetName(L"F6_ZZMI_POSE_...")` / `L"F6_ZZMI_SNAP_..."` / `L"F6_FG_..."`）；
      2. `zzmi::Retirement` 所有未退休 `Epoch` 的 `queue / issued / completed / target` 与关联 `SkinPacket` 列表；
      3. DRED `PageFaultOutput` 故障 GPU VA 与 `zzmi::BufferRanges` / `SkinScratchPool` VA 区间比对（直接判断是 ZZMI 缓冲、游戏原缓冲还是 FG 缓冲越界/UAF）。
+
+
+---
+
+## 八、崩铁 PID `204064`（`985847c`）实机画面卡死根因与全链路性能取证（2026-11-24 `09:29–09:33`）
+
+> **当局实机证据绑定**：  
+> - **进程与构建**：`StarRail.exe` PID `204064`，加载 `OptiScaler v0.1.29-final (985847c)`，时间跨度 `09:28:59.925 → 09:33:57.539`，渲染主线程 `tid=181408`，物理呈现/菜单线程 `tid=206624`。  
+> - **日志与系统证据**：`D:\APPS\test\TEST\HoYoShadeHub_Portable_1.4.5.0_x64_Full\OptiScaler\local\F6-ASI\logs\hkrpg_bilibili\OptiScaler.log`（`28,124,944 B`，`199,412` 行）、`C:\Users\thx11\AppData\LocalLow\miHoYo\崩坏：星穹铁道\Player.log`（`09:33:57` 正常退出）、Windows System/Application 事件日志（`08:51–09:36` 零 `nvlddmkm`/TDR/Event 153、零 Application Error 1000 / Hang 1002、零 CrashDump）。  
+> - **运行配置**：`Upscalers.Dx11Upscaler=dlss_12`、`DLSSG.InterpolationCount=5`（6x）、`FrameGen.StarRailForceResident=true`、`DlssNr.Enabled=true / FinishedPicture=true / Precision=4 / VitEvery=1 / DetailReuse=false`、`HoYoShade.Enabled=true / Stage=1 (BeforeSR: Launchpad + MXAO)`。
+
+---
+
+### 1. 画面卡死根因（非崩溃、非 TDR、非系统未响应）
+
+**结论**：卡死期间游戏底层仍在以 `~23.8 FPS`（`p50 = 42.03 ms`）持续渲染 SR / NR / 跨 API 复制，但因 **Streamline 返回 `result=39 (eWarnOutOfVRAM)` 触发了 F6 三个连环 Bug**，导致 `FG_Hooks::FGPresent` 永久置位 `_starRailUiFailed = true` 并触发 `QuarantineFailedTeardown`，随后连续 **556 帧（`09:33:30.600 → 09:33:54.773`，24.2 秒）直接跳过底层 `o_FGSCPresent` 并返回 `0x887A0001 (DXGI_ERROR_INVALID_CALL)`**，屏幕画面永久定格在最后一帧 `frame=4652`（`09:33:30.504`）直到用户手动关闭窗口。
+
+#### 1.1 逐行实锤时间线
+| 时间 / 日志行 | 事件与源码位置 |
+|---|---|
+| `09:33:27.295` | 物理显示端打开 OptiScaler 菜单（`menu_visible=false → true`，6x 物理端 `133 FPS`）。 |
+| `09:33:30.504` (`L190074`) | 最后一次正常送显：`FGHooks::FGPresent Result: 0`（`frame=4652`）。 |
+| `09:33:30.546 → .595` (`L190089`) | `HoYoShade BeforeSR` 命中 `50 ms` 围栏等待超时（`result=previous-effect-batch-still-pending`, `observation=4653`）。 |
+| `09:33:30.600` (`L190116`) | `DLSSG_Dx12::Dispatch` 调用 `slDLSSGGetState` 返回 **`result=39 (eWarnOutOfVRAM)`**（`frame=4653, reportedMax=5, status=0`），`Dispatch` 返回 `false`。 |
+| `09:33:30.600` (`L190117–L190119`) | `PrepareStarRailPresent(true)` → `SuppressStarRailGapForPresent`（[DLSSG_Dx12.cpp:626-658](../OptiScaler/framegen/dlssg/DLSSG_Dx12.cpp#L626-L658)）发送 `eOff \| eRetainResourcesWhenOff`，收到 **`result=39`** → `PrepareStarRailPresent` 返回 `StarRailPresent::Failed` → [FG_Hooks.cpp:2410-2411](../OptiScaler/hooks/FG_Hooks.cpp#L2410-L2411) **跳过 `o_FGSCPresent` 直接返回 `0x887A0001`**。 |
+| `09:33:30.646` (`L190148–L190158`) | 次帧 `frame=4654`：`eOff+retain` 再收 `39`（`L190148`）→ 进入 `985847c` 的 `StarRailReleasePauseOptions`（清 `eRetainResourcesWhenOff`）同帧再发 `eOff` **仍收 `39`**（`L190149`）→ [DLSSG_Dx12.cpp:1371](../OptiScaler/framegen/dlssg/DLSSG_Dx12.cpp#L1371) 调用 **`FailStarRailUiFrame()`**（[DLSSG_Dx12.cpp:1127-1135](../OptiScaler/framegen/dlssg/DLSSG_Dx12.cpp#L1127-L1135)）永久置 **`_starRailUiFailed = true`** → `Deactivate()` → **`DisableRetainedProvider()`**（[DLSSG_Dx12_Lifetime.cpp:79-94](../OptiScaler/framegen/dlssg/DLSSG_Dx12_Lifetime.cpp#L79-L94)）继续硬编码 `eRetainResourcesWhenOff`，同帧连续 2 次以 `39` 失败（`L190150`、`L190154`，并触发 SL 警告 `L190155: Repeated slDLSSGSetOptions() call for the frame 4713`，印证前次 `set()` 已写入该帧选项但仍带回 `39` 警告）。 |
+| `09:33:30.694` (`L190167–L190168`) | `DisableRetainedProvider()` 第 3 次 `Off+retain` 失败（`result 39`）→ 触发 **`QuarantineFailedTeardown`**（永久隔离 FG 直到进程退出）。 |
+| `09:33:30.600 → 09:33:54.773` | 因 `_starRailUiFailed == true`，[DLSSG_Dx12.cpp:1312](../OptiScaler/framegen/dlssg/DLSSG_Dx12.cpp#L1312) 此后每一帧直接返回 `StarRailPresent::Failed`，[FG_Hooks.cpp:2410-2411](../OptiScaler/hooks/FG_Hooks.cpp#L2410-L2411) **连续 556 帧拒调 `o_FGSCPresent` 返回 `0x887A0001`**；直至 `09:33:56` 手动关窗（退出时 `L199412` `Dx11wDx12SC Release vetoed`）。 |
+
+#### 1.2 修复必须同时闭合的三处逻辑（交 6.2 Astra 修复）
+1. **绝不因 `eWarnOutOfVRAM (39)` 置永久 `_starRailUiFailed = true` 封杀基础 `Present`**：`FG_Hooks.cpp:2410` 的 `DXGI_ERROR_INVALID_CALL` 拒显仅适用于未验证导引输入会污染插帧的场景；FG 已停用/退避时必须放行基础 `o_FGSCPresent` 透传显示，杜绝画面锁死。
+2. **`DisableRetainedProvider()` 遇 `eWarnOutOfVRAM` 必须退避清掉 `eRetainResourcesWhenOff`（且不与同帧 `SuppressStarRailGapForPresent` 重复调用 `slDLSSGSetOptions`）**：否则必然 3 连 `39` 送进 `QuarantineFailedTeardown`。
+3. **正确处理 `mode == eOff`（已清 `eRetainResourcesWhenOff` 与 `eEnableFullscreenMenuDetection`）返回 `eWarnOutOfVRAM` 的语义**：`slDLSSGSetOptions` 本身不同步释放显存，需允许当前/下帧基础 `Present` 推进并由安全退休路径释放资源，避免单帧连续重入 4 次直接判终态隔离。
+
+---
+
+### 2. PID `204064` 全链路性能拆解（稳态 `09:31:00–09:33:25`，`n = 3,055` 源帧）
+
+#### 2.1 帧时间与 Reflex 延迟实测（`n = 264` 有效 `estimated=false` 样本）
+| 指标 | `p50` | `p90` | `p95` | `max` | 结论 |
+|---|---:|---:|---:|---:|---|
+| 源帧间隔 `FGPresent Frametime` | **`47.22 ms`** (`21.2 FPS`) | `52.57 ms` | `58.97 ms` | `151.71 ms` | 6x 物理端 `126–133 FPS` |
+| Reflex `gpu_active_ms` | **`40.17 ms`** | `42.17 ms` | `42.72 ms` | `58.37 ms` | GPU 持续极度满载 |
+| Reflex `gpu_ms` | **`45.16 ms`** | `47.27 ms` | `48.45 ms` | `63.05 ms` | 决定 `21.2` 源帧 FPS 的硬件天花板 |
+| Reflex `before_gpu_ms` | **`16.55 ms`** | **`38.76 ms`** | **`40.01 ms`** | `66.39 ms` | GPU 队列长期积压 `0.4–0.9` 帧 |
+| Reflex `queue_ms` / `range_ms` | **`61.66 / 62.50 ms`** | `84.46 / 84.92 ms` | `86.04 / 91.63 ms` | `109.06 / 132.63 ms` | 超过 `60 ms` 延迟目标 |
+| Reflex `present_ms` / `driver_ms` | `0.18 / 4.59 ms` | `22.66 / 5.80 ms` | `23.53 / 21.77 ms` | `33.39 / 63.34 ms` | 重载尾帧出现 `22–24 ms` 驱动/呈现反压 |
+
+#### 2.2 47.22 ms 源帧 GPU / CPU 逐段归因
+1. **GPU 头号瓶颈 — `DLSS-NR` 独占 `59.1%` GPU 活跃算力**：
+   - 稳态实测总 GPU **`p50 = 23.73 ms` / `p95 = 24.52 ms`**（`model_ms = 20.17 ms` + `resolve_ms = 3.07 ms` + `model_prepare = 0.34 ms`，`n=47`），配置为最重档位 `Precision=4, VitEvery=1, DetailReuse=false, 1440x896, passes=2`。
+   - `HoYoShade BeforeSR`（`Launchpad + MXAO`）GPU 实测 **`p50 = 2.51 ms`**（`input 0.16 + effects 2.31 + copyback 0.05`，`max 3.64 ms`）。
+   - 其余 `~14 ms` 活跃 GPU 承载游戏 DX11 渲染 + SRMI 晴歌（前局实测 `~0.27 ms`）+ `DLSS SR`（`2048×1280 → 2560×1600`）+ `RCAS` + `DLSSG 6x`（每源帧生成 5 张插帧）。
+2. **CPU 主线程（`tid=181408`）逐段耗时**：
+   - 游戏 DX11 渲染录制（`FGPresent finished → EvaluateDx11`）：`p50 = 11.42 ms`, `p95 = 16.22 ms`（场景加载期 `srOutsideUnknown` `3.0–8.3 s`）；
+   - SR 跨 API 同步（`srSyncSignalSubmit`）：常态 `< 0.5 ms`，偶发 4 次 `ge50` 尖峰（`106.7 ms`、`70.8 ms`、`52.8 ms`）；
+   - **`HoYoShade BeforeSR` CPU 墙钟（`EvaluateWithOutput → ProcessEvaluateParams`，头号高频 CPU 阻断）**：稳态 **`p50 = 4.85 ms`, `mean = 5.58 ms`, `p95 = 9.40 ms`, `p99 = 17.36 ms`, `max = 50.15 ms`**（`37.2%` 帧 `>= 5 ms`、`4.0%` 帧 `>= 10 ms`）；全运行 **`> 1,200` 次真实围栏阻塞**（`report_count=1200` @ `09:33:46` `wait_ms=27.482 ms`）+ **4 次撞 `50 ms` 超时墙**（`L40194`、`L55142`、`L140578`、`L190089`）；冻屏期无 `ReflexSleep` 缓冲时立刻暴露为 **`p50 = 29.56 ms` / `max = 65.87 ms`**；
+   - SR + RCAS + NR CPU 录制 + 游戏后处理（`ProcessEvaluateParams → CopyDx11`）：`p50 = 2.51 ms`, `p95 = 3.24 ms`（冷启动/重建 `srNrAfter` 尖峰 `2,788.4 ms`、`411.4 ms`、`275.2 ms`）；
+   - 跨 API 复制（`CopyDx11 → hkFGPresent`）：`p50 = 0.39 ms`, `p95 = 0.50 ms`（本局 `dx11Sync` 最大仅 `26.1 ms`）；
+   - FG Dispatch + `o_FGSCPresent`：`p50 = 0.29 ms`, `mean = 6.29 ms`, `p95 = 23.48 ms`（切图期 `fgSdkPresent` 峰值 `361.1 ms` / `249.0 ms`）；
+   - `ReflexSleep`（`FGPresent Result:0 → finished`）：`p50 = 24.13 ms`, `p95 = 30.66 ms`（最大 `31.40 ms`，因 GPU `45.16 ms` 满载而主动限速等待）。
+3. **物理显示线程（`tid=206624`）6x 放大下的 `MenuOverlayDx` 重建开销（新发现）**：
+   - `DLSSG 6x` 下每秒触发 **`126–133` 次物理 `LocalPresent`**，每次都重建 ImGui 树并录制提交 DX12 CommandList：
+     - `menu_visible=false`（仅 FPS Overlay + 通知，`n=144`）：`ui_build` `p50 = 35.1 ms/s`（`max 112.8 ms/s`），单帧 `execute_cpu_ms_max` 最高 **`74.9 ms`**；
+     - `menu_visible=true`（打开菜单，`n=100`）：`ui_build` `p50 = 49.3 ms/s`（`max 139.1 ms/s`），单帧 `ui_build_cpu_ms_max` 最高 **`100.96 ms`**，`execute_cpu_ms_total` 最高 **`155.18 ms/s`**。
+   - **优化方向**：高倍率插帧下按源帧或 30/60 Hz 节流重建 `ImDrawData` / 复用离屏合成纹理，可削减 80%+ 物理呈现线程 CPU 开销并消除 `75–101 ms` 菜单尖峰。
