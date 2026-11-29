@@ -483,9 +483,12 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
 
     const auto commandFrame = (UINT) (_frameCount % DX11WDX12_COMMAND_BUFFER_COUNT);
     const auto allocatorFenceValue = Dx12CommandAllocatorFenceValue[commandFrame];
-    const auto completedBefore = HookCpuTiming::Call(HookCpuTiming::Stage::FenceQueryApi,
-        [&]{return Dx12Fence->GetCompletedValue();}, HookCpuTiming::ResultKind::Fence);
-    const auto completionBefore = FramePipeline::ObserveFence(completedBefore, allocatorFenceValue);
+    const auto readAllocatorFence = [&] {
+        return HookCpuTiming::Call(HookCpuTiming::Stage::FenceQueryApi,
+            [&]{return Dx12Fence->GetCompletedValue();}, HookCpuTiming::ResultKind::Fence);
+    };
+    auto completedBefore = readAllocatorFence();
+    auto completionBefore = FramePipeline::ObserveFence(completedBefore, allocatorFenceValue);
     if (completionBefore == FramePipeline::FenceCompletion::Invalid)
     {
         if (bridgeSrSource) ClearBridgeSrTiming();
@@ -555,6 +558,21 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
 
     if (completionBefore == FramePipeline::FenceCompletion::Pending)
     {
+        completedBefore = readAllocatorFence();
+        completionBefore = FramePipeline::ObserveFence(completedBefore, allocatorFenceValue);
+        if (completionBefore == FramePipeline::FenceCompletion::Invalid)
+        {
+            if (bridgeSrSource) ClearBridgeSrTiming();
+            ReportInteropFenceFault("allocator-fence-invalid-before-arm", commandFrame, allocatorFenceValue,
+                                   completedBefore, WAIT_FAILED);
+            return false;
+        }
+        if (completionBefore == FramePipeline::FenceCompletion::Complete && bridgeSrSource)
+            PollBridgeSrTiming(bridgeSrSource, completedBefore);
+    }
+
+    if (completionBefore == FramePipeline::FenceCompletion::Pending)
+    {
         result = HookCpuTiming::Call(HookCpuTiming::Stage::FenceArmApi,[&]{return Dx12Fence->SetEventOnCompletion(allocatorFenceValue, Dx12FenceEvent);},HookCpuTiming::ResultKind::Hresult);
         if (result != S_OK)
         {
@@ -569,7 +587,7 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
         waitCpu.Stop();
         const auto waitMs = Util::MillisecondsNow() - waitStart;
         PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::Dx11wDx12AllocatorWait, waitMs);
-        const auto completedAfter = HookCpuTiming::Call(HookCpuTiming::Stage::FenceQueryApi,[&]{return Dx12Fence->GetCompletedValue();},HookCpuTiming::ResultKind::Fence);
+        const auto completedAfter = readAllocatorFence();
         waitCpu.Finish(waitResult, true);
 
         if (waitMs > 0.25)

@@ -109,6 +109,31 @@ evaluate = function(bridge, "bool IFeature_Dx11wDx12::EvaluateWithOutput(")
 check(prepare.index("FramePipeline::FenceCompletion::Invalid") < prepare.index("PrepareUpscalerResources(") <
       prepare.index("Dx12CommandAllocator[commandFrame]->Reset()"),
       "invalid bridge completion prevents the first DX11 upload and allocator reset")
+pending_guard = "if (completionBefore == FramePipeline::FenceCompletion::Pending)"
+recheck = function(prepare, pending_guard)
+wait_for_bridge = function(prepare[prepare.index(recheck) + len(recheck):], pending_guard)
+check(prepare.index("PrepareUpscalerResources(") < prepare.index(recheck) < prepare.index(wait_for_bridge) and
+      recheck.index("completedBefore = readAllocatorFence();") <
+      recheck.index("completionBefore = FramePipeline::ObserveFence(completedBefore, allocatorFenceValue);"),
+      "only the pending bridge allocator resamples its own fence after preparation and before event admission")
+invalid_recheck = function(recheck, "if (completionBefore == FramePipeline::FenceCompletion::Invalid)")
+check("ClearBridgeSrTiming()" in invalid_recheck and
+      'ReportInteropFenceFault("allocator-fence-invalid-before-arm", commandFrame, allocatorFenceValue,' in invalid_recheck and
+      "return false;" in invalid_recheck,
+      "an invalid fresh observation refuses event admission and Reset")
+check("SetEventOnCompletion" not in recheck and "WaitForSingleObject" not in recheck and
+      "completionBefore == FramePipeline::FenceCompletion::Complete && bridgeSrSource" in recheck and
+      "PollBridgeSrTiming(bridgeSrSource, completedBefore);" in recheck and
+      prepare.count("SetEventOnCompletion(") == prepare.count("WaitForSingleObject(") == 1,
+      "a newly completed slot drains its timing sample without arming or waiting")
+check(wait_for_bridge.index("SetEventOnCompletion(allocatorFenceValue, Dx12FenceEvent)") <
+      wait_for_bridge.index("WaitForSingleObject(Dx12FenceEvent, 5000)") <
+      wait_for_bridge.index("completedAfter = readAllocatorFence();") and
+      "return false;" in function(wait_for_bridge, "if (result != S_OK)") and
+      "return false;" in function(wait_for_bridge, "if (waitResult != WAIT_OBJECT_0 ||") and
+      "FramePipeline::ObserveFence(completedAfter, allocatorFenceValue) != FramePipeline::FenceCompletion::Complete" in wait_for_bridge and
+      prepare.index(wait_for_bridge) < prepare.index("Dx12CommandAllocator[commandFrame]->Reset()"),
+      "a still-pending slot keeps the bounded checked wait; event wake alone never authorizes Reset")
 check(evaluate.index("currentInputMetadata.reset();") < evaluate.index("if (interopDeviceLost) return false;") <
       evaluate.index("HoYoShade::BeginBeforeSrSource("),
       "later Evaluate calls revoke stale receipts before skipping work on the lost device")
