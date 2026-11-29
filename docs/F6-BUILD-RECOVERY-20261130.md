@@ -15,3 +15,8 @@
 运行件位于指定安装的 `OptiScaler/local/F6-ASI/Lib/Frozen-10359`。`F6Mod.asi` 由三个 MI 适配共用；`ReShade64.dll` 是独立运行库。两者每种各一份，哈希和来处见 `Lib/retention-receipt-mi-reshade-frozen-10359.json`。`Lib/NR-AB` 的另一份 OptiScaler 用于 NR 对照，不是第二套 MI / ReShade。原始私有回放索引单独保存在 `D:/DATA/F6-Recovery/quark-offload-20261121`，不入 Git。
 
 `build` 包含指向目录外的 junction（包括源码依赖）。清理时不能递归进入链接目标。删除 `build` 不等于删除已提交的源码，但会丢失未保留的旧 EXE、日志、原始像素、转储和部分历史夹具。不要把历史路径或哈希清单当作原始文件可恢复的证明。
+
+## 最小回归数据
+
+- **原神 NR**：Recording B 的 24 帧同源 A/B 输入、FB16 对照与最终端点沿用 `Lib/Replay-Inputs` 中的各一份文件；掩码、逐帧表和历史参照值在私有目录 `D:/DATA/F6-Recovery/nr-recording-b-46092-20261130`。独立复算比对 1,927 项，最大差为零；这不是实机验收。旧 90 帧和 48 帧实验缺少完整同源输入，不视为已保存。
+- **绝区零 MI**：`D:/DATA/F6-Recovery/mi-remielle-wings-20261130` 保存了 Remielle 翅膀双姿态输入及其身份回执。它不是完整可安装 MOD，也不证明当前宿主能重放。
