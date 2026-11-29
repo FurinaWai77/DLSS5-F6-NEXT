@@ -5,7 +5,7 @@ Deploys one reviewed OptiScaler.dll/F6Mod.asi pair to the existing local/F6-ASI 
 .DESCRIPTION
 Supply both candidate SHA256 hashes, the exact old DLL SHA256, the common exact old SHA256
 of all four ASIs, and the ASI entry point required by the candidate host. The candidates
-must already exist inside F6-ASI/Lib. The caller must establish that they are from the
+must already exist inside the f6-rewrite project lib. The caller must establish that they are from the
 same build; an export check cannot verify the host/ASI build fingerprint or runtime load.
 Run with games/launcher closed and no concurrent installer. This script does not inspect
 processes, create pending binaries, change configuration, or operate on other build IDs.
@@ -285,7 +285,7 @@ function Invoke-PairTransaction([System.Collections.IDictionary]$Receipt, [hasht
 
 if (!$IsWindows) { throw 'The F6-ASI pair deployment requires Windows.' }
 $installation = 'D:\APPS\test\TEST\HoYoShadeHub_Portable_1.4.5.0_x64_Full'
-$lib = Join-Path $installation 'OptiScaler\local\F6-ASI\Lib'
+$lib = 'D:\CODE\DLSS5_NEXT-workers\f6-rewrite\lib'
 Assert-PairPath $lib $true
 $candidates = @{
     Dll = @{ Path = $DllCandidate; Sha256 = $DllSha256.ToUpperInvariant(); Stream = $null; Bytes = $null }

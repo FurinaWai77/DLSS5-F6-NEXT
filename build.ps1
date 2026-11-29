@@ -2,10 +2,10 @@
 
 <#
 .SYNOPSIS
-Builds standard Release x64 into a fresh F6-ASI Lib candidate, or checks C++ syntax.
+Builds standard Release x64 into a fresh project lib candidate, or checks C++ syntax.
 
 .PARAMETER Candidate
-Explicit new Candidate-<8 hex> directory in F6-ASI\Lib. The suffix must match
+Explicit new Candidate-<8 hex> directory in D:\CODE\DLSS5_NEXT-workers\f6-rewrite\lib. The suffix must match
 the first eight characters of a clean HEAD. An existing slot is never reused.
 
 .PARAMETER Jobs

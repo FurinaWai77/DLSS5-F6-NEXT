@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 
 $root = [IO.Path]::GetFullPath('..', $PSScriptRoot)
 $buildRoot = Join-Path $root 'build'
-$libRoot = 'D:\APPS\test\TEST\HoYoShadeHub_Portable_1.4.5.0_x64_Full\OptiScaler\local\F6-ASI\Lib'
+$libRoot = 'D:\CODE\DLSS5_NEXT-workers\f6-rewrite\lib'
 $candidateDir = Join-Path $libRoot $Candidate
 $vsRoot = 'D:\VS2022BuildTools'
 $msbuild = "$vsRoot\MSBuild\Current\Bin\amd64\MSBuild.exe"

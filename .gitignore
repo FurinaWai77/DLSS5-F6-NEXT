@@ -46,6 +46,7 @@ nvngx_dlssd.dll
 grass*.bin
 *.rgba16f
 fxx*.lib
+/lib/
 dxcompiler.dll
 /OptiScaler/shaders/shader_tools/dxc.exe
 /OptiScaler/shaders/shader_tools/dxil.dll
