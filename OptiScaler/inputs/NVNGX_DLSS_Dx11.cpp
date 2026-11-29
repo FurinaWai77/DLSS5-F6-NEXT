@@ -738,12 +738,12 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_GetFeatureRequirements(
     NVSDK_NGX_FeatureRequirement* OutSupported)
 {
     LOG_FUNC();
+    if (!FeatureDiscoveryInfo) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    NVSDK_NGX_FeatureRequirement ignored{};
+    if (!OutSupported) OutSupported = &ignored;
 
     if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_SuperSampling)
     {
-        if (OutSupported == nullptr)
-            OutSupported = new NVSDK_NGX_FeatureRequirement();
-
         OutSupported->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
         OutSupported->MinHWArchitecture = 0;
 
@@ -1025,7 +1025,8 @@ NVSDK_NGX_Result EvaluateDx11Input(ID3D11DeviceContext* context, const NVSDK_NGX
 }
 } // namespace NgxInput
 
-extern "C" __declspec(dllexport) __declspec(noinline) NVSDK_NGX_Result NVSDK_CONV F6_NGX_D3D11_EvaluateFeatureV1(
+template<class Query>
+static NVSDK_NGX_Result EvaluateBridgeReceipt(Query&& query,
     ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle, NVSDK_NGX_Parameter* parameters,
     PFN_NVSDK_NGX_ProgressCallback callback, uint64_t requestId, neo::ngx::F6EvalReceiptV1* receipt)
 {
@@ -1052,7 +1053,7 @@ extern "C" __declspec(dllexport) __declspec(noinline) NVSDK_NGX_Result NVSDK_CON
                 parameters->Get(name, reinterpret_cast<void**>(&resource));
             return resource;
         };
-        beforeSr = interop::QueryBeforeSrInput(_ReturnAddress(), context,
+        beforeSr = query(context,
             readResource(NVSDK_NGX_Parameter_Color), readResource(NVSDK_NGX_Parameter_Depth),
             readResource(NVSDK_NGX_Parameter_MotionVectors));
     }
@@ -1062,5 +1063,27 @@ extern "C" __declspec(dllexport) __declspec(noinline) NVSDK_NGX_Result NVSDK_CON
         static_cast<unsigned>(receipt->status), static_cast<unsigned>(result));
     return result;
 }
+
+extern "C" __declspec(dllexport) __declspec(noinline) NVSDK_NGX_Result NVSDK_CONV F6_NGX_D3D11_EvaluateFeatureV1(
+    ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle, NVSDK_NGX_Parameter* parameters,
+    PFN_NVSDK_NGX_ProgressCallback callback, uint64_t requestId, neo::ngx::F6EvalReceiptV1* receipt)
+{
+    return EvaluateBridgeReceipt([caller = _ReturnAddress()](auto... resources) {
+        return interop::QueryBeforeSrInput(caller, resources...);
+    }, context, handle, parameters, callback, requestId, receipt);
+}
+
+#ifdef F6_HOSTED_NEO
+extern "C" HRESULT WINAPI Dx11FsrBridge_QueryBeforeSrFrameV1(ID3D11DeviceContext*, ID3D11Resource*,
+    ID3D11Resource*, neo::interop::BeforeSrFrameV1*) noexcept;
+NVSDK_NGX_Result NVSDK_CONV F6HostedEvaluate(ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle,
+    NVSDK_NGX_Parameter* parameters, PFN_NVSDK_NGX_ProgressCallback callback, uint64_t requestId,
+    neo::ngx::F6EvalReceiptV1* receipt)
+{
+    return EvaluateBridgeReceipt([](auto... resources) {
+        return interop::ReadNeoBeforeSrInput(&Dx11FsrBridge_QueryBeforeSrFrameV1, resources...);
+    }, context, handle, parameters, callback, requestId, receipt);
+}
+#endif
 
 #pragma endregion

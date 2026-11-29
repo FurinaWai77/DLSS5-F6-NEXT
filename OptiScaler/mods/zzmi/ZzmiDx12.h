@@ -39,8 +39,6 @@ void NoteBuffer(ID3D12Resource*, D3D12_HEAP_TYPE, bool placed) noexcept;
 void NoteRootSignature(ID3D12RootSignature*, const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*) noexcept;
 struct Status
 {
-    enum class Card { None, Sampling, Bound, NoMatch };
-    Card card = Card::None;
     bool nativeSource = false, ready = false;
     std::string message;
     std::uint64_t recorded = 0, submitted = 0, completed = 0, materialMisses = 0, posedDraws = 0;

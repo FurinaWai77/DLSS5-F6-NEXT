@@ -3,6 +3,7 @@
 // Synthetic resource/queue identities below are never dereferenced. These tests
 // establish policy boundaries, not genuine producer provenance or GPU readiness.
 #include "../../shaders/dlssnr/SceneGuideContract.h"
+#include "../../shaders/dlssnr/DlssNr_Spatial.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -139,6 +140,21 @@ void AdmissionBoundaries()
     Reject([](Fixture& f) { f.frame.FreshColorResetFallback = true; }, "fresh color is not guide authority");
     Reject([](Fixture& f) { f.consumer.vulkanOrigin = true; }, "unsupported Vulkan origin");
     Reject([](Fixture& f) { f.consumer.spatial = true; }, "nonlinear packed coordinates need a different contract");
+    Fixture packed(true);
+    packed.consumer.spatial = packed.frame.OwnedEvaluateColour = true;
+    DlssNr::Spatial::Layout layout{};
+    layout.nativeW = 2560; layout.nativeH = 1600; layout.modelW = 1536; layout.modelH = 960;
+    const auto constants = DlssNr::Spatial::CanonicalGuidePack(layout, 1920, 1200);
+    Require(constants.width == 1536 && constants.height == 960 && constants.depthRect[0] == 0 &&
+        constants.depthRect[2] == 1920 && constants.motionRect[3] == 1200 &&
+        constants.motionScale[0] * 30 == 40 && constants.motionScale[1] * 12 == 16,
+        "canonical work pixels are converted into native pixels before nonlinear endpoint packing");
+    Require(packed.ResolveNow().NeedsPreparation(), "owned Evaluate snapshot prepares canonical guides before endpoint packing");
+    packed.frame.MotionIsPictureFlow = true;
+    Require(!packed.ResolveNow().Admitted(), "picture flow cannot be packed as same-Evaluate native motion");
+    packed.frame.MotionIsPictureFlow = false;
+    packed.frame.NativeCurrentDepthVerified = false;
+    Require(!packed.ResolveNow().Admitted(), "packing cannot bypass missing current depth identity");
     Reject([](Fixture& f) { f.frame.SourceCaptureSerial = 0; }, "missing exact source ordinal");
     Reject([](Fixture& f) { f.frame.SourceCaptureSerial = UINT64_MAX; }, "invalid source ordinal");
     Reject([](Fixture& f) { f.frame.SourceCaptureEpoch = UINT64_MAX; }, "invalid capture epoch");
@@ -298,6 +314,20 @@ void PhaseAndHistory()
 
 int main()
 {
+    DlssNrFrameInfo gateFrame{};
+    auto gate=std::make_shared<GuideSourceMetadata::Descriptor>();
+    gate->feature=23; gate->context=24; gate->generation=25; gate->evaluateFrame=26;
+    gateFrame.SceneGuideOwner[0]=23; gateFrame.SceneGuideOwner[1]=24; gateFrame.SceneGuideOwner[2]=25;
+    gateFrame.SourceCaptureEpoch=25; gateFrame.SourceCaptureSerial=26; gateFrame.ZzzGateObservation=gate;
+    Require(!gateFrame.GateSource(),"non-owned ZZZ colour does not acquire diagnostic identity");
+    gateFrame.OwnedEvaluateColour=true;
+    Require(gateFrame.GateSource()==gate && !gateFrame.RawSourceMetadata,"current wrapper attempt is only gate evidence");
+    ++gateFrame.SourceCaptureSerial;
+    Require(!gateFrame.GateSource(),"another Evaluate must not borrow wrapper identity");
+    --gateFrame.SourceCaptureSerial; ++gateFrame.SceneGuideOwner[2];
+    Require(!gateFrame.GateSource(),"replacement owner must not borrow wrapper identity");
+    gateFrame.RawSourceMetadata=std::make_shared<GuideSourceMetadata::Descriptor>();
+    Require(gateFrame.GateSource()==gateFrame.RawSourceMetadata,"original producer metadata retains precedence");
     AdmissionBoundaries();
     PhaseAndHistory();
     std::printf("NR scene-guide CPU contract PASS checks=%u; GPU/producer validation remains separate\n", checks);

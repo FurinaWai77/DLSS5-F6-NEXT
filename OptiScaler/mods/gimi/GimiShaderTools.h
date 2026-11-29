@@ -13,9 +13,11 @@ struct PreparedPixelShader;
 class Dx11VertexReplacement final
 {
     friend class ShaderRegexLibrary;
-    std::shared_ptr<const ShaderSource> source_;
+    ShaderIdentity sourceIdentity_;
+    ShaderModel sourceModel_ = ShaderModel::Unknown;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
-    Microsoft::WRL::ComPtr<ID3D11VertexShader> original_, shader_;
+    std::uintptr_t originalAddress_ = 0;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> shader_;
     std::array<IniParameterRead, 256> reads_{};
     std::array<UINT, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> addedConstantBytes_{}, requiredConstantBytes_{};
     std::uint32_t readCount_ = 0, nullGuards_ = 0;
@@ -47,9 +49,11 @@ struct PreparedVertexShader
 class Dx11PixelReplacement final
 {
     friend class ShaderRegexLibrary;
-    std::shared_ptr<const ShaderSource> source_;
+    ShaderIdentity sourceIdentity_;
+    ShaderModel sourceModel_ = ShaderModel::Unknown;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> original_, shader_;
+    std::uintptr_t originalAddress_ = 0;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> shader_;
     std::array<IniParameterRead, 256> reads_{};
     std::uint32_t readCount_ = 0;
     std::uint64_t plan_ = 0, lease_ = 0;
@@ -82,7 +86,7 @@ class ShaderRegexLibrary final
 {
     struct Impl;
     struct Prepared;
-    Prepared PrepareStage(std::shared_ptr<const ShaderSource>, ShaderIdentity, ShaderModel,
+    Prepared PrepareStage(ShaderSourceResult, ShaderIdentity, ShaderModel,
         ID3D11Device*, ID3D11DeviceChild*, std::uint64_t plan, std::uint64_t lease, bool vertex, const ShaderSource*) const;
     std::shared_ptr<const Impl> impl_;
     explicit ShaderRegexLibrary(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
@@ -90,10 +94,10 @@ public:
     static std::shared_ptr<const ShaderRegexLibrary> Compile(std::shared_ptr<const Plan>, std::vector<Diagnostic>&);
     // Caller MUST enter the existing real hook internal suppression before
     // either preparation (created replacements must not register as GIMI originals).
-    PreparedPixelShader Prepare(std::shared_ptr<const ShaderSource>, ShaderIdentity original, ShaderModel,
+    PreparedPixelShader Prepare(ShaderSourceResult, ShaderIdentity original, ShaderModel,
         ID3D11Device*, ID3D11PixelShader* originalShader, std::uint64_t planGeneration,
         std::uint64_t replacementLease, const ShaderSource* vertexProducer = nullptr) const;
-    PreparedVertexShader PrepareVertex(std::shared_ptr<const ShaderSource>, ShaderIdentity original, ShaderModel,
+    PreparedVertexShader PrepareVertex(ShaderSourceResult, ShaderIdentity original, ShaderModel,
         ID3D11Device*, ID3D11VertexShader* originalShader, std::uint64_t planGeneration,
         std::uint64_t replacementLease) const;
 };

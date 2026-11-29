@@ -15,16 +15,18 @@ namespace mi
 {
 class WorkLane final
 {
-    std::mutex mutex_;
-    std::condition_variable wake_;
-    std::function<void()> pending_;
-    bool running_ = false;
-
-    struct Start { WorkLane* lane; HMODULE module; };
+    struct State {
+        std::mutex mutex_;
+        std::condition_variable wake_;
+        std::function<void()> pending_;
+        bool running_ = false;
+    };
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+    struct Start { std::shared_ptr<State> lane; HMODULE module; };
 
     static DWORD WINAPI Run(void* value) noexcept
     {
-        const auto start = *static_cast<Start*>(value);
+        auto start = std::move(*static_cast<Start*>(value));
         delete static_cast<Start*>(value);
         auto& lane = *start.lane;
         for (;;)
@@ -41,10 +43,14 @@ class WorkLane final
             }
             job();
         }
+        start.lane.reset();
         FreeLibraryAndExitThread(start.module, 0);
     }
 
 public:
+    WorkLane() = default;
+    WorkLane(const WorkLane&) = delete;
+    WorkLane& operator=(const WorkLane&) = delete;
     template<class Result> struct Task
     {
         Result value{};
@@ -61,8 +67,9 @@ public:
     template<class Fn, class Result = std::invoke_result_t<Fn>>
     std::shared_ptr<Task<Result>> Submit(Fn&& compute)
     {
-        std::unique_lock lock(mutex_, std::try_to_lock);
-        if (!lock || pending_) return {};
+        auto& lane = *state_;
+        std::unique_lock lock(lane.mutex_, std::try_to_lock);
+        if (!lock || lane.pending_) return {};
         auto task = std::make_shared<Task<Result>>();
         auto job = [task, fn = std::forward<Fn>(compute)]() mutable noexcept {
             try { task->value = fn(); }
@@ -70,10 +77,10 @@ public:
             task->ready.store(true, std::memory_order_release);
         };
         std::function<void()> pending(std::move(job));
-        if (!running_)
+        if (!lane.running_)
         {
             auto start = std::make_unique<Start>();
-            start->lane = this;
+            start->lane = state_;
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                 reinterpret_cast<LPCWSTR>(&Run), &start->module))
             { return {}; }
@@ -83,11 +90,11 @@ public:
             if (!worker)
             { delete argument; FreeLibrary(module); return {}; }
             CloseHandle(worker);
-            running_ = true;
+            lane.running_ = true;
         }
-        pending_ = std::move(pending);
+        lane.pending_ = std::move(pending);
         lock.unlock();
-        wake_.notify_one();
+        lane.wake_.notify_one();
         return task;
     }
 };

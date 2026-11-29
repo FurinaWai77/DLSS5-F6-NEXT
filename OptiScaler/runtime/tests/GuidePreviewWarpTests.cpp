@@ -34,7 +34,12 @@ namespace HookFixture {
 namespace Util {inline bool CheckForRealObject(const char*,IUnknown*,IUnknown**){return false;}}
 namespace DetailReuse {inline ID3D12CommandList* RealSubmittedCommands(ID3D12CommandList* p){return p;}}
 inline uint64_t finishedPictureSubmitCallbacks=0;
-inline void FinishedPictureSubmittedReal(ID3D12CommandQueue*,UINT,ID3D12CommandList* const*){}
+inline ExternalSrTiming::Published srPublished;
+inline ExternalSrTiming::Batch srPost{};
+inline void ExternalSrSubmitting(ID3D12CommandList* const* lists, UINT count, ExternalSrTiming::Batch& batch)
+{ srPublished.Capture(lists,count,batch); }
+inline void FinishedPictureSubmittedReal(ID3D12CommandQueue*,UINT,ID3D12CommandList* const*,const ExternalSrTiming::Batch& batch)
+{ srPost = batch; }
 #include "GuideCaptureHooksProduction.inl"
 }
 
@@ -69,7 +74,7 @@ using GuideCapture::PreviewMode;
 using GuideCapture::PreviewSnapshot;
 using GuideCapture::ExecutionReceipt;
 static_assert(std::tuple_size<decltype(ExecutionReceipt{}.preview)>::value==27);
-static_assert(std::tuple_size<decltype(ExecutionReceipt{}.offline)>::value==12);
+static_assert(std::tuple_size<decltype(ExecutionReceipt{}.offline)>::value==15);
 static unsigned checks=0;
 static void Check(bool ok,const char* why){++checks;if(!ok)throw std::runtime_error(why);}
 static void Hr(HRESULT hr){Check(SUCCEEDED(hr),"real WARP D3D call failed");}
@@ -455,6 +460,21 @@ static void TestPixelsAndDemand(Fixture& f){
         PixelNear(pixels[size_t(y)*Fixture::Width+x],float(y)/256,float(y)/256,float(y)/256,"selected actual raw depth pixels");
     depth={};Demand(PreviewMode::Off);
 }
+static void TestPreEncodeColourView(Fixture& f){
+    auto upload=f.New();
+    auto source=f.Texture(upload,DXGI_FORMAT_R8G8B8A8_TYPELESS,4,[](unsigned,unsigned,void* p){
+        const uint8_t rgba[]{32,127,211,255};std::memcpy(p,rgba,4);
+    });
+    f.Execute(upload,f.producer.Get());f.Drain(f.producer.Get());
+    auto in=f.Inputs();in.colour=source.Get();in.colourView=DXGI_FORMAT_R8G8B8A8_UNORM;
+    Check(GuideCapture::ColourViewFormat(DXGI_FORMAT_R8G8B8A8_TYPELESS,DXGI_FORMAT_UNKNOWN)==DXGI_FORMAT_UNKNOWN &&
+          GuideCapture::ColourViewFormat(DXGI_FORMAT_R8G8B8A8_TYPELESS,DXGI_FORMAT_B8G8R8A8_UNORM)==DXGI_FORMAT_UNKNOWN,
+          "ambiguous and mismatched source colour views remain unavailable");
+    Demand(PreviewMode::NrOriginal);
+    auto image=f.Complete(14,in,Stream::Source);
+    PixelNear(f.Pixels(image).front(),32.f/255,127.f/255,211.f/255,"pre-encode preview preserves the NR colour SRV values");
+    Demand(PreviewMode::Off);
+}
 static void TestHistoryInspectorPixels(Fixture& f){
     GuideCapture::PreviewDemand d;d.mode=PreviewMode::History;d.historyView=1;
     GuideCapture::SetPreviewDemand(d);
@@ -649,13 +669,20 @@ static void TestBatchedHooks(Fixture& f){
     std::vector<Recording> empty;std::array<ID3D12CommandList*,18> lists{};
     for(unsigned i=0;i<18;++i){empty.push_back(f.New());Fixture::Close(empty.back());lists[i]=empty.back().list.Get();}
     lists.front()=a.list.Get();lists.back()=b.list.Get();
+    HookFixture::srPublished.Set(0,{a.list.Get(),45});
+    HookFixture::srPublished.Set(1,{b.list.Get(),46});
     const auto receipt=HookFixture::FinishedPictureSubmitting(f.producer.Get(),UINT(lists.size()),lists.data());
     const auto nested=HookFixture::FinishedPictureSubmitting(f.producer.Get(),UINT(lists.size()),lists.data());
     Check(receipt.preview==nested.preview&&receipt.offline==nested.offline,"merged nested pre remains idempotent across chunk boundary");
     Check(std::count_if(receipt.preview.begin(),receipt.preview.end(),[](uint64_t n){return n!=0;})==2,"merged pre captures both actual producer generations beyond list sixteen");
     Check(std::all_of(receipt.offline.begin(),receipt.offline.end(),[](uint64_t n){return n==0;}),"GPU-only receipt has no offline generations");
     f.producer->ExecuteCommandLists(UINT(lists.size()),lists.data());
+    HookFixture::srPublished.Set(0,{a.list.Get(),47});
     HookFixture::FinishedPictureSubmitted(f.producer.Get(),UINT(lists.size()),lists.data(),receipt);
+    Check(HookFixture::srPost[0].list==a.list.Get() && HookFixture::srPost[0].generation==45 &&
+          HookFixture::srPost[1].list==b.list.Get() && HookFixture::srPost[1].generation==46,
+          "late submit carries both captured SR generations across chunks");
+    HookFixture::srPublished.Reset();
     f.Drain(f.producer.Get());NeverAcquire("batched real Execute still needs each producer Reset");
     f.Reset(a);f.Reset(b);auto latest=Acquire(46);
     Until([&]{const auto o=Observe(45);return o.published&&!o.active;},"first chunk producer independently acknowledges and retires");
@@ -713,7 +740,7 @@ int main(int argc,char** argv){try{
     Fixture f;if(argc==2&&std::strcmp(argv[1],"--producer-replay")==0){
         TestProducerReplay(f);std::printf("GuidePreview producer replay WARP: %u checks passed; actual repeated Execute, no device removal\n",checks);return 0;
     }
-    TestCallerPreviewAuthority(f);TestOpenFgGuideDemand();TestPixelsAndDemand(f);TestHistoryInspectorPixels(f);TestDisplayedRetirement(f);TestDeviceAliasPixels(f);TestProducerGate(f);TestDiscardedProducerProgress(f);TestReaderRetirement(f);TestDelayedReceipts(f);TestBatchedHooks(f);TestCompletedOwnerRing(f);
+    TestCallerPreviewAuthority(f);TestOpenFgGuideDemand();TestPixelsAndDemand(f);TestPreEncodeColourView(f);TestHistoryInspectorPixels(f);TestDisplayedRetirement(f);TestDeviceAliasPixels(f);TestProducerGate(f);TestDiscardedProducerProgress(f);TestReaderRetirement(f);TestDelayedReceipts(f);TestBatchedHooks(f);TestCompletedOwnerRing(f);
     TestReaderReplay(f);TestQueueMismatch(f);TestSignalFailure(f);
     std::printf("GuidePreview WARP: %u checks passed; production GPU compute/display, actual queues/fences/Reset; no NVIDIA SDK/game claims\n",checks);return 0;
 }catch(const std::exception& e){GuideCapture::SetPreviewDemand({});std::fprintf(stderr,"GuidePreview WARP failure: %s\n",e.what());return 1;}}

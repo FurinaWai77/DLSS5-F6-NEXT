@@ -30,6 +30,10 @@ int main(int argumentCount, char** arguments)
         request.hostRoot = std::filesystem::u8path(input.value("hostRoot", std::string{}));
         request.modsRoot = std::filesystem::u8path(input.value("modsRoot", std::string{}));
         request.recursiveRoot = input.value("recursiveRoot", false);
+        request.bundledHost = request.externalScan = input.value("bundledHost", false);
+        const auto api = input.value("graphicsApi", "dx11");
+        if (api != "dx11" && api != "dx12") throw std::runtime_error("graphicsApi must be dx11 or dx12");
+        request.hostApi = api == "dx12" ? gimi::HostGraphicsApi::Dx12 : gimi::HostGraphicsApi::Dx11;
         for (const auto& path : input.value("packages", std::vector<std::string>{}))
             request.packages.push_back(std::filesystem::u8path(path));
         if (request.packages.empty() && !request.recursiveRoot)
@@ -49,6 +53,7 @@ int main(int argumentCount, char** arguments)
             result["hostTarget"] = static_cast<unsigned>(loaded.config->host.targetGame);
             gimi::CompileRequest compile;
             compile.config = loaded.config;
+            compile.hostApi = request.hostApi;
             compile.package = input.value("package", false);
             if (!compile.package) compile.entries = input.value("entries", std::vector<std::string>{"present"});
             const auto compiled = gimi::CompilePlan(compile);

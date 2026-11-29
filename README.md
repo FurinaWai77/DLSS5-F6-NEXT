@@ -75,6 +75,8 @@ NVFP4 模型需要 **RTX 50 系与 D3D12 处理路径**。在“模型预设”�
 
 使用当前配置指定的菜单快捷键打开界面。源码默认快捷键是 **Insert**，运行包或个人预设可能修改此键。
 
+游戏窗口在前台且 F6 菜单关闭时，按住 **Ctrl**，按一下 **OEM_3** 键（美式键盘左上角的反引号键，其他布局键帽可能不同），可请求一次诊断预览双帧导出。这会请求 GPU 读回；后台导出记录 UTC 和磁盘 DLL 的 SHA256。按键本身不表示已取得两帧或已成功写盘。
+
 菜单底部的 **CN / EN** 可以切换中英文，点击“保存设置”保留选择。
 
 Look 参数的数值框允许输入低于或高于滑条拖动范围的有限值；点击“保存设置”后会按原数值保存，重新载入和 GPU 上传也不会被拖动范围截回。皮肤结构、皮肤细节／光照和皮肤颜色的可用范围为 **-1～20**。
@@ -167,6 +169,8 @@ LoadAsiPlugins = true
 
 目前不能只凭界面计时判断 FG 的完整开销、实际显示帧率或各段延迟。
 
+在本分支源码中，原神 D3D11 → D3D12 的 DLSS 路线有独立的 `DLSS 超分 GPU` 读数。它只计 DLSS 调用，不含 RCAS、跨 API 复制或 Present；关闭 FG 不影响采样。打开帧率监控后最多每秒取样 10 次，实际提交的队列围栏完成后才显示。`--` 表示最近一秒没有当前超分实例的有效样本，不表示耗时为零。这项计时不代表源帧率提升。
+
 ## 开发计划
 
 - [ ] MI（原神 GIMI／崩铁 SRMI／绝区零 ZZMI）接入与兼容完善。
@@ -181,7 +185,9 @@ LoadAsiPlugins = true
 
 ## 从源码构建
 
-产品源码位于 `codex/f6-rewrite` 分支。准备 Visual Studio 2022 C++ 构建工具、MSVC v143 和 Windows SDK，在其开发者 PowerShell 中执行：
+**F6 受限开发工作树**：不要执行下方独立克隆的 MSBuild 示例。本机用 `./build.ps1 -CheckSources OptiScaler/menu/menu_common.cpp` 做语法检查，不链接 DLL。`./build.ps1 -WhatIf` 说明 Release 为什么被拦截；不要改用裸 MSBuild 绕过保护。大文件目录和副本上限见 [AGENTS.md](AGENTS.md)。
+
+**独立克隆**：产品源码位于 `codex/f6-rewrite` 分支。在不受上述本机存储约束的环境中，准备 Visual Studio 2022 C++ 构建工具、MSVC v143 和 Windows SDK，在其开发者 PowerShell 中执行：
 
 ```powershell
 git clone --branch codex/f6-rewrite https://github.com/thx114/DLSS5-F6-NEXT.git

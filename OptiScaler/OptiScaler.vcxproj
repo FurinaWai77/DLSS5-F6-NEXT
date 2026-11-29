@@ -247,6 +247,7 @@
     <PostBuildEvent>
       <Command>md $(SolutionDir)x64\Release\a\
 move $(SolutionDir)x64\Release\$(TargetFileName) $(SolutionDir)x64\Release\a\
+copy "$(OutDir)F6Mod.asi" "$(SolutionDir)x64\Release\a\" /Y
 md $(SolutionDir)x64\Release\a\Licenses
 del /Q $(SolutionDir)x64\Release\a\Licenses\*.*
 copy $(SolutionDir)external\xess\LICENSE.txt $(SolutionDir)x64\Release\a\Licenses\XeSS_LICENSE.txt /Y
@@ -713,6 +714,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="menu\menu_dx_base.h" />
     <ClInclude Include="menu\menu_common.h" />
     <ClInclude Include="menu\MiModPicker.h" />
+    <ClInclude Include="menu\NativeFilePicker.h" />
     <ClInclude Include="menu\MiPreviewCache.h" />
     <ClInclude Include="menu\MiRocketCards.h" />
     <ClInclude Include="menu\F6Motion.h" />
@@ -1144,8 +1146,6 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="OptiScaler.rc" />
-    <ResourceCompile Include="mods\zzmi\ZzmiBuiltin.rc" />
-    <ClCompile Include="mods\zzmi\ZzmiBuiltin.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\zzmi\ZzmiSkinning.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
   </ItemGroup>
   <ItemGroup>
@@ -1162,6 +1162,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="integration\HoYoShade.cpp" />
+    <ClCompile Include="integration\HoYoShadeExternalState.cpp" />
+    <ClCompile Include="integration\HoYoShadeNgx_Dx12.cpp" />
     <ClCompile Include="integration\HoYoShadeDepth.cpp" />
     <ClCompile Include="integration\HoYoShadeDepthSemantics.cpp" />
     <ClInclude Include="integration\HoYoShadeDepthSemantics.h" />
@@ -1200,12 +1202,12 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
 
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="mods\gimi\GimiConfig.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
-    <ClCompile Include="mods\gimi\GimiHostConfig.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
-    <ClCompile Include="mods\gimi\GimiPlan.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader><FloatingPointModel>Precise</FloatingPointModel></ClCompile>
+    <ClCompile Include="mods\MiAsiHost.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\gimi\GimiConfig.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader><PreprocessorDefinitions>F6_MI_HOST;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+    <ClCompile Include="mods\gimi\GimiPlan.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader><FloatingPointModel>Precise</FloatingPointModel><PreprocessorDefinitions>F6_MI_HOST;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
     <ClCompile Include="mods\gimi\GimiCommands.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader><FloatingPointModel>Precise</FloatingPointModel></ClCompile>
     <ClCompile Include="mods\gimi\GimiUserState.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
-    <ClCompile Include="mods\gimi\MiRocketCatalog.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\gimi\MiRocketCatalog.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader><PreprocessorDefinitions>F6_MI_HOST;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
     <ClCompile Include="mods\gimi\GimiIdentity.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiFormats.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiDds.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
@@ -1520,7 +1522,9 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="framegen\dlssg\DLSSG_Dx12_Inputs.cpp" />
-    <ClCompile Include="framegen\dlssg\DLSSG_Dx12_Lifetime.cpp" />
+    <ClCompile Include="framegen\dlssg\DLSSG_Dx12_Lifetime.cpp">
+      <PreprocessorDefinitions Condition="'$(F6PresentationProbe)'=='true'">F6_PRESENTATION_PROBE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="framegen\dlssg\DLSSG_Dx12_Internal.h" />
@@ -1532,4 +1536,9 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="shaders\dlssnr\NrGpuExecutionLifetime.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClInclude Include="shaders\dlssnr\NrGpuExecutionLifetime.h" />
   </ItemGroup>
+  <Import Project="integration\neo\Hosted.targets" Condition="'$(F6NeoSource)'!=''" />
+  <Target Name="BuildF6Mod" BeforeTargets="PrepareForBuild" Condition="'$(Platform)'=='x64'">
+    <MSBuild Projects="$(MSBuildProjectDirectory)\mods\F6Mod.vcxproj" Targets="Build"
+             Properties="Configuration=$(Configuration);Platform=x64;IntDir=$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(IntDir)', 'F6Mod'));OutDir=$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(OutDir)'))" />
+  </Target>
 </Project>

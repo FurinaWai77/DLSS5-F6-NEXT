@@ -174,7 +174,8 @@ void Run()
             interop._sourceFrameLatencyOwner = sourceOwner;
             interop._starRailF5DsTransport = f5ds;
             auto expected = item.interop;
-            if (expected == Target::Preserve) expected = (!sourceOwner || f5ds) ? Target::Provider : Target::Native;
+            if (sourceOwner && expected != Target::None) expected = Target::Native;
+            else if (expected == Target::Preserve) expected = Target::Provider;
             CallsUseOneReceiver(interop, native, provider,
                 expected == Target::None ? nullptr : expected == Target::Native ? &native : &provider);
         }

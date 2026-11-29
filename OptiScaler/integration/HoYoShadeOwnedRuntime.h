@@ -1,5 +1,6 @@
 #pragma once
 #include "HoYoShadeApi.h"
+#include "HoYoShadeExternalBatch.h"
 #include <Windows.h>
 #include <d3d12.h>
 #include <d3d11_1.h>
@@ -295,6 +296,9 @@ public:
     // A sole runtime processes reload/preset changes before borrowing effect
     // handles. Advances once; Submit then only flushes and fences this frame.
     Status BeginFrame(Detail* detail = nullptr) noexcept;
+    // Reserve a caller-list generation before recording. Submit publishes its private preparation fence.
+    // The entry remains exclusive until every execution retires and Reset closes replay.
+    ExternalBatch::Use BeginExternal(ID3D12GraphicsCommandList* list) noexcept;
 
     // Flushes the owned SDK immediate list, advances the runtime frame through
     // its real export, then signals the exact native queue. Render effects on the
@@ -319,6 +323,7 @@ inline constexpr unsigned Capacity = 4;
 Status AcquireForRender(const Binding& binding, HMODULE loadedCore,
                         const CoreApi& acceptedApi, Lease& lease, Detail* detail = nullptr,
                         WarmupTrace* trace = nullptr) noexcept;
+void PublishBinding(uint64_t owner, uint64_t generation) noexcept;
 // Stop new calls immediately; an existing active lease may finish/submit safely.
 // generation==0 retires every generation of owner, owner==0 retires the pool.
 void Retire(uint64_t owner = 0, uint64_t generation = 0) noexcept;

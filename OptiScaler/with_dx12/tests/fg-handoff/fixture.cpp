@@ -284,6 +284,9 @@ void BeforeSrInputOwner(bool missingWait=false, bool filterAlreadyDone=false) {
     auto depth=HoYoShade::Depth::FromBridge(input,Width,Height,true);
     Check(depth.reader&&depth.reversed&&!depth.yFlipped&&depth.reader->Validate(depth),"bridge depth uses the exact queue/ready/resource/source identity");
     auto bad=depth;++bad.frame;
+    auto flipped=HoYoShade::Depth::FromBridge(input,Width,Height,true,true);
+    Check(flipped.reader && flipped.reversed && flipped.yFlipped && flipped.reader->Validate(flipped),
+        "Star Rail raw depth carries reversed Z and inverted rows to the effect");
     Check(!depth.reader->Validate(bad),"old bridge frame cannot borrow depth");
     Check(!HoYoShade::Depth::FromBridge(input,Width+1,Height,true).reader,"padded extent is not a full depth plane");
     Hr(w.list->Close());ID3D12CommandList* lists[]{w.list.Get()};w.client->ExecuteCommandLists(1,lists);

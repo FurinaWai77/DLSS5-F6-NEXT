@@ -1,0 +1,115 @@
+#include <atomic>
+#include <cassert>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <utility>
+
+namespace mi::textures {
+struct Selection {
+    std::string packs;
+    bool enabled = false;
+    bool operator==(const Selection&) const = default;
+};
+struct State { std::mutex requestMutex; Selection selection; };
+State& Store() { static State state; return state; }
+std::atomic_bool wanted{false}, pending{false};
+std::atomic_uint requested{0};
+std::atomic<void*> selectedContext{nullptr};
+@TEXTURE@
+}
+
+namespace OptiInput { void ReleaseGameCursor() noexcept {} }
+namespace gimi {
+std::atomic_bool authorized{false};
+bool IsMiAuthorized() noexcept { return authorized.load(); }
+namespace runtime {
+struct Selection {
+    bool enabled = false;
+    std::string ini, hostRoot, bundledHost, launchSource, launchScanRoot;
+    bool operator==(const Selection&) const = default;
+};
+void CheckAuthorizationAtPresent() noexcept;
+}
+}
+namespace zzmi {
+std::atomic_bool requested{false}, everRequested{false};
+struct PendingFence { std::atomic_bool outstanding{false}; };
+struct Overlay { bool Pending() const { return false; } };
+struct Host { std::atomic_bool needsFlush{false}; PendingFence retirement; Overlay overlay; };
+Host& Data() { static Host state; return state; }
+namespace MaterialUpload { bool Pending() { return false; } }
+void Configure(const gimi::runtime::Selection& selection) {
+    requested = selection.enabled;
+    if (selection.enabled) everRequested = true;
+}
+@ZZZ@
+}
+
+namespace gimi::runtime {
+enum class Game { Unknown, Native, Genshin, StarRail, ZenlessZoneZero };
+Game game = Game::Native;
+Game CurrentGame() { return game; }
+enum class CaptureLoss { TrackingDisabled };
+struct CaptureRouting { void LoseAll(CaptureLoss) {} } captureRouting;
+struct State {
+    std::mutex requestMutex, grantMutex;
+    Selection selection, requestedMesh;
+    mi::textures::Selection requestedTextures;
+    unsigned revision = 0;
+};
+State& Store() { static State state; return state; }
+std::atomic_bool enabled{false}, mapCaptureLive{false}, presentNeeded{false};
+std::atomic_bool grantRequested{false}, grantApplied{false};
+std::atomic_uint contractRevision{0};
+bool Enabled() noexcept;
+@MESH@
+@GRANT@
+}
+
+int main() {
+    using namespace gimi::runtime;
+    for (const auto target : {Game::Genshin, Game::StarRail, Game::ZenlessZoneZero}) {
+        const auto reconcile = [target] {
+            if (target == Game::ZenlessZoneZero) return zzmi::NeedsPresent();
+            return NeedsPresent();
+        };
+        game = target;
+        for (unsigned features = 0; features < 8; ++features) {
+            const bool mesh = (features & 1) != 0;
+            const bool texture = (features & 2) != 0;
+            const bool empty = (features & 4) != 0;
+            StopAccepting();
+            gimi::authorized = false;
+            Selection initial{mesh};
+            if (target == Game::Genshin && mesh) initial.ini = "existing.ini";
+            Configure(initial, false);
+            ConfigureTextures({empty ? "" : "synthetic-packs", texture});
+            const auto verify = [&](bool active, bool startup = false) {
+                const bool startupMesh = startup && target == Game::Genshin && mesh;
+                assert(Enabled() == ((active || startupMesh) && mesh));
+                assert(mi::textures::Enabled() == (active && texture && !empty));
+                assert(zzmi::requested == (active && mesh && target == Game::ZenlessZoneZero));
+                assert(CaptureEnabled() == ((active && (mesh || (texture && !empty))) || startupMesh));
+            };
+            verify(false, true);
+            for (unsigned edge = 0; edge < 4; ++edge) {
+                const bool active = (edge % 2) == 0;
+                gimi::authorized = active;
+                reconcile();
+                verify(active);
+            }
+            StopAccepting();
+            gimi::authorized = true;
+            reconcile();
+            verify(false);
+            Configure({mesh}, false);
+            ConfigureTextures({empty ? "" : "synthetic-packs", texture});
+            verify(true);
+            StopAccepting();
+            reconcile();
+            verify(false);
+        }
+    }
+    std::cout << "PASS extracted grant transitions: 16 feature/backend combinations\n";
+}

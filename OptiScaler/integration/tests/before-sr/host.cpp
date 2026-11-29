@@ -2,6 +2,10 @@
 // Hidden test windows only; no game, injector, user preset or launcher access.
 #include "pch.h"
 #include <integration/HoYoShade.h>
+#include <integration/HoYoShadeExternalState.h>
+#include <integration/HoYoShadeIndirectSignature.h>
+#include <runtime/NativeObjectContracts.h>
+#include <d3dcompiler.h>
 #include <integration/HoYoShadeNaturalAssociation.h>
 #include <integration/HoYoShadeApi.h>
 #include <integration/HoYoShadeDepth.h>
@@ -24,6 +28,30 @@ using Microsoft::WRL::ComPtr;
 namespace api = reshade::api;
 unsigned checks = 0;
 constexpr unsigned Width = 192, Height = 128;
+class ListAlias final : public ID3D12CommandList
+{
+    ComPtr<ID3D12GraphicsCommandList> native;
+    std::atomic<ULONG> refs{1};
+public:
+    unsigned identityQueries = 0;
+    explicit ListAlias(ID3D12GraphicsCommandList* list) : native(list) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** output) override {
+        ++identityQueries;
+        if (!output) return E_POINTER;
+        *output = nullptr;
+        if (iid == NativeObjectContracts::Streamline) return native->QueryInterface(__uuidof(IUnknown),output);
+        if (iid != __uuidof(IUnknown) && iid != __uuidof(ID3D12Object) && iid != __uuidof(ID3D12DeviceChild) && iid != __uuidof(ID3D12CommandList)) return E_NOINTERFACE;
+        *output = static_cast<ID3D12CommandList*>(this); AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { const auto count = --refs; if (!count) delete this; return count; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT* size, void* data) override { return native->GetPrivateData(guid,size,data); }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT size, const void* data) override { return native->SetPrivateData(guid,size,data); }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown* data) override { return native->SetPrivateDataInterface(guid,data); }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override { return native->SetName(name); }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** out) override { return native->GetDevice(iid,out); }
+    D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE GetType() override { return native->GetType(); }
+};
 void Check(bool ok, const char* message) { std::atomic_ref{checks}.fetch_add(1, std::memory_order_relaxed); if (!ok) throw std::runtime_error(message); }
 void Hr(HRESULT hr, const std::source_location& at = std::source_location::current()) { if (FAILED(hr)) { std::printf("HRESULT %08lx at %s:%u %s\n", hr, at.file_name(), at.line(), at.function_name()); throw std::runtime_error("WARP operation failed"); } }
 template<class Function> Function Export(HMODULE module, const char* name) {
@@ -134,7 +162,7 @@ struct Host {
         Hr(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
     }
     ~Host() { HoYoShade::ForgetBridgeSource(this); if (natural) destroy(natural); if (window) DestroyWindow(window); }
-    void Begin() { Hr(allocator->Reset()); Hr(list->Reset(allocator.Get(), nullptr)); }
+    void Begin() { Hr(allocator->Reset()); Hr(list->Reset(allocator.Get(), nullptr)); HoYoShade::ExternalState::Reset(list.Get(),nullptr); }
     void Submit(bool wait = true) {
         const auto closed=list->Close();
         if(FAILED(closed) && info) {
@@ -142,11 +170,14 @@ struct Host {
                 if(SUCCEEDED(info->GetMessage(i,message,&size)) && message->Severity<=D3D12_MESSAGE_SEVERITY_WARNING)std::fprintf(stderr,"D3D12 %s\n",message->pDescription);}
         }
         Hr(closed);
-        ID3D12CommandList* commands[]{list.Get()}; queue->ExecuteCommandLists(1, commands);
+        ID3D12CommandList* commands[]{list.Get()};
+        const auto use=HoYoShade::ExternalBatch::Submissions().Begin(queue.Get(),1,commands);
+        queue->ExecuteCommandLists(1, commands);
+        if(use) use->Submitted(queue.Get());
         Hr(queue->Signal(done.Get(), ++serial));
         if (wait) Wait(done.Get(), serial);
     }
-    void Upload(bool wait = true) {
+    void Upload(bool wait = true, bool leaveOpen = false) {
         unsigned char* mapped = nullptr; Hr(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped)));
         for (unsigned y = 0; y < Height; ++y) for (unsigned x = 0; x < Width; ++x) {
             auto* p = mapped + y * footprint.Footprint.RowPitch + x * 4;
@@ -166,7 +197,7 @@ struct Host {
             src.pResource = depthUpload.Get(); src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
             dst.pResource = depth[pattern & 1].Get(); list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         }
-        Submit(wait);
+        if(!leaveOpen) Submit(wait);
     }
     void QueueRead(bool wait) {
         Begin(); D3D12_TEXTURE_COPY_LOCATION src{}, dst{}; src.pResource = color.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -253,13 +284,14 @@ struct Host {
         QueueRead(true);
         Check(MxaoDarkenedPixels(red)>0,"actual MXAO darkens SR input pixels with supplied depth");
     }
-    void CheckDepthPixels(bool reversed = false) {
+    void CheckDepthPixels(bool reversed = false, bool flipped = false) {
         Begin(); D3D12_TEXTURE_COPY_LOCATION src{}, dst{}; src.pResource = color.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         dst.pResource = readback.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint = footprint;
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); Submit();
         unsigned char* mapped = nullptr; Hr(readback->Map(0, nullptr, reinterpret_cast<void**>(&mapped)));
         for (unsigned y = 0; y < Height; ++y) for (unsigned x = 0; x < Width; ++x) {
-            const auto expected = ((((x < Width/3) != (y < Height/2)) != bool(pattern & 1)) != reversed) ? 64u : 191u;
+            const auto sourceY = flipped ? Height - 1 - y : y;
+            const auto expected = ((((x < Width/3) != (sourceY < Height/2)) != bool(pattern & 1)) != reversed) ? 64u : 191u;
             Check(mapped[y*footprint.Footprint.RowPitch+x*4] == expected, "same-frame asymmetric depth pixels and Y orientation");
         }
         readback->Unmap(0, nullptr);
@@ -747,10 +779,15 @@ void CheckEditor(Host& host, const std::filesystem::path& root, bool reopen) {
     Check(liveRuntimes == 0 && peakRuntimes == 1, "private runtime retires on its queue");
     std::printf("PASS BeforeSR editor reopen=%d frames=%llu checks=%u\n", reopen, frame, checks);
 }
+#include "ExternalDownstream.inl"
+#include "ExternalPreview.inl"
 int main(int argc, char** argv) {
     try {
         Check(argc >= 2 && argc <= 4, "sandbox path argument");
         const bool single = argc >= 3 && std::string_view(argv[2]).starts_with("single-");
+        const bool external = single && std::string_view(argv[2]).starts_with("single-external-");
+        const bool externalMxao = external && std::string_view(argv[2])=="single-external-mxao";
+        const bool externalPreview = external && std::string_view(argv[2]) == "single-external-preview";
         const bool singleDepth = single && std::string_view(argv[2]) == "single-depth";
         const bool unassistedMxao = single && std::string_view(argv[2]) == "single-mxao-unassisted";
         const bool singleMxao = unassistedMxao || (single && std::string_view(argv[2]) == "single-mxao");
@@ -772,7 +809,7 @@ int main(int argc, char** argv) {
         auto core = LoadLibraryW((root / "HoYoShade/ReShade64.dll").c_str());
         if (!core) std::printf("LoadLibrary error %lu\n", GetLastError());
         Check(core != nullptr, "load sandbox pinned core");
-        if (editor || backlog) Check(HoYoShade::Testing::PrepareHostEditor((root / "ReShade.ini").string().c_str(), root.string().c_str(),
+        if (editor || backlog || (external && !externalMxao && !externalPreview)) Check(HoYoShade::Testing::PrepareHostEditor((root / "ReShade.ini").string().c_str(), root.string().c_str(),
             EditorSavePath(root).string().c_str()), "prepare the normal managed editor with a sandbox save path");
         Check(HoYoShade::Testing::ConnectHost(GetModuleHandleW(nullptr), (root / (single ? "ReShade.ini" : "natural.ini")).string().c_str(), HoYoShade::Stage::BeforeSr, single), "real API20 identity handshake");
         auto subscribe = Export<HoYoShade::CoreApi::RegisterEvent>(core, "ReShadeRegisterEvent");
@@ -781,7 +818,251 @@ int main(int argc, char** argv) {
             subscribe(reshade::addon_event::destroy_effect_runtime, reinterpret_cast<void*>(RuntimeDestroy));
             subscribe(reshade::addon_event::reshade_reloaded_effects, reinterpret_cast<void*>(RuntimeReload));
         }
-        Host host(core, root / (single ? "ReShade.ini" : "natural.ini"), depthMode || launchpadMode || singleDepth || singleMxao || editor, typelessInput, !single);
+        Host host(core, root / (single ? "ReShade.ini" : "natural.ini"), external || depthMode || launchpadMode || singleDepth || singleMxao || editor, typelessInput, !single);
+        if (externalPreview) {
+            CheckExternalPreview(host, HoYoShade::ExternalIdentity::IsZenlessProcess());
+            return 0;
+        }
+        if(external) {
+            Downstream downstream(host);
+            unsigned succeeded=0;
+            bool discarded=false,disabled=false,replayed=false,delayed=false,reloaded=false;
+            ComPtr<ID3D12CommandAllocator> altAllocator=host.allocator;
+            ComPtr<ID3D12GraphicsCommandList> altList=host.list;
+            Hr(host.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(host.allocator.ReleaseAndGetAddressOf())));
+            Hr(host.device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,host.allocator.Get(),nullptr,IID_PPV_ARGS(host.list.ReleaseAndGetAddressOf())));
+            Hr(host.list->Close());
+            const unsigned targetFrames=externalMxao ? 3 : 8;
+            for(unsigned frame=0;frame<240*targetFrames && succeeded<targetFrames;++frame) {
+                std::swap(host.allocator,altAllocator); std::swap(host.list,altList);
+                host.pattern=frame; host.red=128;
+                host.Upload(true,true);
+                auto barrier=[&](ID3D12Resource* r,D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
+                    D3D12_RESOURCE_BARRIER b{}; b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    b.Transition={r,0,before,after}; host.list->ResourceBarrier(1,&b);
+                };
+                const auto read=(frame & 1) ? D3D12_RESOURCE_STATE_GENERIC_READ :
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                constexpr auto depthRead=D3D12_RESOURCE_STATE_COPY_SOURCE;
+                auto* depth=host.depth[frame&1].Get();
+                barrier(host.color.Get(),D3D12_RESOURCE_STATE_COPY_DEST,read);
+                barrier(depth,D3D12_RESOURCE_STATE_COPY_DEST,depthRead);
+                HoYoShade::ExternalSrInput input{host.color.Get(),depth,0,0,0,0,Width,Height,true,false,19};
+                if(succeeded>=3 && succeeded<7) input.stream+=succeeded-2;
+                const bool flip=!externalMxao && succeeded==1;
+                HoYoShade::Testing::filterDepthFlipY=flip;
+                if(succeeded==1 && !disabled) {
+                    HoYoShade::Testing::EnableHost(false);
+                    Check(!HoYoShade::RecordExternalBeforeSr(host.list.Get(),input),"disabled BeforeSR records no filter");
+                    HoYoShade::Testing::EnableHost(true); disabled=true;
+                }
+                downstream.Bind(host,frame);
+                ComPtr<ID3D12CommandList> caller; caller.Attach(new ListAlias(host.list.Get()));
+                const bool applied=HoYoShade::RecordExternalBeforeSr(succeeded==2 ? static_cast<ID3D12CommandList*>(host.list.Get()) : caller.Get(),input);
+                caller.Reset();
+                if(applied && !discarded) {
+                    Hr(host.list->Close()); host.Begin(); Hr(host.list->Close()); discarded=true;
+                    continue; // No Execute. Reset released the unsubmitted effect generation.
+                }
+                downstream.Consume(host);
+                barrier(host.color.Get(),read,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                D3D12_TEXTURE_COPY_LOCATION src{host.color.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                D3D12_TEXTURE_COPY_LOCATION dst{host.readback.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+                dst.PlacedFootprint=host.footprint;
+                host.list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+                if(applied && !delayed) {
+                    ComPtr<ID3D12Fence> blocker; Hr(host.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&blocker)));
+                    Hr(host.queue->Wait(blocker.Get(),1)); host.Submit(false);
+                    Hr(altAllocator->Reset()); Hr(altList->Reset(altAllocator.Get(),nullptr)); HoYoShade::ExternalState::Reset(altList.Get(),nullptr);
+                    Check(!HoYoShade::ExternalState::InputReadState(altList.Get(),host.color.Get()),"reset list cannot inherit input state");
+                    const bool changed=HoYoShade::RecordExternalBeforeSr(altList.Get(),input);
+                    Hr(blocker->Signal(1)); Wait(host.done.Get(),host.serial); Hr(altList->Close());
+                    Check(!changed,"pending game queue protects runtime from a second recording"); delayed=true;
+                } else host.Submit();
+                downstream.Verify(host,frame);
+                if(applied && !replayed) {
+                    ComPtr<ID3D12CommandQueue> other;
+                    const D3D12_COMMAND_QUEUE_DESC desc{}; Hr(host.device->CreateCommandQueue(&desc,IID_PPV_ARGS(&other)));
+                    ComPtr<ID3D12CommandList> alias; alias.Attach(new ListAlias(host.list.Get()));
+                    ComPtr<ID3D12CommandList> unrelated; unrelated.Attach(new ListAlias(altList.Get()));
+                    ID3D12CommandList* wrong[]{unrelated.Get()};
+                    Check(!HoYoShade::ExternalBatch::Submissions().Begin(other.Get(),1,wrong),"same device does not identify a recording");
+                    ID3D12CommandList* forwarded[]{unrelated.Get(),alias.Get()};
+                    auto tail=HoYoShade::ExternalBatch::Submissions().Begin(other.Get(),2,forwarded);
+                    Check(tail && !tail->Complete(),"completed queue retains executable generation for replay");
+                    ID3D12CommandList* actual[]{altList.Get(),host.list.Get()};
+                    ComPtr<ID3D12Fence> replayGate; Hr(host.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&replayGate)));
+                    Hr(other->Wait(replayGate.Get(),1)); other->ExecuteCommandLists(2,actual); tail->Submitted(other.Get());
+                    Hr(other->Signal(host.done.Get(),++host.serial));
+                    Hr(host.list->Reset(altAllocator.Get(),nullptr)); HoYoShade::ExternalState::Reset(alias.Get(),nullptr);
+                    Hr(host.list->Close()); alias.Reset();
+                    const bool pendingAfterReset=!tail->Complete();
+                    Hr(replayGate->Signal(1)); Wait(host.done.Get(),host.serial);
+                    Check(pendingAfterReset && tail->Complete(),"alias Reset closes replay only after the second queue fence completes");
+                    downstream.Verify(host,frame);
+                    replayed=true;
+                    Check(managedRuntime!=nullptr,"live external runtime");
+                    managedRuntime->reload_effect_next_frame(nullptr); reloaded=true;
+                }
+                if(applied) {
+                    if(externalMxao) Check(host.MxaoDarkenedPixels(128)>0,"external MXAO shades source input");
+                    else {
+                        unsigned char* pixels=nullptr; Hr(host.readback->Map(0,nullptr,reinterpret_cast<void**>(&pixels)));
+                        for(UINT y=0;y<Height;++y) for(UINT x=0;x<Width;++x) {
+                            const auto sy=flip ? Height-1-y : y;
+                            const unsigned expected=(((x<Width/3)!=(sy<Height/2))!=bool(frame&1)) ? 64 : 191;
+                            if(pixels[y*host.footprint.Footprint.RowPitch+4*x]!=expected) std::fprintf(stderr,"first mismatch frame=%u xy=%u,%u actual=%u expected=%u\n",frame,x,y,pixels[y*host.footprint.Footprint.RowPitch+4*x],expected);
+                            Check(pixels[y*host.footprint.Footprint.RowPitch+4*x]==expected,"external depth and orientation");
+                        }
+                        host.readback->Unmap(0,nullptr);
+                    }
+                    ++succeeded;
+                } else if(frame%40==0) std::printf("external pending frame=%u\n",frame);
+                Sleep(8);
+            }
+            Check(succeeded==targetFrames && discarded && disabled && replayed && reloaded && delayed,"owner rotation, discard, disabled frame and replay complete");
+            host.Begin(); Hr(host.list->Close());
+            ComPtr<ID3D12GraphicsCommandList> abandoned;
+            Hr(host.device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,host.allocator.Get(),nullptr,IID_PPV_ARGS(&abandoned)));
+            Check(HoYoShade::ExternalState::Blocked(abandoned.Get())==HoYoShade::Reason::ExternalResetPending,"new list needs an observed Reset");
+            if (!externalMxao) {
+                namespace E = HoYoShade::Editor;
+                HoYoShade::ExternalSrInput input{host.color.Get(),host.depth[0].Get(),0,0,0,0,Width,Height,true,false,19};
+                const auto await = [&](HoYoShade::Reason reason) {
+                    const auto deadline = GetTickCount64()+8000;
+                    do {
+                        (void)E::Read();
+                        Check(!HoYoShade::RecordExternalBeforeSr(abandoned.Get(),input),"untouched game list while waiting or inactive");
+                        const auto latest = HoYoShade::ReadStatus().latest;
+                        const auto edit = E::Read();
+                        if (latest.reason==reason && edit.view && !edit.busy) return edit.view;
+                        Sleep(8);
+                    } while (GetTickCount64()<deadline);
+                    throw std::runtime_error(HoYoShade::Text(reason));
+                };
+                const auto toggle = [&](const auto& view, bool enabled) {
+                    Check(E::Request({E::Action::Toggle,view->lifetime,view->topology,"DepthProbe.fx","DepthProbe",{}, {},0,enabled}),
+                        "editor accepts last technique toggle");
+                };
+                toggle(await(HoYoShade::Reason::ExternalResetPending),false);
+                toggle(await(HoYoShade::Reason::EffectsInactive),true);
+                await(HoYoShade::Reason::ExternalResetPending);
+            }
+            Hr(abandoned->Close()); Hr(abandoned->Reset(host.allocator.Get(),nullptr));
+            HoYoShade::ExternalState::ResetNative(abandoned.Get(),nullptr);
+            Check(HoYoShade::ExternalState::Ready(abandoned.Get()),"abandoned list has a lifetime watch");
+            D3D12_RESOURCE_BARRIER transition{};
+            transition.Transition={host.color.Get(),0,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            abandoned->ResourceBarrier(1,&transition);
+            Check(HoYoShade::ExternalState::InputReadState(abandoned.Get(),host.color.Get())==transition.Transition.StateAfter,
+                  "only observed subresource zero supplies an input state");
+            D3D12_HEAP_PROPERTIES heap{}; heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+            auto scratchDesc=host.color->GetDesc();
+            ComPtr<ID3D12Resource> transient;
+            Hr(host.device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&scratchDesc,
+                D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&transient)));
+            D3D12_RESOURCE_BARRIER churn{};
+            churn.Transition={transient.Get(),0,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_GENERIC_READ};
+            for (unsigned round=0;round<12;++round) {
+                abandoned->ResourceBarrier(1,&churn);
+                Check(HoYoShade::ExternalState::InputReadState(abandoned.Get(),transient.Get())==D3D12_RESOURCE_STATE_GENERIC_READ,
+                      "remember the complete generic read state");
+                std::swap(churn.Transition.StateBefore,churn.Transition.StateAfter);
+                abandoned->ResourceBarrier(1,&churn);
+                std::swap(churn.Transition.StateBefore,churn.Transition.StateAfter);
+            }
+            Check(HoYoShade::ExternalState::InputReadState(abandoned.Get(),host.color.Get())==transition.Transition.StateAfter,
+                  "temporary read states reuse empty slots without evicting a live input");
+            std::swap(transition.Transition.StateBefore,transition.Transition.StateAfter);
+            transition.Flags=D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+            abandoned->ResourceBarrier(1,&transition);
+            Check(!HoYoShade::ExternalState::InputReadState(abandoned.Get(),host.color.Get()),"open split barrier invalidates input evidence");
+            transition.Flags=D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
+            abandoned->ResourceBarrier(1,&transition);
+            Check(HoYoShade::ExternalState::InputReadState(abandoned.Get(),host.color.Get())==D3D12_RESOURCE_STATE_COPY_SOURCE,"completed split yields its exact read state");
+            const D3D12_RESOURCE_DESC predicateDesc{D3D12_RESOURCE_DIMENSION_BUFFER,0,sizeof(UINT64),1,1,1,
+                DXGI_FORMAT_UNKNOWN,{1,0},D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+            ComPtr<ID3D12Resource> predicate;
+            Hr(host.device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&predicateDesc,
+                D3D12_RESOURCE_STATE_PREDICATION,nullptr,IID_PPV_ARGS(&predicate)));
+            unsigned blocker = 0;
+            abandoned->SetPredication(predicate.Get(),0,D3D12_PREDICATION_OP_EQUAL_ZERO);
+            Check(HoYoShade::ExternalState::Blocked(abandoned.Get(),&blocker)==HoYoShade::Reason::ExternalBindingsUnknown && blocker==55,
+                  "active predication blocks the external stage and identifies the setter");
+            bool recorded = false;
+            const auto record = [](ID3D12GraphicsCommandList *, void *context) {
+                return *static_cast<bool *>(context) = true;
+            };
+            Check(!HoYoShade::ExternalState::WithRestoredState(abandoned.Get(),record,&recorded) && !recorded,
+                  "active predication keeps the external recorder untouched");
+            abandoned->SetPredication(nullptr,0,D3D12_PREDICATION_OP_EQUAL_ZERO);
+            Check(!HoYoShade::ExternalState::Blocked(abandoned.Get(),&blocker) && !blocker &&
+                      HoYoShade::ExternalState::InputReadState(abandoned.Get(),host.color.Get())==D3D12_RESOURCE_STATE_COPY_SOURCE,
+                  "explicit predication clear reopens admission without losing exact input evidence");
+            Check(HoYoShade::ExternalState::WithRestoredState(abandoned.Get(),record,&recorded) && recorded,
+                  "cleared predication allows restoration-wrapped recording");
+            ComPtr<ID3D12CommandAllocator> bundleAllocator;
+            ComPtr<ID3D12GraphicsCommandList> bundle;
+            Hr(host.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE,IID_PPV_ARGS(&bundleAllocator)));
+            Hr(host.device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_BUNDLE,bundleAllocator.Get(),nullptr,IID_PPV_ARGS(&bundle)));
+            Hr(bundle->Close());
+            abandoned->ExecuteBundle(bundle.Get());
+            abandoned->SetPredication(nullptr,0,D3D12_PREDICATION_OP_EQUAL_ZERO);
+            Check(HoYoShade::ExternalState::Blocked(abandoned.Get(),&blocker)==HoYoShade::Reason::ExternalBindingsUnknown && blocker==27,
+                  "clearing predication does not erase the first unknown binding mutation");
+            auto unused=std::make_shared<HoYoShade::ExternalBatch::Recording>(abandoned.Get());
+            Check(HoYoShade::ExternalBatch::Submissions().Arm(unused),"arm unsubmitted recording");
+            ComPtr<ID3D12CommandList> temporary; temporary.Attach(new ListAlias(abandoned.Get()));
+            temporary.Reset(); Check(!unused->Complete(),"dropping the caller alias does not retire the generation");
+            Hr(abandoned->Close());
+            Check(!unused->Complete(),"Close leaves the generation replayable");
+            {
+                using namespace HoYoShade::ExternalBatch;
+                Monitor monitor;
+                auto lost = std::make_shared<Recording>(abandoned.Get());
+                Check(monitor.Arm(lost),"arm test monitor");
+                auto *alias = new ListAlias(host.list.Get());
+                ComPtr<ID3D12CommandList> aliasOwner;
+                aliasOwner.Attach(alias);
+                ID3D12CommandList *batch[]{alias, abandoned.Get()};
+                auto reserved = monitor.Begin(host.queue.Get(), 2, batch);
+                Check(reserved == lost && !alias->identityQueries,"native batch match avoids querying preceding wrappers");
+                Check(lost->State() == Progress::Lost,"missing preparation quarantines submission");
+                monitor.Reset(abandoned.Get());
+                bool sealed = true;
+                Check(lost->State(&sealed) == Progress::Lost && !sealed,"reset does not seal an in-flight reservation");
+                Check(!monitor.Arm(unused),"lost reservation blocks replacement");
+                reserved->Submitted(nullptr);
+                Check(!monitor.Begin(host.queue.Get(), 1, batch) && !alias->identityQueries,"sealed lost monitor bypasses wrapper QI");
+                Check(!monitor.Arm(unused) && lost->State() == Progress::Lost,"lost generation is never collectible or replaceable");
+            }
+            abandoned.Reset();
+            Check(unused->Complete() && !unused->Executed(),"native list destruction closes an unsubmitted generation");
+            HoYoShade::CoreApi apiBridge{};
+            apiBridge.accepted=true;
+            apiBridge.registerAddon=Export<HoYoShade::CoreApi::RegisterAddon>(core,"ReShadeRegisterAddon");
+            apiBridge.unregisterAddon=Export<HoYoShade::CoreApi::UnregisterAddon>(core,"ReShadeUnregisterAddon");
+            apiBridge.registerEvent=subscribe;
+            apiBridge.unregisterEvent=Export<HoYoShade::CoreApi::UnregisterEvent>(core,"ReShadeUnregisterEvent");
+            HoYoShade::OwnedRuntime::Binding stale{};
+            stale.owner=19; stale.device=host.device.Get(); stale.queue=host.queue.Get(); stale.factory=host.factory.Get();
+            stale.width=Width; stale.height=Height; stale.format=DXGI_FORMAT_R8G8B8A8_UNORM; stale.configPathUtf8="ReShade.ini";
+            for(auto generation : {uint64_t{1},UINT64_MAX}) {
+                if(externalMxao && generation==1) continue;
+                stale.generation=generation;
+                HoYoShade::OwnedRuntime::Lease rejected;
+                Check(HoYoShade::OwnedRuntime::AcquireForRender(stale,core,apiBridge,rejected)==HoYoShade::OwnedRuntime::Status::StaleGeneration && !rejected,
+                    "delayed or unannounced generation cannot acquire a recycled owner");
+            }
+            if(host.info) for(UINT64 i=0;i<host.info->GetNumStoredMessages();++i) {
+                SIZE_T size=0; Hr(host.info->GetMessage(i,nullptr,&size)); std::vector<unsigned char> storage(size);
+                auto* m=reinterpret_cast<D3D12_MESSAGE*>(storage.data()); Hr(host.info->GetMessage(i,m,&size));
+                if(m->Severity<=D3D12_MESSAGE_SEVERITY_ERROR) std::fprintf(stderr,"D3D12 %s\n",m->pDescription);
+                Check(m->Severity>D3D12_MESSAGE_SEVERITY_ERROR,"external D3D12 validation");
+            }
+            std::printf("PASS external BeforeSR mxao=%u frames=%u checks=%u\n",externalMxao,succeeded,checks);
+            return 0;
+        }
         host.partialInput = partialInput;
         host.reversedInput = reversedInput;
         if (typelessInput && !host.useDepth) host.alpha = 91;
@@ -934,6 +1215,13 @@ int main(int argc, char** argv) {
                     if (singleDepth) host.CheckDepthPixels(true);
                 }
                 if (singleDepth) {
+                    for (bool flipped : {true, false}) {
+                        HoYoShade::Testing::filterDepthFlipY = flipped;
+                        host.Upload();
+                        const auto result = host.Filter(flipped ? 200 : 201);
+                        Check(result.depthAvailable && result.EffectsExecuted(), "filter flip toggle keeps current depth");
+                        host.CheckDepthPixels(host.reversedInput, flipped);
+                    }
                     const auto beforeReload = managedReloads;
                     host.reversedInput = !host.reversedInput;
                     managedRuntime->set_preprocessor_definition("RESHADE_DEPTH_INPUT_IS_REVERSED", host.reversedInput ? "1" : "0");

@@ -5,8 +5,8 @@
 template<class... Args> static void LOG_INFO(const char*, const Args&...) noexcept {}
 #endif
 #include "ZzmiDx12.h"
+#include <mods/MiAuthorization.h>
 #include "ZzmiRecording.h"
-#include "ZzmiBuiltin.h"
 #include "ZzmiCapture.h"
 #include "ZzmiCpuTiming.h"
 #include "ZzmiOverlay.h"
@@ -125,7 +125,6 @@ struct Runtime
     std::string overlayDiagnostic;
     CaptureWindow capture;
     CpuTiming cpu;
-    UINT64 cardSample = 0;
     std::atomic<CaptureSink> captureSink{nullptr};
     std::atomic<bool> takesKeys{false}, needsFlush{false};
     std::atomic<bool> enabled{false};
@@ -501,8 +500,7 @@ template<bool Graphics> void STDMETHODCALLTYPE Root(List* list, ID3D12RootSignat
         }
         else
         {
-            if (!mat.computeKnown || signature != mat.compute) mat.computeSet = 0;
-            mat.computeKnown = true; mat.compute = signature;
+            mat.BindComputeRoot(signature);
             mat.skinRoot = Tagged(signature, SkinRootId);
         }
     });
@@ -716,7 +714,7 @@ void Invalidate(List* list) noexcept
 void STDMETHODCALLTYPE Clear(List* list, ID3D12PipelineState* pso)
 {
     clear(list,pso);
-    if (Tracking()) if (auto rec = Record::Get(list,RecordingId)) { rec->value.Invalidate(); BindPipeline(rec->value,pso); }
+    if (Tracking()) if (auto rec = Record::Get(list,RecordingId)) { rec->value.Invalidate(true); BindPipeline(rec->value,pso); }
 }
 void STDMETHODCALLTYPE Bundle(List* list, List* bundle) { executeBundle(list, bundle); Invalidate(list); }
 void STDMETHODCALLTYPE Topology(List* list, D3D_PRIMITIVE_TOPOLOGY value)
@@ -1353,7 +1351,9 @@ List* OpenPreparation(Runtime& data, ID3D12Device* device, std::shared_ptr<SkinP
     return preparation->list.Get();
 }
 
-std::shared_ptr<SkinPreparation> SnapshotPalettes(Runtime& data, const MeshPackage& mesh, UINT64 listSerial)
+using SkinTransitions = std::vector<std::pair<std::shared_ptr<PooledSkinBuffer>, D3D12_RESOURCE_STATES>>;
+
+std::shared_ptr<SkinPreparation> SnapshotPalettes(Runtime& data, const MeshPackage& mesh, UINT64 listSerial, SkinTransitions& transitions)
 {
     std::shared_ptr<SkinPreparation> preparation;
     for (auto& [serial, pose] : data.playback.poses)
@@ -1383,14 +1383,14 @@ std::shared_ptr<SkinPreparation> SnapshotPalettes(Runtime& data, const MeshPacka
         const auto ready = CD3DX12_RESOURCE_BARRIER::Transition(snapshot->resource.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         list->ResourceBarrier(1, &ready);
-        snapshot->state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        transitions.emplace_back(snapshot, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         pose.snapshot = std::move(snapshot);
     }
     return preparation;
 }
 
 std::optional<std::vector<SkinPacket::Streams>> PreparePose(Runtime& data, const MeshPackage& mesh, const SkinPacket& packet,
-    UINT64 listSerial, std::shared_ptr<SkinPreparation>& preparation, const char*& outcome)
+    UINT64 listSerial, std::shared_ptr<SkinPreparation>& preparation, const char*& outcome, SkinTransitions& transitions)
 {
     outcome = "draw-owner";
     const auto source = packet.source.lock();
@@ -1450,7 +1450,7 @@ std::optional<std::vector<SkinPacket::Streams>> PreparePose(Runtime& data, const
             const auto ready = CD3DX12_RESOURCE_BARRIER::Transition(posed->buffer->resource.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                                  D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
             list->ResourceBarrier(1, &ready);
-            posed->buffer->state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+            transitions.emplace_back(posed->buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
             stream = std::move(posed);
         }
         return stream;
@@ -1464,6 +1464,7 @@ std::optional<std::vector<SkinPacket::Streams>> PreparePose(Runtime& data, const
 
 struct SkinSubmission
 {
+    SkinTransitions transitions;
     std::vector<ID3D12CommandList*> lists;
     UINT producers = 0, snapshots = 0, replacements = 0, textured = 0, hidden = 0;
 };
@@ -1522,7 +1523,7 @@ SkinSubmission PrepareSkinLists(ID3D12CommandQueue* queue, UINT count, ID3D12Com
                             outcome = "material-refresh";
                         }
                         else
-                            streams = PreparePose(data, *mesh, *packet, listSerial, preparation, outcome);
+                            streams = PreparePose(data, *mesh, *packet, listSerial, preparation, outcome, submitted.transitions);
                     }
                     if (sourceQueue)
                         readyByVertexBuffer.try_emplace(packet->sourceSerial, true).first->second &= streams.has_value();
@@ -1541,7 +1542,7 @@ SkinSubmission PrepareSkinLists(ID3D12CommandQueue* queue, UINT count, ID3D12Com
             }
             std::shared_ptr<SkinPreparation> snapshot;
             if (sawProducer)
-                snapshot = SnapshotPalettes(data, *mesh, listSerial);
+                snapshot = SnapshotPalettes(data, *mesh, listSerial, submitted.transitions);
             if ((preparation || snapshot) && submissions.empty())
             {
                 submissions.reserve(size_t(count) + 2);
@@ -1613,6 +1614,7 @@ SkinSubmission PrepareSkinLists(ID3D12CommandQueue* queue, UINT count, ID3D12Com
                         if (const auto packet = recorded->lock()) packet->Fallback();
         playback.Write(0);
         submissions.clear();
+        submitted.transitions.clear();
         submitted.snapshots = submitted.replacements = submitted.textured = submitted.hidden = 0;
     }
     return submitted;
@@ -1673,7 +1675,11 @@ void STDMETHODCALLTYPE Execute(ID3D12CommandQueue* queue, UINT count, ID3D12Comm
         submitted = PrepareSkinLists(queue, count, lists, ticket, mesh);
         prepare.Finish();
         driverStart = now();
-        if (submitted.lists.size() > count) execute(static_cast<UINT>(submitted.lists.size()), submitted.lists.data());
+        if (submitted.lists.size() > count)
+        {
+            execute(static_cast<UINT>(submitted.lists.size()), submitted.lists.data());
+            for (const auto& [buffer, state] : submitted.transitions) buffer->state = state;
+        }
         else execute(count, lists);
         executed = now();
     }
@@ -1845,8 +1851,14 @@ void Configure(const gimi::runtime::Selection& selection)
 {
     auto& data = Data();
     std::lock_guard lock(data.requestMutex);
+    if (!selection.enabled)
+    {
+        requested.store(false);
+        data.enabled.store(false);
+        data.skinActive.store(false);
+        data.takesKeys.store(false);
+    }
     data.selection = selection; ++data.revision;
-    data.cardSample = 0; data.status.card = Status::Card::None;
     data.skinActive.store(false);
     data.capture.Cancel();
     data.enabled.store(false); data.mesh.store({});
@@ -1858,6 +1870,7 @@ void Configure(const gimi::runtime::Selection& selection)
 
 bool NeedsPresent() noexcept
 {
+    gimi::runtime::CheckAuthorizationAtPresent();
     return requested.load(std::memory_order_relaxed) || (everRequested.load(std::memory_order_relaxed) &&
         (Data().needsFlush.load() || Data().retirement.outstanding.load() || Data().overlay.Pending() || MaterialUpload::Pending()));
 }
@@ -1866,7 +1879,7 @@ bool RequestCapture(UINT indexCount) noexcept
 {
     auto& data = Data(); std::lock_guard lock(data.requestMutex);
     if (!data.selection.enabled || !data.capture.Request(indexCount)) return false;
-    data.cardSample = 0; data.status.card = Status::Card::None; return true;
+    return true;
 }
 CaptureReport ObserveCapture() noexcept { return Data().capture.Report(); }
 bool SetDrawHidden(UINT64 sequence, unsigned row, bool hide) noexcept
@@ -1941,37 +1954,12 @@ void Present(ID3D12Device* device, ID3D12CommandQueue* queue, HWND sourceWindow)
         {
             data.scratchPool->Clear();
             data.capture.DeviceChanged();
-            std::lock_guard lock(data.requestMutex);
-            data.cardSample = 0; data.status.card = Status::Card::None;
         }
-        const auto finishing = data.capture.Active();
         if (const auto token = data.capture.Boundary(device, data.captureSink.load()))
         {
             const bool covered = requested.load() && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
                 ((data.owner.Get() == device && data.enabled.load()) || Install(device, queue));
             data.capture.Begin(token, covered ? device : nullptr);
-            if (!covered)
-            {
-                std::lock_guard lock(data.requestMutex);
-                if (data.cardSample == token) { data.cardSample = 0; data.status.card = Status::Card::NoMatch; }
-            }
-        }
-        if (finishing)
-        {
-            std::lock_guard lock(data.requestMutex);
-            if (data.cardSample == finishing)
-            {
-                data.cardSample = 0;
-                const auto mesh = data.mesh.load();
-                const auto variant = mesh ? mesh->variant.load() : nullptr;
-                bool bound = false;
-                if (variant && variant->parts.size() == 1 && variant->parts.begin()->second.size() == 1)
-                {
-                    const auto& rule = variant->parts.begin()->second.front().match;
-                    bound = data.capture.BindCard(finishing, static_cast<UINT>(rule.hash), rule.firstIndex, rule.indexCount, rule.originalPasses);
-                }
-                data.status.card = bound ? Status::Card::Bound : Status::Card::NoMatch;
-            }
         }
         gimi::runtime::Selection selection;
         bool reuse;
@@ -2029,7 +2017,6 @@ void Present(ID3D12Device* device, ID3D12CommandQueue* queue, HWND sourceWindow)
             if (!data.preparing)
             {
                 data.preparing = data.prepareLane.Submit([choice = std::move(selection)]() mutable -> Prepared {
-                    if (choice == PhoenixCardSelection()) return MeshSession::Prepare({}, true);
                     gimi::RepairSelectionPaths(choice, gimi::runtime::Game::ZenlessZoneZero, gimi::HostGraphicsApi::Dx12);
                     gimi::LoadRequest request;
                     if (const char* error = gimi::MakeSelectionLoadRequest(choice, gimi::HostGraphicsApi::Dx12, request))
@@ -2096,17 +2083,6 @@ void Present(ID3D12Device* device, ID3D12CommandQueue* queue, HWND sourceWindow)
             data.takesKeys.store(next->HasKeys()); data.mesh.store(next->Package());
             data.skinActive.store(!!next->Package()->skinning); data.session = std::move(next);
             data.needsFlush.store(true); data.enabled.store(data.status.ready);
-            if (data.selection == PhoenixCardSelection() && data.status.ready)
-            {
-                data.status.card = Status::Card::NoMatch;
-                const auto variant = data.session->Package()->variant.load();
-                if (variant && variant->parts.size() == 1 && variant->parts.begin()->second.size() == 1 &&
-                    data.capture.Request(variant->parts.begin()->second.front().match.indexCount))
-                {
-                    data.cardSample = data.capture.Report().sequence;
-                    data.status.card = Status::Card::Sampling;
-                }
-            }
         }
         if (packageRequested && (!data.session || data.status.ready)) LogPackageLoad(data);
     }
@@ -2246,11 +2222,6 @@ Status Observe()
     auto& data = Data(); std::lock_guard lock(data.requestMutex);
     auto status = data.status; status.recorded = data.recorded.load(); status.materialMisses = data.materialMisses.load();
     status.posedDraws = data.posedDraws.load();
-    if (status.card == Status::Card::Bound)
-    {
-        const auto preview = data.capture.Preview();
-        if (!preview || preview->mode != DrawPreview::Mode::OriginalRanges || preview->view.source.expired()) status.card = Status::Card::NoMatch;
-    }
     status.submitted = data.retirement.submitted.load(); status.completed = data.retirement.completed.load();
     status.retirementSignals = data.retirement.signals.load();
     status.retainedEpochs = data.retirement.outstanding.load();

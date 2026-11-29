@@ -4,12 +4,17 @@ param(
     [string]$DevCmd = 'D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat',
     [string]$Python = 'D:/APPS/conda/python.exe',
     [string[]]$SuiteName = @(),
+    [ValidateSet('All', 'Changed', 'Core', 'FG', 'MI', 'Menu', 'NR', 'Interop', 'Runtime', 'TAA', 'ZZMI')]
+    [string[]]$Scope = @('All'),
+    [switch]$Fast,
+    [int]$MaxParallel = 8,
     [switch]$SkipSharedRegression
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+if ($MaxParallel -lt 1) { $MaxParallel = 1 }
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $output = Join-Path $root 'build/common-core-tests'
 $null = [IO.Directory]::CreateDirectory($output)
@@ -18,6 +23,20 @@ $streamline = Join-Path $root 'external/streamline'
 $include = Join-Path $root 'OptiScaler/include'
 $simpleini = Join-Path $root 'external/simpleini'
 $env:VSLANG = '1033'
+
+# Import MSVC x64 build environment once per run instead of spawning VsDevCmd.bat per suite.
+if (!(Get-Command cl.exe -ErrorAction SilentlyContinue) -or !$env:INCLUDE -or !$env:LIB) {
+    $vsEnvLines = & cmd.exe /d /s /c ('call "{0}" -no_logo -arch=x64 -host_arch=x64 >nul && set' -f $DevCmd)
+    if ($LASTEXITCODE -ne 0) { throw "Failed to initialize VS build environment from $DevCmd" }
+    foreach ($line in $vsEnvLines) {
+        $eq = $line.IndexOf('=')
+        if ($eq -gt 0) {
+            $k = $line.Substring(0, $eq)
+            $v = $line.Substring($eq + 1)
+            [Environment]::SetEnvironmentVariable($k, $v, 'Process')
+        }
+    }
+}
 $suites = @(
     @{ Name = 'ZzmiDx12MeshWarp'; Source = 'OptiScaler/mods/zzmi/tests/mesh_warp.cpp'; AdditionalSource = @('OptiScaler/mods/zzmi/tests/pipeline_slots.cpp','OptiScaler/mods/zzmi/ZzmiDx12.cpp','OptiScaler/mods/zzmi/ZzmiMesh.cpp','OptiScaler/mods/zzmi/ZzmiOverlay.cpp','OptiScaler/mods/zzmi/ZzmiMaterial.cpp','OptiScaler/mods/zzmi/ZzmiVertexContract.cpp','OptiScaler/mods/gimi/GimiDds.cpp','OptiScaler/mods/gimi/GimiPlan.cpp','OptiScaler/mods/gimi/GimiConfig.cpp','OptiScaler/mods/gimi/GimiHostConfig.cpp','OptiScaler/mods/gimi/GimiIdentity.cpp','OptiScaler/mods/gimi/GimiFormats.cpp','OptiScaler/mods/gimi/GimiCommands.cpp','OptiScaler/mods/gimi/GimiUserState.cpp'); CompilerFlags = '/fp:precise /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING'; Libraries = ('user32.lib d3d12.lib dxgi.lib d3dcompiler.lib "{0}"' -f (Join-Path $root 'OptiScaler/library/detours/detours.lib')) },
     @{ Name = 'MiKeyInput'; Source = 'OptiScaler/mods/gimi/tests/key_input.cpp'; AdditionalSource = @('OptiScaler/mods/gimi/GimiConfig.cpp', 'OptiScaler/mods/gimi/GimiHostConfig.cpp', 'OptiScaler/mods/gimi/GimiPlan.cpp', 'OptiScaler/mods/gimi/GimiCommands.cpp'); Optimization = '/O2'; CompilerFlags = '/fp:precise /D_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING'; CheckNoWindowsHeaders = $true },
@@ -36,6 +55,7 @@ $suites = @(
     @{ Name = 'Dx11ShaderOwnership'; Source = 'OptiScaler/upscalers/tests/upstream-absorption/ShaderOwnershipTests.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d11.lib' },
     @{ Name = 'PresentQueue'; Source = 'OptiScaler/menu/tests/PresentQueueTests.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'DlssgGameInterface'; Source = 'OptiScaler/framegen/dlssg/tests/DlssgGameInterfaceTests.cpp' },
+    @{ Name = 'DlssgStartup'; Source = 'OptiScaler/framegen/dlssg/tests/StreamlineStartupTests.cpp' },
     @{ Name = 'FactoryHookTarget'; Source = 'OptiScaler/hooks/tests/FactoryHookTargetTests.cpp'; Libraries = 'dxgi.lib' },
     @{ Name = 'TaaSourceOutput'; Source = 'OptiScaler/inputs/taa/tests/TaaSourceOutputTests.cpp' },
     @{ Name = 'TaaFrameTiming'; Source = 'OptiScaler/inputs/taa/tests/TaaFrameTimingTests.cpp' },
@@ -53,11 +73,17 @@ $suites = @(
     @{ Name = 'FrameLimitTimer'; Source = 'OptiScaler/runtime/tests/FrameLimitTimerTests.cpp' },
     @{ Name = 'NrVitSplit'; Source = 'OptiScaler/dlssnr/tests/nr_vit_split.cpp' },
     @{ Name = 'DlssPresetMenu'; Source = 'OptiScaler/menu/tests/DlssPresetMenuTests.cpp' },
+    @{ Name = 'NrPresentFb16Status'; Source = 'OptiScaler/menu/tests/NrPresentFb16StatusTests.cpp'; CompilerFlags = '/utf-8' },
+    @{ Name = 'NrCaptureCountdown'; Source = 'OptiScaler/menu/tests/NrCaptureCountdownTests.cpp' },
     @{ Name = 'LookControls'; Source = 'OptiScaler/menu/tests/look-controls/fixture.cpp'; StubInclude = 'build/common-core-tests' },
     @{ Name = 'NrColourTransaction'; Source = 'OptiScaler/shaders/dlssnr/tests/colour-transaction/fixture.cpp'; StubInclude = 'build/common-core-tests' },
     @{ Name = 'NrColourEncoding'; Source = 'OptiScaler/shaders/dlssnr/tests/NrColourEncodingTests.cpp' },
     @{ Name = 'NrDeferredContract'; Source = 'OptiScaler/shaders/dlssnr/tests/deferred-contract/fixture.cpp'; StubInclude = 'build/common-core-tests' },
     @{ Name = 'NrPresentationOutputWarp'; Source = 'OptiScaler/runtime/tests/NrPresentationOutputWarpTests.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
+    @{ Name = 'NrFinishedResidualWarp'; Source = 'OptiScaler/runtime/tests/NrFinishedResidualWarpTests.cpp'; Libraries = 'd3d11.lib d3dcompiler.lib'; ShaderArgument = 'OptiScaler/shaders/dlssnr/precompile/dlssnr_finished_residual.hlsl' },
+    @{ Name = 'NrFinishedResidualPolicy'; Source = 'OptiScaler/runtime/tests/ZzzFinishedResidualPolicyTests.cpp' },
+    @{ Name = 'NrBridgeSourceBindings'; Source = 'OptiScaler/runtime/tests/NrBridgeSourceBindingsTests.cpp' },
+    @{ Name = 'NrCompactSourceWarp'; Source = 'OptiScaler/runtime/tests/NrCompactSourceWarpTests.cpp'; Libraries = 'd3d11.lib d3dcompiler.lib'; ShaderArgument = 'OptiScaler/shaders/dlssnr/precompile/dlssnr_detail_reuse.hlsl' },
     @{ Name = 'SwapchainHookBoundary'; Source = 'OptiScaler/wrapped/tests/SwapchainHookBoundaryTests.cpp' },
     @{ Name = 'ProviderOutputLifecycle'; Source = 'OptiScaler/wrapped/tests/ProviderOutputLifecycleTests.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d12.lib dxgi.lib user32.lib' },
     @{ Name = 'NrEvaluateGuides'; Source = 'OptiScaler/runtime/tests/NrEvaluateGuidesTests.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
@@ -110,6 +136,7 @@ $suites = @(
     @{ Name = 'CpuIndexBounds'; Source = 'OptiScaler/runtime/tests/CpuIndexBoundsTests.cpp' },
     @{ Name = 'HookCpuTiming'; Source = 'OptiScaler/runtime/tests/HookCpuTimingTests.cpp'; AdditionalSource = 'OptiScaler/runtime/HookCpuTiming.cpp' },
     @{ Name = 'PipelineTiming'; Source = 'OptiScaler/runtime/tests/PipelineTimingTests.cpp' },
+    @{ Name = 'HoYoShadeFilterTimingWarp'; Source = 'OptiScaler/runtime/tests/HoYoShadeFilterTimingWarpTests.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'DeferredDestroy'; Source = 'OptiScaler/runtime/tests/DeferredDestroyTests.cpp' },
     @{ Name = 'HookTimingPublication'; Source = 'OptiScaler/runtime/tests/HookTimingPublicationTests.cpp'; AdditionalSource = 'OptiScaler/runtime/HookCpuTiming.cpp' },
     @{ Name = 'Dx11SharedRead'; Source = 'OptiScaler/runtime/tests/Dx11SharedReadTests.cpp'; Libraries = 'd3d11.lib d3d12.lib dxgi.lib' },
@@ -129,11 +156,62 @@ $suites = @(
 )
 
 $SuiteName = @($SuiteName | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$Scope = @($Scope | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+
+function Resolve-SuiteDomain([hashtable]$s) {
+    $src = $s.Source.Replace('\', '/')
+    if ($src -like 'OptiScaler/mods/zzmi/*') { return 'ZZMI' }
+    if ($src -like 'OptiScaler/mods/gimi/*') { return 'MI' }
+    if ($src -like 'OptiScaler/framegen/*' -or $src -like 'OptiScaler/hooks/*' -or $s.Name -match 'Dlssg|Fg|Reflex|StarRail') { return 'FG' }
+    if ($src -like 'OptiScaler/menu/*') { return 'Menu' }
+    if ($src -like 'OptiScaler/dlssnr/*' -or $src -like 'OptiScaler/shaders/dlssnr/*' -or $s.Name -match '^Nr|Nvfp4|Guide') { return 'NR' }
+    if ($src -like 'OptiScaler/with_dx12/*' -or $src -like 'OptiScaler/wrapped/*' -or $s.Name -match 'Interop|Swapchain|Dx11OutputCopy') { return 'Interop' }
+    if ($src -like 'OptiScaler/inputs/taa/*') { return 'TAA' }
+    return 'Runtime'
+}
+
 if ($SuiteName.Count) {
     $unknown = @($SuiteName | Where-Object { $_ -notin $suites.Name })
     if ($unknown.Count) { throw "Unknown CPU suite: $($unknown -join ', ')" }
     $suites = @($suites | Where-Object { $_.Name -in $SuiteName })
+} elseif ($Scope.Count -and ('All' -notin $Scope)) {
+    $selectedDomains = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($sc in $Scope) {
+        if ($sc -eq 'Changed') {
+            $changedFiles = @(& git -C $root status --porcelain | ForEach-Object { if ($_.Length -gt 3) { $_.Substring(3).Trim() } })
+            foreach ($cf in $changedFiles) {
+                $p = $cf.Replace('\', '/')
+                if ($p -like 'OptiScaler/mods/zzmi/*') { $null = $selectedDomains.Add('ZZMI') }
+                elseif ($p -like 'OptiScaler/mods/gimi/*') { $null = $selectedDomains.Add('MI') }
+                elseif ($p -like 'OptiScaler/framegen/*' -or $p -like 'OptiScaler/hooks/*') { $null = $selectedDomains.Add('FG') }
+                elseif ($p -like 'OptiScaler/menu/*') { $null = $selectedDomains.Add('Menu') }
+                elseif ($p -like 'OptiScaler/dlssnr/*' -or $p -like 'OptiScaler/shaders/dlssnr/*') { $null = $selectedDomains.Add('NR') }
+                elseif ($p -like 'OptiScaler/with_dx12/*' -or $p -like 'OptiScaler/wrapped/*') { $null = $selectedDomains.Add('Interop') }
+                elseif ($p -like 'OptiScaler/inputs/taa/*') { $null = $selectedDomains.Add('TAA') }
+                elseif ($p -like 'OptiScaler/*') { $null = $selectedDomains.Add('Runtime') }
+            }
+            if ($selectedDomains.Count -eq 0) { $null = $selectedDomains.Add('Core') }
+        } elseif ($sc -eq 'Core') {
+            $null = $selectedDomains.Add('Core')
+        } else {
+            $null = $selectedDomains.Add($sc)
+        }
+    }
+    if ($selectedDomains.Contains('Core')) {
+        $coreNames = @('PipelineTiming', 'DeferredDestroy', 'DlssgOptionsPolicy', 'StarRailResidencyPolicy', 'InteropSwapchainPolicy', 'MiKeyInput', 'FrameOutputRate', 'FgRuntimeStatus', 'F6InputPolicy')
+        $suites = @($suites | Where-Object { $_.Name -in $coreNames -or $selectedDomains.Contains((Resolve-SuiteDomain $_)) })
+    } else {
+        $suites = @($suites | Where-Object { $selectedDomains.Contains((Resolve-SuiteDomain $_)) })
+    }
 }
+
+if ($Fast) {
+    $suites = @($suites | Where-Object { $_.Name -notlike '*Warp*' -and $_.Name -ne 'ZzmiDx12MeshWarp' })
+    $SkipSharedRegression = $true
+}
+
+Write-Output ("Running {0} suite(s) (Fast={1}, MaxParallel={2}, Scope={3})" -f $suites.Count, [bool]$Fast, $MaxParallel, ($Scope -join ','))
+$runTimer = [Diagnostics.Stopwatch]::StartNew()
 
 if ('Dx11ShaderOwnership' -in $suites.Name) {
     & $Python -B (Join-Path $root 'OptiScaler/upscalers/tests/upstream-absorption/prepare.py')
@@ -214,7 +292,14 @@ if (@($suites | Where-Object Name -eq 'GuideOrientation').Count) {
     [IO.File]::WriteAllText((Join-Path $output 'GuideOrientationConfigBase.h'), $configSource.Substring($begin, $end-$begin))
 }
 
-foreach ($suite in $suites) {
+$parallelSuites = @($suites | Where-Object { !$_.ContainsKey('ProcessEnvironment') })
+$serialSuites = @($suites | Where-Object { $_.ContainsKey('ProcessEnvironment') })
+
+$runSuiteBlock = {
+    param($suite, $root, $output, $sdk, $streamline, $include, $simpleini, $Python)
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+    $PSNativeCommandUseErrorActionPreference = $false
     $source = Join-Path $root $suite.Source
     if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing CPU suite: $source" }
     $exe = Join-Path $output ($suite.Name + '.exe')
@@ -225,11 +310,7 @@ foreach ($suite in $suites) {
     if ($suite.ContainsKey('AdditionalSource')) {
         foreach ($additionalSource in @($suite.AdditionalSource)) { $sources += ' "' + (Join-Path $root $additionalSource) + '"' }
     }
-    # All arguments are local paths constructed above. One compiler owner runs
-    # the suites in sequence. Graphics fixtures use real software WARP devices;
-    # remaining suites are CPU-only. No SDK entry point or game is executed.
-    $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /EHsc /W4 /WX /Od /I"{1}" /I"{2}" /I"{6}" /I"{7}" /Fe:"{3}" /Fo:"{4}" {5}' -f $DevCmd,$sdk,$streamline,$exe,$obj,$sources,$include,$simpleini
-    $command = $command.Replace('/nologo /std:c++20', ('/nologo /I"{0}" /utf-8 /std:c++20' -f (Join-Path $root 'OptiScaler')))
+    $command = 'cl /nologo /I"{0}" /utf-8 /std:c++20 /EHsc /W4 /WX /Od /I"{1}" /I"{2}" /I"{6}" /I"{7}" /Fe:"{3}" /Fo:"{4}" {5}' -f (Join-Path $root 'OptiScaler'),$sdk,$streamline,$exe,$obj,$sources,$include,$simpleini
     if ($suite.ContainsKey('StubInclude')) {
         $stub = Join-Path $root $suite.StubInclude
         $command = $command.Replace('cl /nologo', ('cl /I"{0}" /nologo' -f $stub))
@@ -237,15 +318,15 @@ foreach ($suite in $suites) {
     if ($suite.ContainsKey('Optimization')) { $command = $command.Replace('/Od ', ($suite.Optimization + ' ')) }
     if ($suite.ContainsKey('CompilerFlags')) { $command += ' ' + $suite.CompilerFlags }
     if ($suite.Name -eq 'ZzmiDx12MeshWarp') {
-        $resource = Join-Path $suiteOutput 'ZzmiBuiltin.res'
-        $compileResource = 'pushd "{0}/OptiScaler" && rc /nologo /fo "{1}" mods\zzmi\ZzmiBuiltin.rc && popd && cl /nologo' -f $root,$resource
-        $command = $command.Replace('cl /nologo', $compileResource)
-        $command += ' "{0}/OptiScaler/mods/zzmi/ZzmiBuiltin.cpp" "{0}/OptiScaler/mods/zzmi/ZzmiSkinning.cpp" "{1}"' -f $root,$resource
+        $command += ' "{0}/OptiScaler/mods/zzmi/ZzmiSkinning.cpp"' -f $root
     }
     if ($suite.ContainsKey('CheckNoWindowsHeaders')) { $command += ' /sourceDependencies "' + $suiteOutput + '/"' }
     if ($suite.ContainsKey('Libraries')) { $command += ' /link ' + $suite.Libraries }
-    & cmd.exe /d /s /c $command
-    if ($LASTEXITCODE -ne 0) { throw "CPU suite $($suite.Name) failed with exit $LASTEXITCODE" }
+    $compileOut = & cmd.exe /d /s /c $command 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $compileOut | ForEach-Object { Write-Output "$_" }
+        throw "CPU suite $($suite.Name) compile failed with exit $LASTEXITCODE"
+    }
     if ($suite.ContainsKey('CheckNoWindowsHeaders')) {
         $dependencies = @(Get-ChildItem -LiteralPath $suiteOutput -Filter '*.json' -File)
         $sourceCount = 1
@@ -274,38 +355,44 @@ foreach ($suite in $suites) {
         Write-Output 'HookCpuProcessOverride: 8 fresh-process cases passed'
     } elseif ($suite.Name -eq 'GuidePairExport') {
         $fixture=Join-Path $suiteOutput 'pair-fixture.json'
-        & $exe --write-fixture $fixture
+        $fixOut = & $exe --write-fixture $fixture 2>&1
+        $fixOut | ForEach-Object { Write-Output "$_" }
         if ($LASTEXITCODE -ne 0) { throw 'Guide pair cross-language fixture failed' }
         $previousFixture=[Environment]::GetEnvironmentVariable('F6_GUIDE_PAIR_FIXTURE','Process')
         try {
             $env:F6_GUIDE_PAIR_FIXTURE=$fixture
-            & $Python -B (Join-Path $root 'tools/tests/test_f6_guide_pair.py')
+            $pyOut = & $Python -B (Join-Path $root 'tools/tests/test_f6_guide_pair.py') 2>&1
+            $pyOut | ForEach-Object { Write-Output "$_" }
             if ($LASTEXITCODE -ne 0) { throw 'Guide pair cross-language parser checks failed' }
         } finally {
             [Environment]::SetEnvironmentVariable('F6_GUIDE_PAIR_FIXTURE',$previousFixture,'Process')
         }
     } elseif ($suite.Name -eq 'NrDetailHistoryRuntime') {
-        & (Join-Path $root 'OptiScaler/shaders/dlssnr/tests/detail-history-runtime/Run.ps1') -Executable $exe
+        $psOut = & (Join-Path $root 'OptiScaler/shaders/dlssnr/tests/detail-history-runtime/Run.ps1') -Executable $exe 2>&1
+        $psOut | ForEach-Object { Write-Output "$_" }
         if ($LASTEXITCODE -ne 0) { throw 'NR history runtime lifetime checks failed' }
     } else {
-        & $exe
+        $suiteArgs = @(if ($suite.ContainsKey('ShaderArgument')) { Join-Path $root $suite.ShaderArgument })
+        $exeOut = & $exe @suiteArgs 2>&1
+        $exeOut | ForEach-Object { Write-Output "$_" }
         if ($LASTEXITCODE -ne 0) { throw "CPU suite $($suite.Name) failed with exit $LASTEXITCODE" }
         if ($suite.Name -eq 'ZzmiDx12MeshWarp') {
-            & $exe --phoenix-collar (Join-Path $root 'configs/zenless-zone-zero/PhoenixBodyB/BodyB.ini')
+            $collarOut = & $exe --phoenix-collar (Join-Path $root 'configs/zenless-zone-zero/PhoenixBodyB/BodyB.ini') 2>&1
+            $collarOut | ForEach-Object { Write-Output "$_" }
             if ($LASTEXITCODE) { throw 'Phoenix Body B package regression' }
             $kits = (Get-ItemProperty 'HKLM:/SOFTWARE/Microsoft/Windows Kits/Installed Roots').KitsRoot10
             $dxc = Get-ChildItem -Path (Join-Path $kits 'bin/10.*/x64/dxc.exe') -File |
                 Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
             if (!$dxc) { throw 'Windows SDK x64 dxc.exe is required for the stripped DXIL case' }
             $vertex = Join-Path $suiteOutput 'stripped-input.dxil'
-            & $dxc.FullName -T vs_6_0 -E main -Qstrip_reflect -Fo $vertex (Join-Path $root 'OptiScaler/mods/zzmi/tests/stripped-input.hlsl')
+            $dxcOut = & $dxc.FullName -T vs_6_0 -E main -Qstrip_reflect -Fo $vertex (Join-Path $root 'OptiScaler/mods/zzmi/tests/stripped-input.hlsl') 2>&1
+            $dxcOut | ForEach-Object { Write-Output "$_" }
             if ($LASTEXITCODE) { throw 'Could not compile the stripped DXIL vertex fixture' }
-            & $exe --stripped-dxil $vertex
+            $stripOut = & $exe --stripped-dxil $vertex 2>&1
+            $stripOut | ForEach-Object { Write-Output "$_" }
             if ($LASTEXITCODE) { throw 'Stripped DXIL signature and binding range regression' }
         }
         if ($suite.Name -eq 'NrDetailHistoryWarp') {
-            # Reintroduce the rolling-reference defect only in an ignored shader
-            # copy. The production-pixel test must detect the original failure.
             $negativeRoot = Join-Path $suiteOutput 'rolling-reference-negative'
             $null = [IO.Directory]::CreateDirectory($negativeRoot)
             $shaderRoot = Join-Path $root 'OptiScaler/shaders/dlssnr/precompile'
@@ -325,8 +412,6 @@ foreach ($suite in $suites) {
                 throw "History birth-reference negative did not detect the original defect; inspect $negativeLog"
             }
             Write-Output 'NR history rolling-reference mutation: original drift defect detected as expected'
-            # Independently restore the short filter's birth-colour read. The
-            # three-frame test must fail even while long ancestry stays correct.
             $adjacentRoot = Join-Path $suiteOutput 'adjacent-raw-negative'
             $null = [IO.Directory]::CreateDirectory($adjacentRoot)
             foreach ($file in $historyInputs) {
@@ -347,7 +432,8 @@ foreach ($suite in $suites) {
             Write-Output 'NR history adjacent-raw mutation: both three-frame regressions detected as expected'
         }
         if ($suite.Name -eq 'GuidePreviewWarp') {
-            & $exe --producer-replay
+            $previewOut = & $exe --producer-replay 2>&1
+            $previewOut | ForEach-Object { Write-Output "$_" }
             if ($LASTEXITCODE -ne 0) { throw 'Preview first-use producer replay failed' }
         }
         if ($suite.Name -eq 'FgHandoffWarp') {
@@ -372,16 +458,57 @@ foreach ($suite in $suites) {
         }
         if ($suite.Name -eq 'NrReconfiguration') {
             foreach ($negative in @('--negative-gpu', '--negative-pending', '--negative-reset')) {
-                & $exe $negative
-                if ($LASTEXITCODE -ne 1) { throw "NR retirement negative control escaped: $negative" }
+                $negOut = & $exe $negative 2>&1
+                if ($LASTEXITCODE -ne 1) {
+                    $negOut | ForEach-Object { Write-Output "$_" }
+                    throw "NR retirement negative control escaped: $negative"
+                }
             }
             Write-Output 'NR reconfiguration: three unsafe mutation controls failed as expected'
         }
     }
 }
 
-if ($SkipSharedRegression) {
-    Write-Output 'Selected suites passed; shared regression explicitly skipped.'
+if ($parallelSuites.Count -gt 0) {
+    if ($MaxParallel -gt 1 -and $parallelSuites.Count -gt 1) {
+        $blockText = $runSuiteBlock.ToString()
+        $results = @($parallelSuites | ForEach-Object -Parallel {
+            $suiteItem = $_
+            $outLines = [System.Collections.Generic.List[string]]::new()
+            try {
+                $fn = [scriptblock]::Create($using:blockText)
+                & $fn $suiteItem $using:root $using:output $using:sdk $using:streamline $using:include $using:simpleini $using:Python | ForEach-Object {
+                    $outLines.Add("$_")
+                }
+                [pscustomobject]@{ Name = $suiteItem.Name; Passed = $true; Output = $outLines.ToArray(); Error = $null }
+            } catch {
+                [pscustomobject]@{ Name = $suiteItem.Name; Passed = $false; Output = $outLines.ToArray(); Error = $_.Exception.Message }
+            }
+        } -ThrottleLimit $MaxParallel)
+        foreach ($r in $results) {
+            foreach ($line in $r.Output) { Write-Output $line }
+        }
+        $failed = @($results | Where-Object { !$_.Passed })
+        if ($failed.Count -gt 0) {
+            foreach ($f in $failed) {
+                Write-Error ("FAIL [{0}]: {1}" -f $f.Name, $f.Error) -ErrorAction Continue
+            }
+            throw ("{0} suite(s) failed: {1}" -f $failed.Count, (($failed | ForEach-Object Name) -join ', '))
+        }
+    } else {
+        foreach ($suite in $parallelSuites) {
+            & $runSuiteBlock $suite $root $output $sdk $streamline $include $simpleini $Python
+        }
+    }
+}
+foreach ($suite in $serialSuites) {
+    & $runSuiteBlock $suite $root $output $sdk $streamline $include $simpleini $Python
+}
+
+Write-Output ("PASS: {0} suite(s) finished in {1:N1}s" -f $suites.Count, $runTimer.Elapsed.TotalSeconds)
+
+if ($SkipSharedRegression -or ($Scope.Count -and ('All' -notin $Scope))) {
+    Write-Output 'Selected suites passed; shared regression skipped.'
     exit 0
 }
 

@@ -4,6 +4,10 @@
 #include "D3D11On12FactoryRoutes.h"
 #include "SwapchainCreateRule.h"
 
+#ifdef F6_HOSTED_NEO
+#include <integration/neo/HostedFrontend.h>
+#endif
+
 #include <Util.h>
 #include <Config.h>
 
@@ -571,6 +575,10 @@ static HRESULT hkD3D11CreateDevice(IDXGIAdapter* pAdapter, D3D_DRIVER_TYPE Drive
             SDKVersion,ppDevice,pFeatureLevel,ppImmediateContext);
     }
 
+#ifdef F6_HOSTED_NEO
+    if (SUCCEEDED(result)) F6Neo::OnDevice(ppDevice ? *ppDevice : nullptr, ppImmediateContext ? *ppImmediateContext : nullptr, nullptr);
+#endif
+
 
 
     if (result == S_OK && ppDevice != nullptr && *ppDevice != nullptr && (gimi::runtime::CaptureEnabled() || State::Instance().currentD3D12Device == nullptr))
@@ -713,6 +721,10 @@ static HRESULT hkD3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIVE
         pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc ? &localDesc : nullptr,
         ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
     }
+
+#ifdef F6_HOSTED_NEO
+    if (SUCCEEDED(result)) F6Neo::OnDevice(ppDevice ? *ppDevice : nullptr, ppImmediateContext ? *ppImmediateContext : nullptr, ppSwapChain ? *ppSwapChain : nullptr);
+#endif
 
     if (SUCCEEDED(result) && ppDevice != nullptr && *ppDevice != nullptr && (gimi::runtime::CaptureEnabled() || State::Instance().currentD3D12Device == nullptr))
     {

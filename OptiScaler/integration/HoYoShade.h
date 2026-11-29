@@ -92,6 +92,7 @@ public:
 };
 #ifdef HOYOSHADE_STAGE_TEST
 namespace Testing {
+inline bool filterDepthFlipY = false;
 struct SelectionCacheStatus {
     bool available = false, reloadObserved = false;
     bool topologyCached = false, uniformsCached = false;
@@ -111,6 +112,14 @@ bool BeforePresent(reshade::api::effect_runtime*, IDXGISwapChain*) noexcept;
 }
 #endif
 bool Selected(Stage stage) noexcept;
+struct ExternalSrInput {
+    ID3D12Resource* color = nullptr;
+    ID3D12Resource* depth = nullptr;
+    UINT colorX = 0, colorY = 0, depthX = 0, depthY = 0, width = 0, height = 0;
+    bool depthDirectionKnown = false, reversed = false;
+    uint64_t stream = 0;
+};
+bool RecordExternalBeforeSr(ID3D12CommandList*, const ExternalSrInput&) noexcept;
 enum class BeforeSrUnknownTransfer { Reject, NeoRgba8SourceValues };
 // Set once from the F6-managed ReShade INI. External runtimes keep the default.
 BeforeSrUnknownTransfer ManagedBeforeSrUnknownTransfer() noexcept;

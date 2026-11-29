@@ -65,6 +65,8 @@ inline constexpr std::array DispatchFixturePositions{
     std::array<float, 10>{0.0f, 0.75f, 0, 0, 0, 1, 1, 0, 0, 1},
     std::array<float, 10>{-0.75f, -0.75f, 0, 0, 0, 1, 1, 0, 0, 1}};
 
+#include "DispatchMaterialFallbackFixture.h"
+
 inline ComPtr<ID3D11Buffer> CreateEarlyDispatchFixtureOutput(ID3D11Device* device)
 {
     ComPtr<ID3D11Buffer> buffer;
@@ -161,7 +163,7 @@ inline std::uint32_t FixtureCrc(std::uint32_t value, const void* bytes, std::siz
     return ~value;
 }
 
-inline void WriteDispatchTriggers(bool resize, bool captured)
+inline void WriteDispatchTriggers(bool resize, bool captured, bool materialFallback)
 {
     constexpr std::uint32_t trigger = 191711;
     constexpr D3D11_BUFFER_DESC triggerDesc{4, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
@@ -171,17 +173,31 @@ inline void WriteDispatchTriggers(bool resize, bool captured)
         return FixtureCrc(FixtureCrc(0, data, desc.ByteWidth), &desc, sizeof(desc));
     };
     std::ofstream config("fixture-host.ini");
-    config << "[Include]\ninclude_recursive=Mods\n[ShaderRegexFixture]\nshader_model=vs_5_0\nchecktextureoverride=ib\n";
+    config << "[Include]\ninclude_recursive=Mods\n[ShaderRegexFixture]\nshader_model=vs_5_0\n";
+    if (materialFallback) config << "checktextureoverride=ps-t4\nchecktextureoverride=ps-t5\n";
+    config << "checktextureoverride=ib\n";
     std::ofstream package("Mods/VisibilityFixture/mi.ini");
     package << "namespace=fixture\n[TextureOverridePoseTrigger]\nhash=" << std::hex << std::setw(8) << std::setfill('0') << hash(&trigger, triggerDesc)
             << "\nif DRAW_TYPE == 8\n"
             << (captured ? "Resource\\SRMI\\PositionBuffer=ref ResourcePosePosition\nResource\\SRMI\\BlendBuffer=ref ResourcePoseWeight\n$\\SRMI\\vertex_count=" :
                            "ResourcePosition=ref ResourcePosePosition\nResourceWeights=ref ResourcePoseWeight\n$vertices=")
             << std::dec << (resize ? DispatchFixtureLargeVertices : UINT(fixtureIndices.size())) << "\nendif\n" << std::hex
-            << "[TextureOverrideIndex]\nhash=" << std::setw(8) << hash(fixtureIndices.data(), indexDesc) << std::dec
-            << "\nhandling=skip\nib=ResourceReplacementIndex\ndrawindexed=3,0," << (resize ? DispatchFixtureFirstReplacement : 0)
+            << "[TextureOverrideIndex]\nhash=" << std::setw(8)
+            << (materialFallback ? hash(FallbackIndices.data(), FallbackIndexDesc) : hash(fixtureIndices.data(), indexDesc)) << std::dec
+            << "\nhandling=skip\nib=ResourceReplacementIndex\n";
+    if (materialFallback)
+        package << "vb1=ResourceReplacementAux\nps-t4=ResourceReplacementMaterial\n";
+    package << "drawindexed=3,0," << (resize ? DispatchFixtureFirstReplacement : 0)
             << "\n[ResourceReplacementIndex]\ntype=Buffer\nformat=R16_UINT\nfilename=replacement.ib\n";
     File("Mods/VisibilityFixture/replacement.ib", fixtureIndices.data(), sizeof(fixtureIndices));
+    if (materialFallback)
+    {
+        package << "[ResourceReplacementAux]\ntype=Buffer\nstride=4\nfilename=replacement-aux.buf\n"
+                   "[ResourceReplacementMaterial]\nfilename=replacement-material.dds\n";
+        const std::vector<float> auxiliary(DispatchFixtureFirstReplacement + 3, 1.0f);
+        File("Mods/VisibilityFixture/replacement-aux.buf", auxiliary.data(), auxiliary.size() * sizeof(float));
+        Dds("Mods/VisibilityFixture/replacement-material.dds", 0xffff00ff);
+    }
     if (resize)
     {
         const auto outputHash = FixtureCrc(0, &DispatchFixtureEarlyDesc, sizeof(DispatchFixtureEarlyDesc));
@@ -192,8 +208,13 @@ inline void WriteDispatchTriggers(bool resize, bool captured)
     }
 }
 
-enum class DispatchProbe { None, CreationOverlap, Preflight, Motion };
+enum class DispatchProbe { None, CreationOverlap, Preflight, Motion, Pressure, MaterialFallback, MaterialTracking };
 enum class DispatchConstantBinding { Whole, Clipped, Offset };
+
+constexpr bool IsDispatchMaterialProbe(DispatchProbe probe)
+{
+    return probe == DispatchProbe::MaterialFallback || probe == DispatchProbe::MaterialTracking;
+}
 
 template<class RasterSnapshot>
 void RunDispatchFixture(ID3D11Device* device, ID3D11DeviceContext* context, IDXGISwapChain* chain,
@@ -296,7 +317,7 @@ void RunDispatchFixture(ID3D11Device* device, ID3D11DeviceContext* context, IDXG
         std::memcpy(result.data(), mapped.pData, nativeBytes); context->Unmap(readback.Get(), 0); return result;
     };
     const auto dispatch = [&](ID3D11ComputeShader* shader, ID3D11ShaderResourceView* input, ID3D11UnorderedAccessView* destination,
-                              DispatchConstantBinding binding = DispatchConstantBinding::Whole) {
+                              DispatchConstantBinding binding = DispatchConstantBinding::Whole, bool nativeOnly = false) {
         std::array<ID3D11ShaderResourceView*, 11> sources{};
         sources[multi ? 7 : 0] = input;
         sources[paletteSlot] = paletteView;
@@ -316,7 +337,8 @@ void RunDispatchFixture(ID3D11Device* device, ID3D11DeviceContext* context, IDXG
         else context->CSSetConstantBuffers(0, 1, &constant);
         context->CSSetShaderResources(0, UINT(sources.size()), sources.data());
         context->CSSetUnorderedAccessViews(targetSlot, 1, &destination, nullptr);
-        context->Dispatch(earlyOutput ? 1 : nativeBytes / 4, 1, 1);
+        if (nativeOnly) DispatchFallbackWitness::originalDispatch(context, 1, 1, 1);
+        else context->Dispatch(earlyOutput ? 1 : nativeBytes / 4, 1, 1);
         ComPtr<ID3D11ComputeShader> restored; context->CSGetShader(&restored, nullptr, nullptr);
         ComPtr<ID3D11UnorderedAccessView> target; context->CSGetUnorderedAccessViews(targetSlot, 1, &target);
         ComPtr<ID3D11ShaderResourceView> inherited; context->CSGetShaderResources(paletteSlot, 1, &inherited);
@@ -326,6 +348,18 @@ void RunDispatchFixture(ID3D11Device* device, ID3D11DeviceContext* context, IDXG
               "native compute state restores shader, input and UAV bindings");
         ID3D11UnorderedAccessView* empty = nullptr; context->CSSetUnorderedAccessViews(targetSlot, 1, &empty, nullptr);
     };
+    if (IsDispatchMaterialProbe(probe))
+    {
+        Check(multi && earlyOutput, "material fallback requires the captured batched four-weight caller");
+        const auto submitPose = [&](unsigned frame, bool nativeOnly) {
+            inputConstants[16 + poseSlot] = frame % 2;
+            context->UpdateSubresource(constants.Get(), 0, nullptr, inputConstants.data(), 0, 0);
+            dispatch(caller.Get(), match.Get(), outputView.Get(), DispatchConstantBinding::Whole, nativeOnly);
+        };
+        RunDispatchMaterialFallback(device, context, chain, snapshot, read, buffer, submitPose, output.Get(), caller.Get(), nativeBytes,
+                                    expanded, probe == DispatchProbe::MaterialTracking);
+        return;
+    }
     constexpr std::array<std::uint16_t, 3> indices{0,1,2}, negativeIndices{2,1,0};
     constexpr D3D11_BUFFER_DESC indexDesc{sizeof(indices), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
     const auto ib = buffer(indexDesc, indices.data()), otherIb = buffer(indexDesc, negativeIndices.data());
@@ -377,7 +411,8 @@ void RunDispatchFixture(ID3D11Device* device, ID3D11DeviceContext* context, IDXG
         UINT covered = 0;
         bool operator==(const RasterPixels&) const = default;
     };
-    const auto draw = [&](ID3D11Buffer* positions, ID3D11Buffer* indicesNow, ID3D11Buffer* previous = nullptr) {
+    const auto draw = [&](ID3D11Buffer* positions, ID3D11Buffer* indicesNow, ID3D11Buffer* previous = nullptr,
+                          bool readPixels = true) {
         auto* outputTarget = view.Get(); context->OMSetRenderTargets(1, &outputTarget, nullptr);
         constexpr float black[4]{}; context->ClearRenderTargetView(outputTarget, black);
         constexpr D3D11_VIEWPORT viewport{0,0,float(extent),float(extent),0,1};
@@ -398,6 +433,7 @@ void RunDispatchFixture(ID3D11Device* device, ID3D11DeviceContext* context, IDXG
             context->IAGetVertexBuffers(3, 1, restored.ReleaseAndGetAddressOf(), &stride, &offsetAfter);
             Check(restored.Get() == previous && stride == vertexStride && !offsetAfter, "previous vertex binding restores the native buffer");
         }
+        if (!readPixels) return std::pair{after.miScene - before.miScene, RasterPixels{}};
         context->CopyResource(pixels.Get(), target.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{}; Hr(context->Map(pixels.Get(), 0, D3D11_MAP_READ, 0, &mapped));
         RasterPixels result;
@@ -483,6 +519,49 @@ void RunDispatchFixture(ID3D11Device* device, ID3D11DeviceContext* context, IDXG
             const auto [referenceCalls, expectedPixels] = draw(reference.Get(), otherIb.Get());
             Check(miCalls == 1 && !referenceCalls && actual == expectedPixels && actual.covered,
                 "replacement indices consume vertices beyond the native buffer");
+            if (probe == DispatchProbe::Pressure)
+            {
+                Hr(chain->Present(0,0));
+                vertices(output.Get()); // Finish pre-pressure work so only the following submissions occupy slots.
+                ComPtr<ID3D11Device5> device5;
+                ComPtr<ID3D11DeviceContext4> context4;
+                ComPtr<ID3D11Fence> fence;
+                Hr(device->QueryInterface(IID_PPV_ARGS(&device5)));
+                Hr(context->QueryInterface(IID_PPV_ARGS(&context4)));
+                Hr(device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence)));
+                ComPtr<IDXGIDevice> dxgi;
+                ComPtr<IDXGIAdapter> adapter;
+                ComPtr<ID3D12Device> signalDevice;
+                Hr(device->QueryInterface(IID_PPV_ARGS(&dxgi)));
+                Hr(dxgi->GetAdapter(&adapter));
+                Hr(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&signalDevice)));
+                HANDLE shared = nullptr;
+                Hr(fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &shared));
+                ComPtr<ID3D12Fence> signal;
+                const auto opened = signalDevice->OpenSharedHandle(shared, IID_PPV_ARGS(&signal));
+                CloseHandle(shared);
+                Hr(opened);
+                Hr(context4->Wait(fence.Get(), 1));
+                struct Unblock { ID3D12Fence* fence; ~Unblock() { fence->Signal(1); } } unblock{signal.Get()};
+                for (unsigned i = 0; i < 15; ++i) dispatch(caller.Get(), match.Get(), outputView.Get());
+                const auto seed = draw(output.Get(), ib.Get(), nullptr, false).first;
+                const auto second = draw(output.Get(), ib.Get(), nullptr, false).first;
+                const auto pending = fence->GetCompletedValue();
+                Hr(signal->Signal(1));
+                context->CopyResource(pixels.Get(), target.Get());
+                D3D11_MAPPED_SUBRESOURCE finalPixels{};
+                Hr(context->Map(pixels.Get(), 0, D3D11_MAP_READ, 0, &finalPixels));
+                bool equal = true;
+                for (UINT row = 0; row < extent; ++row)
+                    equal &= !std::memcmp(static_cast<const char*>(finalPixels.pData) + row * finalPixels.RowPitch,
+                                          expectedPixels.values.data() + row * extent, extent * sizeof(UINT));
+                context->Unmap(pixels.Get(), 0);
+                std::printf("SRMI pressure: seed=%llu second=%llu pending=%llu referencePixels=%u\n",
+                            seed, second, pending, unsigned(equal));
+                Check(pending == 0 && seed == 1 && second == 1 && equal,
+                      "both warm raster draws preserve pose pixels during blocked native skinning");
+                return;
+            }
             if (probe == DispatchProbe::Motion)
             {
                 const auto shiftedReference = [&](float x) {

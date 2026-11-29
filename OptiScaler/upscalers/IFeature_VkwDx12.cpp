@@ -2134,6 +2134,7 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
     if (prep != S_OK)
         LOG_WARN("Init: command list reset before feature creation failed: {:X}", (UINT) prep);
 
+    dx12Feature->MarkBridgeOwned();
     const bool initialised = dx12Feature->Init(_dx11on12Device, Dx12CommandList[0], InParameters);
 
     SetInit(initialised);

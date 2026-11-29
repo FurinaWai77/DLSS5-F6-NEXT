@@ -144,6 +144,13 @@ template<class Ring> bool HasUncertainCopy(const Ring& ring)
     return false;
 }
 }
+namespace PipelineTiming
+{
+enum class BlockSource { InteropCopyWait };
+UINT64 QpcNow() { return 0; }
+double QpcDeltaMs(UINT64, UINT64) { return 0; }
+void RecordCpuBlock(BlockSource, double) {}
+}
 namespace HookCpuTiming
 {
 enum class StarRailOrigin { CopyRetirement };
@@ -553,6 +560,15 @@ void ProofCannotCrossIdentityOrTimeline()
 }
 void FailedSignalPinsActualOperandsOnEveryRoute()
 {
+    for (bool latencyOwner : {false, true})
+    {
+        Fixture failed;
+        failed.owner._sourceFrameLatencyOwner = latencyOwner;
+        failed.owner._copyAllocatorFenceValues[0] = 0;
+        failed.fence.completed = UINT64_MAX;
+        Check(!failed.owner._WaitForCopyAllocator(0, failed.owner._copyAllocatorFenceValues) && failed.owner._sourceCopyUncertain,
+              "an unused allocator cannot hide a lost copy fence on either route");
+    }
     for (int route = 0; route != 3; ++route)
     {
         Fixture f;

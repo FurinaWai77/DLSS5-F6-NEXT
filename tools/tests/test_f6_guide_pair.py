@@ -59,6 +59,34 @@ def document():
 
 
 class GuidePairTests(unittest.TestCase):
+    def test_aligned_consumers_use_ngx_identity_and_measured_scene_pixels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, lane in enumerate(("source", "nr-model", "fg", "nr-history")):
+                pair = document()
+                for j, frame in enumerate(pair["frames"]):
+                    frame["stream"] = index
+                    frame["stamp"]["source"] += index * 10
+                    frame["stamp"]["rawSource"] = dict(context=1, feature=2, generation=3,
+                                                        evaluateFrame=90+j, inputDepth=4, inputMotion=5)
+                    if lane == "nr-history":
+                        frame.update(contributionPresent=True, contribution=[0.25] + [0.0]*63)
+                (root / (lane+".json")).write_text(json.dumps(pair))
+            result = ANALYZER.analyze_aligned(root)
+            self.assertEqual(result["evaluates"], [90, 91])
+            self.assertEqual(result["lanes"]["nr-history"]["sceneContribution"][0]["changedPixels"], 1)
+            for key in ("evaluateFrame", "context"):
+                invalid = copy.deepcopy(pair)
+                for frame in invalid["frames"]:
+                    frame["stamp"]["rawSource"][key] += 1
+                (root/"nr-history.json").write_text(json.dumps(invalid))
+                with self.assertRaisesRegex(ValueError, "different evaluates"):
+                    ANALYZER.analyze_aligned(root)
+            pair["frames"][0]["contributionPresent"] = False
+            (root/"nr-history.json").write_text(json.dumps(pair))
+            with self.assertRaisesRegex(ValueError, "missing fresh/final comparison"):
+                ANALYZER.analyze_aligned(root)
+
     def test_refusal_is_reported_without_invented_zero_error(self):
         report = ANALYZER.analyze(document())
         self.assertFalse(report["scoreValid"])

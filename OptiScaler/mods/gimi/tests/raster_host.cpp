@@ -189,6 +189,7 @@ void STDMETHODCALLTYPE FailAfterPhysicalRaster(ID3D11DeviceContext* context,ID3D
 #include "BackbufferFixture.h"
 #include "DispatchFixture.h"
 #include "CoverageFixture.h"
+#include "ColdIndexWindowFixture.h"
 
 int wmain(int argc,wchar_t** argv) {
     try {
@@ -197,6 +198,8 @@ int wmain(int argc,wchar_t** argv) {
         const std::wstring mode=argv[1],route=argv[2];
         bool capturedDispatch=false;
         bool admissionTiming=false;
+        bool beforeCapture=false, afterCapture=false;
+        bool bundledMi=false;
         DispatchProbe dispatchProbe=DispatchProbe::None;
         bool miniPackage=false;
         for (int argument=3; argument<argc; ++argument) {
@@ -205,7 +208,13 @@ int wmain(int argc,wchar_t** argv) {
             else if (option==L"creation-overlap" && dispatchProbe==DispatchProbe::None) dispatchProbe=DispatchProbe::CreationOverlap;
             else if (option==L"dispatch-preflight" && dispatchProbe==DispatchProbe::None) dispatchProbe=DispatchProbe::Preflight;
             else if (option==L"dispatch-motion" && dispatchProbe==DispatchProbe::None) dispatchProbe=DispatchProbe::Motion;
+            else if (option==L"dispatch-pressure" && dispatchProbe==DispatchProbe::None) dispatchProbe=DispatchProbe::Pressure;
+            else if (option==L"dispatch-material-fallback" && dispatchProbe==DispatchProbe::None) dispatchProbe=DispatchProbe::MaterialFallback;
+            else if (option==L"dispatch-material-tracking" && dispatchProbe==DispatchProbe::None) dispatchProbe=DispatchProbe::MaterialTracking;
             else if (option==L"admission-timing" && mode==L"package-unrelated-draw") admissionTiming=true;
+            else if (option==L"create-before-capture" && mode==L"package-unrelated-draw" && !afterCapture) beforeCapture=true;
+            else if (option==L"create-after-capture" && mode==L"package-unrelated-draw" && !beforeCapture) afterCapture=true;
+            else if (option==L"bundled-mi" && mode==L"package-unrelated-draw") bundledMi=true;
             else if (option==L"mini-package" && mode==L"texture-stream-mi") miniPackage=true;
             else Check(false,"unexpected fixture option");
         }
@@ -216,11 +225,14 @@ int wmain(int argc,wchar_t** argv) {
         const bool texturePriority=mode==L"texture-stream-mi";
         const bool skipOnly=mode==L"skip-only",reject=mode==L"reject",miss=mode==L"hash-miss",disabled=mode==L"disabled";
         const bool packageVisibility=mode==L"package-unrelated-draw";
+        const bool coldIndexWindow=mode==L"cold-index-window";
         const bool depthRecopy=mode==L"private-depth-recopy";
         const bool srmiBackbuffer=mode==L"srmi-backbuffer";
         const bool srmiMesh=mode==L"srmi-mesh";
         const bool srmiDispatchResize=mode==L"srmi-dispatch-resize";
         const bool srmiDispatch=mode==L"srmi-dispatch"||srmiDispatchResize;
+        const bool materialFallback=IsDispatchMaterialProbe(dispatchProbe);
+        Check(!materialFallback||(srmiDispatchResize&&capturedDispatch&&route==L"native"),"material fallback requires the captured WARP native DX11 pose fixture");
         const bool srmiCoverage=mode==L"srmi-coverage";
         const bool privateTargets=mode==L"private-targets-present"||depthRecopy;
         const bool bindingRefusal=mode==L"binding-refusal";
@@ -258,9 +270,18 @@ int wmain(int argc,wchar_t** argv) {
         const bool streamRange=mode==L"vodyanitsa-package-outfit-so-range"||streamPressure;
         const bool gsMarker=mode==L"vodyanitsa-package-skinning-gs-marker";
         const bool skinningMotion=mode==L"vodyanitsa-package-skinning-motion";
+        const bool singleInstanceWriter=mode==L"vodyanitsa-package-writer-single-instance";
+        const bool writerDomain=mode==L"vodyanitsa-package-writer-domain";
+        const bool writerTransition=mode==L"vodyanitsa-package-writer-transition"||singleInstanceWriter||writerDomain;
         const bool tbufferSkinning=mode==L"vodyanitsa-package-skinning-tbuffer"||gsMarker||skinningMotion;
         const bool skinningExistingSo=mode==L"vodyanitsa-package-skinning-existing-so";
-        const bool skinning=mode==L"vodyanitsa-package-skinning"||tbufferSkinning||skinningExistingSo;
+        const auto skinningDefaultWrite=mode==L"vodyanitsa-package-skinning-default-unwritten"?VodyanitsaDefaultWrite::Unwritten:
+            mode==L"vodyanitsa-package-skinning-default-same"?VodyanitsaDefaultWrite::SameBytes:
+            mode==L"vodyanitsa-package-skinning-default-changed"?VodyanitsaDefaultWrite::ChangedBytes:
+            mode==L"vodyanitsa-package-skinning-default-partial"?VodyanitsaDefaultWrite::Partial:
+            mode==L"vodyanitsa-package-skinning-default-no-initial"?VodyanitsaDefaultWrite::NoInitial:VodyanitsaDefaultWrite::None;
+        const bool skinning=mode==L"vodyanitsa-package-skinning"||tbufferSkinning||skinningExistingSo||writerTransition||
+            skinningDefaultWrite!=VodyanitsaDefaultWrite::None;
         const bool outfit=srmiMesh||mode==L"vodyanitsa-package-outfit"||outfitChurn||outfitRefusal||packagePair||fullModel||streamRange||skinning;
         const bool healthbar=mode==L"healthbar",vodyanitsa=mode==L"vodyanitsa"||mode==L"vodyanitsa-package"||outfit||clearState||runtimeCommandList||defaultTexture;
         const bool duplicateGroup=mode==L"duplicate-group";
@@ -296,7 +317,8 @@ int wmain(int argc,wchar_t** argv) {
             WriteCoverageFixture();
         } else if (srmiDispatch) {
             std::filesystem::create_directories("Mods/VisibilityFixture");
-            WriteDispatchTriggers(srmiDispatchResize, capturedDispatch); WriteDispatchFixture(srmiDispatchResize, capturedDispatch);
+            WriteDispatchTriggers(srmiDispatchResize, capturedDispatch, materialFallback);
+            WriteDispatchFixture(srmiDispatchResize, capturedDispatch);
         } else if (srmiBackbuffer) {
             std::ifstream sourceSections("source-sections.ini",std::ios::binary);
             std::ofstream ini("mi.ini",std::ios::binary);
@@ -304,6 +326,8 @@ int wmain(int argc,wchar_t** argv) {
                 << "\n$probe=1\n[Present]\nif $probe >= 2\nx87=341/512\ny87=341/512\nz87=0\nw87=0\nps-t100=ResourceUIButtonSelect\nrun=CustomShaderElement\n"
                 "z87=171/512\nw87=171/512\nps-t100=ResourceButtonPush\nrun=CustomShaderElement\nendif\npost $probe=$probe+1\n" << sourceSections.rdbuf();
             Check(bool(ini)&&bool(sourceSections),"construct offscreen driver from original backbuffer shader declarations");
+        } else if (coldIndexWindow) {
+            WriteColdIndexWindowFixture();
         } else if (packageVisibility) {
             std::filesystem::create_directories("Mods/VisibilityFixture");
             std::ofstream host("fixture-host.ini");
@@ -313,6 +337,12 @@ int wmain(int argc,wchar_t** argv) {
                  << "if draw_type == 2\nchecktextureoverride=ib\nendif\nchecktextureoverride=ps-t0\n"
                  << "checktextureoverride=ps-t1\nchecktextureoverride=ps-t3\nchecktextureoverride=ps-t4\nchecktextureoverride=ps-t5\n";
             Dds("Mods/VisibilityFixture/green.dds",0xff00ff00);
+            if (bundledMi)
+            {
+                std::ofstream second("Mods/visibility-switch.ini");
+                second << "namespace=fixturesecond\n[Constants]\nglobal $visible=1\n";
+                Check(bool(second),"write second bundled Mod fixture");
+            }
             std::ofstream ini("Mods/VisibilityFixture/mi.ini");
             ini << "[Constants]\nglobal $matched=0\n"
                 << "[TextureOverrideAuxiliaryVB]\nhash=36b4a9ea\nhandling=skip\n"
@@ -320,7 +350,9 @@ int wmain(int argc,wchar_t** argv) {
                 << "[TextureOverrideMatchedMaterial]\nhash=ba8af3fa\n$matched=1\n"
                 << "[TextureOverrideMesh]\nhash=0417bb0b\nhandling=skip\n"
                 << "[TextureOverrideMeshVisible]\nhash=0417bb0b\nmatch_first_index=0\n"
+                << (bundledMi ? "if $\\fixturesecond\\visible == 1\n" : "")
                 << "ps-t0=ResourceGreen\ndrawindexed=6,0,0\n"
+                << (bundledMi ? "endif\n" : "")
                 << "[ResourceGreen]\nfilename=green.dds\n";
             Check(bool(host)&&bool(ini),"write package visibility fixture");
         } else if (privateTargets) {
@@ -468,6 +500,7 @@ int wmain(int argc,wchar_t** argv) {
         const auto deviceEntry=GetProcAddress(GetModuleHandleW(L"d3d11.dll"),"D3D11CreateDevice");
         const auto factoryEntry=GetProcAddress(GetModuleHandleW(L"dxgi.dll"),"CreateDXGIFactory1");
         Check(deviceEntry&&factoryEntry,"resolve source factories");const auto beforeDevice=Entry(deviceEntry),beforeFactory=Entry(factoryEntry);
+        if (materialFallback) DispatchFallbackWitness::Install();
         IsolateLocalData();
         const auto module=LoadLibraryW(L"OptiScaler.dll");Check(module!=nullptr,"load actual F6 DLL");
         const auto deadline=GetTickCount64()+15000;
@@ -479,7 +512,8 @@ int wmain(int argc,wchar_t** argv) {
         Check(read&&raster,"resolve readonly production diagnostics");
         gimi::runtime::RasterDiagnostics invalid;invalid.version=2;Check(!raster(&invalid)&&invalid.version==2,"diagnostic version guard");Check(!raster(nullptr),"diagnostic null guard");
         ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;
-        Hr(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context));
+        Hr(D3D11CreateDevice(nullptr,coldIndexWindow||materialFallback ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE,
+            nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context));
         using CreateFactory=HRESULT(WINAPI*)(REFIID,void**);ComPtr<IDXGIFactory2> factory;
         Hr(reinterpret_cast<CreateFactory>(factoryEntry)(IID_PPV_ARGS(&factory)));
         constexpr GUID wrapperId{0x1af622a3,0x82d0,0x49cd,{0x12,0x4f,0xcc,0xe0,0x51,0x22,0xc2,0x22}};
@@ -502,6 +536,21 @@ int wmain(int argc,wchar_t** argv) {
         };
         if (startupCommandList) executeOpaqueList();
         const auto earlySkinningOutput=skinningExistingSo?CreateVodyanitsaResizeFixtureOutput(device.Get()):ComPtr<ID3D11Buffer>{};
+        if (materialFallback)
+        {
+            const auto captureDeadline = GetTickCount64() + 26000;
+            for (;;)
+            {
+                gimi::runtime::CaptureDiagnostics capture;
+                Check(read(device.Get(),nullptr,nullptr,&capture)!=FALSE,"read pose capture readiness");
+                if (capture.enabled && capture.captured && capture.contextCoverage && capture.futureCreationCoverage && !capture.coverageLost) break;
+                if (GetTickCount64() >= captureDeadline) {
+                    std::fprintf(stderr,"pose capture never became available: %s\n",capture.message);
+                    Check(false,"pose fixture requires naturally admitted SRMI capture");
+                }
+                Hr(chain->Present(0,0)); Sleep(20);
+            }
+        }
         const auto earlyDispatchOutput=srmiDispatchResize?CreateEarlyDispatchFixtureOutput(device.Get()):ComPtr<ID3D11Buffer>{};
         const auto earlyOtherDispatchOutput=dispatchProbe==DispatchProbe::Motion ?
             CreateEarlyDispatchFixtureOutput(device.Get()) : ComPtr<ID3D11Buffer>{};
@@ -523,7 +572,32 @@ int wmain(int argc,wchar_t** argv) {
         // Establish real source dimensions before creating hashable textures.
         // Pre-Present texture bytes are not retroactively certified as Known.
         if(clearState) context->ClearState();
-        Hr(chain->Present(0,0));
+        const auto waitForCapture=[&] {
+            const auto deadline=GetTickCount64()+20000;
+            for (;;) {
+                gimi::runtime::CaptureDiagnostics state;
+                if (read(device.Get(),nullptr,nullptr,&state)&&state.enabled&&state.captured&&state.contextCoverage&&
+                    state.futureCreationCoverage&&!state.coverageLost) return;
+                Check(GetTickCount64()<deadline,"no effective capture in this process");
+                Hr(chain->Present(0,0));Sleep(5);
+            }
+        };
+        if (!beforeCapture) Hr(chain->Present(0,0));
+        if (afterCapture) waitForCapture();
+        if (coldIndexWindow) {
+            gimi::runtime::CaptureDiagnostics ready;
+            const auto captureDeadline=GetTickCount64()+3000;
+            for (;;) {
+                Check(read(device.Get(),nullptr,nullptr,&ready)!=FALSE,"read capture readiness");
+                if (ready.enabled&&ready.captured&&ready.contextCoverage&&ready.futureCreationCoverage&&!ready.coverageLost) break;
+                if (GetTickCount64()>=captureDeadline) {
+                    std::fprintf(stderr,"cold index fixture capture unavailable: %s\n",ready.message);
+                    Check(false,"the normal runtime must enable capture before creating fixture resources");
+                }
+                Sleep(10);
+                Hr(chain->Present(0,0));
+            }
+        }
         if(creationRebind) {
             gimi::runtime::CaptureDiagnostics restored;
             Check(read(device.Get(),startupShader.Get(),nullptr,&restored)&&restored.futureCreationCoverage&&
@@ -568,6 +642,11 @@ int wmain(int argc,wchar_t** argv) {
                 "live shader population must not stop capture or hide newly created shaders");
         }
         ComPtr<ID3D11VertexShader> vs;ComPtr<ID3D11PixelShader> ps;ComPtr<ID3D11InputLayout> layout;
+        if (beforeCapture || afterCapture) {
+            gimi::runtime::CaptureDiagnostics state;
+            Check(read(device.Get(),nullptr,nullptr,&state)!=FALSE,"observe creation window");
+            std::printf("creation-window before-resources enabled=%u captured=%u creations=%u\n",state.enabled,state.captured,state.futureCreationCoverage);
+        }
         Hr(device->CreateVertexShader(vsCode->GetBufferPointer(),vsCode->GetBufferSize(),nullptr,&vs));
         Hr(device->CreatePixelShader(psCode->GetBufferPointer(),psCode->GetBufferSize(),nullptr,&ps));
         const D3D11_INPUT_ELEMENT_DESC element{"POSITION",0,DXGI_FORMAT_R32G32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0};
@@ -596,6 +675,16 @@ int wmain(int argc,wchar_t** argv) {
             differentReplacementStride?buffer(paddedVertices.data(),sizeof(paddedVertices),D3D11_BIND_VERTEX_BUFFER):
             buffer(gameVertices.data(),sizeof(gameVertices),D3D11_BIND_VERTEX_BUFFER);
         const auto ib=buffer(indices.data(),sizeof(indices),D3D11_BIND_INDEX_BUFFER);
+        ComPtr<ID3D11Buffer> startupWrittenVertex;
+        if (beforeCapture || afterCapture) {
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth=sizeof(gameVertices);
+            desc.Usage=D3D11_USAGE_DEFAULT;
+            desc.BindFlags=D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_STREAM_OUTPUT|D3D11_BIND_SHADER_RESOURCE;
+            Hr(device->CreateBuffer(&desc,nullptr,&startupWrittenVertex));
+            context->UpdateSubresource(startupWrittenVertex.Get(),0,nullptr,gameVertices.data(),0,0);
+        }
+        if (beforeCapture) { Hr(chain->Present(0,0));waitForCapture(); }
         std::array<float,4> orderedValue{42.25f,0,0,0};
         ComPtr<ID3D11Buffer> orderedConstant;
         if(orderedMap) {
@@ -698,6 +787,12 @@ int wmain(int argc,wchar_t** argv) {
         D3D11_RASTERIZER_DESC rd{};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.DepthClipEnable=TRUE;
         ComPtr<ID3D11RasterizerState> rs;Hr(device->CreateRasterizerState(&rd,&rs));
         D3D11_DEPTH_STENCIL_DESC dd{};ComPtr<ID3D11DepthStencilState> ds;Hr(device->CreateDepthStencilState(&dd,&ds));
+        if (coldIndexWindow) {
+            RunColdIndexWindowFixture(device.Get(),context.Get(),chain.Get(),layout.Get(),vs.Get(),ps.Get(),srv.Get(),
+                rtv.Get(),target.Get(),staging.Get(),rs.Get(),read,raster);
+            std::printf("PASS MI raster mode=%ls route=%ls frames=2 pid=%lu\n",mode.c_str(),route.c_str(),GetCurrentProcessId());
+            DestroyWindow(hwnd);return 0;
+        }
         gimi::runtime::CaptureDiagnostics capture;
         const auto inspect=[&]{Check(read(device.Get(),ps.Get(),ib.Get(),&capture)!=FALSE,"read capture");};inspect();
         if (srmiMesh) std::printf("SRMI package admission: %s\n",capture.message);
@@ -708,7 +803,22 @@ int wmain(int argc,wchar_t** argv) {
         }
         if(clearState) std::printf("after startup ClearState: coverageLost=%u opaque=%u status=%s\n",
             capture.coverageLost,capture.opaque,capture.message);
-        if(!disabled&&!textureStream)Check(capture.shaderKnown&&capture.bufferKnown&&!capture.coverageLost,"real early PS and IB registration");
+        if (beforeCapture || afterCapture) {
+            gimi::runtime::CaptureDiagnostics vertex;
+            Check(read(device.Get(),nullptr,vb.Get(),&vertex)!=FALSE,"observe startup vertex buffer");
+            std::printf("creation-window after-capture enabled=%u captured=%u lost=%u ps=%u ib=%u vb=%u contents=%u\n",
+                capture.enabled,capture.captured,capture.coverageLost,capture.shaderKnown,capture.bufferKnown,vertex.bufferKnown,vertex.bufferContentKnown);
+            Check(read(device.Get(),nullptr,startupWrittenVertex.Get(),&vertex)!=FALSE,"observe startup-written DEFAULT vertex");
+            std::printf("creation-window default-vertex bind=25 wrote=UpdateSubresource object=%llu hashKnown=%u contentKnown=%u\n",
+                vertex.bufferObject,vertex.bufferKnown,vertex.bufferContentKnown);
+            Check(capture.enabled&&capture.captured&&!capture.coverageLost,"no valid capture after resource creation");
+        }
+        if(!disabled&&!textureStream&&!beforeCapture && (!capture.shaderKnown || !capture.bufferKnown || capture.coverageLost)) {
+            std::fprintf(stderr,"early capture: enabled=%u captured=%u creation=%u PS=%u IB=%u lost=%u status=%s\n",
+                capture.enabled,capture.captured,capture.futureCreationCoverage,capture.shaderKnown,capture.bufferKnown,
+                capture.coverageLost,capture.message);
+            throw std::runtime_error("real early PS and IB registration");
+        }
         if(textureStream&&!streamOff)Check(capture.futureCreationCoverage&&!capture.shaderKnown&&!capture.bufferKnown&&!capture.coverageLost,
             "pure texture capture does not register shaders or index buffers");
         if(streamOff)Check(!capture.enabled&&!capture.captured&&!capture.shaderKnown&&!capture.bufferKnown,
@@ -733,9 +843,10 @@ int wmain(int argc,wchar_t** argv) {
             if (srmiDispatchResize)
             {
                 const auto expandedOutput = CreateEarlyDispatchFixtureOutput(device.Get());
-                RunDispatchFixture(device.Get(), context.Get(), chain.Get(), snapshot, read, expandedOutput.Get(), nullptr, capturedDispatch, true);
+                RunDispatchFixture(device.Get(), context.Get(), chain.Get(), snapshot, read, expandedOutput.Get(), nullptr, capturedDispatch, true,
+                                   materialFallback ? dispatchProbe : DispatchProbe::None);
             }
-            std::printf("PASS MI raster mode=%ls route=%ls frames=4 pid=%lu\n", mode.c_str(), route.c_str(), GetCurrentProcessId());
+            std::printf("PASS MI raster mode=%ls route=%ls frames=%u pid=%lu\n", mode.c_str(), route.c_str(), materialFallback ? 2u : 4u, GetCurrentProcessId());
             DestroyWindow(hwnd); return 0;
         }
         if (srmiCoverage) {
@@ -964,7 +1075,7 @@ int wmain(int argc,wchar_t** argv) {
             DestroyWindow(hwnd);return 0;
         }
         if(!disabled&&!startupCommandList){
-            const auto waitForPlan=GetTickCount64()+6000;
+            const auto waitForPlan=GetTickCount64()+(mode==L"vodyanitsa-package-pair" ? 30000 : 6000);
             for(;;){
                 inspect();
                 if(!std::strstr(capture.message,"Preparing MOD package on worker"))break;
@@ -1158,9 +1269,28 @@ int wmain(int argc,wchar_t** argv) {
             bool ready=false;
             for (unsigned frame=0;frame<32&&!ready;++frame) {
                 ready=expect(draw(srv.Get(),targetIndex.Get()),0xff00ff00,1,"target-replacement-warmup");
+                if (ready && (beforeCapture || afterCapture)) {
+                    SYSTEMTIME sampleTime{};
+                    GetLocalTime(&sampleTime);
+                    std::printf("creation-window first-replacement local=%02u:%02u:%02u.%03u\n",
+                        unsigned(sampleTime.wHour),unsigned(sampleTime.wMinute),unsigned(sampleTime.wSecond),unsigned(sampleTime.wMilliseconds));
+                }
                 Hr(chain->Present(0,0));
             }
             Check(ready,"package target mesh never replaced");
+            if (startupWrittenVertex) {
+                const auto written=render(srv.Get(),D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,startupWrittenVertex.Get(),targetIndex.Get());
+                expect(written,0xff00ff00,1,"startup-written-default");
+            }
+            if (bundledMi) {
+                for (unsigned frame=0;frame<4;++frame) {
+                    Check(expect(draw(srv.Get(),targetIndex.Get()),0xff00ff00,1,"bundled-target"),"bundled core lost the Mod replacement");
+                    Check(expect(draw(backgroundView.Get()),background,1,"bundled-original"),"bundled core altered an unrelated draw");
+                    Hr(chain->Present(0,0));
+                }
+                std::printf("PASS MI raster mode=%ls route=%ls frames=4 pid=%lu\n",mode.c_str(),route.c_str(),GetCurrentProcessId());
+                DestroyWindow(hwnd);return 0;
+            }
             setLeftovers(false,true);
             ready=false;
             for (unsigned frame=0;frame<32&&!ready;++frame) {
@@ -1248,8 +1378,9 @@ int wmain(int argc,wchar_t** argv) {
                 return std::pair{after.miScene-before.miScene,pixels};
             };
             RunVodyanitsaSkinning(device.Get(),context.Get(),chain.Get(),Compile,renderPart,snapshot,inspect,capture,
-                tbufferSkinning,skinningMotion,earlySkinningOutput.Get());
-            std::printf("PASS MI raster mode=%ls route=%ls frames=4 pid=%lu\n",mode.c_str(),route.c_str(),GetCurrentProcessId());
+                tbufferSkinning,skinningMotion,earlySkinningOutput.Get(),skinningDefaultWrite,writerTransition,singleInstanceWriter,writerDomain);
+            std::printf("PASS MI raster mode=%ls route=%ls frames=%u pid=%lu\n",mode.c_str(),route.c_str(),
+                skinningDefaultWrite==VodyanitsaDefaultWrite::None?4u:1u,GetCurrentProcessId());
             DestroyWindow(hwnd);return 0;
         }
         if(outfit) {
@@ -1280,7 +1411,11 @@ int wmain(int argc,wchar_t** argv) {
             const float width=right-left,height=top-bottom;
             Check(width>0&&height>0,"original mesh vertex projection is nonempty");
             for(auto& p:projected) p={1.8f*(p.x-left)/width-.9f,1.8f*(p.y-bottom)/height-.9f};
-            if (!srmiMesh) std::copy(Full.begin(),Full.end(),projected.begin());
+            if (!srmiMesh) {
+                if(std::string_view(part.material)=="EyeA")
+                    std::fill_n(projected.begin(),6,Vertex{2,2});
+                else std::copy(Full.begin(),Full.end(),projected.begin());
+            }
             result.vertex=buffer(projected.data(),UINT(projected.size()*sizeof(Vertex)),D3D11_BIND_VERTEX_BUFFER);
             result.shippedIndex=buffer(shipped.data(),UINT(shipped.size()*sizeof(std::uint32_t)),D3D11_BIND_INDEX_BUFFER);
             result.shippedDiffuse=VodyanitsaReference(device.Get(),(stem+"Diffuse.dds").c_str());
@@ -1364,7 +1499,52 @@ int wmain(int argc,wchar_t** argv) {
                 }
                 inspect();std::printf("pair status=%s\n",capture.message);
                 Check(ready,"The selected geometry sections must render in the same process and source frame");
+                if(packagePair && !srmiMesh) {
+                    // The shipped final eye highlight is optional and absent in this package.
+                    // Exercise the eye geometry independently from its material.
+                    const VodyanitsaPart eye{"Eye","EyeA",376,0,1356,0xf69a6c8e,{{{1356,0},{}}}};
+                    const auto source=loadPart("Odette",eye);
+                    auto code=Compile("float4 main():SV_Target{return float4(0,1,0,1);}","ps_4_0");
+                    ComPtr<ID3D11PixelShader> silhouette;
+                    Hr(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&silhouette));
+                    const auto drawEye=[&](ID3D11Buffer* ib,bool direct){
+                        return render(nullptr,topology,source.vertex.Get(),ib,direct,silhouette.Get(),0,eye);
+                    };
+                    const auto expected=std::get<2>(drawEye(source.shippedIndex.Get(),true));
+                    const auto originalEye=std::get<2>(drawEye(source.differentIndex.Get(),false));
+                    Check(expected!=originalEye,"shipped Odette eye and original draw have distinct silhouettes");
+                    bool replaced=false;
+                    for(unsigned frame=0;frame<197;++frame){
+                        const auto [before,after,pixels]=drawEye(source.originalIndex.Get(),false);
+                        replaced=after.miScene==before.miScene+1 && pixels==expected;
+                        if(frame>=10)Check(replaced,"Odette eye retains its own index stream after switch");
+                        Hr(chain->Present(0,0));
+                    }
+                    std::printf("Odette eye: 187 consecutive replacements, silhouette=%08X/%u\n",expected[0],expected[1]);
+                }
                 if (srmiMesh) {
+                    // Three distinct pixel shaders reading the same authentic material.
+                    // The extra condition is outside this fixture's viewport.
+                    std::array<ComPtr<ID3D11PixelShader>,3> cold;
+                    for (size_t i=0;i<cold.size();++i) {
+                        const auto text=std::string("Texture2D<float4> image:register(t1);float4 main(float4 p:SV_Position):SV_Target{uint w,h;image.GetDimensions(w,h);if(p.x>")+
+                            std::to_string(1000+i)+")discard;return float4(image.Load(int3(int2(p.xy)*int2(w,h)/64,0)).rgb,1);}";
+                        const auto code=Compile(text.c_str(),"ps_5_0");
+                        Hr(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&cold[i]));
+                    }
+                    unsigned rounds=0;
+                    for (;rounds<8;++rounds) {
+                        bool complete=true;
+                        for (size_t i=0;i<cold.size();++i) {
+                            const auto [before,after,pixels]=render(originalDiffuse[i].Get(),topology,inputs[i].vertex.Get(),
+                                inputs[i].originalIndex.Get(),false,cold[i].Get(),0,selected[i]);
+                            complete &= after.miScene-before.miScene==drawCountFor(selected[i]) && pixels==wanted[i];
+                        }
+                        if (complete) break;
+                        Hr(chain->Present(0,0));
+                    }
+                    std::printf("SRMI three cold pipelines ready after %u Presents\n",rounds);
+                    Check(rounds>0 && rounds<8,"distinct cold part pipelines must converge to reference pixels");
                     const auto& body=selected[2];
                     const auto& assets=inputs[2];
                     const auto uvCode=Compile(

@@ -1,53 +1,65 @@
 # F6 项目协作规则
 
-本仓库用于 OptiScaler F6（Windows x64 / C++ / MSVC）。实现、分析和文档工作均以 F6 为范围；旧根或其他分支资料只在明确需要时作为历史参考，不把其中的路径、状态或测试结论当作当前事实。
+## 日志与检索边界
+
+- 当前实机日志根目录为 `D:\APPS\test\TEST\HoYoShadeHub_Portable_1.4.5.0_x64_Full\log\sessions`。优先使用目标 PID 对应的单个会话目录和其中明确的日志文件。
+- 本工作树中的构建、测试和分析日志放在 `build\`。不得扫描整个 `D:\APPS`、整个会话根目录或整个仓库来找日志。
+- 禁止无范围的大范围 `rg`。检索必须指定单个文件、单个会话目录或明确的源码子目录，并优先使用 `-m`、时间窗口、关键词和 `Select-Object -First` 限制输出。
+- 日志检索命令默认使用不超过 10 秒的短超时。PowerShell 示例为 `$job = Start-Job { ... }; Wait-Job $job -Timeout 10; Receive-Job $job`，超时后停止任务，不继续扩大扫描范围。
+- 不得为日志检索启动后台 agent 或长时间运行的递归扫描。需要更大范围时，先缩小目标并说明原因。
+
+本仓库用于 OptiScaler F6（Windows x64 / C++20 / MSVC）。所有分析、实现、测试与文档工作均以当前 F6 工作树为准；旧根或其他分支资料仅作历史参考，不把其中的路径、状态或测试结论当作当前事实。
 
 ## 架构与工程原则
 
-- **高可维护性优先**：评估与实现需求时优先消除历史债、收敛状态机并保持清晰职责边界，不做继续堆叠分支复杂度或掩盖问题的最小胶水修复。
-- **授权精简与重写**：允许直接删除已废弃或无实际价值的历史功能、重写高耦合巨型模块、合并精简跨层调用链路，并允许联网检索相似公开仓库吸纳成熟设计。
-- **后端保留边界**：已废弃的内部原神 FSR 捕获链应整体移除（原神统一走外部 `genshin_fsr_brigde` 直连 NGX/DLSS 输入）；**Vulkan 后端（含 Vulkan 原生及 Vulkan-w-Dx12）保持完整可用**，修改公共接口时须同步兼顾 DX11 / DX12 / DX11-w-Dx12 / Vulkan 编译与语义闭合。
-- **高效批量执行**：合并相关检索、分析与验证操作，减少无意义的多次零散调用与重复循环。
+- **高可维护性优先**：优先消除历史债、收敛状态机、保持清晰职责边界与低锁竞争，不做堆叠分支复杂度或掩盖问题的胶水修复。
+- **授权精简与重写**：允许直接删除已废弃或无实际价值的历史功能、重写高耦合巨型模块、合并精简跨层调用链路，并允许联网检索 OptiScaler 上游及同类公开仓库吸纳成熟设计。
+- **四后端语义闭合**：已废弃的内部原神 FSR 捕获链保持移除（原神统一走外部 `genshin_fsr_brigde` 直连 NGX/DLSS 输入）；**DX11 / DX12 / DX11-w-DX12 / Vulkan（含原生 Vulkan 及 Vulkan-w-DX12）四后端必须保持编译与语义闭合**。
+- **真实 GPU 退休契约**：资源只有在所属实际 queue/fence 完成后才允许退休或复用；CPU 返回、Ready、窗口 ACK 或无关对象的 fence 不能替代。保留 SR / NR / FG 各自语义及用户配置，不得靠删拒绝条件或复用旧帧掩盖断链。
+- **高效批量执行**：合并相关检索、编辑与验证步骤，避免无意义的多次零散调用和长时轮询。
 
-## 部署约定
+## 测试与构建流程（定向快测优先）
 
-- F6 有部署需求时，由当前会话将已验证的产物路径、SHA256 和既有目标位置提交给 [部署](codex://threads/01a1f1b3-e3d9-7162-9c72-729a026fd9e1) 会话。原位覆盖由该会话执行，按实际部署回执报告结果。
-- 部署只在既有目标位置原位覆盖 DLL（如 `tools/runtime/Deploy-F6.ps1`），保留硬链接；不为每次构建创建新的 Opti 包、版本或 runtime。
-- OptiScaler 构建选择与所有启动器选项由用户设置；未经用户明确要求，不调用构建选择或配置修改 CLI，不修改相关数据库、配置或 profiles。
-- 游戏测试由用户手动完成，包括启动、进入场景、操作、调整选项和退出；开发会话负责构建、读取日志和分析采样，不控制桌面或通过 CLI 启停游戏。确需读取管理员进程且普通权限不足时，仅使用经过系统授权的提权只读工具。
-- 部署不查询或判断游戏是否运行，只按目标 DLL 的实际文件占用处理：可写则原位部署并保留硬链接；被占用则写同目录 `OptiScaler.dll.next`，记录为待替换，不冒充已部署。不因游戏进程存在阻止部署，不为部署强制终止游戏进程。需要重启加载时由用户手动退出及重开，再执行同一原位部署入口。
-- “可回退”指代码层面的可回退，保留源码提交/保存点；不据此创建部署版本、切换包或恢复启动器选项。
+- **Git 是源码版本库**：将源码、复现脚本、构建配方和必要的验收结论放在受 Git 管理的位置，按工作单元提交。不要用 `build`、临时目录、复制的源码树、DLL 或 ZIP 做版本管理；不得把新 Git 工作树放进 `build`。本地提交不等于发布、部署或验收。不要提交凭证、机器私有配置、二进制备份或原始实机日志。
+- **MI / ReShade 产物**：ZZMI、SRMI、GIMI 与 ReShade 的必要构建产物每项在下述 `F6-ASI\Lib` 中仅保留一份。共享同一文件的模块不按游戏复制。现用入口与硬链接不作为归档位置，不触碰启动器和安装槽。
 
-## F6 路径
+- **C 盘 Temp 随时清空**：不得在 C 盘存放项目源码、工作树、候选、测试夹具或下列受限文件，不依赖剪贴板/Temp 文件作为唯一证据。不受限的编译临时文件应使用当前 D 盘工作树 `build` 下有界的任务目录；仅对该工具进程设置 `TEMP` / `TMP`（需要时 `TMPDIR`），不要修改用户或系统环境。不能控制临时输出位置的工具先不运行。此规则不授权删除系统或其他程序的临时文件。
 
-- 接手先读 `README.md`、`docs/CURRENT-STATE.md`、`docs/F6-HANDOFF.md`；来源统一见 `D:/CODE/DLSS5_NEXT/docs/REFERENCE-REPOSITORIES.md`，历史进度与验收边界见 `docs/F6-STATUS.md`。
-- SR/NR/FG 公共链路：`OptiScaler/hooks/`、`OptiScaler/inputs/`、`OptiScaler/upscalers/`、`OptiScaler/native/`、`OptiScaler/with_dx12/`、`OptiScaler/framegen/`、`OptiScaler/dlssnr/`、`OptiScaler/shaders/dlssnr/`。
-- 构建入口：`build.ps1`；产物和日志：`build/out/`、`build/msbuild.log`；原位部署：`tools/runtime/Deploy-F6.ps1`；运行证据工具：`tools/runtime/Get-F6RunEvidence.ps1`；公共回归：`tools/tests/Run-CommonCoreTests.ps1`。
+- **受限大文件优先于下列旧产物路径**：`ffn*.bin`、`ffn*.cubin`、`OptiScaler.dll`、`nvngx_dlssnr.dll`、`MFGUnlocker.asi`、`nvngx_dlssg.dll`、`nvngx_dlss.dll`、`nvngx_dlssd.dll`、`grass*.bin`、`*.rgba16f`、`fxx*.lib`、`dxcompiler.dll` 的开发用文件只能放在 `D:\APPS\test\TEST\HoYoShadeHub_Portable_1.4.5.0_x64_Full\OptiScaler\local\F6-ASI\Lib` 下。按实际用途和 SHA256 去重，同一文件最多保留两个必要版本；不能改名、打包或在测试/Temp 目录建硬链接绕过限制。运行前核实实际链接、复制、回放输出位置；尚未适配的脚本不得执行。不要移动已部署的运行入口、游戏硬链接或用户预设。旧回放只保留所需指标、哈希与源码，不为每次运行保留原始像素或 DLL。
 
-## 外部参考
+- **构建预检**：`pwsh -NoProfile -File build.ps1 -WhatIf` 只报告当前阻止原因，不构建、不清理。普通调用在写入前拒绝；旧的 `build/out/OptiScaler.dll` 路径不再允许。恢复标准 Release 前，须核实完整写入链，并将受限输出直接链接到 `Lib` 下显式指定、独占且符合配额的新候选槽；不得覆盖现有文件。恢复条件见 `Get-Help .\build.ps1 -Full`。
+- **C++ 语法快测**：在 PowerShell 中运行 `.\build.ps1 -CheckSources OptiScaler/Config.cpp,OptiScaler/menu/menu_common.cpp`，最多 8 个 `OptiScaler` 下的 `.cpp`（路径相对仓库或绝对）。从项目 XML 读取标准 Release x64 宏和 include，用 `D:\VS2022BuildTools` 的 `cl.exe /Zs /Y-`，不运行 MSBuild、不产目标文件、不链接、不部署；仅子进程使用 `build\syntax-*` 临时目录，结束后移除空目录。不与构建选项或 `-WhatIf` 混用。
+- **加速定向测试（默认）**：日常改动只测受影响模块，禁止每次都串行全跑上百个无关套件：
+  - 自动按 `git diff` 改动范围快测：`pwsh -NoProfile -File tools/tests/Run-CommonCoreTests.ps1 -Scope Changed -Fast`
+  - 按领域定向测：`pwsh -NoProfile -File tools/tests/Run-CommonCoreTests.ps1 -Scope FG,MI,Menu`（支持 `Changed`、`Core`、`FG`、`MI`、`Menu`、`NR`、`Interop`、`Runtime`、`TAA`、`ZZMI`、`All`）
+  - 指定单套件：`pwsh -NoProfile -File tools/tests/Run-CommonCoreTests.ps1 -SuiteName PipelineTiming,DlssgOptionsPolicy -SkipSharedRegression`
+  - 并行度控制：默认 `-MaxParallel 8` 且全局仅初始化一次 VS 编译环境。
+- **全量回归（按需）**：仅在重大跨层重构或发版前按需运行 `Run-CommonCoreTests.ps1 -Scope All`；普通修复优先做定向测试，Release 编译链接待安全构建路径恢复后再验证。
 
-- 原神 FSR Bridge：`https://github.com/AizawaHikaru233/genshin_fsr_brigde`。原神通过该外部桥接入 NGX/DLSS 输入。
-- GIMI ReShade DLSS integration：`https://github.com/CXP-2024/GIMI_reshade_dlss_integration`。参考其与 GIMI/ReShade 的兼容实现；不要据此假定 F6 的 SR/NR/FG 资源生命周期相同。
-- 允许联网检索并参考 OptiScaler 官方上游及同类公开仓库（NR 历史、XeFG、低延迟/计时、多后端 NR 等），记录参考来源与边界，不盲目整枝照搬。
+## 部署与实机验收边界
+
+- **原位部署**：本工作树的 F6 DLL 改动通过定向验证和 Release 构建后，默认执行 `tools/runtime/Deploy-F6.ps1 -BuildId local/F6-ASI`，无需逐次确认。用户另行指定目标或要求暂缓部署时按当次指示执行。在既有位置原位覆盖并保留硬链接，核对实际部署或待替换文件的 SHA256。
+- **占用处理**：部署不查杀、不判断游戏进程状态，仅按目标 DLL 实际文件占用处理：可写则原位覆盖，被占用则写同目录 `OptiScaler.dll.next` 并如实标注为待替换。
+- **配置与游戏操作边界**：OptiScaler 构建选择与所有启动器选项由用户维护，未经用户明确要求不修改启动器数据库、配置或 profiles；游戏启停、场景切换与选项操作由用户手动完成，开发会话仅做构建、日志/采样分析（如 `tools/runtime/Get-F6RunEvidence.ps1`）。
+- **证据绑定**：构建、部署、实际加载、画面正确性与性能是独立验收项；实机结论必须绑定当局 PID、加载版本/SHA256 与日志证据，不拿旧 PID 或旧日志证明新版本。
+- **可回退**：指代码层面的 Git 提交/保存点回退，不据此创建部署版本或修改启动器选项。
 
 ## 子智能体协作
 
-- 所有子智能体统一使用 `gpt-6.2-sol`（`high`），不得使用其他模型（含 6.1 Sol 和 DS）。子智能体只读，可并行执行代码审计、依赖闭包梳理、日志分析、外部仓库检索与独立复核；核心设计与代码修改由主会话核实并统一集成。
-- 子智能体必须由当前主会话创建和管理；不得到之前的会话创建、调用、恢复或派发子智能体任务；任务完成后及时关闭回收。
-- 创建已超过 30 分钟的子智能体不得再调用或复用；默认每次独立子任务新建实例，仅当当前会话内未满 30 分钟且上下文直接有用时才复用。
+- 创建子智能体时必须显式指定 `group/` 前缀的 routing group，例如 `group/astra-6.2` 或 `group/sol-6.2`。不得省略 `model` 来继承默认模型，也不得改用非 `group/` 路由；所需路由不可用时，说明情况，不自动降级。
+- 按任务复杂度按需派生只读研究、日志取证或独立复核子智能体并行加速；核心架构设计与代码集成由主会话统一核实落地。
+- 简单定向查找直接由主会话完成，不为轻量任务额外起子智能体。
 
-## 产品边界
+## 产品边界与关键路径
 
-- 40系6倍帧生成由asi提供，本项目无相关代码，也不分发asi。
-- 崩铁已移除 `NgxFeatureCache.asi`。保留普通 NGX 生命周期、NR 历史与实际 GPU 退休同步，禁止重新引入内置 SR 对象池。
-
-## 问题与进度
-
-用户确认的 [已知问题](README.md#已知问题) 和 [开发计划](README.md#开发计划) 统一在 README 维护。按游戏、设备和功能分别验收。部署身份与验收证据见 [交接](docs/F6-HANDOFF.md)。
-
-## 实施与验证
-
-- 先沿 F6 的实际调用链确认所有权、资源身份、队列和退休条件，再调整抽象；优先使用统一公共接口和测试，不为单个游戏复制整套项目线路。
-- 资源只有在实际所属 queue/fence 完成后才能退休；CPU 返回、Ready、窗口 ACK 或其他对象的 fence 不能替代。
-- 保留 SR、NR、FG 各自语义及用户配置。不得通过删拒绝条件、复用旧帧或扩大资源池掩盖断链。
-- 构建、部署、实际加载、画面正确性和性能是不同验收项。当前加载内容须绑定当局 PID、加载身份与证据，旧 PID、旧日志或旧部署快照不能证明本次加载或性能；用户体感与显示采样分别记录。
+- **产品边界**：
+  - 40 系 6 倍帧生成由外部 asi 提供，本仓库不含相关代码也不分发 asi。
+  - 崩铁已移除 `NgxFeatureCache.asi`，保留普通 NGX 生命周期、NR 历史与真实 GPU 退休同步，禁止重新引入内置 SR 对象池。
+- **核心路径**：
+  - 文档：`README.md`、`docs/CURRENT-STATE.md`、`docs/F6-HANDOFF.md`、`docs/F6-STATUS.md`、`docs/F6-PERF-HARDENING-20261124.md`。
+  - 公共链路：`OptiScaler/hooks/`、`OptiScaler/inputs/`、`OptiScaler/upscalers/`、`OptiScaler/native/`、`OptiScaler/with_dx12/`、`OptiScaler/framegen/`、`OptiScaler/dlssnr/`、`OptiScaler/shaders/dlssnr/`、`OptiScaler/menu/`、`OptiScaler/mods/gimi/`、`OptiScaler/mods/zzmi/`。
+- **外部参考**：
+  - 原神 FSR Bridge：`https://github.com/AizawaHikaru233/genshin_fsr_brigde`
+  - GIMI ReShade DLSS integration：`https://github.com/CXP-2024/GIMI_reshade_dlss_integration`
+  - GIMI-Package（原神 GIMI 配置与 MOD 加载流程）：`https://github.com/SilentNightSound/GIMI-Package`
+  - ProjectBunny（3Dmigoto 的 DX11／DX12 运行时与模型替换参考）：`https://github.com/StarBobis/ProjectBunny`

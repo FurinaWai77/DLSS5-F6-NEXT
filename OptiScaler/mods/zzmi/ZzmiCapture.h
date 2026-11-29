@@ -145,35 +145,6 @@ public:
         Restore(); preview_ = std::move(next);
         selectedRow = row; selected_.store(preview_.get()); return true;
     }
-    bool BindCard(UINT64 sequence, UINT hash, UINT first, UINT count, const std::vector<std::pair<UINT, UINT>>& passes)
-    {
-        std::lock_guard lock(mutex_);
-        if (report_.sequence != sequence || report_.phase != CapturePhase::Complete || report_.filterCount != count ||
-            report_.overflowCalls || report_.unknownViews || preview_ || passes.empty()) return false;
-        std::optional<unsigned> row;
-        std::shared_ptr<BufferSource> owner;
-        for (unsigned index = 0; index < report_.size; ++index)
-        {
-            const auto& entry = report_.entries[index];
-            const auto& draw = entry.draw;
-            if (draw.hash != hash || draw.first != first || draw.count != count || draw.base) continue;
-            const auto source = origins_[index].source.lock();
-            if (!source || !entry.canHide || !entry.vertices || entry.unlistedVertexCalls) return false;
-            for (unsigned pass = 0; pass < entry.vertices->size; ++pass)
-            {
-                const auto& sample = entry.vertices->samples[pass].draw;
-                const auto& pipeline = sample.pipeline;
-                if (sample.topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST || !pipeline || !pipeline->rangePipeline || std::find(passes.begin(), passes.end(),
-                    std::pair{pipeline->shaderHash, pipeline->pixelHash}) == passes.end()) return false;
-            }
-            if (row && (owner != source || origins_[*row].address != origins_[index].address ||
-                draw.format != report_.entries[*row].draw.format || draw.viewBytes != report_.entries[*row].draw.viewBytes)) return false;
-            owner = source; row = index;
-        }
-        if (!row) return false;
-        preview_ = std::make_shared<DrawPreview>(origins_[*row], report_.entries[*row].draw, DrawPreview::Mode::OriginalRanges);
-        report_.rangeRow = *row; selected_.store(preview_.get()); return true;
-    }
     void DeviceChanged() noexcept
     {
         std::lock_guard lock(mutex_);

@@ -13,10 +13,18 @@ $null = [IO.Directory]::CreateDirectory($output)
 $exe = Join-Path $output 'ZenlessZoneZero.exe'
 $dll = Join-Path $output 'OptiScaler.dll'
 Copy-Item -LiteralPath $Artifact -Destination $dll -Force
+$modAsi = Join-Path (Split-Path -Parent (Get-Item -LiteralPath $Artifact).FullName) 'F6Mod.asi'
+$modAsiHash = if (Test-Path -LiteralPath $modAsi -PathType Leaf) {
+    $stagedAsi = Join-Path $output 'F6Mod.asi'
+    Copy-Item -LiteralPath $modAsi -Destination $stagedAsi -Force
+    $digest = (Get-FileHash -LiteralPath $stagedAsi).Hash
+    if ($digest -ne (Get-FileHash -LiteralPath $modAsi).Hash) { throw 'Test ASI hash mismatch' }
+    $digest
+}
 $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /utf-8 /std:c++20 /EHsc /W4 /WX /DZZMI_DLL_HOST /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I"{1}/OptiScaler" /I"{1}/OptiScaler/include" /Fe:"{2}" /Fo:"{3}/" "{1}/OptiScaler/mods/zzmi/tests/mesh_warp.cpp" /link d3d12.lib dxgi.lib d3dcompiler.lib user32.lib shell32.lib ole32.lib uuid.lib "{1}/OptiScaler/library/detours/detours.lib"' -f $DevCmd,$root,$exe,$output
 & cmd.exe /d /s /c $command *> (Join-Path $output 'compile.log')
 if ($LASTEXITCODE) { throw "DX12 host compile failed: $output/compile.log" }
-$cases = @('phoenix-card','borrowed-vb','mesh','scene-restore','modern-ib','material','pipeline-library','no-mod','early-roots')
+$cases = @('borrowed-vb','mesh','scene-restore','modern-ib','material','pipeline-library','no-mod','early-roots','bundled-mi')
 if ($StreamlineDirectory) {
     $sdk = Get-Item -LiteralPath $StreamlineDirectory
     if (!(Test-Path -LiteralPath (Join-Path $sdk.FullName 'sl.dlss_g.dll'))) { throw 'Missing Streamline DLSSG plugin' }
@@ -58,14 +66,10 @@ $runs = foreach ($case in $cases) {
             $log.Contains('Spoofing.DxgiFactoryWrapping: ' + $(if ($case -eq 'fg-proxy-wrapped') { 'true' } else { 'false' }))
     }
     $expected = switch ($case) {
-        'phoenix-card' { 'embedded Phoenix card preserved unmatched pixels' }
         'no-mod' { 'disabled MOD and texture packs preserved original pixels' }
         'early-roots' { 'disabled MI recorded native DX12 roots' }
         'scene-restore' { 'scene replacement preserved adjacent original IB and VB' }
         default { 'match/restoration' }
-    }
-    if ($case -eq 'phoenix-card' -and !([IO.File]::ReadAllText($runtimeLog) -match "ZZMI capture: pid=$hostPid sample=\d+ complete=true countFilter=16194 groups=0")) {
-        throw "Built-in card did not arm a real source interval in the delivered DLL: $runtimeLog"
     }
     if ($hostExit -ne 0 -or !$text.Contains("$expected pid=$hostPid") -or ($proxy -and !$proxyVerified) -or
         ($case -eq 'material' -and !$text.Contains('graphics and compute pixels restored')) -or
@@ -77,5 +81,5 @@ $runs = foreach ($case in $cases) {
 }
 $loadedHash = (Get-FileHash -LiteralPath $dll).Hash
 if ($loadedHash -ne $hash) { throw 'Tested DLL hash changed' }
-[pscustomobject]@{ Artifact=$dll; Sha256=$loadedHash; Cases=$runs; PhysicalDevice=$true; GameTested=$false; Passed=$true } |
+[pscustomobject]@{ Artifact=$dll; Sha256=$loadedHash; ModAsiSha256=$modAsiHash; Cases=$runs; PhysicalDevice=$true; GameTested=$false; Passed=$true } |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'result.json') -Encoding utf8NoBOM

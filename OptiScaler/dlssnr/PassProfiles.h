@@ -29,8 +29,10 @@ struct NrPassTuning
     float intensity = 1.0f;
     float structure = 1.0f;
     float tone = 1.0f;
-    float skin = 1.0f;
-    bool autoMask = true;
+    // Legacy model skin options are ignored on every pass. The regional edit
+    // selects colours when composing the final image.
+    static constexpr float skin = 1.0f;
+    static constexpr bool autoMask = false;
     bool operator==(const NrPassTuning&) const = default;
 };
 
@@ -51,14 +53,12 @@ inline EffectivePassProfile EffectivePassProfileFor(const Config& cfg, unsigned 
     result.style = std::min(cfg.DlssNrStyle.value_or_default(), 2u);
     result.tuning = { cfg.DlssNrIntensity.value_or_default(),
                       cfg.DlssNrLocalStructure.value_or_default(),
-                      cfg.DlssNrLocalTone.value_or_default(),
-                      cfg.DlssNrSkinStructure.value_or_default(),
-                      cfg.DlssNrAutoMask.value_or_default() };
+                      cfg.DlssNrLocalTone.value_or_default() };
 
     bool overridden = false;
 
     const auto apply = [&](const auto& preset, const auto& style, const auto& intensity, const auto& structure,
-                            const auto& tone, const auto& skin, const auto& autoMask) {
+                            const auto& tone) {
         if (preset.has_value())
         {
             result.preset = preset.value();
@@ -84,37 +84,24 @@ inline EffectivePassProfile EffectivePassProfileFor(const Config& cfg, unsigned 
             result.tuning.tone = tone.value();
             overridden = true;
         }
-        if (skin.has_value())
-        {
-            result.tuning.skin = skin.value();
-            overridden = true;
-        }
-        if (autoMask.has_value())
-        {
-            result.tuning.autoMask = autoMask.value();
-            overridden = true;
-        }
     };
 
     if (pass == 1)
         apply(cfg.DlssNrPass2Preset, cfg.DlssNrPass2Style, cfg.DlssNrPass2Intensity,
-              cfg.DlssNrPass2LocalStructure, cfg.DlssNrPass2LocalTone, cfg.DlssNrPass2SkinStructure,
-              cfg.DlssNrPass2AutoMask);
+              cfg.DlssNrPass2LocalStructure, cfg.DlssNrPass2LocalTone);
     else if (pass == 2)
         apply(cfg.DlssNrPass3Preset, cfg.DlssNrPass3Style, cfg.DlssNrPass3Intensity,
-              cfg.DlssNrPass3LocalStructure, cfg.DlssNrPass3LocalTone, cfg.DlssNrPass3SkinStructure,
-              cfg.DlssNrPass3AutoMask);
+              cfg.DlssNrPass3LocalStructure, cfg.DlssNrPass3LocalTone);
     else if (pass >= 3 && pass < DlssNr::MaxPassCount)
     {
         const auto& extra = cfg.DlssNrExtraPasses[pass - 3];
-        apply(extra.preset, extra.style, extra.intensity, extra.structure, extra.tone, extra.skin, extra.autoMask);
+        apply(extra.preset, extra.style, extra.intensity, extra.structure, extra.tone);
     }
 
     // Resolve inheritance and this pass's preset before enforcing its scalar contract.
     result.tuning.intensity = BoundedScalar(result.tuning.intensity, result.preset);
     result.tuning.structure = BoundedScalar(result.tuning.structure, result.preset);
     result.tuning.tone = BoundedScalar(result.tuning.tone, result.preset);
-    result.tuning.skin = BoundedSkinScalar(result.tuning.skin);
     result.source = pass == 0 ? ProfileSource::Default
                               : overridden ? ProfileSource::PassOverride : ProfileSource::InheritedPass1;
     return result;
@@ -132,29 +119,19 @@ inline void ClampConfiguredModelScalars(Config& cfg)
                 option = bounded;
         }
     };
-    const auto skinClamp = [](auto& option) {
-        if (option.has_value())
-        {
-            const float bounded = BoundedSkinScalar(option.value());
-            if (option.value() != bounded) option = bounded;
-        }
-    };
     clamp(cfg.DlssNrIntensity, cfg.DlssNrPreset.value_or_default());
     clamp(cfg.DlssNrLocalStructure, cfg.DlssNrPreset.value_or_default());
     clamp(cfg.DlssNrLocalTone, cfg.DlssNrPreset.value_or_default());
-    skinClamp(cfg.DlssNrSkinStructure);
-    const auto later = [&](unsigned int pass, auto& intensity, auto& structure, auto& tone, auto& skin) {
+    const auto later = [&](unsigned int pass, auto& intensity, auto& structure, auto& tone) {
         const auto preset = EffectivePassProfileFor(cfg, pass).preset;
-        clamp(intensity, preset); clamp(structure, preset); clamp(tone, preset); skinClamp(skin);
+        clamp(intensity, preset); clamp(structure, preset); clamp(tone, preset);
     };
-    later(1, cfg.DlssNrPass2Intensity, cfg.DlssNrPass2LocalStructure, cfg.DlssNrPass2LocalTone,
-          cfg.DlssNrPass2SkinStructure);
-    later(2, cfg.DlssNrPass3Intensity, cfg.DlssNrPass3LocalStructure, cfg.DlssNrPass3LocalTone,
-          cfg.DlssNrPass3SkinStructure);
+    later(1, cfg.DlssNrPass2Intensity, cfg.DlssNrPass2LocalStructure, cfg.DlssNrPass2LocalTone);
+    later(2, cfg.DlssNrPass3Intensity, cfg.DlssNrPass3LocalStructure, cfg.DlssNrPass3LocalTone);
     for (unsigned int pass = 3; pass < DlssNr::MaxPassCount; ++pass)
     {
         auto& extra = cfg.DlssNrExtraPasses[pass - 3];
-        later(pass, extra.intensity, extra.structure, extra.tone, extra.skin);
+        later(pass, extra.intensity, extra.structure, extra.tone);
     }
 }
 

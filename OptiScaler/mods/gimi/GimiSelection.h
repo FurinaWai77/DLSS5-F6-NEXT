@@ -1,5 +1,6 @@
 #pragma once
 
+#include "MiGame.h"
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -30,7 +31,7 @@ struct Selection
 {
     bool enabled = false;
     // Explicit INI files or MOD directories separated by '|'. Multiple paths
-    // require a common original host and package mode. Empty never means cwd.
+    // require a common host or scan folder and package mode. Empty never means cwd.
     // Directory defaults are relative-path namespaces, including the filename;
     // entries must use those exact canonical names. No override auto-selection.
     std::string ini, component, trigger = "ib";
@@ -57,6 +58,9 @@ struct Selection
     // Empty preserves the existing standalone/library contract.
     std::string hostRoot;
     std::string modsRoot; // optional explicit host recursive container
+    std::string scanRoot; // explicit external catalog directory
+    std::string bundledHost; // session-only, derived from the loaded DLL
+    std::string launchSource, launchScanRoot;
     bool PackageMode() const noexcept
     {
         return entries.empty() && component.find_first_not_of(" \t\r\n") == component.npos;
@@ -64,9 +68,16 @@ struct Selection
     bool operator==(const Selection&) const = default;
 };
 
+inline bool IsLocalMeshSelection(Game game, const Selection& selection) noexcept
+{
+    return game == Game::Genshin && selection.enabled && !selection.ini.empty() && selection.PackageMode();
+}
+
 inline constexpr std::pair<const char*, std::string Selection::*> SelectionFields[] = {
     {"Ini", &Selection::ini}, {"Component", &Selection::component}, {"Trigger", &Selection::trigger},
     {"Libraries", &Selection::libraries}, {"ImportRoot", &Selection::importRoot},
-    {"NamespaceRoot", &Selection::namespaceRoot}, {"HostRoot", &Selection::hostRoot}, {"ModsRoot", &Selection::modsRoot}
+    {"NamespaceRoot", &Selection::namespaceRoot}, {"HostRoot", &Selection::hostRoot}, {"ModsRoot", &Selection::modsRoot},
+    {"ScanRoot", &Selection::scanRoot}, {"LaunchSource", &Selection::launchSource},
+    {"LaunchScanRoot", &Selection::launchScanRoot}
 };
 }

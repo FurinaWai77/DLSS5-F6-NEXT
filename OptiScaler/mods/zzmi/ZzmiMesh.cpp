@@ -1,5 +1,4 @@
 #include "ZzmiMesh.h"
-#include "ZzmiBuiltin.h"
 #include "ZzmiOverlay.h"
 #include <mods/MiCrc32c.h>
 #include <mods/MiIndexRange.h>
@@ -477,10 +476,10 @@ struct MeshSession::Prepared
     std::shared_ptr<OverlayShaders> overlayShaders;
 };
 
-std::shared_ptr<MeshSession::Prepared> MeshSession::Prepare(const LoadRequest& request, bool builtIn)
+std::shared_ptr<MeshSession::Prepared> MeshSession::Prepare(const LoadRequest& request)
 {
     auto native = request; native.hostApi = HostGraphicsApi::Dx12;
-    auto config = builtIn ? LoadPhoenixCard() : LoadConfig(native);
+    auto config = LoadConfig(native);
     if (!config) Refuse(config.diagnostics.front().source, config.diagnostics.front().message);
     if (!config.config->host.AcceptsGame(runtime::Game::ZenlessZoneZero))
         Refuse({request.hostRoot, 1}, "Host target is not Zenless Zone Zero");

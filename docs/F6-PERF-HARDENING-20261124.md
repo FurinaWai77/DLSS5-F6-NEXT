@@ -442,3 +442,41 @@
      - `menu_visible=false`（仅 FPS Overlay + 通知，`n=144`）：`ui_build` `p50 = 35.1 ms/s`（`max 112.8 ms/s`），单帧 `execute_cpu_ms_max` 最高 **`74.9 ms`**；
      - `menu_visible=true`（打开菜单，`n=100`）：`ui_build` `p50 = 49.3 ms/s`（`max 139.1 ms/s`），单帧 `ui_build_cpu_ms_max` 最高 **`100.96 ms`**，`execute_cpu_ms_total` 最高 **`155.18 ms/s`**。
    - **优化方向**：高倍率插帧下按源帧或 30/60 Hz 节流重建 `ImDrawData` / 复用离屏合成纹理，可削减 80%+ 物理呈现线程 CPU 开销并消除 `75–101 ms` 菜单尖峰。
+
+
+---
+
+## 九、两份 2026-11-24 交接落地与 F6 全局性能加固
+
+### 9.1 根因定位（绑定实机日志）
+
+1. **原神 PID `210864` 奥黛塔（7 部件，`L58741–L58747`）与沃雅妮莎（13 部件，`L127668–L127680`）偶发整套模型回退**：
+   - 失败点均为 `bindingStage=resource-identity`，且同一帧 `packageWriterFrame == frame`、`packageWriterRev == revision`，但 `GameIdentity()` 中 `StreamProofCurrent()`（`soGap == captureRouting.StreamGapEpoch(soRouteSlot)`）失效。
+   - 根因是 `GimiRuntime.cpp` 的 `StreamOutputTargets` / `StreamOutputDrawn` / `StreamOutputCleared` 使用 `try_to_lock(state.ownerMutex)`，一旦与其他线程撞锁即调用 `NoteStreamGap` 递增 `StreamGapEpoch`，导致同帧所有已写 SO 缓冲区集体失效；而同时有两个跨线程大户高频/长时持有 `ownerMutex`：
+     - `InputFrame()`（L4870）在 Streamline 物理 Present 线程（120–140 Hz）上无条件 `std::lock_guard lock(s.ownerMutex)`；
+     - `BufferCreated()`（L5408）和 `GeometryShaderCreated()`（L5741）在持有 `ownerMutex` 期间执行大块 `memcpy`、全量内容哈希和 `D3DReflect`。
+2. **崩铁 PID `75740` 卡死与物理 Present 线程阻塞（`L59414`、`L64440`、`L65502`、`L66258`）**：
+   - `L59411–L59414`：`PrepareStarRailPresent` 在 `Deactivate()` 已干净完成 `slFreeResources=eOk` 后仍硬编码返回 `StarRailPresent::Failed` (`0x887A0001`)，错误拦截本应透传源帧的可见 Present。
+   - `L64440` / `L65502`：物理 Present 线程（`tid=7212`，120–140 Hz）中 `MenuOverlayDx` 无节流每帧全量重建 ImGui，单秒 `ui_build` 高达 `205.17 ms`（单帧尖峰 `89.866 ms`）+ `execute` `64.62 ms`（单帧 `29.435 ms`），且在 `InputFrame()` 阻塞等待主线程 `ownerMutex`，制造跨线程长停顿与互锁风险。
+
+### 9.2 代码改造清单
+
+| 模块 | 文件 | 改动内容 |
+|---|---|---|
+| StarRail FG 生命周期 | `OptiScaler/framegen/dlssg/DLSSG_Dx12.cpp` | `PrepareStarRailPresent` 在 `Deactivate()` 确认完成（`!_isActive && !_teardownPending && !_teardownCompleting && !_teardownQuarantined && !g_dlssgTeardownQuarantined && !_starRailUiFailed && !_managedRetained && !_starRailRuntimeOwner` 且设备未移除）时返回 `NativeFallback` 透传源帧；异常/隔离/未完成仍严格返回 `Failed`。 |
+| FG Present 异常分类 | `OptiScaler/hooks/FG_Hooks.cpp` | 对 `FGPresent` 非 `S_OK`（区分 `device-removed` / `sdk-invalid-call` / `f6-invalid-call` / `was-still-drawing`）及 `>=100 ms` 慢 SDK Present 记录同帧 `pid/tid/sc/frame/flags/sdk_wall_ms/hr` 对齐日志。 |
+| MI 锁粒度与缓存 | `OptiScaler/mods/gimi/GimiRuntime.cpp` | (1) `InputFrame()` 改为 `try_to_lock(s.ownerMutex)`，绝不阻塞物理 Present 线程；(2) `BufferCreated()` 与 `GeometryShaderCreated()` 将 `memcpy`/全量哈希/`D3DReflect` 移出 `ownerMutex`（与 `TextureCreated`/`ShaderCreated` 对齐）；(3) `PipelineCache::Capacity` 从 `256` 扩至 `512` 减少多角色/多 Pass 驱逐 `pipelineMiss`。 |
+| MenuOverlayDx 6x 物理帧节流 | `OptiScaler/menu/menu_overlay_dx.cpp`, `menu_overlay_base.{h,cpp}`, `menu_common.{h,cpp}` | 对 `physicalOutputMenu && !IsVisible()` 启用 `PhysicalUiReuseCache`（33 ms / ~30 Hz 重建上限）：窗口尺寸与 generation 未变且无待更新纹理时，跳过 `ImGui_ImplDX12_NewFrame` / `RenderMenu` / `ImGui::Render`，仅调用 `RecordPhysicalFrameTiming()` 维持准确 FPS 统计并直接将有效 `ImDrawData` 重放到当前 `frameSlot`；`CleanupRenderTargetDx12` 时立即失效缓存。 |
+| CPU 采样与日志解耦 | `OptiScaler/upscalers/CallerCpuTrace.h` | 分离 `samplingEnabled` 与 `loggingEnabled` 原子开关，支持独立对比采样开销与日志 I/O 开销。 |
+
+### 9.3 定向验证与构建产物
+
+- 定向契约与并发测试全部通过：
+  - `OptiScaler/mods/gimi/tests/test_capture_routing.py`：`PASS: 354 production routing/content checks; 100000 concurrent publications`
+  - `OptiScaler/framegen/dlssg/tests/check-dlssg-options-wiring.py`：`100 passed`
+  - `OptiScaler/hooks/tests/test_starrail_gap_suppression.py`：`PASS 29 actual suppression scenarios, 343 CPU checks`
+  - `OptiScaler/menu/tests/test_preview_output_wiring.py`：通过
+- 全量 Release x64 构建（`build.ps1`，涵盖 DX11 / DX12 / DX11-w-DX12 / Vulkan）通过：
+  - 产物：`build/out/OptiScaler.dll`（`35,036,160 B`，`2026-11-24 16:17:49`）
+  - SHA256：`F7C17F02DE6D69F1C941AC48E23B6E31EE2E2C7291DDDB6D2050D5DAF0AAA739`
+  - 说明：按部署约定，本会话未执行原位覆盖部署；如需部署请提交上述产物路径与 SHA256 给部署会话。

@@ -19,7 +19,7 @@ public:
 
 // SR / NR / FG / Settings tabs with group-specific page tabs. Requests are consumed
 // by the existing page owner on its next draw; rendering never changes feature state.
-void RenderHeader(MenuPages::Page currentPage);
+void RenderHeader(MenuPages::Page currentPage, MenuPages::ModAccess modAccess);
 // Footer choices edit the existing in-memory language/theme. Returns true for
 // a theme change; the owner rebuilds after temporary style scopes are gone.
 bool RenderFooterLanguage();

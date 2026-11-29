@@ -39,7 +39,7 @@ def body(text, signature):
 
 evaluate = body(sl, "sl::Result StreamlineHooks::hkslEvaluateFeature(")
 check("feature==sl::kFeatureDLSS" in evaluate, "actual DLSS feature gate missing")
-check("api!=reinterpret_cast<uintptr_t>(State::Instance().optiSlInterposer)" in evaluate, "own API exclusion missing")
+check("api!=reinterpret_cast<uintptr_t>(State::Instance().optiSlInterposer.load())" in evaluate, "own API exclusion missing")
 check("caller!=dllModule" in evaluate and "caller!=State::Instance().optiSlCommon" in evaluate, "local caller may authorize game input")
 check("ParseGameViewport(inputs,numInputs)" in evaluate and "origin.viewportKnown=gameViewport.known" in evaluate, "real chained viewport missing")
 parser = body(contract, "inline GameViewport ParseGameViewport(")
@@ -56,7 +56,7 @@ check("zzz && detourResult==NO_ERROR && o_slEvaluateFeature" in install, "API re
 check("gameApi.store(reinterpret_cast<uintptr_t>(slInterposer)" in install, "actual API instance not registered")
 check("gameApi.store(0" in body(sl, "void StreamlineHooks::unhookInterposer("), "stale API after unhook")
 
-start = body(inputs, "dlssg::NativeSource UpscalerInputsDx12::UpscaleStart(")
+start = body(inputs, "UpscalerInputsDx12::UpscaleStart(")
 check(start.index("Selection selectedEntry") < start.index("BeginNativeUpscalerInputs"), "selected scope not at input entry")
 check(start.index("Selection selectedEntry") < start.index("StartNewFrame()"), "frame advanced before identity gate")
 check("NativeObject(InCmdList)" in start and "selectedList.As(&selectedIdentity)" in start, "selected list not canonical")
@@ -124,7 +124,10 @@ for callback in ("NativeGuidesSubmitting", "NativeGuidesSubmitted", "NativeGuide
     check("sdkFrame=" not in section and "source={" not in section, f"{callback} rewrites source numeric identity")
 refusal = body(provider, "bool DLSSG_Dx12::RefuseDepthContract(")
 check("frameKnown &&" in refusal and "source.sdkFrameKnown" in refusal, "null-tag refusal invents unknown frame ID")
-check("nativeZzzSourceFailed=!dispatched || tokenResult!=sl::Result::eOk" in fg, "failed dispatch can acquire a stale consumption receipt")
+check("nativeZzzSourceFailed=!dispatched || !nativeZzzMarkerSource" in fg and
+      fg.index("DispatchedNativeGuideSource()") < fg.index("nativeZzzSourceFailed=!dispatched") <
+      fg.index("NativeGuidePresentToken(localToken,nativeZzzMarkerSource)"),
+      "failed dispatch or optional marker lookup changes native Present admission")
 fg_present = body(fg, "HRESULT FGHooks::FGPresent(")
 dispatch = body(fg_present, "if (fgPresentAdmitted && !starRailSourceFallback)")
 check(dispatch.index("nativeZzzSourceAttempted=nativeZzzDlssg!=nullptr") < dispatch.index("const bool dispatched=fg->Present()"), "attempt not latched in admitted Dispatch branch before vendor callbacks")
@@ -136,6 +139,10 @@ check("if (dispatched && beginSource()) return PresentAction::Consume;" in decis
 run_present = body(contract, "Result RunPresent(")
 check("action==PresentAction::UnsafeFailure ? unsafeResult : basePresent()" in run_present, "safe base path does not preserve actual original Present result")
 gate_start = fg_present.index("const auto nativeZzzAction=dlssg::zzz::ResolvePresent(")
+native_cap = fg_present.index("ReflexHooks::update(sdkPresentReturned")
+check(fg_present.index("o_FGSCPresent1(", gate_start) < native_cap and
+      "ReflexHooks::update(" not in fg_present[gate_start:native_cap],
+      "Reflex cap callback can invalidate a consumed source before SDK Present")
 gate = fg_present[gate_start:fg_present.index("const bool collectSdkPresent=", gate_start)]
 check("nativeZzzSourceAttempted,!nativeZzzSourceFailed," in gate and "nativeZzzBasePresentSafe,[&]" in gate, "actual SDK boundary omits attempt, Dispatch result or pending Off state")
 base_gate = fg_present[fg_present.index("const bool nativeZzzBasePresentSafe="):gate_start]

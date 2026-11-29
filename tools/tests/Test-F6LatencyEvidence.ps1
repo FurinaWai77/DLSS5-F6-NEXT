@@ -91,5 +91,15 @@ try {
            $paced.TotalReflexTarget.AtOrBelow -eq 0 -and !$paced.TotalReflexTarget.MedianAtOrBelow) 'Judge the threshold against full report spans, not the shorter GPU interval.'
     Check ($null -eq $gaps.Reflex.GpuActiveMs -and $gaps.TotalReflexTarget.Ms -eq 60 -and
            $gaps.TotalReflexTarget.AtOrBelow -eq 1 -and $gaps.TotalReflexTarget.Above -eq 1) 'Old logs keep unknown GPU activity; default threshold is 60ms.'
+    Check ($a.StarRailRecovery.Count -eq 0) 'No recovery events in an older log is not evidence of success.'
+    @('StarRail FG recovery: first=BasePresentOne pid=42 basePresents=1',
+      'StarRail FG recovery: first=CapabilityRejected pid=42 sdk_result=39 guide_target=9 retirement=UNKNOWN',
+      'StarRail FG resumed after retained Off retry: frame=10 generation=1 sourcePresents=2') |
+        Add-Content -LiteralPath $path.FullName -Encoding utf8
+    $observed = & $reader -Log $path.FullName -ExpectedCommit abcdef1 -ExpectedPid 42 -SampleLimit 2 | ConvertFrom-Json -AsHashtable
+    Check ($observed.Counters.StarRailRecoveryLogLines -eq 3 -and $observed.StarRailRecovery.Count -eq 2 -and
+           $observed.StarRailRecovery[0].Fields.first -eq 'CapabilityRejected' -and
+           $observed.StarRailRecovery[0].Fields.retirement -eq 'UNKNOWN' -and
+           $observed.StarRailRecovery[1].Fields.sourcePresents -eq '2') 'Bound recovery observations without treating an SDK return as scanout or a guide target as retirement.'
     "F6 latency evidence: $checks synthetic parser checks passed"
 } finally { Remove-Item -LiteralPath $path.FullName }

@@ -26,7 +26,6 @@ enum class CaptureLoss : std::uint8_t
     MapOwnership,
     WriteContention,
     WriteOwnership,
-    RasterContention,
     RasterThread,
     InputException,
     DeviceException,
@@ -57,7 +56,6 @@ constexpr const char* CaptureLossName(CaptureLoss loss) noexcept
     case CaptureLoss::MapOwnership: return "map-context-thread-or-state";
     case CaptureLoss::WriteContention: return "resource-write-contention";
     case CaptureLoss::WriteOwnership: return "resource-write-context-or-thread";
-    case CaptureLoss::RasterContention: return "raster-contention";
     case CaptureLoss::RasterThread: return "raster-thread-changed";
     case CaptureLoss::InputException: return "input-exception";
     case CaptureLoss::DeviceException: return "device-capture-exception";
@@ -78,6 +76,40 @@ struct CaptureRoute
     unsigned slot = 0;
     explicit operator bool() const noexcept { return generation != 0; }
     bool operator==(const CaptureRoute&) const = default;
+};
+
+// Arming, consuming and clearing are serialized by the interpreter owner.
+// The outer Draw hook can publish its exact return even when that owner is busy.
+class RasterReturnReceipt final
+{
+    static constexpr std::uint64_t Returned = std::uint64_t{1} << 63;
+    static constexpr std::uint64_t Cancelled = std::uint64_t{1} << 62;
+    static constexpr std::uint64_t Outcome = Returned | Cancelled;
+    std::atomic<std::uint64_t> state_{0};
+    std::uint64_t serial_ = 0, invocation_ = 0;
+public:
+    struct Completion { std::uint64_t ticket = 0; bool returned = false; };
+    explicit operator bool() const noexcept { return state_.load(std::memory_order_acquire) != 0; }
+    std::uint64_t Arm(std::uint64_t invocation) noexcept
+    {
+        if (!invocation || state_.load(std::memory_order_relaxed) || serial_ == ~Outcome) return 0;
+        invocation_ = invocation;
+        state_.store(++serial_, std::memory_order_release);
+        return serial_;
+    }
+    void Publish(std::uint64_t ticket, bool returned) noexcept
+    {
+        const auto completed = ticket | (returned ? Returned : Cancelled);
+        state_.compare_exchange_strong(ticket, completed, std::memory_order_release, std::memory_order_relaxed);
+    }
+    Completion Take() noexcept
+    {
+        const auto completed = state_.load(std::memory_order_acquire);
+        if (!(completed & Outcome)) return {};
+        Clear();
+        return {invocation_, bool(completed & Returned)};
+    }
+    void Clear() noexcept { state_.store(0, std::memory_order_release); }
 };
 
 class CaptureRouting final

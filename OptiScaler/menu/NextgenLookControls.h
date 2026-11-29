@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "UiLocalization.h"
 #include <dlssnr/LayerLookProfile.h>
 #include <algorithm>
@@ -38,11 +38,11 @@ template<class ConfigType> inline void RenderFinalParameters(ConfigType* config)
 {
     if (!config) return;
     const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
-    if (!ImGui::CollapsingHeader(tr("最终 Look 参数###f5Look", "Final Look parameters###f5Look"),
-        ImGuiTreeNodeFlags_DefaultOpen)) return;
-
-    MenuText::TextWrapped("%s", tr("拖动滑条调整常用范围，点击数值可输入超出范围的值。",
+    const bool open = ImGui::CollapsingHeader(tr("最终 Look 参数###f5Look", "Final Look parameters###f5Look"),
+        ImGuiTreeNodeFlags_DefaultOpen);
+    MenuText::ItemHelp(ImGui::IsItemHovered(), tr("拖动滑条调整常用范围，点击数值可输入超出范围的值。",
         "Drag within the usual range, or click the number to enter values outside it."));
+    if (!open) return;
     DlssNr::LayerLook::Visit(*config, [&](unsigned i, auto& option) {
         const auto& p = DlssNr::LayerLook::Parameters[i];
         const std::string id = std::string("Look") + p.key;
@@ -72,8 +72,7 @@ template<class ConfigType> inline void RenderLayer(ConfigType* config, unsigned 
     if (ImGui::CollapsingHeader(title.c_str(),layer==0?ImGuiTreeNodeFlags_DefaultOpen:0))
     {
         auto& storage=config->DlssNrLayerLooks[layer];
-        if (layer==0) MenuText::TextWrapped("%s",tr("第一层 Look 始终启用。","Layer 1 Look is always enabled."));
-        else
+        if (layer!=0)
         {
             bool enabled=storage.DlssNrLookMode.value_or_default();
             if (EnableCheckbox(tr("启用本层 Look", "Enable Look for this layer"),&enabled))
@@ -83,9 +82,15 @@ template<class ConfigType> inline void RenderLayer(ConfigType* config, unsigned 
         if (layer>0)
         {
             int source=static_cast<int>(inherit);
-            if (ImGui::Combo(tr("参数来源","Parameter source"),&source,
-                tr("本层独立参数\0继承第一层参数\0继承上一层参数\0","Local\0Inherit layer 1\0Inherit previous layer\0")))
+            const char* sourceItems[] = {
+                tr("本层独立参数", "Local"),
+                tr("继承第一层参数", "Inherit layer 1"),
+                tr("继承上一层参数", "Inherit previous layer"),
+            };
+            if (MenuText::Combo(tr("参数来源","Parameter source"),&source, sourceItems, 3))
                 CommitEdit(config, storage.inherit, inherit=static_cast<unsigned>(source));
+            MenuText::ItemHelp(ImGui::IsItemHovered(), tr("勾选独立调整可覆盖单项，其余跟随来源；重置恢复继承并保留本地值。",
+                "Override individual parameters; the rest follow the source. Reset restores inheritance and keeps local values."));
         }
         MenuText::SeparatorText(tr("本层 Look 的 UI 遮罩请求", "UI mask request for this Look"));
         unsigned uiMask = DlssNr::LayerLook::BoundUiMask(storage.uiMask.value_or_default());
@@ -95,7 +100,7 @@ template<class ConfigType> inline void RenderLayer(ConfigType* config, unsigned 
         for (unsigned choice = 0; choice < (layer == 0 ? 2u : 4u); ++choice)
         {
             if (choice != 0) ImGui::SameLine();
-            if (ImGui::RadioButton(maskLabels[choice], uiMask == choice))
+            if (MenuText::RadioButton(maskLabels[choice], uiMask == choice))
                 CommitEdit(config, storage.uiMask, uiMask = choice);
         }
         ImGui::PopID();
@@ -104,14 +109,11 @@ template<class ConfigType> inline void RenderLayer(ConfigType* config, unsigned 
             ? tr("有效请求：仅保护本层 Look 的真实 UI；不更改 NR 模型的全局遮罩。",
                  "Effective request: protect real UI from this Look only; the NR model's global mask is unchanged.")
             : tr("有效请求：本层 Look 不使用 UI 遮罩。", "Effective request: this Look uses no UI mask."));
-        MenuText::TextWrapped("%s", tr("请求不代表保护完成。需要已启用的滤镜遮罩订阅、同帧真实 draw 遮罩与原生像素坐标；缺少资源、shader 支持或兼容契约时拒绝本帧处理链。",
+        MenuText::ItemHelp(ImGui::IsItemHovered(), tr("请求不代表保护完成。需要已启用的滤镜遮罩订阅、同帧真实 draw 遮罩与原生像素坐标；缺少资源、shader 支持或兼容契约时拒绝本帧处理链。",
             "A request is not completed protection. It requires the enabled filter-mask subscription, a real same-frame draw mask and native pixel coordinates. Missing resources, shader support or a compatible contract refuse this frame's chain."));
         const bool inherited = layer > 0 && inherit != 0;
         uint32_t overrides = DlssNr::LayerLook::Overrides(storage);
-        if (inherited)
-            MenuText::TextWrapped("%s", tr("勾选独立调整可覆盖单项，其余跟随来源；重置恢复继承并保留本地值。",
-                "Override individual parameters; the rest follow the source. Reset restores inheritance and keeps local values."));
-        if (ImGui::Button(tr("重置本层参数","Reset layer parameters")))
+        if (MenuText::Button(tr("重置本层参数","Reset layer parameters")))
         {
             CommitEdit(config, storage.overrides, overrides = 0u);
             if (!inherited)
@@ -127,7 +129,7 @@ template<class ConfigType> inline void RenderLayer(ConfigType* config, unsigned 
             bool local = !inherited || (overrides & bit) != 0;
             if (inherited)
             {
-                if (MenuText::Checkbox(tr("独立调整###override", "Override###override"), &local))
+                if (MenuText::CheckboxInline(tr("独立调整###override", "Override###override"), &local))
                 {
                     // Start from the current inherited answer: enabling an override
                     // alone must not jump to a dormant/default local value.
@@ -144,7 +146,8 @@ template<class ConfigType> inline void RenderLayer(ConfigType* config, unsigned 
                 CommitEdit(config, option, value);
             ImGui::EndDisabled();
             ImGui::SameLine();
-            if (ImGui::SmallButton(tr("重置","Reset")))
+            const bool canReset = inherited ? ((overrides & bit) != 0) : !NextgenSliderStyle::IsDefault(value, p.neutral);
+            if (MenuText::SmallButton(tr("重置","Reset"), canReset))
             {
                 if (inherited)
                 {
@@ -168,10 +171,10 @@ template<class ConfigType> inline void RenderGlobal(ConfigType* config, bool all
     bool independent=allowIndependent && config->DlssNrLayerLookMode.value_or_default();
     if (allowIndependent && MenuText::Checkbox(tr("逐层独立 Look###globalLayerMode","Independent per-layer Look###globalLayerMode"),&independent))
         CommitEdit(config, config->DlssNrLayerLookMode, independent);
-    if (independent)
-        MenuText::TextWrapped("%s",tr("各处理层编辑自己的 Look，最终合成不再叠加全局 Look。",
+    if (allowIndependent)
+        MenuText::ItemHelp(ImGui::IsItemHovered(), tr("各处理层编辑自己的 Look，最终合成不再叠加全局 Look。",
             "Each active layer owns its Look. Final composition does not add a global Look."));
-    else
+    if (!independent)
         RenderFinalParameters(config);
 }
 } // namespace NextgenLookControls

@@ -103,6 +103,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     virtual bool CanSubmitInputs() { return true; }
     virtual bool CompletePendingTeardown() { return true; }
     virtual bool PrepareForSwapchainChange(bool terminal = false) { return true; }
+    virtual bool CompletePendingSwapchainResize(IDXGISwapChain*) { return true; }
     // Called exactly once after the real SDK Present, while its owner is guarded.
     virtual void ObservePresentReturned(IDXGISwapChain* chain, UINT flags, HRESULT result);
     // Separate opt-in contract: old bool/empty guard defaults are never completion receipts.

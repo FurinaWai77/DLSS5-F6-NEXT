@@ -12,6 +12,8 @@ from PIL import Image
 
 TAU = 2 * np.pi
 GRASS = 10000
+TURN_START_DEGREES = -24
+TURN_DEGREES_PER_SECOND = 30
 
 
 def terrain(x, z):
@@ -28,6 +30,18 @@ def camera(phase, aspect, advance=0.):
     view = np.eye(4); view[:3,:3] = [right,np.cross(forward,right),-forward]; view[:3,3] = -view[:3,:3]@eye
     focal = 1/np.tan(np.radians(47)/2)
     return (np.array([[focal/aspect,0,0,0],[0,focal,0,0],[0,0,-180.1/179.9,-36/179.9],[0,0,-1,0]])@view).astype('f4')
+
+
+def forward_turn_yaw(frame):
+    return np.radians(TURN_START_DEGREES + TURN_DEGREES_PER_SECOND * frame / 30)
+
+
+def scene_pose(path, frame, frames, aspect):
+    if path in ('forward', 'forward-turn'):
+        progress = -1.2 + 0.06 * frame
+        yaw = forward_turn_yaw(frame) if path == 'forward-turn' else 0.
+        return camera(yaw, aspect, progress), progress
+    return camera(TAU*frame/frames, aspect), 0.
 
 
 class Mesh:
@@ -154,17 +168,12 @@ def render(folder, width, height, frames, surface_ids=False, path='orbit', froze
     program['size'].value=extent; folder.mkdir(parents=True,exist_ok=True)
     coverage=[]; actor=[]; revealed=0; last_ids=None; yy,xx=np.indices((height,width));aspect=width/height
     matrices=[]; actor_positions=[]
-    def pose(frame):
-        if path == 'forward':
-            progress = -1.2 + 0.06 * frame
-            return camera(0., aspect, progress), progress
-        return camera(TAU*frame/frames,aspect), 0.
     with (folder/'grass-input.bin').open('xb') as stream, ((folder/'surface-ids.u32').open('xb') if surface_ids else nullcontext()) as labels:
         for frame in range(frames):
             step = TAU/frames if path == 'orbit' else 1/30
             phase,oldphase = (0.,0.) if frozen_wind else (step*frame,step*(frame-1))
-            cur, actor_position=pose(frame)
-            prev, previous_actor_position=pose(frame-1)
+            cur, actor_position=scene_pose(path,frame,frames,aspect)
+            prev, previous_actor_position=scene_pose(path,frame-1,frames,aspect)
             matrices.append(cur.tolist())
             actor_positions.append(actor_position)
             program['current'].write(cur.T.copy().tobytes());program['previous'].write(prev.T.copy().tobytes())
@@ -204,6 +213,9 @@ def render(folder, width, height, frames, surface_ids=False, path='orbit', froze
               revealed_stone_pixels=revealed,provider=ctx.info['GL_RENDERER'])
     if path=='orbit': data.update(orbit_degrees=360,orbit_radius=3.65)
     else: data.update(forward_units_per_second=1.8)
+    if path=='forward-turn':
+        data.update(turn_start_degrees=TURN_START_DEGREES,turn_degrees_per_second=TURN_DEGREES_PER_SECOND,orbit_radius=3.65,
+                    camera_yaw_radians=[float(forward_turn_yaw(frame)) for frame in range(frames)])
     (folder/'scene.json').write_text(json.dumps(data,indent=2)+'\n');print({key:value for key,value in data.items() if key!='view_projection'})
 
 
@@ -211,7 +223,7 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('out',type=Path)
     parser.add_argument('--width',type=int,default=640);parser.add_argument('--height',type=int,default=360);parser.add_argument('--frames',type=int,default=150)
     parser.add_argument('--surface-ids',action='store_true',help='also export the visible surface ID at each guide sample')
-    parser.add_argument('--path',choices=('orbit','forward'),default='orbit')
+    parser.add_argument('--path',choices=('orbit','forward','forward-turn'),default='orbit')
     parser.add_argument('--frozen-wind',action='store_true')
     options=parser.parse_args()
     if min(options.width,options.height)<1 or options.frames<4:parser.error('positive dimensions and at least four frames required')

@@ -143,7 +143,11 @@ struct Calls {
         auto& c=*active;++c.off;
         Check(options.mode==sl::DLSSGMode::eOff,"gap sends actual Off payload");
         const bool retains=(uint32_t(options.flags)&uint32_t(sl::DLSSGFlags::eRetainResourcesWhenOff))!=0;
-        if(c.fault==Fault::OffWarning && !retains) return sl::Result::eOk;
+        if(c.fault==Fault::OffWarning && !retains) {
+            Check(c.off==2 && !(options.flags & sl::DLSSGFlags::eEnableFullscreenMenuDetection),
+                  "next source submits only release Off with menu retention disabled");
+            return sl::Result::eWarnOutOfVRAM;
+        }
         Check(retains,"gap retains allocations");
         if(c.fault==Fault::OffThrow)throw std::runtime_error("sdk-off");
         if(c.fault==Fault::OffWarning)return sl::Result::eWarnOutOfVRAM;
@@ -210,7 +214,7 @@ int main() try{
               p._starRailRecovery.warningGeneration==p._inputContinuity.SourceGeneration(),
               "real warning arms deferred recovery and grants no permission to tag or present");
         ++p._frameCount;
-        Check(p.SuppressStarRailGapForPresent() && p._starRailGapOffAccepted && calls.off==3 && calls.tags==1,
+        Check(p.SuppressStarRailGapForPresent() && p._starRailGapOffAccepted && calls.off==2 && calls.tags==1,
               "repeated eWarnOutOfVRAM on next frame falls back to non-retaining Off instead of freezing Present");
     }
     for(auto fault:{Fault::OffFalse,Fault::OffThrow,Fault::TokenFalse,Fault::TokenThrow,Fault::TokenNull,

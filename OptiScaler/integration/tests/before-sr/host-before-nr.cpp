@@ -15,13 +15,31 @@ public:
     Dx11wDx12SC(IDXGISwapChain* original,IDXGISwapChain3* original3,IDXGISwapChain4* child)
         :_real(original),_real3(original3),_fgSwapChain(child) {}
     HRESULT STDMETHODCALLTYPE HookSetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace);
+    static void CheckCopyProof(Host& host, IDXGISwapChain* presenter, ID3D12Resource* input) {
+        ComPtr<IDXGISwapChain3> source; Hr(host.chain.As(&source));
+        const auto check = [&](IDXGISwapChain* original, ID3D12Resource* copyTarget, bool expected) {
+            native::nrfilter::BridgeScope scope(original, host.device11.Get(), source->GetCurrentBackBufferIndex(),
+                presenter, host.queue.Get(), host.queue.Get(), 77, host.queue.Get(), host.done.Get(), host.serial, copyTarget);
+            HoYoShade::ProducerReady ready{};
+            bool explicitSdr = false;
+            const auto proof = native::nrfilter::BridgeScope::Capture(presenter, input, host.queue.Get(),
+                host.queue.Get(), 77, ready, explicitSdr);
+            Check(bool(proof) == expected && explicitSdr == expected, "only the unmodified copied color carries source SDR");
+            Check(ready.queue == (expected ? host.queue.Get() : nullptr) && ready.fence == (expected ? host.done.Get() : nullptr) &&
+                ready.value == (expected ? host.serial : 0), "copy proof cannot lend a receipt to another color");
+        };
+        check(host.chain.Get(), input, true);
+        check(nullptr, input, false);
+        check(host.chain.Get(), host.color.Get(), false);
+    }
     static bool Filter(native::nrfilter::PresentTransaction& transaction, Host& host,
         IDXGISwapChain* presenter, ID3D12Resource* color, uint64_t epoch,
-        const native::nrfilter::depth::Capture& depth) {
+        const native::nrfilter::depth::Capture& depth,
+        bool rawCopyUnchanged = true, ID3D12Resource* copiedColourOverride = nullptr) {
         ComPtr<IDXGISwapChain3> source; Hr(host.chain.As(&source));
-        native::nrfilter::BridgeScope scope(host.chain.Get(), host.device11.Get(),
+        native::nrfilter::BridgeScope scope(rawCopyUnchanged ? host.chain.Get() : nullptr, host.device11.Get(),
             source->GetCurrentBackBufferIndex(), presenter, host.queue.Get(), host.queue.Get(), epoch,
-            host.queue.Get(), host.done.Get(), host.serial);
+            host.queue.Get(), host.done.Get(), host.serial, copiedColourOverride ? copiedColourOverride : color);
         Hr(host.queue->Wait(host.done.Get(), host.serial));
         return transaction.BeforeNr(presenter, host.queue.Get(), color, epoch,
                                     true, host.queue.Get(), depth);
@@ -86,7 +104,7 @@ struct NrHost : Host {
         Submit();
     }
     bool FilterNr(uint64_t frame, bool provideDepth=true, bool mismatch=false,
-                  bool bridge=true) {
+                  bool bridge=true, bool rawCopyUnchanged=true, ID3D12Resource* copiedColourOverride=nullptr) {
         CopyToPresenter();
         native::nrfilter::depth::Capture capture{};
         if (useDepth && provideDepth) {
@@ -95,7 +113,8 @@ struct NrHost : Host {
                 mismatch ? frame+1 : frame,{0,0,Width,Height,true},true,false};
         }
         auto buffer=Buffer();
-        const auto safe=bridge ? Dx11wDx12SC::Filter(transaction,*this,presenter.Get(),buffer.Get(),frame,capture) :
+        const auto safe=bridge ? Dx11wDx12SC::Filter(transaction,*this,presenter.Get(),buffer.Get(),frame,capture,
+                                                     rawCopyUnchanged,copiedColourOverride) :
             transaction.BeforeNr(presenter.Get(),queue.Get(),buffer.Get(),frame,false,nullptr,capture);
         if (safe) Consume(); // failed/uncertain output is never consumed
         if (useDepth && provideDepth && transaction.DepthSourceFinished()) {
@@ -151,6 +170,21 @@ void ColorMetadataChecks() {
         object.value=value;
         Check(!SwapchainColorSpace::ExplicitSdr(&object),"non-SDR declaration cannot authorize filter");
     }
+    ColorMetadata child;
+    const auto pq=DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    const auto sdr=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    const auto r10=DXGI_FORMAT_R10G10B10A2_UNORM;
+    object.value=pq;
+    Check(SwapchainColorSpace::ForPicture(&child,r10,&object)==pq,"unchanged R10 copy uses the source PQ declaration");
+    Check(SwapchainColorSpace::ForPicture(&child,r10)==sdr,"overwritten or native picture uses its presenter");
+    child.value=pq;
+    object.returnedSize=1;
+    Check(SwapchainColorSpace::ForPicture(&child,r10,&object)==sdr,"malformed raw tag cannot borrow child PQ");
+    object.result=E_FAIL;
+    Check(SwapchainColorSpace::ForPicture(&child,DXGI_FORMAT_R16G16B16A16_FLOAT,&object)==DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+          "failed raw lookup keeps FP16 format fallback");
+    object.result=S_OK; object.returnedSize=sizeof(object.value); object.value=DXGI_COLOR_SPACE_CUSTOM;
+    Check(SwapchainColorSpace::ForPicture(&child,r10,&object)==DXGI_COLOR_SPACE_CUSTOM,"unknown explicit transfer is not inferred");
 }
 void WrapperDeclarationChecks(NrHost& host) {
     ComPtr<IDXGISwapChain3> original; Hr(host.chain.As(&original));
@@ -202,6 +236,8 @@ int main(int argc,char** argv) {
         }
         Check(executed,"real BeforeNR transaction executed");
         if(mode=="nr-color") {
+            host.Upload(); host.CopyToPresenter();
+            Dx11wDx12SC::CheckCopyProof(host, host.presenter.Get(), host.Buffer().Get());
             uint64_t frame=800;
             const auto refuse=[&] {
                 host.update(host.natural); host.Upload();
@@ -225,6 +261,12 @@ int main(int argc,char** argv) {
             host.update(host.natural); host.Upload();
             Check(host.FilterNr(frame++),"actual source declaration overrides child SDR inference");
             Check(host.Read()==64,"filter reads actual source transfer and writes exact consumer color");
+            host.update(host.natural); host.Upload();
+            Check(host.FilterNr(frame++,false,false,true,false,nullptr),"overwritten bridge picture refuses borrowed DX11 SDR safely");
+            Check(host.Read()==32,"overwritten bridge picture leaves actual NR input pixels unchanged");
+            host.update(host.natural); host.Upload();
+            Check(host.FilterNr(frame++,false,false,true,true,host.color.Get()),"mismatched copied target refuses borrowed DX11 SDR safely");
+            Check(host.Read()==32,"mismatched copied target leaves actual NR input pixels unchanged");
         }
         if(fault) {
             host.update(host.natural); host.Upload();

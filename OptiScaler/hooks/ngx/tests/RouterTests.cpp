@@ -15,6 +15,11 @@ struct MockApi
     int nativeReleases = 0, selectedReleases = 0, deleted = 0, attaches = 0;
     int allocations = 0, parameterDestroys = 0, pendingParameter = 0;
     int deviceQueries = 0;
+    int externalSr = 0;
+    static std::optional<int> ReadSrFlags(int feature,const int* params) { return feature==1 && params ? std::optional<int>(*params) : std::nullopt; }
+    void FilterSrInput(int, const int*,const Handle*,int feature,std::optional<int> flags) {
+        if(feature==1 && flags==8) ++externalSr;
+    }
     int initDevice = 0, inputDevice = 0;
     bool ready = false, nativeSession = true, attachAllowed = true, destroyAllowed = true;
     bool failCreate = false, partialCreate = false, failRelease = false, failEval = false;
@@ -475,8 +480,22 @@ void RegisteredHandleWorkerDoesNotDeadlock()
     }
 }
 
+void ExternalSrOnlyOnKnownNativeFallback()
+{
+    MockApi a; Router r(a); a.attachAllowed=false;
+    int flags=8; Handle* native=nullptr; Handle* backend=nullptr;
+    assert(r.Create(true,7,1,&flags,&native)==1);
+    assert(r.Create(false,7,1,&flags,&backend)==1);
+    flags=0;
+    assert(r.Evaluate(true,7,native,&flags,0)==1 && a.externalSr==1);
+    Handle unknown{native->id};
+    assert(r.Evaluate(true,7,&unknown,&flags,0)==1 && a.externalSr==1);
+    assert(r.Evaluate(true,7,backend,&flags,0)==1 && a.externalSr==1);
+    assert(r.Evaluate(false,7,native,&flags,0,true)==1 && a.externalSr==1);
+}
 int main()
 {
+    ExternalSrOnlyOnKnownNativeFallback();
     ShutdownPartialReleaseKeepsRoutingAccurate();
     RegisteredHandleWorkerDoesNotDeadlock();
     NativeCallsPreventShutdown();
@@ -492,5 +511,5 @@ int main()
     ChangedIdCannotResurrectAStaleOwner();
     NativeWorkerCanReenterDuringCreate();
     NativeWorkerInitCannotWaitForItsSelectedCaller();
-    std::puts("PASS 15 production-router suites: device admission, lifecycle, partial shutdown, native and selected worker callbacks");
+    std::puts("PASS 16 production-router suites: device admission, lifecycle, partial shutdown, native and selected worker callbacks");
 }

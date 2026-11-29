@@ -1,5 +1,6 @@
 #include <pch.h>
 #include <native/OpticalFgNrPolicy.h>
+#include <hooks/FG_Hooks.h>
 #include "FeatureProvider_Dx11.h"
 #include <upscalers/FeatureLifecycleTrace.h>
 #include <inputs/taa/TaaSourceOutput.h>
@@ -238,12 +239,6 @@ bool FeatureProvider_Dx11::ChangeFeature(ID3D11Device* device, ID3D11DeviceConte
     // first release everything
     if (phase == FeatureTransition::Phase::Retire)
     {
-        if (!native::OpticalFgNrEnabled() && state.currentFG != nullptr && state.activeFgInput == FGInput::Upscaler)
-        {
-            state.fgChanged = true;
-            state.clearCapturedHudlesses = true;
-        }
-
         if (contextData->feature != nullptr)
         {
             LOG_INFO("changing backend to {0}", UpscalerDisplayName(target));
@@ -263,6 +258,19 @@ bool FeatureProvider_Dx11::ChangeFeature(ID3D11Device* device, ID3D11DeviceConte
                 return false;
             }
 
+            if (!native::OpticalFgNrEnabled() && state.currentFG && state.activeFgInput == FGInput::Upscaler)
+            {
+                auto* old = dynamic_cast<DLSSFeatureDx11on12*>(retired->feature.get());
+                if (old && old->requestedExposureRebuild && target == Upscaler::DLSS_on12 &&
+                    ActiveBackend(device) == target && !state.fgChanged && state.currentFeature == old)
+                {
+                    auto revision = std::make_shared<const uint64_t>(contextData->rebuildRequestRevision);
+                    if (FGHooks::HoldStarRailExposureRebuild(device, revision))
+                        contextData->exposureRebuild = std::move(revision);
+                }
+                if (!contextData->exposureRebuild) state.fgChanged = true;
+                state.clearCapturedHudlesses = true;
+            }
             ForgetFeature(retired->feature.get()); // CPU selection ends here; GPU owners still retire normally.
             State::Instance().currentFeature = nullptr;
             // The feature destructor still owns its existing GPU drain contract.
@@ -311,6 +319,7 @@ bool FeatureProvider_Dx11::ChangeFeature(ID3D11Device* device, ID3D11DeviceConte
     {
         // then init and continue
         auto initResult = InitializeFeature(contextData->feature.get(), device, devContext, contextData->createParams);
+        contextData->exposureRebuild.reset();
 
         if (cfg.Dx11DelayedInit.value_or_default())
         {

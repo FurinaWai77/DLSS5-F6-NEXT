@@ -43,3 +43,17 @@ python "D:\CODE\DLSS5_NEXT\tools\shaders\regenerate-look-shaders.py" `
 ## 迁移取舍
 
 只复制脚本，未复制同目录 `REPORT.md`、`__pycache__/`（证据/缓存）；未整合 `OptiScaler/shaders/shader_tools/*.bat`，本工具不依赖它们。
+
+## 呈现域 Smooth SM6
+
+共享 SM5 `Match` 的整数匹配和两个亚像素细化分支必须使用相同的当前窗口坐标，尤其在图像边缘。运行 `python -B tools/shaders/regenerate-optical-flow-match.py` 可用仓库 FXC 重新编译并验证内嵌字节；显式 `--write` 仅替换 `F5LowShaderBytecode.h` 里的 `OpticalFlow_Match` 数组，不重新生成其它着色器。
+
+`regenerate-optical-flow-smooth.py --dxc <Windows SDK 10.0.26100.0 的 x64 dxc.exe>` 从现有 `OpticalFlow_Hlsl.h` / `Luma_Hlsl.h` 编译 `Smooth` (`cs_6_0`, `-O3`)，只更新 `OpticalFlow_Smooth_Dxil.h`；加 `--check` 重新编译并验证内嵌字节。默认 `OpticalFlowDx12::Init` 继续使用原 SM5 字节码；仅 `InitForFinishedPicture` 在确认 SM6 后选择新字节码。
+
+`tools/tests/replay_nr_present_turn.py` 只在 D3D12 WARP 上运行：传入 `--capture`、`--scene`、`--labelled`、`--shader` 和 `--expect-shader-sha256`。默认生产模式直接绑定同帧 `GuideMotion` 与半分辨率 `Mask`；`--mode production-dump` 另存导引测量，`--mode ideal` 单独运行带已知运动的对照。离线分数、日志和 SHA256 收据写入 `build/nr-present-turn-warp/`，不是实机验收。
+
+## 呈现域 Endpoint Cross SM6
+
+运行 `pwsh -NoProfile -File OptiScaler/shaders/dlssnr/precompile/build_endpoint_cross.ps1`，编译并用 DXV 校验 `dlssnr_endpoint_cross.hlsl`，在 `build/nr-endpoint-cross-shaders/` 留下 DXIL，并更新 `dlssnr_endpoint_cross_Shader.h`。用 `pwsh -NoProfile -File tools/tests/Test-NrPresentFb16Dispatch.ps1 -Hardware` 定向验证 WARP 与物理 D3D12；离屏结果不代表实机验收。
+
+单次 dispatch 使用同格式的 SDR 原画、鲜图和输出，读取光流一致性导引及上一帧 `RGBA16F` 端点载荷。端点载荷保存原画线性亮度、实际量化输出对应的低频亮度编辑、本帧有界修正和准入位，不保存旧 RGB。禁止位、无编辑位、原画不一致或强几何边缘均以当前鲜图为准；只对准入像素作线性亮度修正，alpha 始终沿用鲜图。

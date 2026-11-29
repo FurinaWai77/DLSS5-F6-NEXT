@@ -75,6 +75,16 @@ int main()
     try
     {
         Config cfg;
+        cfg.DlssNrAutoMask = true;
+        cfg.DlssNrPass2AutoMask = true;
+        cfg.DlssNrPass3AutoMask = true;
+        cfg.DlssNrSkinStructure = 12.0f;
+        cfg.DlssNrExtraPasses[0].autoMask = true;
+        for (unsigned pass = 0; pass < MaxPassCount; ++pass)
+        {
+            const auto tuning = Profiles::PassTuning(cfg, pass);
+            Check(!tuning.autoMask && tuning.skin == 1.0f, "legacy settings cannot re-enable automatic skin masking");
+        }
         for (unsigned model : Nvfp4::ModelValues)
         {
             cfg.DlssNrPreset = model;

@@ -18,7 +18,7 @@ namespace gimi::runtime {
 inline bool enabled=true,active=false,returned=false;
 inline void* driver=nullptr;
 inline std::array<float,4> staging{};
-bool Enabled(){return enabled;}
+bool CaptureEnabled(){return enabled;}
 uint64_t VertexMapStarting(ID3D11DeviceContext*,ID3D11Resource*,UINT,D3D11_MAP){return 1;}
 void VertexMapFailed(ID3D11DeviceContext*,ID3D11Resource*,UINT,uint64_t){assert(false);}
 void ConstantMapped(ID3D11DeviceContext*,ID3D11Resource*,UINT,D3D11_MAP,UINT,

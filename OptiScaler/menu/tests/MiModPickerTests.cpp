@@ -48,6 +48,17 @@ int main()
     try
     {
         static MiModPicker picker;
+        std::promise<void> release;
+        std::shared_ptr<mi::WorkLane::Task<int>> detached;
+        {
+            mi::WorkLane temporary;
+            detached = temporary.Submit([gate = release.get_future().share()] { gate.wait(); return 17; });
+        }
+        Check(bool(detached), "worker was not queued");
+        release.set_value();
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!detached->Ready() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
+        Check(detached->Ready() && detached->Take() == 17, "worker failed after its owner was destroyed");
         const auto api = HostGraphicsApi::Dx12;
         constexpr std::uint64_t revision = 1;
         std::promise<void> dismiss;

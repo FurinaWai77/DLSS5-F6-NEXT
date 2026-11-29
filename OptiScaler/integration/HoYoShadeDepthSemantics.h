@@ -165,7 +165,7 @@ void ObserveCompiled(CompiledDefinitions&, reshade::api::effect_runtime*, uint64
 Result InspectDirections(const CompiledDefinitions&,reshade::api::effect_runtime*,const Selection::Source&,
     bool reversed,bool flipped,bool canTransform,ReloadCounter) noexcept;
 Result InspectCurrent(const CompiledDefinitions&, reshade::api::effect_runtime*, const Selection::Source&, const Access*,
-    bool beforeSr, ReloadCounter) noexcept;
+    bool beforeSr, ReloadCounter, bool flipDepth = false) noexcept;
 Result Project(State&, reshade::api::effect_runtime*, uint64_t runtimeGeneration,
-    Selection::Source&, const Access* realInput, ReloadCounter) noexcept;
+    Selection::Source&, const Access* realInput, ReloadCounter, bool flipDepth = false) noexcept;
 }

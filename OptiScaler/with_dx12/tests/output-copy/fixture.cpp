@@ -110,24 +110,21 @@ int main()
     Reject("provider resource rebound",[](auto&){D::resourceCache.Output[1].Dx12Resource=&otherSource;});
     Reject("shared resource rebound",[](auto&){D::resourceCache.Output[1].SharedTexture=&otherTexture;});
     Reject("target resource rebound",[](auto&){D::resourceCache.ParamOutput[1]=&otherTexture;});
-    // Providers without current-output proof (FSR/XeSS and rebuild returns)
-    // retain ordinary SR semantics. Only explicit receipts require that proof;
-    // NR observations/publications must never certify their unproven output.
+    // A provider can complete Evaluate without writing a new output.
+    // Only copy or publish when the recorded destination is this handoff's source.
     for (bool sourceOutputNr : {false, true})
         for (bool parametersRestored : {false, true})
-            for (bool orderedOutput : {false, true})
                 for (unsigned proof = 0; proof != 3; ++proof)
                 {
                     expected = Reset();
                     auto* recordedOutput = proof == 0 ? nullptr : proof == 1 ? &otherSource : &source;
                     const bool proven = proof == 2;
-                    const bool canDeliver = BridgeDelivery::CanDeliver(parametersRestored, sourceOutputNr,
-                        orderedOutput, recordedOutput, expected);
-                    Check(canDeliver == (parametersRestored && (!orderedOutput || proven)),
-                        "ordinary SR delivery does not require optional source-NR proof");
+                    const bool canDeliver = BridgeDelivery::CanDeliver(parametersRestored, recordedOutput, expected);
+                    Check(canDeliver == (parametersRestored && proven),
+                        "delivery requires parameter restoration and this source's output");
                     Check(D::CopyUpscalerOutputToDx11(expected, canDeliver), "current bridge delivery handoff");
                     Check(commands == (canDeliver ? std::vector<unsigned>{1,2,3} : std::vector<unsigned>{1,3}),
-                        "strict receipt rejection returns reads without copying; ordinary SR still copies");
+                        "unproven output returns reads without copying");
                     Check(BridgeDelivery::CanPublish(canDeliver, sourceOutputNr, recordedOutput, expected) ==
                           (canDeliver && sourceOutputNr && proven),
                         "source mutation publication requires actual current-output proof");

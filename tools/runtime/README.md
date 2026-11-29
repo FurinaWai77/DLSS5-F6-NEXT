@@ -35,6 +35,53 @@ pwsh -NoProfile -File ./tools/runtime/Get-F6RunEvidence.ps1 `
   -Output ./build/starrail-27252-evidence.json
 ```
 
+## 同源帧 NR 与 FG 色标签
+
+在目标游戏会话的引导诊断面板中选择「导出当前诊断快照」，对明确导出的 `.trace.json` 离线核对：
+
+```powershell
+python -B tools/runtime/Analyze-F6NrFgEndpoint.py $savedTrace --pid $targetPid --disk-sha256 $artifactSha
+```
+
+只有同一源序号、源时标、代际、feature、配置和 owner 的 `NR outcome` 与后续 `final colour joined`，且实际色资源、呈现队列与 NR fence 目标值一致，才报告配对。`--evaluate-ordinal` 可选，只接受同一导出内无歧义的 Evaluate 来源记录，不把呈现、源帧与 SDK 时钟等同。环形记录已覆盖、try-lock 丢事件、路径未产出可选标签时记未观测，不报失败。退出码 `1` 表示证据冲突或明确 `FailedUncertain`，`2` 表示输入拒绝；`0` 允许缺证，不等于验证通过。磁盘 SHA 不验证进程所载 DLL 字节。
+
+`ordered_nr_submission_and_tag_accepted` 只表示已提交的 NR 写入与实际 SDK 后备缓冲标签接收关联，不是同帧纠正像素、写回读回、SDK 消费、生成帧或扫描输出的证明；`no_present_nr_write_and_tag_accepted` 不排除场景端 NR。像素结论仍需已完成的同源读回；SDK 内部采样与实际显示需另取证。离线回归：`python -B tools/tests/test_f6_nr_fg_endpoint.py`。
+
+可选的真实 DLL 夹具 `tools/tests/Test-F6Presentation.ps1 -FinishedPictureBridge Genshin`（或 `StarRail`）仅接收同候选源码、以单独 `IntDir`/`OutDir` 和 MSBuild `/p:F6PresentationProbe=true` 构建的专用测试 DLL；正式 DLL 不导出 `F6_Test_SetPresentationProbe`，会在启动 host 前拒绝。必须显式传入 `-Artifact`、`-RuntimeDirectory`，使用新的 `build` 子目录，且仅在显卡可用且允许测试时运行。它不会启动游戏或修改实机配置。夹具关联 mode 101 status 3 与实队列完成后的桥接缓冲读回，比较写回与下游 Present 前字节，并要求重复 Present 不再提交 NR。该夹具仍不独立测量 corrected 相对 fresh 的每像素贡献，也不验证 SDK 消费或扫描输出。
+
+## 绝区零 DX12 未响应取证
+
+`Get-F6ZzzHangEvidence.ps1` 只接收明确指定的一局 `session.txt`、其中命名的 OptiScaler 日志及 INI 快照、以及 Unity 日志候选。不扫描任何日志目录，不运行游戏、调试器或跟踪工具。优先使用已关闭的快照；Unity `Player.log` / `Player-prev.log` 会轮换，下一局前保存两份原始文件并保留 `LastWriteTimeUtc`。脚本用 Unity 内嵌 UTC 启动锚点和 DX12 标记关联 HSH 开始时间，不用文件名或末改时间猜 PID；同窗多个候选、缺锚点或快照超出截止时间时不采纳 Unity 崩溃行。OptiScaler PID 必须匹配；若有启动 FILETIME 和 INI 路径埋点，也会与启动记录和快照清单核对。
+
+```powershell
+$unityLogs = @($savedPlayerLog, $savedPreviousPlayerLog)
+& .\tools\runtime\Get-F6ZzzHangEvidence.ps1 `
+  -ExpectedPid $targetPid -Session $sessionManifest -OptiLog $optiSnapshot `
+  -Config $configSnapshot -UnityLog $unityLogs -UntilUtc $evidenceEndUtc `
+  -QueryWindowsEvents -Output "$PWD\build\zzz-hang-$targetPid.json"
+```
+
+- `-UntilUtc` 是实际取证结束的 ISO UTC（以 `Z` 结尾，距启动不超过六小时）；输出必须是新文件。Windows 事件默认不查询；`-QueryWindowsEvents` 仅按本时间窗查 `Application Hang/1002` 和 `nvlddmkm/153`。离线可改用 `-EventXml $eventFiles`（`Event` 或 `Events` XML）；1002 核对 payload PID 和启动 FILETIME，153 没有游戏 PID，只报告时间邻近。
+- 报告区分 INI 请求、SDK 接受、同线程 `Present` 边界与栅栏超时、Unity 的 `Map` 返回和设备移除原因。`S_OK` 不能否定 GPU hang；栅栏目标值不等于栅栏身份，配置/提交也不证明生成像素。可传 `-BuildId` / `-RecordedDiskSha256` 记录已知磁盘身份；不会把它当作实机加载字节。
+- 手动 A/B 每次只改一项，并分别记录设置、可比场景和运行时长。用户自行启动、调整和结束；每次重复取证并用独立 JSON。`NO_FAILURE_OBSERVED_IN_INPUTS` 表示所给证据未观察到故障，不代表修复或长时验收通过。回归：`pwsh -NoProfile -File ./tools/tests/Test-F6ZzzHangEvidence.ps1`。
+- 要查故障队列，先分析现有 DRED、Unity 转储和系统 GPU 故障报告，不要求重跑。可用 `Microsoft-Windows-WerKernel/Operational` 的本局时间窗核对 `WATCHDOG` 小转储是否获准、提交时的文件名。`C:\Windows\LiveKernelReports\WATCHDOG` 可能需要管理员读取；只复制已知文件，不改权限。系统转储没有天然的游戏 PID 绑定；另一局的 Unity `crash.dmp` 不能替代它。不附加游戏，不改 TDR、注册表或用户配置。
+
+**仅在已有转储不足、用户选择补采时**才运行以下工具。第一条是只读主机预检；第二条由用户在目标进程存在时从管理员 PowerShell 执行。`$targetPid` 填新一局的 PID，`$diskDll` 填该局使用的磁盘 `OptiScaler.dll` 绝对路径（不是进程内字节认证）。保持游戏配置和场景不变。
+
+```powershell
+& .\tools\runtime\Invoke-F6ZzzQueueTrace.ps1 -PreflightOnly
+$capture = & .\tools\runtime\Invoke-F6ZzzQueueTrace.ps1 -ExpectedPid $targetPid -DiskDllPath $diskDll -Seconds 60
+& .\tools\runtime\Complete-F6ZzzQueueTrace.ps1 -Capture $capture -Session $closedSessionManifest
+```
+
+最后一条在该局退出、下一局启动前执行。读取清单中的命名快照和 Unity 当前／上一份日志，以 PID、启动 FILETIME、日志／INI 路径和时间窗口核对，另存 `evidence-*`；多份可用 `-OptiLogName` 或 `-UnityDirectory` 指定。Windows 事件只接受显式保存的 `-EventXml`，不自动查询。ETL 和快照留在本地，含机器级进程、线程栈和路径，不默认上传。
+
+采样使用命名 WPR 内存实例、`GPU.Light+CPU.Verbose`，要求 DxgKrnl 与 `CSwitch`、`ReadyThread` 栈；发现已有 WPR 或识别不了状态时拒绝启动。不自动提权；系统盘至少留 1 GiB，输出盘至少 4 GiB，WPR 临时文件定向本次 `build/zzz-trace-*/scratch`。30–60 秒是正常路径发出停止请求的时限，按回车可提前保存；ETL 合并需要额外时间。若窗口被强制关闭，读该目录 `owner.json`：先查该实例，只有仍在录才按其同名取消命令处理；不用全局 `-stop` 或 `-cancel`。
+
+`TRACE_SAVED` 仅证明得到指定哈希的非空 ETL；`TraceStartUtc/TraceEndUtc` 是采集控制器的起止标记，环形缓冲的实际覆盖范围和丢事件情况应从 ETL 核对。在 WPA/GPUView 按目标进程创建时间、PID、适配器、上下文定位 TDR 前最后完成与首个未完成的提交、相应等待和 CPU 线程栈。若不能把停止前进的队列与对应的提交和依赖绑定，就记录未知；`Present S_OK`、私有 fence 的数值或同局出现 GPU hang 均不能补齐缺证。此采样不作性能 A/B。
+
+离线回归：`tools/tests/Test-F6ZzzQueueTrace.ps1` 检查录制所有权与失败路径；`tools/tests/Test-F6ZzzQueueTraceBundle.ps1` 检查跨局拒绝、时间和文件身份；两者均不启动 ETW。
+
 ## 精确入场 helper 的迁移记录与限制
 
 从启动器仓库机械迁移的两个文件，**只做参数与语法验证，未执行**：

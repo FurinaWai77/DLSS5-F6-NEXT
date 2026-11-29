@@ -1,5 +1,8 @@
 ﻿#include <runtime/ComIdentity.h>
 #include "pch.h"
+#ifdef F6_HOSTED_NEO
+#include <integration/neo/HostedFrontend.h>
+#endif
 #include <runtime/ModuleLifetime.h>
 #include <native/NrConsumerFilter.h>
 #include <integration/HoYoShade.h>
@@ -269,6 +272,9 @@ Dx11wDx12SC::Dx11wDx12SC(IDXGISwapChain* real, IDXGISwapChain4* fgSC, ID3D11Devi
       _real(real), _fgSwapChain(fgSC), _refcount(1),
       _dx11Device(pDevice), _handle(hWnd)
 {
+#ifdef F6_HOSTED_NEO
+    F6Neo::OnDevice(pDevice, nullptr, real);
+#endif
     _id = ++scCount;
     HoYoShade::RegisterBridgeSource(this, _real, _dx11Device);
     _modSourceRegistered=GenericDepthDx11::RegisterModPresentSource(_real, _handle);
@@ -548,6 +554,8 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
 
 HRESULT Dx11wDx12SC::PresentImpl(UINT SyncInterval, UINT Flags, bool present1)
 {
+    Dx11InteropSwapchain::SourceOperation operation(_sourceOperation);
+    if (!operation) return DXGI_ERROR_WAS_STILL_DRAWING;
     gimi::runtime::NativePresentScope modPresent;
     const auto result = PresentFrame(SyncInterval, Flags, present1, modPresent);
     // Every actual source return pairs once, including a failed HRESULT.
@@ -560,8 +568,10 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
                                 gimi::runtime::NativePresentScope& modPresent)
 {
     const bool starRailF5DsTransport=StarRailF5DsTransport();
-    if(_sourceFrameLatencyOwner && !(Flags&DXGI_PRESENT_TEST) &&
-       (State::Instance().frameCount<8 || State::Instance().frameCount%600==0))
+    const int transport = starRailF5DsTransport ? 1 : 0;
+    if (_sourceFrameLatencyOwner && !(Flags & DXGI_PRESENT_TEST) &&
+        _reportedSourceTransport.load(std::memory_order_relaxed) != transport &&
+        _reportedSourceTransport.exchange(transport, std::memory_order_relaxed) != transport)
         LOG_INFO("DX11 source transport: source_device={} f5ds={}",
             static_cast<void*>(_dx11Device),starRailF5DsTransport);
     struct ObservationBoundary {
@@ -576,6 +586,8 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
         _sourceFrameLatencyOwner && !(Flags & DXGI_PRESENT_TEST),this,_fgSwapChain,callerCpuScope.BeginQpc());
     if (_real == nullptr || _fgSwapChain == nullptr)
         return DXGI_ERROR_DEVICE_REMOVED;
+    if (const auto failure = _copyDeviceFailure.load(std::memory_order_acquire); FAILED(failure))
+        return failure;
     // Before initialization, copies or allocator resets, even when filtering is off.
     if ((_sourceCopyUncertain.load(std::memory_order_acquire) || native::nrfilter::HasUncertainCopy(_nrCopyAllocatorFenceValues)) ||
         HoYoShade::ColorConsumers(_fgSwapChain) != HoYoShade::ConsumerAccess::Safe) return E_FAIL;
@@ -648,7 +660,10 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
         colourOwner->CurrentUpscalerColourSource() : DLSSG_Dx12::UpscalerColourSourcePtr{};
     CopySlotAdmission copyAdmission;
     if (!_CopyDx11BackBufferToShared(dx11Index, copyAdmission))
-        return DXGI_ERROR_DEVICE_REMOVED;
+    {
+        const auto failure = _copyDeviceFailure.load(std::memory_order_acquire);
+        return FAILED(failure) ? failure : DXGI_ERROR_DEVICE_REMOVED;
+    }
 
     if (!_WaitDx11ThenDx12())
         return DXGI_ERROR_DEVICE_REMOVED;
@@ -685,6 +700,8 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
     observationBoundary.open=false; // GenericDepth either published or revoked its source epoch.
     // The optional overwrite must publish its OWN final signal. Never let an
     // earlier successful raw-copy receipt authorize reads of a partial overwrite.
+    if (const auto failure = _copyDeviceFailure.load(std::memory_order_acquire); FAILED(failure))
+        return failure;
     if ((_sourceCopyUncertain.load(std::memory_order_acquire) || native::nrfilter::HasUncertainCopy(_nrCopyAllocatorFenceValues)) ||
         !native::nrfilter::FinalCopyReceiptValid(_copyFenceValue, _lastInteropCopyFenceValue)) return E_FAIL;
 
@@ -693,24 +710,27 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
     if (_sourceFrameLatencyOwner)
         HookCpuTiming::ObserveStarRailCopyReceipt(this,_dx12CommandQueue,_copyFence,_lastInteropCopyFenceValue);
 
-    auto* nrPresentQueue = _fg != nullptr ? _fg->GetCommandQueue() : nullptr;
-    if (!nrPresentQueue) nrPresentQueue = _dx12CommandQueue;
+    auto* nrPresentQueue = _interopPresentQueue ? _interopPresentQueue.Get() : _dx12CommandQueue;
     CallerCpuTrace::Scope nrPresentCpu(CallerCpuTrace::Op::NrPresent, this, reinterpret_cast<uint64_t>(_handle), State::Instance().frameCount);
+    const bool rawCopyUnchanged = native::nrfilter::FinalCopyReceiptValid(copiedValue, _lastInteropCopyFenceValue);
     const auto bridgeOutcome = [&] {
         // Generic interop copies this exact _real buffer/index.
         // End the borrowed source scope before any later natural/FG Present.
-        native::nrfilter::BridgeScope nrFilterSource(_real, _dx11Device, dx11Index,
-            _fgSwapChain, WithDx12::GetD3D12CommandQueue(), nrPresentQueue, State::Instance().frameCount,
-            _dx12CommandQueue, _copyFence, _lastInteropCopyFenceValue);
-        return DlssNr::ApplyToFinishedPictureDx11Bridge(_fgSwapChain, nrPresentQueue, WithDx12::GetD3D12CommandQueue(),
-            colourSource ? colourSource->SourceMetadata() : GuideSourceMetadata::Ptr{});
+        auto* guideProducer = WithDx12::GetD3D12CommandQueue();
+        native::nrfilter::BridgeScope nrFilterSource(rawCopyUnchanged ? _real : nullptr, _dx11Device, dx11Index,
+            _fgSwapChain, guideProducer, nrPresentQueue, State::Instance().frameCount,
+            _dx12CommandQueue, _copyFence, copiedValue, copiedColour.Get());
+        return DlssNr::ApplyToFinishedPictureDx11Bridge(_fgSwapChain, nrPresentQueue, guideProducer,
+            rawCopyUnchanged ? _real : nullptr, colourSource ? colourSource->SourceMetadata() : GuideSourceMetadata::Ptr{});
     }();
     if (bridgeOutcome.result == DlssNr::FinishedPictureResult::FailedUncertain ||
         HoYoShade::ColorConsumers(_fgSwapChain) != HoYoShade::ConsumerAccess::Safe) return E_FAIL;
 #if defined(F6_PRESENTATION_PROBE)
     if (presentationProbe) {
+        ID3D12CommandQueue* realQueue = nullptr;
+        auto* probeQueue = Util::CheckForRealObject(__FUNCTION__, nrPresentQueue, (IUnknown**)&realQueue) ? realQueue : nrPresentQueue;
         const F6PresentationProbe::Sample sample {F6PresentationProbe::Stage::AfterNr, _fgSwapChain,
-            copiedColour.Get(), nrPresentQueue, nullptr, 0,
+            copiedColour.Get(), probeQueue, bridgeOutcome.fence.Get(), bridgeOutcome.fenceValue,
             dx11Index, _fgSwapChain->GetCurrentBackBufferIndex(), unsigned(bridgeOutcome.result)};
         presentationProbe(&sample);
     }
@@ -718,7 +738,7 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
     // The real interop Wait above orders this exact copy on nrPresentQueue.
     // An optional native overwrite has a different receipt/source, so it cannot
     // borrow the selected NGX source's colour identity.
-    if (colourOwner && State::Instance().currentFG==colourOwner && copiedValue==_lastInteropCopyFenceValue)
+    if (colourOwner && State::Instance().currentFG==colourOwner && rawCopyUnchanged)
         colourOwner->JoinUpscalerFinalColour(colourSource,_fgSwapChain,nrPresentQueue,bridgeOutcome,
             copiedColour.Get(),_copyFence,copiedValue);
 
@@ -859,6 +879,10 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::GetDesc(DXGI_SWAP_CHAIN_DESC* pDesc)
 HRESULT STDMETHODCALLTYPE Dx11wDx12SC::HookResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat,
                                                      UINT SwapChainFlags)
 {
+    Dx11InteropSwapchain::SourceOperation operation(_sourceOperation);
+    if (!operation) return DXGI_ERROR_WAS_STILL_DRAWING;
+    if (const auto failure = _copyDeviceFailure.load(std::memory_order_acquire); FAILED(failure))
+        return failure;
     HoYoShade::BridgeSourceResize sourceResize(this);
     if (!ModuleLifetime::CleanupAllowed()) return DXGI_ERROR_WAS_STILL_DRAWING;
     if ((_sourceCopyUncertain.load(std::memory_order_acquire) || native::nrfilter::HasUncertainCopy(_nrCopyAllocatorFenceValues))) return DXGI_ERROR_WAS_STILL_DRAWING;
@@ -883,6 +907,9 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::HookResizeBuffers(UINT BufferCount, UINT 
     if (FAILED(planResult)) return planResult;
     const bool skipFgResize = _fgResizeStatus.CanSkipResize() && unchanged;
     if (!skipFgResize && lifecycleOwner != nullptr && !lifecycleOwner->PrepareForSwapchainChange())
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+    if (skipFgResize && lifecycleOwner != nullptr && State::Instance().currentFGSwapchain == _fgSwapChain &&
+        !lifecycleOwner->CompletePendingSwapchainResize(_fgSwapChain))
         return DXGI_ERROR_WAS_STILL_DRAWING;
 
     const bool synchronizeXeFGPresent = skipFgResize && State::Instance().activeFgOutput == FGOutput::XeFG &&
@@ -1124,11 +1151,12 @@ framegen::latency::Target Dx11wDx12SC::_SelectFrameLatencyTarget(void* returnAdd
     framegen::latency::Flags flags;
     { std::lock_guard lock(_frameLatencyMutex);flags=_frameLatencyFlags; }
     const auto target = framegen::latency::Select(flags, caller, sdkLoaded,
-        _real2 != nullptr, _fgSwapChain != nullptr, false);
-    StreamlineHooks::ReportFrameLatencyAccess(this, flags, caller, sdkLoaded, target);
-    const auto preserved = (!_sourceFrameLatencyOwner || StarRailF5DsTransport()) &&
-        _fgSwapChain != nullptr ? framegen::latency::Target::Provider : framegen::latency::Target::Native;
-    return framegen::latency::Resolve(target, preserved);
+        _real2 != nullptr, _fgSwapChain != nullptr, _sourceFrameLatencyOwner);
+    const auto preserved = !_sourceFrameLatencyOwner && _fgSwapChain != nullptr
+        ? framegen::latency::Target::Provider : framegen::latency::Target::Native;
+    const auto receiver = framegen::latency::Resolve(target, preserved);
+    StreamlineHooks::ReportFrameLatencyAccess(this, flags, caller, sdkLoaded, receiver);
+    return receiver;
 }
 
 HRESULT STDMETHODCALLTYPE Dx11wDx12SC::SetMatrixTransform(const DXGI_MATRIX_3X2_F* pMatrix)
@@ -1177,10 +1205,14 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::ResizeBuffers1(UINT BufferCount, UINT Wid
                                                       UINT SwapChainFlags, const UINT* pCreationNodeMask,
                                                       IUnknown* const* ppPresentQueue)
 {
+    if (_real3 == nullptr) return ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
+    Dx11InteropSwapchain::SourceOperation operation(_sourceOperation);
+    if (!operation) return DXGI_ERROR_WAS_STILL_DRAWING;
+    if (const auto failure = _copyDeviceFailure.load(std::memory_order_acquire); FAILED(failure))
+        return failure;
     HoYoShade::BridgeSourceResize sourceResize(this);
     if (!ModuleLifetime::CleanupAllowed()) return DXGI_ERROR_WAS_STILL_DRAWING;
     if ((_sourceCopyUncertain.load(std::memory_order_acquire) || native::nrfilter::HasUncertainCopy(_nrCopyAllocatorFenceValues))) return DXGI_ERROR_WAS_STILL_DRAWING;
-    if (_real3 == nullptr) return ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
 
     const auto modResize = GenericDepthDx11::PrepareModPresentSourceResize(_modSourceRegistered ? _real : nullptr);
     if (FAILED(modResize.Result())) return modResize.Result();
@@ -1204,6 +1236,10 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::ResizeBuffers1(UINT BufferCount, UINT Wid
     if (FAILED(planResult)) return planResult;
     const bool skipFgResize = _fgResizeStatus.CanSkipResize() && unchanged;
     if (!skipFgResize && lifecycleOwner != nullptr && !lifecycleOwner->PrepareForSwapchainChange())
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+
+    if (skipFgResize && lifecycleOwner != nullptr && State::Instance().currentFGSwapchain == _fgSwapChain &&
+        !lifecycleOwner->CompletePendingSwapchainResize(_fgSwapChain))
         return DXGI_ERROR_WAS_STILL_DRAWING;
 
     const bool synchronizeXeFGPresent = skipFgResize && State::Instance().activeFgOutput == FGOutput::XeFG &&
@@ -1821,6 +1857,16 @@ void Dx11wDx12SC::_ReportCopyFenceFault(const char* phase,UINT slot,UINT64 targe
     const auto lastError=GetLastError();
     const auto dx12=_dx12Device?_dx12Device->GetDeviceRemovedReason():E_POINTER;
     const auto dx11=_dx11Device?_dx11Device->GetDeviceRemovedReason():E_POINTER;
+    const auto deviceFailure = _dx12Device && FAILED(dx12) ? dx12 :
+        (_dx11Device && FAILED(dx11) ? dx11 :
+         (completed == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : S_OK));
+    if (FAILED(deviceFailure))
+    {
+        HRESULT healthy = S_OK;
+        _copyDeviceFailure.compare_exchange_strong(healthy, deviceFailure, std::memory_order_release,
+                                                    std::memory_order_relaxed);
+        _sourceCopyUncertain.store(true, std::memory_order_release);
+    }
     auto& reported=FAILED(dx12)||FAILED(dx11)?_copyDeviceFaultReported:_copyFenceFaultReported;
     if(!reported.exchange(true,std::memory_order_relaxed))try {
         LOG_ERROR("F6 copy fence fault: pid={} phase={} frame={} slot={} configured_copy_queue={} fence={} "
@@ -1833,10 +1879,8 @@ void Dx11wDx12SC::_ReportCopyFenceFault(const char* phase,UINT slot,UINT64 targe
 }
 bool Dx11wDx12SC::_WaitForCopyAllocator(UINT slot, std::vector<UINT64>& fenceValues)
 {
-    if (_sourceFrameLatencyOwner && (_sourceCopyUncertain.load(std::memory_order_acquire) || _copyFence == nullptr || _copyFenceEvent == nullptr))
+    if (_sourceCopyUncertain.load(std::memory_order_acquire) || _copyFence == nullptr || _copyFenceEvent == nullptr)
         return ReportInteropCopyFailure("SourceCopyFenceUnavailable");
-    if (_copyFence == nullptr || _copyFenceEvent == nullptr)
-        return true;
 
     if (slot >= fenceValues.size())
     {
@@ -1846,19 +1890,16 @@ bool Dx11wDx12SC::_WaitForCopyAllocator(UINT slot, std::vector<UINT64>& fenceVal
 
     const auto fenceValue = fenceValues[slot];
 
-    if (_sourceFrameLatencyOwner && fenceValue == UINT64_MAX)
+    if (fenceValue == UINT64_MAX)
     {
         _sourceCopyUncertain.store(true, std::memory_order_release);
         return ReportInteropCopyFailure("SourceCopyReceiptUncertain");
     }
-    if (fenceValue == 0 && !_sourceFrameLatencyOwner)
-        return true;
-
     const auto completedValue = _copyFence->GetCompletedValue();
     if (completedValue == UINT64_MAX)
     {
         _ReportCopyFenceFault("copy-fence-invalid",slot,fenceValue,completedValue,WAIT_FAILED);
-        if (_sourceFrameLatencyOwner) _sourceCopyUncertain.store(true, std::memory_order_release);
+        _sourceCopyUncertain.store(true, std::memory_order_release);
         return ReportInteropCopyFailure("CopyFenceFailed", S_OK, completedValue);
     }
     if (fenceValue == 0 || completedValue >= fenceValue)
@@ -1871,6 +1912,7 @@ bool Dx11wDx12SC::_WaitForCopyAllocator(UINT slot, std::vector<UINT64>& fenceVal
     {
         LOG_ERROR("copy allocator fence SetEventOnCompletion failed. slot {}, fence {}, completed {}, result {:X}",
                   slot, fenceValue, completedValue, (UINT) result);
+        _ReportCopyFenceFault("copy-event-arm-failed",slot,fenceValue,_copyFence->GetCompletedValue(),WAIT_FAILED);
         return ReportInteropCopyFailure("CopyAllocatorEventArmFailed", result, completedValue);
     }
 
@@ -1898,16 +1940,19 @@ bool Dx11wDx12SC::_WaitForCopyAllocator(UINT slot, std::vector<UINT64>& fenceVal
     }
     if (waitResult != WAIT_OBJECT_0)
     {
-        _ReportCopyFenceFault("copy-wait-failed",slot,fenceValue,_copyFence->GetCompletedValue(),waitResult);
+        const auto waitCompleted = _copyFence->GetCompletedValue();
+        _ReportCopyFenceFault("copy-wait-failed",slot,fenceValue,waitCompleted,waitResult);
+        if (waitCompleted == UINT64_MAX) _sourceCopyUncertain.store(true, std::memory_order_release);
         LOG_ERROR("copy allocator fence wait failed. slot {}, fence {}, completed {}, waitResult {:X}", slot,
-                  fenceValue, _copyFence->GetCompletedValue(), waitResult);
-        return ReportInteropCopyFailure("CopyAllocatorWaitFailed", S_OK, completedValue);
+                  fenceValue, waitCompleted, waitResult);
+        return ReportInteropCopyFailure(waitCompleted == UINT64_MAX ? "CopyFenceFailed" : "CopyAllocatorWaitFailed",
+                                        S_OK, waitCompleted);
     }
 
     const auto actual = _copyFence->GetCompletedValue();
     if(actual==UINT64_MAX||actual<fenceValue)
         _ReportCopyFenceFault("copy-wait-not-complete",slot,fenceValue,actual,waitResult);
-    if (_sourceFrameLatencyOwner && actual == UINT64_MAX) _sourceCopyUncertain.store(true, std::memory_order_release);
+    if (actual == UINT64_MAX) _sourceCopyUncertain.store(true, std::memory_order_release);
     return (actual != UINT64_MAX && actual >= fenceValue) ? true :
         ReportInteropCopyFailure(actual == UINT64_MAX ? "CopyFenceFailed" : "CopyAllocatorCompletionNotRetired", S_OK, actual);
 }

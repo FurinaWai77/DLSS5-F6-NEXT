@@ -105,6 +105,23 @@ void TestCompactSceneLight(Fixture& gpu, Checks& checks)
     auto oldDepthLimit=constants; oldDepthLimit.DepthTolerance=.20f;
     checks.Expect(gpu.Run(inputs,oldDepthLimit,true).primary.Probe().r==0,
         "the same grass surfaces remain rejected at the old depth limit");
+    {
+        auto canopy=oldDepthLimit;canopy.ReconstructionSpatial=1;
+        for(unsigned row=0;row<inputs[5].height;++row)for(unsigned col=0;col<inputs[5].width;++col)
+            inputs[5].At(col,row).r=(row+col)%2 ? .12f : .40f;
+        for(auto& old:inputs[3].pixels)old.a=.68f;
+        const auto interleaved=gpu.Run(inputs,canopy,true).primary.Probe();
+        checks.Expect(std::abs(interleaved.a)>1024 && interleaved.g==0 && interleaved.r==0,
+            "interleaved foliage 70 percent apart offers a current-only spatial edit, never old light");
+        auto low=canopy;low.ReconstructionSpatial=.5f;
+        checks.Expect(std::abs(gpu.Run(inputs,low,true).primary.Probe().a)<=1024,"low spatial settings preserve the old footprint");
+        inputs[4].At(kProbeX*2,kProbeY*2).r=4;
+        checks.Expect(std::abs(gpu.Run(inputs,canopy,true).primary.Probe().a)<=1024,"independent motion disqualifies the foliage footprint");
+        Motion(inputs,0,0);
+        for(unsigned row=0;row<inputs[5].height;++row)for(unsigned col=0;col<inputs[5].width;++col)
+            inputs[5].At(col,row).r=col<=kProbeX*2 ? .12f : .40f;
+        checks.Expect(std::abs(gpu.Run(inputs,canopy,true).primary.Probe().a)<=1024,"a same-colour silhouette step is not interleaved foliage");
+    }
     constants.FeedbackHistoryValid = 0; Fill(inputs[5], {.40f,0,0,0});
     Fill(inputs[1], {.32f,.64f,.16f,1});
     ReconstructionAdvance(inputs, gpu.Run(inputs,constants,true));
@@ -153,6 +170,69 @@ void TestCompactCameraChanges(Fixture& gpu, Checks& checks)
             ReconstructionAdvance(inputs,result);
         }
     }
+    // Project a frontoparallel plane from Z=10 to Z=9.1 at fixed focal length.
+    // The motion zero and the two sides of a workgroup boundary all belong to it.
+    ReconstructionAdvance(inputs,seeded);
+    Fill(inputs[1],{.2f,.4f,.1f,1});
+    Fill(inputs[5],{.4f / .91f,0,0,0});
+    for (unsigned y=0; y<inputs[4].height; ++y) for (unsigned x=0; x<inputs[4].width; ++x)
+        inputs[4].At(x,y)={-.09f*(x+.5f-.5f*inputs[4].width),-.09f*(y+.5f-.5f*inputs[4].height),0,0};
+    const auto forward=gpu.Run(inputs,constants,true);
+    for (unsigned x : {7u,8u,constants.WorkWidth/2})
+        checks.Expect(forward.primary.At(x,8).g>.25f,"forward camera preserves plane history across workgroups");
+    for (auto& pixel:inputs[3].pixels) pixel.a=.52f;
+    checks.Expect(gpu.Run(inputs,constants,true).primary.At(8,8).g==0,
+        "forward camera still rejects a reprojected same-colour occluder");
+    ReconstructionAdvance(inputs,seeded);
+    const float focalLength = inputs[4].width * .5f;
+    const float cosine = std::cos(.07f), sine = std::sin(.07f);
+    for (unsigned row=0; row<inputs[4].height; ++row) for (unsigned col=0; col<inputs[4].width; ++col)
+    {
+        const float horizontal = (col+.5f-focalLength)/focalLength;
+        const float vertical = row+.5f-inputs[4].height*.5f;
+        const float denominator = cosine-horizontal*sine;
+        inputs[5].At(col,row).r = .4f*denominator;
+        inputs[4].At(col,row) = {focalLength*((horizontal*cosine+sine)/denominator-horizontal),
+                                 vertical*(1.f/denominator-1.f),0,0};
+    }
+    const auto turning = gpu.Run(inputs,constants,true);
+    const unsigned right = 3*constants.WorkWidth/4;
+    checks.Expect(turning.primary.At(right,8).g>.25f,"yaw preserves on-screen flat wall history with perspective depth change");
+    for (auto& pixel:inputs[3].pixels) pixel.a=.53f;
+    checks.Expect(gpu.Run(inputs,constants,true).primary.At(right,8).g==0,"yaw rejects a same-colour revealed foreground");
+    ReconstructionAdvance(inputs,seeded);
+    const float cy=std::cos(.14f), sy=std::sin(.14f), cp=std::cos(.085f), sp=std::sin(.085f);
+    for (unsigned y=0;y<inputs[4].height;++y) for (unsigned x=0;x<inputs[4].width;++x)
+    {
+        const float a=(x+.5f-.5f*inputs[4].width)/focalLength, b=(y+.5f-.5f*inputs[4].height)/focalLength;
+        const float z=cy-sy*a, previousZ=sp*b+cp*z;
+        inputs[4].At(x,y)={focalLength*((cy*a+sy)/previousZ-a),focalLength*((cp*b-sp*z)/previousZ-b),0,0};
+        inputs[5].At(x,y).r=.4f*previousZ;
+    }
+    const auto cameraScale = [](float packed) { return packed < 0 ? -packed : packed > 2 ? packed-2 : 1.f; };
+    const auto mixedTurn=gpu.Run(inputs,constants,true);
+    const auto here=inputs[5].At(right*2+1,17).r;
+    checks.Expect(std::abs(cameraScale(mixedTurn.stability.At(right,8).b)-.4f/here)<.008f &&
+        mixedTurn.primary.At(right,8).g>.25f,"simultaneous yaw and pitch predict prior depth and retain visible wall history");
+    for (auto& pixel:inputs[3].pixels) pixel.a=.55f;
+    checks.Expect(gpu.Run(inputs,constants,true).primary.At(right,8).g==0,"mixed turn rejects independently occluding depth");
+    ReconstructionAdvance(inputs,seeded);
+    // Tilted ground under translation with a vertical component: its epipole is off centre.
+    const float slope=.003f, travelY=6.f, travelZ=.25f;
+    for (unsigned y=0;y<inputs[4].height;++y) for (unsigned x=0;x<inputs[4].width;++x)
+    {
+        const float rx=x+.5f-.5f*inputs[4].width, ry=y+.5f-.5f*inputs[4].height;
+        const float d=.4f+slope*ry, scale=1.f/(1.f+travelZ*d);
+        inputs[4].At(x,y)={rx*(scale-1), (ry+travelY*d)*scale-ry,0,0};
+        inputs[5].At(x,y).r=d;
+    }
+    for (unsigned y=0;y<inputs[3].height;++y) for(unsigned x=0;x<inputs[3].width;++x)
+        inputs[3].At(x,y).a=(.4f+slope*((y+.5f)*2-.5f*inputs[4].height))/(1.f+travelZ*.4f+slope*travelY);
+    const auto forwardSlope=gpu.Run(inputs,constants,true);
+    checks.Expect(std::abs(cameraScale(forwardSlope.stability.At(right,8).b)-1.f/(1.f+travelZ*inputs[5].At(right*2+1,17).r))<.008f &&
+        forwardSlope.primary.At(right,8).g>.25f,"off-axis forward translation predicts depth on sloping ground");
+    for (auto& pixel:inputs[3].pixels) pixel.a=.6f;
+    checks.Expect(gpu.Run(inputs,constants,true).primary.At(right,8).g==0,"off-axis forward translation rejects old foreground");
     ReconstructionAdvance(inputs,seeded);
     Fill(inputs[5],{.4f,0,0,0});
     Fill(inputs[1],{.2f,.4f,.1f,1});
@@ -166,8 +246,15 @@ void TestCompactCameraChanges(Fixture& gpu, Checks& checks)
     checks.Expect(gpu.Run(inputs,constants,true).primary.At(probeX,probeY).r>.25f,
         "a larger threshold accepts that local error when the camera change is supported");
     old.g=-24;
-    checks.Expect(gpu.Run(inputs,constants,true).stability.At(probeX,probeY).a==5.f,
-        "a sprinting foreground vector cannot pass as the camera even at 64 pixels");
+    auto medium=constants; medium.MotionReject=32.f;
+    checks.Expect(gpu.Run(inputs,medium,true).stability.At(probeX,probeY).a==5.f,
+        "a 40 px local motion mismatch rejects when motion threshold is 32 px");
+    checks.Expect(gpu.Run(inputs,constants,true).primary.At(probeX,probeY).r>.25f,
+        "raising motion threshold to 64 px genuinely admits a 40 px local motion mismatch");
+    old.g=-260;
+    auto maxMotion=constants; maxMotion.MotionReject=256.f;
+    checks.Expect(gpu.Run(inputs,maxMotion,true).stability.At(probeX,probeY).a==5.f,
+        "a vector exceeding the 256 px ceiling still rejects with reason 5");
     old.g=0;
     inputs[3].At(probeX+8,probeY).a=.52f;
     checks.Expect(gpu.Run(inputs,constants,true).primary.At(probeX,probeY).g==0,
@@ -175,6 +262,225 @@ void TestCompactCameraChanges(Fixture& gpu, Checks& checks)
     inputs[4].At(probeX*2+1,probeY*2+1).r=std::nanf("");
     checks.Expect(gpu.Run(inputs,constants,true).stability.At(probeX,probeY).a==15.f,
         "nonfinite current guides get their own reject reason");
+}
+void TestMixedCameraFit(Fixture& gpu, Checks& checks)
+{
+    Fixture fitGpu({},false,true);
+    auto cfg=ReconstructionConstants();cfg.Reconstruction=3;cfg.WorkWidth=64;cfg.WorkHeight=40;
+    cfg.MotionWidth=cfg.DepthWidth=512;cfg.MotionHeight=cfg.DepthHeight=320;
+    cfg.MvScaleX=512;cfg.MvScaleY=320;cfg.ScenePictureWidth=2560;cfg.ScenePictureHeight=1600;
+    cfg.DepthInverted=1;cfg.DepthTolerance=.3f;cfg.MotionReject=256;
+    auto inputs=FlatInputs();inputs[0]=Image({.2f,.4f,.1f,1},64,40);inputs[1]=Image({.32f,.64f,.16f,1},64,40);
+    inputs[4]=Image({},512,320);inputs[5]=Image({.08f,0,0,0},512,320);
+    ReconstructionAdvance(inputs,gpu.Run(inputs,cfg,true));cfg.FeedbackHistoryValid=1;Fill(inputs[1],{.2f,.4f,.1f,1});
+    constexpr float focal=.75f;const float cosine=std::cos(.11f),sine=std::sin(.11f);
+    const auto quantize=[](float value){using namespace DirectX::PackedVector;return XMConvertHalfToFloat(XMConvertFloatToHalf(value));};
+    for(unsigned row=0;row<320;++row)for(unsigned col=0;col<512;++col)
+    {
+        const float horizontal=(col+.5f-256)/512,vertical=(row+.5f-160)/512;
+        const float depth=.02f+.024f*((row/48+col/64)%5);inputs[5].At(col,row).r=depth;
+        const float divisor=cosine-sine*horizontal/focal+depth*1.5f;
+        inputs[4].At(col,row)={quantize((horizontal*cosine+focal*sine+depth*.17f)/divisor-horizontal),
+            quantize(((vertical+depth*.11f)/divisor-vertical)*512/320),0,0};
+    }
+    auto fitCfg=cfg;fitCfg.WorkWidth=4;fitCfg.WorkHeight=1;
+    inputs[6]=fitGpu.Run(inputs,fitCfg).primary;
+    checks.Expect(inputs[6].At(3,0).r>0,"non-coplanar quantized rotation plus translation yields a physical camera fit");
+    auto distant=inputs;
+    for(auto& sample:distant[5].pixels) sample.r*=.04f;
+    distant[6]=fitGpu.Run(distant,fitCfg).primary;
+    checks.Expect(distant[6].At(3,0).r>0,"rescaling inverse-depth units preserves the same non-coplanar camera fit");
+    auto distantCfg=cfg;distantCfg.SceneColourContract|=512u;
+    const float ground=distant[5].At(300,172).r;
+    const float previousGround=ground/(cosine-sine*((300.5f-256)/512)/focal+ground*1.5f/.04f);
+    for(auto& old:distant[3].pixels) old.a=previousGround;
+    checks.Expect(gpu.Run(distant,distantCfg,true).primary.At(37,21).g>.25f,"distant visible surface keeps history with its physical turn scale");
+    for(auto& old:distant[3].pixels) old.a=previousGround*1.5f;
+    checks.Expect(gpu.Run(distant,distantCfg,true).primary.At(37,21).g==0,"distant same-colour nearer occluder still vetoes reuse");
+    constexpr unsigned probeX=37,probeY=21;
+    float depth=inputs[5].At(probeX*8+4,probeY*8+4).r;
+    float expected=depth/(cosine-sine*((probeX*8+4.5f-256)/512)/focal+depth*1.5f);
+    for(auto& old:inputs[3].pixels) old.a=expected;
+    cfg.SceneColourContract|=512u;
+    auto retained=gpu.Run(inputs,cfg,true);
+    checks.Expect(retained.primary.At(probeX,probeY).g>.25f,"compact pass retains the same reprojected surface under a mixed camera transform");
+    for(auto& old:inputs[3].pixels) old.a=expected*1.5f;
+    checks.Expect(gpu.Run(inputs,cfg,true).primary.At(probeX,probeY).g==0,"a fitted camera cannot admit a same-colour near occluder");
+    for(auto& old:inputs[3].pixels) old.a=expected;
+    for(unsigned row=probeY*8;row<(probeY+1)*8;++row)for(unsigned col=probeX*8;col<(probeX+1)*8;++col)inputs[4].At(col,row).r=-.20f;
+    checks.Expect(gpu.Run(inputs,cfg,true).primary.At(probeX,probeY).g==0,"independent foreground flow cannot borrow the global camera depth");
+    Fill(inputs[5],{.08f,0,0,0});
+    checks.Expect(fitGpu.Run(inputs,fitCfg).primary.At(3,0).r==0,"a single depth plane cannot authenticate a mixed camera transform");
+    for(float shear : {0.f,.02f}) for(float pitch : {-.011f,.011f})
+    {
+        const float turn=std::sin(pitch), upright=std::cos(pitch);
+        for(unsigned row=0;row<320;++row)for(unsigned col=0;col<512;++col)
+        {
+            const float horizontal=(col+.5f-256)/512,vertical=(row+.5f-160)/512;
+            const float layer=.02f+.024f*((row/48+col/64)%5);inputs[5].At(col,row).r=layer;
+            const float divisor=upright+turn*vertical/focal+layer*1.1f;
+            inputs[4].At(col,row)={quantize((horizontal+shear*vertical)/divisor-horizontal),
+                quantize(((upright*vertical-focal*turn+layer*.12f)/divisor-vertical)*512/320),0,0};
+        }
+        inputs[6]=fitGpu.Run(inputs,fitCfg).primary;
+        if(shear!=0){checks.Expect(inputs[6].At(3,0).r==0,"coherent non-rigid shear cannot impersonate slow pitch");continue;}
+        checks.Expect(inputs[6].At(3,0).r>0,"forward travel and shallow pitch in either direction authenticate without a minimum turn angle");
+        const float layer=inputs[5].At(probeX*8+4,probeY*8+4).r;
+        const float previousDepth=layer/(upright+turn*((probeY*8+4.5f-160)/512)/focal+layer*1.1f);
+        for(auto& old:inputs[3].pixels) old.a=previousDepth;
+        checks.Expect(gpu.Run(inputs,cfg,true).primary.At(probeX,probeY).g>.25f,"shallow pitch preserves visible ground history");
+        for(auto& old:inputs[3].pixels) old.a=previousDepth*1.5f;
+        checks.Expect(gpu.Run(inputs,cfg,true).primary.At(probeX,probeY).g==0,"shallow pitch cannot reuse a same-colour near occluder");
+    }
+}
+void TestQuantizedCameraTurn(Fixture& gpu, Checks& checks)
+{
+    auto c = ReconstructionConstants();
+    c.Reconstruction=3; c.ReconstructionStrength=1; c.MotionReject=256; c.DepthTolerance=.30f;
+    c.DepthWidth=c.MotionWidth=1536; c.DepthHeight=c.MotionHeight=960;
+    c.ScenePictureWidth=2560; c.ScenePictureHeight=1600; c.WorkWidth=192; c.WorkHeight=120;
+    c.MvScaleX=float(c.MotionWidth); c.MvScaleY=float(c.MotionHeight);
+    auto inputs=FlatInputs();
+    inputs[0]=Image({.2f,.4f,.1f,1},c.WorkWidth,c.WorkHeight);
+    inputs[1]=Image({.32f,.64f,.16f,1},c.WorkWidth,c.WorkHeight);
+    inputs[4]=Image({},c.MotionWidth,c.MotionHeight);
+    inputs[5]=Image({.4f,0,0,0},c.MotionWidth,c.MotionHeight);
+    ReconstructionAdvance(inputs,gpu.Run(inputs,c,true));
+    c.FeedbackHistoryValid=1; Fill(inputs[1],{.2f,.4f,.1f,1});
+    const float f=.5f*c.MotionWidth, cy=std::cos(.10f), sy=std::sin(.10f), cp=std::cos(.05f), sp=std::sin(.05f);
+    const auto half=[](float value) { using namespace DirectX::PackedVector; return XMConvertHalfToFloat(XMConvertFloatToHalf(value)); };
+    for(unsigned y=0;y<c.MotionHeight;++y) for(unsigned x=0;x<c.MotionWidth;++x)
+    {
+        const float a=(x+.5f-.5f*c.MotionWidth)/f, b=(y+.5f-.5f*c.MotionHeight)/f;
+        const float z=cy-sy*a, previousZ=sp*b+cp*z;
+        inputs[5].At(x,y).r=.4f*previousZ;
+        inputs[4].At(x,y)={half(f*((cy*a+sy)/previousZ-a)/c.MotionWidth),half(f*((cp*b-sp*z)/previousZ-b)/c.MotionHeight),0,0};
+    }
+    const auto turn=gpu.Run(inputs,c,true);
+    for (unsigned x : {52u,158u})
+    {
+        constexpr unsigned y=34;
+        const float packed=turn.stability.At(x,y).b;
+        const float scale=packed<0?-packed:packed>2?packed-2:1.f;
+        const float expected=.4f/inputs[5].At(x*8+4,y*8+4).r;
+        checks.Expect(std::abs(scale-expected)<.015f && turn.primary.At(x,y).g>.25f,
+            "both sides of a mixed camera turn retain history with normalized FP16 1536x960 motion");
+    }
+    // Neo decodes a signed square from a 10-bit UNORM scene velocity
+    // channel before storing RG16F. A half-float-only fixture misses the
+    // plateaus and steps which survive that decode.
+    const auto neoMotion = [&](float uv) {
+        const float center = .498039f;
+        const float packed = std::round(1023.f * (center - std::copysign(.5f * std::sqrt(std::abs(uv)), uv))) / 1023.f;
+        const float d = packed - center;
+        return half(-std::copysign(4.f*d*d, d));
+    };
+    for (auto& mv : inputs[4].pixels) { mv.r=neoMotion(mv.r); mv.g=neoMotion(mv.g); }
+    const auto packedTurn = gpu.Run(inputs,c,true);
+    for (unsigned x : {52u,158u})
+        checks.Expect(packedTurn.primary.At(x,34).g>.25f,
+            "visible wall survives mixed rotation with signed-square 10-bit scene vectors");
+    for (auto& pixel : inputs[3].pixels) pixel.a=.55f;
+    checks.Expect(gpu.Run(inputs,c,true).primary.At(158,34).g==0,
+        "quantized rotation still rejects a same-colour foreground");
+    const float slope=.00065f, travelY=24.f, travelZ=.24f;
+    for (unsigned y=0;y<c.MotionHeight;++y) for (unsigned x=0;x<c.MotionWidth;++x)
+    {
+        const float rx=x+.5f-.5f*c.MotionWidth, ry=y+.5f-.5f*c.MotionHeight;
+        const float depth=.4f+slope*ry, s=1.f/(1.f+travelZ*depth);
+        inputs[4].At(x,y)={neoMotion(rx*(s-1)/c.MotionWidth),neoMotion(((ry+travelY*depth)*s-ry)/c.MotionHeight),0,0};
+        inputs[5].At(x,y).r=depth;
+    }
+    for (unsigned y=0;y<c.WorkHeight;++y) for(unsigned x=0;x<c.WorkWidth;++x)
+        inputs[3].At(x,y).a=(.4f+slope*((y+.5f)*8-.5f*c.MotionHeight))/(1.f+travelZ*.4f+slope*travelY);
+    const auto ground=gpu.Run(inputs,c,true);
+    for(unsigned x : {40u,146u}) checks.Expect(ground.primary.At(x,92).g>.25f,
+        "near ground survives forward camera movement with signed-square 10-bit scene vectors");
+    for (auto& pixel : inputs[3].pixels) pixel.a=.72f;
+    checks.Expect(gpu.Run(inputs,c,true).primary.At(40,92).g==0,
+        "quantized ground motion keeps a same-colour occluder rejected");
+    // Sloping near ground and distant scenery in the producer's inverted raster.
+    // Both the depth range and the off-centre epipole match the walking capture.
+    const float groundSlope=-.000126f, centreZ=.0225f, forward=.82f, vertical=85.f;
+    for(unsigned row=0;row<c.MotionHeight;++row) for(unsigned col=0;col<c.MotionWidth;++col)
+    {
+        const float rx=col+.5f-.5f*c.MotionWidth, ry=row+.5f-.5f*c.MotionHeight;
+        const float d=row<c.MotionHeight/2 ? centreZ+groundSlope*ry : .004f;
+        const float scale=1.f/(1.f+forward*d);
+        inputs[5].At(col,row).r=d;
+        inputs[4].At(col,row)={neoMotion(rx*(scale-1.f)/c.MotionWidth),
+            neoMotion(((ry+vertical*d)*scale-ry)/c.MotionHeight),0,0};
+    }
+    for(unsigned row=0;row<c.WorkHeight;++row) for(unsigned col=0;col<c.WorkWidth;++col)
+    {
+        const float ry=(row+.5f)*8-.5f*c.MotionHeight;
+        inputs[3].At(col,row).a=row<c.WorkHeight/2 ?
+            (centreZ+groundSlope*ry)/(1.f+forward*centreZ+groundSlope*vertical) : .004f/(1.f+forward*.004f);
+    }
+    const auto walking=gpu.Run(inputs,c,true);
+    unsigned accepted=0, samples=0;
+    for(unsigned row=8;row<42;row+=3) for(unsigned col=25;col<165;col+=7){
+        ++samples;
+        if(walking.primary.At(col,row).g>.25f) ++accepted;
+    }
+    checks.Expect(accepted>=samples*.95f,"walking ground beside distant scenery preserves visible history");
+    for(unsigned row=0;row<c.MotionHeight;++row) for(unsigned col=0;col<c.MotionWidth;++col)
+    {
+        const float rx=col+.5f-.5f*c.MotionWidth, ry=row+.5f-.5f*c.MotionHeight;
+        const float depth=inputs[5].At(col,row).r, scale=1.f/(1.f+forward*depth);
+        inputs[4].At(col,row)={half(rx*(scale-1.f)/c.MotionWidth),
+            half(((ry+vertical*depth)*scale-ry)/c.MotionHeight),0,0};
+    }
+    const auto nativeWalking=gpu.Run(inputs,c,true);
+    unsigned nativeAccepted=0;
+    for(unsigned row=8;row<42;row+=3) for(unsigned col=25;col<165;col+=7)
+        if(nativeWalking.primary.At(col,row).g>.25f) ++nativeAccepted;
+    checks.Expect(nativeAccepted>=samples*.95f,"forward camera transport is independent of the native motion encoding lattice");
+    for(unsigned row=0;row<c.MotionHeight/2;++row) for(unsigned col=764;col<=780;++col)
+    {
+        inputs[4].At(col,row)={.03f,-.02f,0,0}; inputs[5].At(col,row).r=.46f;
+    }
+    const auto silhouette=gpu.Run(inputs,c,true);
+    checks.Expect(silhouette.primary.At(84,20).g>.25f && silhouette.primary.At(108,20).g>.25f,
+        "a foreground strip does not duplicate its rejection one probe stride on either side");
+    checks.Expect(silhouette.primary.At(96,20).g==0,"foreground strip still rejects background history");
+    for(auto& old:inputs[3].pixels) old.a=.12f;
+    const auto occluded=gpu.Run(inputs,c,true);
+    checks.Expect(occluded.primary.At(100,20).g==0,"walking ground cannot inherit same-colour foreground history");
+    {
+        auto captured=c;captured.WorkWidth=16;captured.WorkHeight=96;captured.DepthInverted=1;
+        captured.MvScaleX=1536;captured.MvScaleY=960;captured.MotionReject=89.52f;
+        auto guides=FlatInputs();guides[0]=Image({.2f,.4f,.1f,1},16,96);guides[1]=Image({.32f,.64f,.16f,1},16,96);
+        guides[4]=Image({11.640625f/2560,30.371096f/1600,0,0},1536,960);guides[5]=Image({.03759160f,0,0,0},1536,960);
+        const auto probe=[&](unsigned col,unsigned row,float depth,float horizontal,float vertical){
+            guides[4].At(col,row)={horizontal/2560,vertical/1600,0,0};guides[5].At(col,row).r=depth;
+        };
+        probe(528,325,.03759167f,19.365234f,30.371096f);probe(720,325,.03759154f,3.718262f,30.371096f);
+        probe(528,385,.03174773f,16.035156f,21.643068f);probe(624,385,.03174767f,9.702148f,21.643068f);
+        probe(720,385,.04287837f,1.527100f,-4.968262f);
+        captured.FeedbackHistoryValid=0;ReconstructionAdvance(guides,gpu.Run(guides,captured,true));
+        captured.FeedbackHistoryValid=1;Fill(guides[1],{.2f,.4f,.1f,1});
+        for(auto& old:guides[3].pixels)old.a=.03575f;
+        const auto replay=gpu.Run(guides,captured,true);
+        checks.Expect(replay.primary.At(6,32).g>.25f && replay.stability.At(6,32).b<-.93f && replay.stability.At(6,32).b>-.98f,
+            "45148 frame 5811: crossed diagonal probe must not stamp the character on visible ground at 1040,541");
+    }
+    c.ReconstructionSpatial=0;
+    for (bool horizontal : {false,true})
+    {
+        const int probe = horizontal ? 100 : 20;
+        const float shift = 1.55f;
+        const auto depthAt = [](float offset) { return std::clamp(.2f + .04f * offset,.02f,.8f); };
+        Fill(inputs[4],{horizontal ? shift/c.WorkWidth : 0.f,horizontal ? 0.f : shift/c.WorkHeight,0,0});
+        for(unsigned row=0;row<c.MotionHeight;++row) for(unsigned col=0;col<c.MotionWidth;++col)
+            inputs[5].At(col,row).r=depthAt((float(horizontal?col:row)-4.f)/8.f-probe);
+        for(unsigned row=0;row<c.WorkHeight;++row) for(unsigned col=0;col<c.WorkWidth;++col)
+            inputs[3].At(col,row).a=depthAt(float(horizontal?col:row)-probe-shift);
+        checks.Expect(gpu.Run(inputs,c,true).primary.At(100,20).g>.25f,"subpixel motion on a continuous sloped surface retains history");
+        for(unsigned row=0;row<c.WorkHeight;++row) for(unsigned col=0;col<c.WorkWidth;++col)
+            inputs[3].At(col,row).a=depthAt((int(horizontal?col:row)<=probe+1?1.f:2.f)-shift);
+        checks.Expect(gpu.Run(inputs,c,true).primary.At(100,20).g==0,"a same-colour depth step is not an interpolable surface");
+    }
 }
 float ReconstructionNoise(unsigned frame, unsigned x, unsigned y)
 {

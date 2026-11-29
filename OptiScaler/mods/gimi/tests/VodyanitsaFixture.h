@@ -86,10 +86,12 @@ ComPtr<ID3D11Buffer> CreateVodyanitsaResizeFixtureOutput(ID3D11Device* device)
     return output;
 }
 
+enum class VodyanitsaDefaultWrite { None, Unwritten, SameBytes, ChangedBytes, Partial, NoInitial };
+
 template<class Compile, class Render, class Snapshot, class Inspect, class Diagnostics>
 void RunVodyanitsaSkinning(ID3D11Device* device,ID3D11DeviceContext* context,IDXGISwapChain* chain,
     Compile compile,Render render,Snapshot snapshot,Inspect inspect,const Diagnostics& diagnostics,bool tbuffer,bool motionCase,
-    ID3D11Buffer* earlyOutput)
+    ID3D11Buffer* earlyOutput,VodyanitsaDefaultWrite defaultWrite,bool writerTransition,bool singleInstanceWriter,bool writerDomain)
 {
     constexpr auto part=VodyanitsaParts[7];
     constexpr UINT positionStride=40, blendStride=32, vertices=6;
@@ -190,7 +192,7 @@ void RunVodyanitsaSkinning(ID3D11Device* device,ID3D11DeviceContext* context,IDX
     const auto shortReference=buffer(nullptr,part.vertices*positionStride,flags,D3D11_USAGE_DEFAULT);
     constexpr UINT appendVertices=vertices-1;
     const auto produce=[&](ID3D11Buffer* position,ID3D11Buffer* blend,ID3D11Buffer* stream,UINT count,
-                           bool shortRead=false,bool appendNative=false) {
+                           bool shortRead=false,bool appendNative=false,bool singleInstance=false) {
         constexpr UINT strides[]{positionStride,blendStride},offsets[]{0,0};
         ID3D11Buffer* input[]{position,blend};
         context->OMSetRenderTargets(0,nullptr,nullptr);
@@ -205,7 +207,10 @@ void RunVodyanitsaSkinning(ID3D11Device* device,ID3D11DeviceContext* context,IDX
         ID3D11ShaderResourceView* boneView=shortRead?shortView.Get():validView.Get();
         if (tbuffer) context->VSSetShaderResources(3,1,&boneView);
         context->SOSetTargets(1,&stream,offsets);
-        const auto before=snapshot();context->Draw(count,0);const auto after=snapshot();
+        const auto before=snapshot();
+        if (singleInstance) context->DrawInstanced(count,1,0,0);
+        else context->Draw(count,0);
+        const auto after=snapshot();
         ComPtr<ID3D11Buffer> restoredStream;
         context->SOGetTargets(1,&restoredStream);
         Check(restoredStream.Get()==stream,"producer restores the caller's actual stream output target");
@@ -445,6 +450,318 @@ void RunVodyanitsaSkinning(ID3D11Device* device,ID3D11DeviceContext* context,IDX
     Check(produce(modPosition.Get(),modBlend.Get(),reference.Get(),part.vertices)==0,"independent reference producer");
     const auto wanted=render(reference.Get(),modIndex.Get(),image.Get()).second;
     Check(wanted[1]!=0,"reference skinned mesh must cover pixels");
+    if (writerTransition) {
+        const auto skinned=CreateVodyanitsaResizeFixtureOutput(device);
+        const auto nativeReference=buffer(nullptr,part.vertices*positionStride,flags,D3D11_USAGE_DEFAULT);
+        auto prefixPositions=gamePositions;
+        for (auto& position:prefixPositions) position[0]-=0.25f/78;
+        const auto prefixPosition=buffer(prefixPositions.data(),sizeof(prefixPositions),vertexFlags);
+        const auto packageFirst=*std::min_element(indices.begin(),indices.end());
+        const auto packageLast=*std::max_element(indices.begin(),indices.end());
+        Check(packageFirst>=vertices&&packageLast<part.vertices,"the short native write covers the caller indices but not the package tail");
+        const auto readPosition=[&](ID3D11Buffer* stream,UINT vertex) {
+            constexpr UINT positionBytes=sizeof(std::array<float,4>);
+            const auto offset=vertex*positionStride;
+            const D3D11_BOX region{offset,0,0,offset+positionBytes,1,1};
+            context->CopySubresourceRegion(staging.Get(),0,0,0,0,stream,0,&region);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            Hr(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped));
+            std::array<float,4> value{};
+            std::memcpy(value.data(),mapped.pData,positionBytes);
+            context->Unmap(staging.Get(),0);
+            return value;
+        };
+        Check(!produce(fullGamePosition.Get(),fullGameBlend.Get(),nativeReference.Get(),part.vertices),"independent full native producer");
+        const auto [fullNativeDraws,fullNativePixels]=render(nativeReference.Get(),plainIndex.Get(),nullptr);
+        Check(!fullNativeDraws&&fullNativePixels[1]&&fullNativePixels!=wanted,"full native pixels differ from the package reference");
+        if (singleInstanceWriter) {
+            const auto nativeInstance=buffer(nullptr,part.vertices*positionStride,flags,D3D11_USAGE_DEFAULT);
+            Check(!produce(plainPosition.Get(),plainBlend.Get(),shortReference.Get(),vertices),"independent ordinary native producer remains native");
+            Check(!produce(plainPosition.Get(),plainBlend.Get(),nativeInstance.Get(),vertices,false,false,true),
+                "independent single-instance native producer remains native");
+            for (UINT vertex=0;vertex<vertices;++vertex)
+                Check(readPosition(nativeInstance.Get(),vertex)==readPosition(shortReference.Get(),vertex),
+                    "Draw and DrawInstanced write identical native SO positions for every caller vertex");
+            const auto [draws,instancePixels]=render(nativeInstance.Get(),plainIndex.Get(),nullptr);
+            const auto [ordinaryDraws,ordinaryPixels]=render(shortReference.Get(),plainIndex.Get(),nullptr);
+            Check(!draws&&!ordinaryDraws&&instancePixels==ordinaryPixels&&ordinaryPixels==fullNativePixels,
+                "DrawInstanced produces the same independent native pixels as Draw");
+        }
+        Check(!produce(prefixPosition.Get(),plainBlend.Get(),nativeReference.Get(),vertices),"independent short native producer");
+        const auto [shortNativeDraws,shortNativePixels]=render(nativeReference.Get(),plainIndex.Get(),nullptr);
+        Check(!shortNativeDraws&&shortNativePixels[1]&&shortNativePixels!=wanted&&shortNativePixels!=fullNativePixels,
+            "short native pixels differ from both the package and full native references");
+        const auto nativePrefix=readPosition(nativeReference.Get(),0);
+        const auto packageDraw=[&](const char* stage,const auto& expected,unsigned expectedDraws) {
+            const auto before=snapshot();
+            const auto [draws,pixels]=render(skinned.Get(),gameIndex.Get(),nullptr);
+            const auto sceneDraws=snapshot().scene-before.scene;
+            std::printf("writer transition %s: draws=%llu replacement=%llu pixels=%08X/%u expected=%08X/%u\n",
+                stage,sceneDraws,draws,pixels[0],pixels[1],expected[0],expected[1]);
+            Check(sceneDraws==1&&draws==expectedDraws&&pixels==expected,stage);
+        };
+        bool ready=false;
+        for (unsigned attempt=0;attempt<32&&!ready;++attempt) {
+            if (attempt) Hr(chain->Present(0,0));
+            const auto writes=produce(gamePosition.Get(),gameBlend.Get(),skinned.Get(),vertices);
+            const auto [draws,pixels]=render(skinned.Get(),gameIndex.Get(),nullptr);
+            ready=writes==1&&draws==1&&pixels==wanted;
+        }
+        Check(ready,"the real package producer and matching consumer are live before the writer transition");
+        packageDraw("package-before-native-write",wanted,1);
+        D3D11_BUFFER_DESC desc{};
+        skinned->GetDesc(&desc);
+        Check(desc.ByteWidth==part.vertices*positionStride,"the same native buffer can hold the package tail");
+        const auto priorPrefix=readPosition(skinned.Get(),0);
+        const auto priorTail=readPosition(skinned.Get(),packageLast);
+        Check(!produce(prefixPosition.Get(),plainBlend.Get(),skinned.Get(),vertices),"ordinary native Draw overwrites the same object's short prefix");
+        Check(readPosition(skinned.Get(),0)==nativePrefix&&nativePrefix!=priorPrefix&&readPosition(skinned.Get(),packageLast)==priorTail,
+            "GPU readback shows a changed prefix and untouched tail on the original SO object");
+        packageDraw("short-native-rejects-package-tail",shortNativePixels,0);
+        bool instanceDelivered=false;
+        if (singleInstanceWriter) {
+            inspect();
+            const auto matchedBefore=diagnostics.matched;
+            const auto writes=produce(gamePosition.Get(),gameBlend.Get(),skinned.Get(),vertices,false,false,true);
+            inspect();
+            const auto producerMatches=diagnostics.matched-matchedBefore;
+            const auto before=snapshot();
+            const auto [draws,pixels]=render(skinned.Get(),gameIndex.Get(),nullptr);
+            const auto sceneDraws=snapshot().scene-before.scene;
+            inspect();
+            std::printf("writer single instance: producer=%llu producerMatches=%llu draws=%llu replacement=%llu pixels=%08X/%u "
+                "package=%08X/%u native=%08X/%u consumerStatus=%s\n",
+                writes,static_cast<unsigned long long>(producerMatches),sceneDraws,draws,pixels[0],pixels[1],
+                wanted[0],wanted[1],fullNativePixels[0],fullNativePixels[1],diagnostics.message);
+            Check(sceneDraws==1,"the indexed consumer submits exactly one draw after the instanced producer");
+            if (!writes&&!draws) Check(pixels==fullNativePixels,"the unsupported writer falls back to its independent native reference");
+            instanceDelivered=writes==1&&draws==1&&pixels==wanted;
+        }
+        Check(produce(gamePosition.Get(),gameBlend.Get(),skinned.Get(),vertices)==1,"a real package draw writes again after the short native write");
+        packageDraw("package-recovers-after-short-write",wanted,1);
+        Check(!produce(fullGamePosition.Get(),fullGameBlend.Get(),skinned.Get(),part.vertices),"ordinary native Draw now covers the entire old package range");
+        Check(readPosition(skinned.Get(),packageLast)==readPosition(nativeReference.Get(),packageLast),
+            "GPU readback verifies that the native writer reached the last package vertex");
+        packageDraw("in-range-native-rejects-old-package-writer",fullNativePixels,0);
+        Check(produce(gamePosition.Get(),gameBlend.Get(),skinned.Get(),vertices)==1,"a real package draw writes again after the in-range native write");
+        packageDraw("package-recovers-after-in-range-write",wanted,1);
+        if (writerDomain) {
+            const auto domainCode=compile(
+                "float4 main(float2 p:POSITION,float4 w:BLENDWEIGHT,uint4 j:BLENDINDICES,float shift:TEXCOORD,"
+                "uint id:SV_InstanceID):SV_Position {return float4(p.x*78+shift+float(id)/8+dot(w,float4(j&15))/32,"
+                "(p.y-1.39453125)*78,0,1);}","vs_5_0");
+            const D3D11_INPUT_ELEMENT_DESC instanceElements[]{elements[0],elements[1],elements[2],
+                {"TEXCOORD",0,DXGI_FORMAT_R32_FLOAT,3,0,D3D11_INPUT_PER_INSTANCE_DATA,2}};
+            ComPtr<ID3D11VertexShader> domainVs;
+            ComPtr<ID3D11GeometryShader> domainGs;
+            ComPtr<ID3D11InputLayout> domainLayout;
+            Hr(device->CreateVertexShader(domainCode->GetBufferPointer(),domainCode->GetBufferSize(),nullptr,&domainVs));
+            Hr(device->CreateGeometryShaderWithStreamOutput(domainCode->GetBufferPointer(),domainCode->GetBufferSize(),
+                &declaration,1,&positionStride,1,D3D11_SO_NO_RASTERIZED_STREAM,nullptr,&domainGs));
+            Hr(device->CreateInputLayout(instanceElements,4,domainCode->GetBufferPointer(),domainCode->GetBufferSize(),&domainLayout));
+            constexpr std::array<float,4> shifts{-0.25f,0.0f,0.125f,0.25f};
+            const auto instanceData=buffer(shifts.data(),sizeof(shifts),vertexFlags);
+            constexpr UINT maxInstances=3, capacity=maxInstances*vertices+1;
+            std::array<Position,capacity> initial{};
+            const auto makeTarget=[&]() { return buffer(initial.data(),sizeof(initial),flags,D3D11_USAGE_DEFAULT); };
+            const D3D11_BUFFER_DESC domainReadbackDesc{sizeof(initial),D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ,0,0};
+            ComPtr<ID3D11Buffer> domainReadback;
+            Hr(device->CreateBuffer(&domainReadbackDesc,nullptr,&domainReadback));
+            const auto collect=[&](ID3D11Buffer* position,ID3D11Buffer* blend,UINT count,UINT first,bool rich) {
+                const auto stream=makeTarget();
+                constexpr UINT zero=0,instanceStride=sizeof(float);
+                constexpr UINT streamStrides[]{positionStride,blendStride}, offsets[]{0,0};
+                ID3D11Buffer* inputs[]{position,blend};
+                auto* instance=instanceData.Get();
+                auto* target=stream.Get();
+                context->OMSetRenderTargets(0,nullptr,nullptr);
+                context->PSSetShader(nullptr,nullptr,0);
+                context->IASetIndexBuffer(nullptr,DXGI_FORMAT_UNKNOWN,0);
+                context->IASetVertexBuffers(0,2,inputs,streamStrides,offsets);
+                context->IASetVertexBuffers(3,1,&instance,&instanceStride,&zero);
+                context->IASetInputLayout(rich?domainLayout.Get():layout.Get());
+                context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+                context->VSSetShader(rich?domainVs.Get():vs.Get(),nullptr,0);
+                context->GSSetShader(rich?domainGs.Get():gs.Get(),nullptr,0);
+                context->SOSetTargets(1,&target,&zero);
+                ComPtr<ID3D11Query> query;
+                D3D11_QUERY_DESC queryDesc{D3D11_QUERY_SO_STATISTICS,0};
+                Hr(device->CreateQuery(&queryDesc,&query));
+                const auto before=snapshot();
+                context->Begin(query.Get());
+                context->DrawInstanced(vertices,count,0,first);
+                context->End(query.Get());
+                const auto after=snapshot();
+                context->SOSetTargets(0,nullptr,nullptr);
+                context->GSSetShader(nullptr,nullptr,0);
+                std::array<std::array<float,4>,capacity> result{};
+                context->CopyResource(domainReadback.Get(),stream.Get());
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                Hr(context->Map(domainReadback.Get(),0,D3D11_MAP_READ,0,&mapped));
+                for (UINT vertex=0;vertex<capacity;++vertex)
+                    std::memcpy(result[vertex].data(),static_cast<const std::byte*>(mapped.pData)+vertex*positionStride,sizeof(result[vertex]));
+                context->Unmap(domainReadback.Get(),0);
+                D3D11_QUERY_DATA_SO_STATISTICS stats{};
+                Check(context->GetData(query.Get(),&stats,sizeof(stats),0)==S_OK&&stats.NumPrimitivesWritten==vertices*count&&
+                    stats.PrimitivesStorageNeeded==vertices*count,"only the native instance count reaches stream output");
+                Check(after.miScene==before.miScene,"out-of-domain instanced draw must not become a package producer");
+                return result;
+            };
+            for (const auto [count,first]:{std::pair{3u,0u},std::pair{0u,0u},std::pair{1u,1u}}) {
+                for (const bool rich:{false,true}) {
+                    const auto expected=collect(plainPosition.Get(),plainBlend.Get(),count,first,rich);
+                    const auto actual=collect(gamePosition.Get(),gameBlend.Get(),count,first,rich);
+                    Check(actual==expected,"the package-matching streams must preserve the native instanced output bytes");
+                    Check(std::all_of(actual.begin()+count*vertices,actual.end(),[](const auto& position) {
+                        return position==std::array<float,4>{};
+                    }),"the zero/short instance range must leave unwritten records intact");
+                    if (rich&&count==3) {
+                        Check(actual[vertices][0]-actual[0][0]==0.125f&&actual[2*vertices][0]-actual[vertices][0]==0.375f,
+                            "the shader observes both changing SV_InstanceID and a step-rate-two instance element");
+                    }
+                    if (rich&&first) {
+                        const auto base=collect(plainPosition.Get(),plainBlend.Get(),1,0,true);
+                        Check(actual[0][0]!=base[0][0],"a nonzero first instance selects a different native record");
+                    }
+                }
+                std::printf("writer domain native SO: instanceCount=%u firstInstance=%u primitives=%u bytes match\n",count,first,count*vertices);
+            }
+            constexpr UINT extent=32;
+            D3D11_TEXTURE2D_DESC targetDesc{extent,extent,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},
+                D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET,0,0};
+            ComPtr<ID3D11Texture2D> targetTexture, targetReadback;
+            ComPtr<ID3D11RenderTargetView> targetView;
+            Hr(device->CreateTexture2D(&targetDesc,nullptr,&targetTexture));
+            Hr(device->CreateRenderTargetView(targetTexture.Get(),nullptr,&targetView));
+            targetDesc.Usage=D3D11_USAGE_STAGING;
+            targetDesc.BindFlags=0;
+            targetDesc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            Hr(device->CreateTexture2D(&targetDesc,nullptr,&targetReadback));
+            const auto domainPixelCode=compile("float4 main():SV_Target{return float4(1,0,0,1);}","ps_5_0");
+            ComPtr<ID3D11PixelShader> domainPs;
+            Hr(device->CreatePixelShader(domainPixelCode->GetBufferPointer(),domainPixelCode->GetBufferSize(),nullptr,&domainPs));
+            const auto drawWithoutSo=[&](ID3D11Buffer* position,ID3D11Buffer* blend,UINT count) {
+                constexpr UINT streamStrides[]{positionStride,blendStride},offsets[]{0,0},zero=0,instanceStride=sizeof(float);
+                constexpr D3D11_VIEWPORT viewport{0,0,float(extent),float(extent),0,1};
+                constexpr float clear[4]{};
+                ID3D11Buffer* inputs[]{position,blend};
+                auto* instance=instanceData.Get();
+                auto* target=targetView.Get();
+                context->OMSetRenderTargets(1,&target,nullptr);
+                context->ClearRenderTargetView(target,clear);
+                context->RSSetViewports(1,&viewport);
+                context->IASetVertexBuffers(0,2,inputs,streamStrides,offsets);
+                context->IASetVertexBuffers(3,1,&instance,&instanceStride,&zero);
+                context->IASetInputLayout(domainLayout.Get());
+                context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+                context->VSSetShader(domainVs.Get(),nullptr,0);
+                context->PSSetShader(domainPs.Get(),nullptr,0);
+                const auto before=snapshot();
+                context->DrawInstanced(vertices,count,0,0);
+                const auto after=snapshot();
+                Check(after.scene==before.scene+1&&after.miScene==before.miScene,"a raster-only instanced draw is one native scene draw");
+                context->OMSetRenderTargets(0,nullptr,nullptr);
+                context->CopyResource(targetReadback.Get(),targetTexture.Get());
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                Hr(context->Map(targetReadback.Get(),0,D3D11_MAP_READ,0,&mapped));
+                std::array<std::uint32_t,extent*extent> pixels{};
+                for (UINT row=0;row<extent;++row)
+                    std::memcpy(pixels.data()+row*extent,static_cast<const std::byte*>(mapped.pData)+row*mapped.RowPitch,extent*sizeof(pixels[0]));
+                context->Unmap(targetReadback.Get(),0);
+                return pixels;
+            };
+            const auto one=drawWithoutSo(plainPosition.Get(),plainBlend.Get(),1);
+            const auto many=drawWithoutSo(plainPosition.Get(),plainBlend.Get(),maxInstances);
+            const auto covered=[](const auto& pixels) { return std::count(pixels.begin(),pixels.end(),0xff0000ffu); };
+            Check(covered(one)>0&&covered(many)>covered(one),"native no-SO raster observes the additional instances");
+            Check(drawWithoutSo(gamePosition.Get(),gameBlend.Get(),1)==one&&
+                drawWithoutSo(gamePosition.Get(),gameBlend.Get(),maxInstances)==many,"no-SO instanced draws preserve independently rendered pixels");
+            std::printf("writer domain native raster: no SO single=%zu multi=%zu pixels match\n",
+                static_cast<std::size_t>(covered(one)),static_cast<std::size_t>(covered(many)));
+        }
+        if (singleInstanceWriter) Check(instanceDelivered,"the zero-offset single-instance SO producer must deliver the same package pixels as Draw");
+        return;
+    }
+    if (defaultWrite!=VodyanitsaDefaultWrite::None) {
+        const auto nativeOutput=CreateVodyanitsaResizeFixtureOutput(device);
+        Check(produce(plainPosition.Get(),plainBlend.Get(),nativeOutput.Get(),vertices)==0,"independent native producer");
+        const auto native=render(nativeOutput.Get(),plainIndex.Get(),nullptr).second;
+        Check(native[1]!=0&&native!=wanted,"native and package references must both cover distinguishable pixels");
+
+        constexpr std::uint32_t defaultPositionKey=0xcbe4d0dc, defaultBlendKey=0x4f34fa9e;
+        std::memcpy(&gamePositions.back()[9],&defaultPositionKey,sizeof(defaultPositionKey));
+        gameBlends.back().joints[3]=defaultBlendKey;
+        constexpr D3D11_BUFFER_DESC positionDesc{sizeof(gamePositions),D3D11_USAGE_DEFAULT,vertexFlags,0,0,0};
+        constexpr D3D11_BUFFER_DESC blendDesc{sizeof(gameBlends),D3D11_USAGE_DEFAULT,vertexFlags,0,0,0};
+        const auto resourceHash=[](const D3D11_BUFFER_DESC& desc,const void* bytes) {
+            return gimi::ResourceCrc32c(gimi::ResourceCrc32c(0,bytes,desc.ByteWidth),&desc,sizeof(desc));
+        };
+        const auto positionHash=resourceHash(positionDesc,gamePositions.data());
+        const auto blendHash=resourceHash(blendDesc,gameBlends.data());
+        Check(positionHash==0x83b4afa7&&blendHash==0x7c7d6532,"DEFAULT input bytes and descriptors match the original INI rules");
+        const auto captureInput=[&](bool hasInitial) {
+            return std::pair{
+                buffer(hasInitial?gamePositions.data():nullptr,positionDesc.ByteWidth,vertexFlags,D3D11_USAGE_DEFAULT),
+                buffer(hasInitial?gameBlends.data():nullptr,blendDesc.ByteWidth,vertexFlags,D3D11_USAGE_DEFAULT)};
+        };
+        const auto [warmPosition,warmBlend]=captureInput(true);
+        const auto warmOutput=CreateVodyanitsaResizeFixtureOutput(device);
+        bool ready=false;
+        for (unsigned attempt=0;attempt<32&&!ready;++attempt) {
+            const auto writes=produce(warmPosition.Get(),warmBlend.Get(),warmOutput.Get(),vertices);
+            const auto [draws,pixels]=render(warmOutput.Get(),gameIndex.Get(),nullptr);
+            ready=writes==1&&draws==1&&pixels==wanted;
+            std::printf("default-vb warm attempt=%u producer=%llu consumer=%llu packagePixels=%u ready=%u\n",
+                attempt,writes,draws,unsigned(pixels==wanted),unsigned(ready));
+            Hr(chain->Present(0,0));
+        }
+        Check(ready,"separate unwritten DEFAULT buffers must prepare the producer and consumer pipelines");
+
+        const bool hasInitial=defaultWrite!=VodyanitsaDefaultWrite::NoInitial;
+        const auto [position,blend]=captureInput(hasInitial);
+        D3D11_BUFFER_DESC actualPosition{},actualBlend{};
+        position->GetDesc(&actualPosition);blend->GetDesc(&actualBlend);
+        Check(std::memcmp(&actualPosition,&positionDesc,sizeof(positionDesc))==0&&
+            std::memcmp(&actualBlend,&blendDesc,sizeof(blendDesc))==0,"fixture is using the requested pure DEFAULT vertex buffers");
+        const auto output=CreateVodyanitsaResizeFixtureOutput(device);
+        std::array<Position,vertices> uploadPositions=gamePositions;
+        std::array<Blend,vertices> uploadBlends=gameBlends;
+        const bool changed=defaultWrite==VodyanitsaDefaultWrite::ChangedBytes||defaultWrite==VodyanitsaDefaultWrite::Partial;
+        if (changed) {
+            const auto marker=defaultPositionKey^1u;
+            std::memcpy(&uploadPositions.back()[9],&marker,sizeof(marker));
+            uploadBlends.back().joints[3]^=1u;
+        }
+        if (defaultWrite==VodyanitsaDefaultWrite::Partial) {
+            const D3D11_BOX positionTail{positionDesc.ByteWidth-4,0,0,positionDesc.ByteWidth,1,1};
+            const D3D11_BOX blendTail{blendDesc.ByteWidth-4,0,0,blendDesc.ByteWidth,1,1};
+            context->UpdateSubresource(position.Get(),0,&positionTail,&uploadPositions.back()[9],0,0);
+            context->UpdateSubresource(blend.Get(),0,&blendTail,&uploadBlends.back().joints[3],0,0);
+        } else if (defaultWrite!=VodyanitsaDefaultWrite::Unwritten) {
+            context->UpdateSubresource(position.Get(),0,nullptr,uploadPositions.data(),0,0);
+            context->UpdateSubresource(blend.Get(),0,nullptr,uploadBlends.data(),0,0);
+        }
+        const char* update=defaultWrite==VodyanitsaDefaultWrite::Unwritten?"none":
+            defaultWrite==VodyanitsaDefaultWrite::Partial?"partial-changed":"whole";
+        std::printf("default-vb caller usage=%u bind=%u cpu=0 misc=0 initial=%u update=%s sameBytes=%u "
+            "position=%u/%u/%08X->%08X blend=%u/%u/%08X->%08X priorTargetWriters=0\n",
+            unsigned(actualPosition.Usage),actualPosition.BindFlags,unsigned(hasInitial),update,unsigned(hasInitial&&!changed),
+            positionStride,actualPosition.ByteWidth,hasInitial?positionHash:0,resourceHash(actualPosition,uploadPositions.data()),
+            blendStride,actualBlend.ByteWidth,hasInitial?blendHash:0,resourceHash(actualBlend,uploadBlends.data()));
+        const auto writes=produce(position.Get(),blend.Get(),output.Get(),vertices);
+        inspect();const std::string producerStatus=diagnostics.message;
+        const auto [draws,pixels]=render(output.Get(),gameIndex.Get(),nullptr);
+        inspect();
+        std::printf("default-vb first producer=%llu consumer=%llu pixels=%08X/%u package=%08X/%u native=%08X/%u "
+            "producerStatus=%s consumerStatus=%s\n",writes,draws,pixels[0],pixels[1],wanted[0],wanted[1],
+            native[0],native[1],producerStatus.c_str(),diagnostics.message);
+        const bool expectedPackage=defaultWrite==VodyanitsaDefaultWrite::Unwritten||defaultWrite==VodyanitsaDefaultWrite::SameBytes;
+        if (expectedPackage)
+            Check(writes==1&&draws==1&&pixels==wanted,"first eligible DEFAULT producer and consumer must deliver package pixels");
+        else
+            Check(!writes&&!draws&&pixels==native,"DEFAULT input without matching creation bytes must remain native");
+        return;
+    }
     std::array<std::uint32_t,2> shortWanted{}, positionOnlyWanted{};
     if (tbuffer) {
         Check(produce(modPosition.Get(),modBlend.Get(),shortReference.Get(),part.vertices,true)==0,"independent short tbuffer reference");
@@ -463,6 +780,7 @@ void RunVodyanitsaSkinning(ID3D11Device* device,ID3D11DeviceContext* context,IDX
         unsigned delivered=0;
         for (unsigned tick=0;tick<32&&delivered<2;++tick) {
             const auto writes=produce(gamePosition.Get(),gameBlend.Get(),skinned.Get(),vertices);
+            if (!tick) Check(writes==1,"the first named SO producer must submit without a second producer or Present");
             inspect();const std::string producerStatus=diagnostics.message;
             const auto [draws,pixels]=render(skinned.Get(),gameIndex.Get(),nullptr);
             inspect();

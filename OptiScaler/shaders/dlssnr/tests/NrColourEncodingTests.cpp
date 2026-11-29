@@ -33,6 +33,17 @@ int main() {
               "declared native SR flags retain their existing interpretation");
         const auto screen=ResolveFinished(kAuto,true,Screen::Pq,false,true);
         Check(screen.supported&&screen.choice.encoding==Encoding::Pq,"finished-picture auto retains screen colour authority");
+        const auto sdr=ResolveFinished(kAuto,true,Screen::Sdr,false,true);
+        Check(sdr.supported&&sdr.choice.encoding==Encoding::Srgb&&sdr.shaderConversion==0,
+              "ordinary SDR output uses the sRGB contract without shared conversion");
+        const auto gamma=ResolveFinished(static_cast<unsigned>(Encoding::Gamma22),true,Screen::Sdr,true,false);
+        Check(gamma.supported&&gamma.choice.encoding==Encoding::Gamma22&&gamma.shaderConversion==3,
+              "explicit gamma output preserves its transfer identity on FP16");
+        for(unsigned forced=1;forced<kSettingCount;++forced) {
+            const auto choice=ResolveFinished(forced,true,Screen::Pq,false,true);
+            Check(choice.supported&&!choice.choice.automatic&&choice.choice.encoding==static_cast<Encoding>(forced),
+                  "bridge HDR10 declaration cannot override forced colour encoding");
+        }
         Check(DlssNr::WorkingColourFormat(26)==10,"R11 uses signed FP16 intermediates");
         Check(DlssNr::WorkingColourFormat(10)==10,"FP16 remains FP16");
         Check(DlssNr::WorkingColourFormat(87)==28,"BGRA retains canonical shader channel order");

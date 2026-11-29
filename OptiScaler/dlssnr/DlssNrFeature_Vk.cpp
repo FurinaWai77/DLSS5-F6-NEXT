@@ -177,7 +177,8 @@ struct VkState
     VkQueryPool queryPool = VK_NULL_HANDLE;
     float timestampPeriod = 0.0f;
     unsigned long long timedFrames = 0;
-    std::optional<double> lastGpuTime;
+    std::atomic<double> lastGpuTime { 0.0 };
+    std::atomic<uint64_t> lastGpuTimeTick { 0 };
 
     // Whether the game hands over an exposure texture, and what it said when it did.
     bool exposureOffered = false;
@@ -724,7 +725,14 @@ ExposureStatus GameExposureStatusVk()
     return s;
 }
 
-std::optional<double> LastGpuTimeVk() { return g_vk.lastGpuTime; }
+std::optional<double> LastGpuTimeVk()
+{
+    const auto tick = g_vk.lastGpuTimeTick.load(std::memory_order_acquire);
+    if (tick == 0 || GetTickCount64() - tick > 5000)
+        return std::nullopt;
+    const auto ms = g_vk.lastGpuTime.load(std::memory_order_relaxed);
+    return ms > 0 ? std::optional<double>(ms) : std::nullopt;
+}
 
 DetailReuseInfo DetailReuseStatusVk() { return DetailReuseVk::Published(); }
 
@@ -2503,7 +2511,8 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
                 // it or the pair straddled a device change.
                 if (ms > 0.0 && ms < 1000.0)
                 {
-                    g_vk.lastGpuTime = ms;
+                    g_vk.lastGpuTime.store(ms, std::memory_order_relaxed);
+                    g_vk.lastGpuTimeTick.store(GetTickCount64(), std::memory_order_release);
                     // Each frame's pair is read once, so full and reused frames both land here.
                     DetailReuseVk::RecordGpuTime(ms);
                 }
@@ -2663,7 +2672,8 @@ void ShutdownVk(bool deviceAlive)
         g_vk.workHeight = 0;
         g_vk.timedFrames = 0;
         g_vk.meterFrames = 0;
-        g_vk.lastGpuTime.reset();
+        g_vk.lastGpuTimeTick.store(0, std::memory_order_release);
+        g_vk.lastGpuTime.store(0.0, std::memory_order_relaxed);
         g_vk.ngxInitialised = false;
         g_vk.floatSlotKnown = false; // the next block is a new one
         g_vk.paramsFromCore = false;
@@ -2703,7 +2713,8 @@ void ShutdownVk(bool deviceAlive)
     }
 
     g_vk.timedFrames = 0;
-    g_vk.lastGpuTime.reset();
+    g_vk.lastGpuTimeTick.store(0, std::memory_order_release);
+    g_vk.lastGpuTime.store(0.0, std::memory_order_relaxed);
 
     // Features and the parameter block are gone: NGX lets go of this device (NVSDK_NGX_VULKAN_Shutdown1).
     if (g_vk.device != VK_NULL_HANDLE && g_vk.ngxInitialised && g_vk.shutdown != nullptr)

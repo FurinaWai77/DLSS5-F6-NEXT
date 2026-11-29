@@ -14,6 +14,7 @@
 #include <framegen/nvngx/Nvngx_FG.h>
 #include <framegen/dlssg/DlssgTelemetry.h>
 #include <framegen/dlssg/DlssgGameInterface.h>
+#include <framegen/dlssg/DlssgOptionsPolicy.h>
 #include <framegen/dlssg/FgDepthContract.h>
 #include <framegen/dlssg/ZzzFrameScope.h>
 #include <proxies/KernelBase_Proxy.h>
@@ -43,6 +44,7 @@ thread_local const sl::Preferences* gamePluginPreferences = nullptr;
 // This mutex serializes every Begin...Commit sequence in this file against every other one.
 std::mutex g_detoursTransactionMutex;
 framegen::DlssgStateQueries g_dlssgStateQueries;
+dlssg::options::OutputCounterOptions g_dlssgOutputOptions;
 std::atomic<decltype(&slGetNewFrameToken)> g_tokenExport{nullptr};
 std::atomic<decltype(&slGetNewFrameToken)> g_tokenTrampoline{nullptr};
 std::atomic<bool> g_tokenHooked{false};
@@ -189,7 +191,16 @@ sl::Result StreamlineHooks::SubmitDlssgOptions(decltype(&slDLSSGSetOptions) setO
     if (!setOptions || setOptions==&hkslDLSSGSetOptions || setOptions==&hkslDLSSGSetOptionsSerial)
         return sl::Result::eErrorInvalidState;
     sl::Result result=sl::Result::eErrorInvalidState;
-    g_dlssgStateQueries.SubmitOptions([&] { result=setOptions(viewport,options); });
+    const auto api = reinterpret_cast<uintptr_t>(setOptions);
+    const auto viewportId = static_cast<uint32_t>(viewport);
+    g_dlssgStateQueries.SubmitOptions(
+        [&] { return g_dlssgOutputOptions.Begin(api, viewportId, options); },
+        [&] {
+            result = setOptions(viewport, options);
+            if (result != sl::Result::eOk) return false;
+            g_dlssgOutputOptions.Acknowledge(api, viewportId, options);
+            return true;
+        });
     return result;
 }
 
@@ -951,7 +962,7 @@ sl::Result StreamlineHooks::hkslEvaluateFeature(sl::Feature feature, const sl::F
     const auto api=dlssg::zzz::gameApi.load(std::memory_order_acquire);
     const auto caller=Util::GetCallerModule(_ReturnAddress());
     const bool gameDlss=dlssg::depth_contract::Game()==GameRouting::Identity::ZenlessZoneZero &&
-        api && api!=reinterpret_cast<uintptr_t>(State::Instance().optiSlInterposer) &&
+        api && api!=reinterpret_cast<uintptr_t>(State::Instance().optiSlInterposer.load()) &&
         caller && caller!=dllModule && caller!=State::Instance().optiSlInterposer &&
         caller!=State::Instance().optiSlCommon && caller!=State::Instance().optiSlDLSSG &&
         feature==sl::kFeatureDLSS && tokenValid;

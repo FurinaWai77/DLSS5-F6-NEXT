@@ -342,12 +342,14 @@ void UpscalerInputsDx11wDx12::UpscaleEnd(NVSDK_NGX_Parameter* InParameters, IFea
     // Hold the declared surface until Present; it may receive postprocessing
     // writes after Evaluate. Never substitute the earlier TAA/SR output.
     Reset();
-    if(auto* own=dynamic_cast<DLSSG_Dx12*>(fg); own&&own->OwnsUpscalerDepthContract())
+    auto* own = dynamic_cast<DLSSG_Dx12*>(fg);
+    const auto source = own && DLSSG_Dx12::AllowsHudless() ? own->CurrentUpscalerColourSource() : nullptr;
+    if (source)
         if(const auto input=fg_inputs::ReadGameHudless<ID3D11Resource>(*InParameters,false)) {
             Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
             if(SUCCEEDED(input->resource.As(&texture))) {
                 std::lock_guard lock(_hudlessMutex);
-                _hudlessSource=own->CurrentUpscalerColourSource();_hudlessResource=texture;_hudlessFlip=input->flip;
+                _hudlessSource=source;_hudlessResource=texture;_hudlessFlip=input->flip;
             }
         }
     if (fg->IsActive() && Config::Instance()->FGEnabled.value_or_default() &&

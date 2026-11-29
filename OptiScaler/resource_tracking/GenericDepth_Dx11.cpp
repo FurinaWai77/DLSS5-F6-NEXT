@@ -9,6 +9,7 @@
 #pragma execution_character_set("utf-8")
 #endif
 
+#include <mods/gimi/GimiStreamPrewarm.h>
 #include "GenericDepth_Dx11.h"
 #include <mods/gimi/GimiRuntime.h>
 #include <hooks/D3D11_Hooks.h>
@@ -89,6 +90,7 @@ void STDMETHODCALLTYPE hkExecuteCommandList(ID3D11DeviceContext* c,ID3D11Command
 void STDMETHODCALLTYPE hkClearState(ID3D11DeviceContext* c);
 HRESULT STDMETHODCALLTYPE hkFinishCommandList(ID3D11DeviceContext* c,BOOL restore,ID3D11CommandList** list);
 void STDMETHODCALLTYPE hkDepthCopyRegion1(ID3D11DeviceContext1* c,ID3D11Resource* d,UINT sub,UINT x,UINT y,UINT z,ID3D11Resource* s,UINT ss,const D3D11_BOX* box,UINT flags);
+void STDMETHODCALLTYPE hkModCopyTiles(ID3D11DeviceContext2*,ID3D11Resource*,const D3D11_TILED_RESOURCE_COORDINATE*,const D3D11_TILE_REGION_SIZE*,ID3D11Buffer*,UINT64,UINT);
 void STDMETHODCALLTYPE hkDepthUpdate1(ID3D11DeviceContext1* c,ID3D11Resource* d,UINT sub,const D3D11_BOX* box,const void* data,UINT row,UINT slice,UINT flags);
 void STDMETHODCALLTYPE hkDiscardResource(ID3D11DeviceContext1* c,ID3D11Resource* resource);
 void STDMETHODCALLTYPE hkDiscardView(ID3D11DeviceContext1* c,ID3D11View* view);
@@ -96,6 +98,8 @@ void STDMETHODCALLTYPE hkSwapDeviceContextState(ID3D11DeviceContext1* c,ID3DDevi
 void STDMETHODCALLTYPE hkDepthClearView(ID3D11DeviceContext1* c,ID3D11View* view,const FLOAT* values,const D3D11_RECT* rects,UINT count);
 void STDMETHODCALLTYPE hkDiscardView1(ID3D11DeviceContext1* c,ID3D11View* view,const D3D11_RECT* rects,UINT count);
 void STDMETHODCALLTYPE hkModSOSetTargets(ID3D11DeviceContext* c,UINT count,ID3D11Buffer* const* buffers,const UINT* offsets);
+void STDMETHODCALLTYPE hkModVSSetShader(ID3D11DeviceContext*,ID3D11VertexShader*,ID3D11ClassInstance* const*,UINT);
+void STDMETHODCALLTYPE hkModGSSetShader(ID3D11DeviceContext*,ID3D11GeometryShader*,ID3D11ClassInstance* const*,UINT);
 template<size_t Index> struct ContextMethodDomain {};
 // Reject null resources before observing or forwarding, including through a
 // nested native thunk. Map's output pointer may be null on D3D11.3.
@@ -136,6 +140,7 @@ ContextRoute<&hkExecuteCommandList,58> o_ExecuteCommandList;
 ContextRoute<&hkClearState,110> o_ClearState;
 ContextRoute<&hkFinishCommandList,114> o_FinishCommandList;
 ContextRoute<&hkDepthCopyRegion1,115> o_DepthCopyRegion1;
+ContextRoute<&hkModCopyTiles,136> o_ModCopyTiles;
 ContextRoute<&hkDepthUpdate1,116> o_DepthUpdate1;
 ContextRoute<&hkDiscardResource,117> o_DiscardResource;
 ContextRoute<&hkDiscardView,118> o_DiscardView;
@@ -143,6 +148,8 @@ ContextRoute<&hkSwapDeviceContextState,131> o_SwapDeviceContextState;
 ContextRoute<&hkDepthClearView,132> o_DepthClearView;
 ContextRoute<&hkDiscardView1,133> o_DiscardView1;
 ContextRoute<&hkModSOSetTargets,37> o_ModSOSetTargets;
+ContextRoute<&hkModVSSetShader,11> o_ModVSSetShader;
+ContextRoute<&hkModGSSetShader,23> o_ModGSSetShader;
 
 std::mutex g_mutex;
 native::DepthFinderCore g_core;
@@ -223,6 +230,7 @@ const std::array kWriteMethods {
     MethodBinding<o_DiscardView1>()
 };
 const std::array kTextureMethods {MethodBinding<o_TextureResources>()};
+const std::array kPhysicalTailMethods {MethodBinding<o_ModCopyTiles>()};
 template<size_t N> bool Covered(PVOID* table,const std::array<ContextMethod,N>& methods) noexcept {
     if(!table)return false;
     for(const auto& method:methods)if(!method.covered(table[method.index]))return false;
@@ -262,6 +270,20 @@ bool ModContextCovered(ID3D11DeviceContext* c, bool requireHooks=true) noexcept 
            alias.template operator()<ID3D11DeviceContext3>() && alias.template operator()<ID3D11DeviceContext4>();
 }
 bool EnsureContextWriteHooks(ID3D11DeviceContext* context,bool coveredStateSwitch=false) noexcept;
+bool EnsurePhysicalTailWriteHooks(ID3D11Device* device,ID3D11DeviceContext* context) noexcept {
+    if(!gimi::runtime::Enabled() || !ModContextCovered(context))return false;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS1 options{};
+    if(SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1,&options,sizeof(options))) &&
+       options.TiledResourcesTier==D3D11_TILED_RESOURCES_NOT_SUPPORTED)return true;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext2> tiled;
+    const auto result=context->QueryInterface(IID_PPV_ARGS(&tiled));
+    if(FAILED(result) || tiled.Get()!=context)return false;
+    auto* table=*reinterpret_cast<PVOID**>(tiled.Get());
+    if(Covered(table,kPhysicalTailMethods))return true;
+    HookOwnership::Own::Batch batch(HookOwnership::InstallRequirement::Optional);
+    for(const auto& method:kPhysicalTailMethods)method.add(batch,table[method.index]);
+    return batch.Commit()==NO_ERROR && Covered(table,kPhysicalTailMethods);
+}
 bool Watched(ID3D11DeviceContext* context)
 {
     return !TrackingInternal() && (uint64_t) (size_t) context == g_contextId.load(std::memory_order_relaxed);
@@ -516,11 +538,12 @@ void SyncRasterBindings(ID3D11DeviceContext* context) noexcept
 }
 
 template<class Original>
-void PhysicalRaster(ID3D11DeviceContext* context,const DrawObservationDx11::Draw& draw,
+bool PhysicalRaster(ID3D11DeviceContext* context,const DrawObservationDx11::Draw& draw,
                     bool mi,bool scene,Original original,gimi::runtime::RasterReturnScope* returned=nullptr,
-                    mi::textures::SlotMask explicitSlots={}) noexcept
+                    mi::textures::SlotMask explicitSlots={},const gimi::Dx11RasterCommand* guard=nullptr,
+                    bool nativeInsideMi=false) noexcept
 {
-    const bool external=scene && (mi || !TrackingInternal());
+    const bool external=scene && (mi || nativeInsideMi || !TrackingInternal());
     const bool watched=external && context==g_context;
     // Request selection has already finished. These are the only TAA scopes
     // around this authentic operation; no TAA registry lock spans MI execution.
@@ -529,6 +552,7 @@ void PhysicalRaster(ID3D11DeviceContext* context,const DrawObservationDx11::Draw
         draw.count,draw.start,draw.instances,draw.instanceStart,draw.base},watched && !taaPass.Capturing());
     mi::textures::DrawScope textures(context, o_TextureResources.Forward,
         external && !taaPass.Capturing() && !consumer.Active(), explicitSlots);
+    if (guard && !guard->CurrentPhysicalBindings(context)) return false;
     // Observe AFTER TAA/consumer preparation has established final bindings.
     DrawObservationDx11::Scope observed(context,draw,external);
     const bool observing=observed.Active();
@@ -541,7 +565,7 @@ void PhysicalRaster(ID3D11DeviceContext* context,const DrawObservationDx11::Draw
         if(observing){++rasterDiagnostics.observed;if(mi)++rasterDiagnostics.miObserved;}
     } else if(mi && !scene)++rasterDiagnostics.miOverlay;
     if(watched) {
-        if(mi || taaPass.Capturing())SyncRasterBindings(context);
+        if(mi || nativeInsideMi || taaPass.Capturing())SyncRasterBindings(context);
         g_core.OnDraw(reinterpret_cast<uint64_t>(context),draw.count,draw.instances);
         native::lowlatency::OnFirstSubmit();
         if(g_core.Active()){++rasterDiagnostics.depth;if(mi)++rasterDiagnostics.miDepth;}
@@ -554,6 +578,7 @@ void PhysicalRaster(ID3D11DeviceContext* context,const DrawObservationDx11::Draw
     observed.Returned();
     if(observing){++rasterDiagnostics.observationReturns;if(mi)++rasterDiagnostics.miObservationReturns;}
     consumer.Returned();taaPass.Returned();
+    return true;
 }
 
 gimi::Dx11RasterResult SubmitMiRaster(ID3D11DeviceContext* context,const gimi::Dx11RasterCommand& command) noexcept
@@ -562,9 +587,9 @@ gimi::Dx11RasterResult SubmitMiRaster(ID3D11DeviceContext* context,const gimi::D
     const auto kind=command.kind==gimi::Dx11RasterKind::Draw ? DrawObservationDx11::Kind::Draw :
         command.kind==gimi::Dx11RasterKind::Indexed ? DrawObservationDx11::Kind::Indexed : DrawObservationDx11::Kind::IndexedInstanced;
     const bool scene=command.purpose==gimi::Dx11RasterPurpose::Scene;
-    PhysicalRaster(context,{kind,command.count,command.first,command.base,command.instances,command.firstInstance},
-        true,scene,[&]() noexcept {command.Invoke(context);},nullptr,command.explicitPixelSlots);
-    return {true,true,true};
+    const bool called = PhysicalRaster(context,{kind,command.count,command.first,command.base,command.instances,command.firstInstance},
+        true,scene,[&]() noexcept {command.Invoke(context);},nullptr,command.explicitPixelSlots,&command);
+    return {called,called,true};
 }
 
 void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* c, UINT count, UINT first)
@@ -573,7 +598,7 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* c, UINT count, UINT first)
     if (gimi::runtime::Enabled() && !TrackingInternal() && gimi::runtime::TryDraw(c,count,first,o_Draw.Forward,&returned))
     {SyncRasterBindings(c);return;}
     PhysicalRaster(c,{DrawObservationDx11::Kind::Draw,count,first},false,true,[&]() noexcept {o_Draw(c,count,first);},&returned);
-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count);
+    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,1,"Draw");
 }
 void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* c, UINT count, UINT first, INT base)
 {
@@ -581,13 +606,21 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* c, UINT count, UINT fi
     if (gimi::runtime::Enabled() && !TrackingInternal() && gimi::runtime::TryDrawIndexed(c,count,first,base,o_DrawIndexed.Forward,&returned))
     {SyncRasterBindings(c);return;}
     PhysicalRaster(c,{DrawObservationDx11::Kind::Indexed,count,first,base},false,true,[&]() noexcept {o_DrawIndexed(c,count,first,base);},&returned);
-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count);
+    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,1,"DrawIndexed");
 }
 void STDMETHODCALLTYPE hkDrawInstanced(ID3D11DeviceContext* c, UINT count, UINT instances, UINT first, UINT firstInstance)
 {
+    if (gimi::runtime::Enabled() && !TrackingInternal() &&
+        gimi::runtime::TryDrawInstancedStream(c,count,instances,first,firstInstance,
+            [](ID3D11DeviceContext* context, UINT vertices, UINT number, UINT start, UINT startInstance) noexcept {
+                if (context != g_context || !t_modExecuting) return false;
+                return PhysicalRaster(context,{DrawObservationDx11::Kind::Instanced,vertices,start,0,number,startInstance},false,true,
+                    [&]() noexcept {o_DrawInstanced(context,vertices,number,start,startInstance);},nullptr,{},nullptr,true);
+            }))
+    {SyncRasterBindings(c);return;}
     PhysicalRaster(c,{DrawObservationDx11::Kind::Instanced,count,first,0,instances,firstInstance},false,true,
         [&]() noexcept {o_DrawInstanced(c,count,instances,first,firstInstance);});
-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,instances);
+    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,instances,"DrawInstanced");
 }
 void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* c, UINT count, UINT instances, UINT first, INT base, UINT firstInstance)
 {
@@ -596,7 +629,7 @@ void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* c, UINT count
     {SyncRasterBindings(c);return;}
     PhysicalRaster(c,{DrawObservationDx11::Kind::IndexedInstanced,count,first,base,instances,firstInstance},false,true,
         [&]() noexcept {o_DrawIndexedInstanced(c,count,instances,first,base,firstInstance);},&returned);
-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,instances);
+    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,instances,"DrawIndexedInstanced");
 }
 void STDMETHODCALLTYPE hkDrawAuto(ID3D11DeviceContext* c)
 {
@@ -606,7 +639,7 @@ void STDMETHODCALLTYPE hkDrawAuto(ID3D11DeviceContext* c)
     taa::ConsumerScope consumer(c,{},Watched(c)&&!taaPass.Capturing());
     mi::textures::DrawScope textures(c,o_TextureResources.Forward,Watched(c)&&!taaPass.Capturing()&&!consumer.Active());
     o_DrawAuto(c); textures.Restore(); observed.Returned(); consumer.Returned(); taaPass.Returned();
-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c);
+    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c,"DrawAuto");
 }
 void STDMETHODCALLTYPE hkDrawIndexedInstancedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset)
 {
@@ -616,7 +649,7 @@ void STDMETHODCALLTYPE hkDrawIndexedInstancedIndirect(ID3D11DeviceContext* c, ID
     taa::ConsumerScope consumer(c,{},Watched(c)&&!taaPass.Capturing());
     mi::textures::DrawScope textures(c,o_TextureResources.Forward,Watched(c)&&!taaPass.Capturing()&&!consumer.Active());
     o_DrawIndexedInstancedIndirect(c,args,offset); textures.Restore(); observed.Returned(); consumer.Returned(); taaPass.Returned();
-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c);
+    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c,"DrawIndexedInstancedIndirect");
 }
 void STDMETHODCALLTYPE hkDrawInstancedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset)
 {
@@ -626,7 +659,7 @@ void STDMETHODCALLTYPE hkDrawInstancedIndirect(ID3D11DeviceContext* c, ID3D11Buf
     taa::ConsumerScope consumer(c,{},Watched(c)&&!taaPass.Capturing());
     mi::textures::DrawScope textures(c,o_TextureResources.Forward,Watched(c)&&!taaPass.Capturing()&&!consumer.Active());
     o_DrawInstancedIndirect(c,args,offset); textures.Restore(); observed.Returned(); consumer.Returned(); taaPass.Returned();
-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c);
+    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c,"DrawInstancedIndirect");
 }
 void STDMETHODCALLTYPE hkDispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z)
 {
@@ -666,6 +699,15 @@ void STDMETHODCALLTYPE hkDepthUpdate1(ID3D11DeviceContext1* c,ID3D11Resource* d,
     auto payload=gimi::runtime::Enabled()&&!TrackingInternal()?gimi::runtime::CpuContentSubmission::Update(c,d,sub,box,data,flags):gimi::runtime::CpuContentSubmission{};
     o_DepthUpdate1(c,d,sub,box,data,row,slice,flags);if(payload)payload.Returned();
     if (taa::NeedsHooks()) taa::constants::Updated(c,d,sub,box,data,flags);
+}
+void STDMETHODCALLTYPE hkModCopyTiles(ID3D11DeviceContext2* context,ID3D11Resource* tiled,
+    const D3D11_TILED_RESOURCE_COORDINATE* start,const D3D11_TILE_REGION_SIZE* size,
+    ID3D11Buffer* linear,UINT64 offset,UINT flags) {
+    constexpr UINT linearToTiled=D3D11_TILE_COPY_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE;
+    constexpr UINT noOverwrite=D3D11_TILE_COPY_NO_OVERWRITE;
+    if((flags & ~noOverwrite)!=linearToTiled && gimi::runtime::Enabled() && !TrackingInternal())
+        gimi::runtime::Written(context,linear);
+    o_ModCopyTiles(context,tiled,start,size,linear,offset,flags);
 }
 void STDMETHODCALLTYPE hkDepthCopyResource(ID3D11DeviceContext* c,ID3D11Resource* d,ID3D11Resource* s) {
     NoteWrite(c,d);
@@ -862,7 +904,18 @@ void STDMETHODCALLTYPE hkSwapDeviceContextState(ID3D11DeviceContext1* c,ID3DDevi
 }
 void STDMETHODCALLTYPE hkModSOSetTargets(ID3D11DeviceContext* c,UINT count,ID3D11Buffer* const* buffers,const UINT* offsets) {
     o_ModSOSetTargets(c,count,buffers,offsets);
-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputTargets(c,count,buffers,offsets);
+    if (gimi::runtime::Enabled() && !TrackingInternal()) {
+        gimi::runtime::StreamOutputTargets(c,count,buffers,offsets);
+        if(count && buffers && buffers[0]) gimi::runtime::StreamShaderBound(c);
+    }
+}
+void STDMETHODCALLTYPE hkModVSSetShader(ID3D11DeviceContext* c,ID3D11VertexShader* shader,ID3D11ClassInstance* const* instances,UINT count) {
+    o_ModVSSetShader(c,shader,instances,count);
+    if(shader && !TrackingInternal()) gimi::runtime::StreamShaderBound(c);
+}
+void STDMETHODCALLTYPE hkModGSSetShader(ID3D11DeviceContext* c,ID3D11GeometryShader* shader,ID3D11ClassInstance* const* instances,UINT count) {
+    o_ModGSSetShader(c,shader,instances,count);
+    if(shader && !TrackingInternal()) gimi::runtime::StreamShaderBound(c);
 }
 // Both native and interop Present publish MOD coverage through BindModRuntime.
 // Install only missing methods, including after MODs are enabled mid-session.
@@ -890,6 +943,12 @@ bool EnsureContextWriteHooks(ID3D11DeviceContext* context,bool coveredStateSwitc
         HookOwnership::Own::Batch so(HookOwnership::InstallRequirement::Optional);
         o_ModSOSetTargets.Add(so,table[37]);
         if(so.Commit()!=NO_ERROR)return false;
+        if (gimi::runtime::UsesStreamPrewarm()) {
+            HookOwnership::Own::Batch shaders(HookOwnership::InstallRequirement::Optional);
+            o_ModVSSetShader.Add(shaders,table[11]);
+            o_ModGSSetShader.Add(shaders,table[23]);
+            if (shaders.Commit()!=NO_ERROR) LOG_WARN("MI shader-bind prewarm unavailable; keeping stream-output tracking");
+        }
     }
     return ModContextCovered(context);
 }
@@ -929,6 +988,8 @@ void BindModRuntimePair(ID3D11Device* device, ID3D11DeviceContext* context,
     gimi::runtime::DeviceCreated(device,context,hooks,contextCovered,source,nativeSource);
     gimi::runtime::StreamOutputCoverage(device,context,contextCovered &&
         ModStreamOutputCovered(*reinterpret_cast<PVOID**>(context)));
+    gimi::runtime::PhysicalTailWriteCoverage(device,context,contextCovered &&
+        EnsurePhysicalTailWriteHooks(device,context));
     const auto request=gimi::runtime::ClaimCreationHooks(device,context,source==gimi::runtime::CaptureSource::PresentOwner);
     if (!request.revision) return;
     const auto result=D3D11Hooks::InstallGimiCreationHooks(device);
@@ -947,7 +1008,10 @@ void BindModRuntime(ID3D11Device* device, gimi::runtime::CaptureSource source) n
     BindModRuntimePair(owner.Get(),context.Get(),source);
 }
 void RevokeModStreamOutputCoverage() noexcept {
-    if(gimi::runtime::Enabled() && g_context)gimi::runtime::StreamOutputCoverage(g_contextDevice,g_context,false);
+    if(gimi::runtime::Enabled() && g_context) {
+        gimi::runtime::PhysicalTailWriteCoverage(g_contextDevice,g_context,false);
+        gimi::runtime::StreamOutputCoverage(g_contextDevice,g_context,false);
+    }
 }
 void Install(ID3D11Device* device)
 {

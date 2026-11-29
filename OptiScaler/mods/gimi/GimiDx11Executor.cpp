@@ -240,6 +240,8 @@ struct PreparedAction
     std::uint32_t meshStreamMask = 0;
     bool packageStreams = false;
     std::uint32_t packageVertexMask = 0;
+    std::uint32_t physicalTailIndex = NoResource;
+    Dx11PhysicalTailAction physicalTail;
     std::array<std::uint32_t, GimiVertexSlots> meshStreamVertices{};
     std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> outputs{};
     ID3D11RasterizerState* raster = nullptr; // owned by static resources or saved entry
@@ -304,6 +306,8 @@ struct Dx11ExecutionLease::Storage
     Dx11PackagePoseKey packagePose;
     std::shared_ptr<const Dx11PackageStream> isolatedStream;
     std::uint64_t nativeStreamBytes = 0;
+    Dx11PhysicalPackageTail plannedPhysicalTail, issuedPhysicalTail;
+    bool nativeTailSourceSubmitted = false;
     std::vector<PreparedAction> tape;
     std::vector<Dx11RetainedBinding> resources;
     std::vector<Dx11AliasChange> aliases;
@@ -329,6 +333,7 @@ struct Dx11ExecutionLease::Storage
     std::array<ComPtr<ID3D11Resource>, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT + 1 + UavSlots11_1 + D3D11_SO_BUFFER_SLOT_COUNT> writes;
     std::array<std::uint32_t, VertexSlots> simulatedVertices{};
     std::uint32_t simulatedIndex = NoResource;
+    bool simulatedExplicitIa0 = false;
     std::array<std::uint32_t, 2> simulatedOutline{NoResource, NoResource};
     std::array<std::uint32_t, PixelSlots> simulatedPixels{}, qualifiedPixels{};
     std::array<std::uint32_t, PixelSlots> simulatedVertexTextures{}, qualifiedVertexTextures{};
@@ -367,6 +372,7 @@ struct Dx11ExecutionLease::Storage
         outputTape = outputsInitialized = rasterCaptured = iniCaptured = rasterBatch = false; boundaries = 0;
         streams = {}; streamPlanned = {}; streamIssued = {}; packagePose = {};
         isolatedStream.reset(); nativeStreamBytes = 0;
+        plannedPhysicalTail = {}; issuedPhysicalTail = {}; nativeTailSourceSubmitted = false;
         for (unsigned slot = 0; slot < pixelSamplers.size(); ++slot)
             if (pixelSamplerMask & (1u << slot)) pixelSamplers[slot].Reset();
         pixelSamplerMask = 0; pixelSamplersCaptured = false;
@@ -383,6 +389,7 @@ struct Dx11ExecutionLease::Storage
         rasterDepth = 0; simulatedRaster = nullptr; simulatedConstantNulls = 0;
         failedVertexConstant = InvalidId; vertexConstantReason = nullptr;
         simulatedVertices.fill(NoResource); simulatedIndex = NoResource;
+        simulatedExplicitIa0 = false;
         simulatedOutline.fill(NoResource);
         pipeline = {}; plan.reset(); parameters.reset(); rasterOwner.reset(); bufferCompute.reset();
         parameterPages.reset();
@@ -1709,13 +1716,24 @@ struct Dx11ExecutionLease::Storage
             if (stride < requiredStride || (vb.identity.origin != ResourceOrigin::Custom && stride != requiredStride))
                 return Fail(Dx11ExecutionError::VertexBounds, "input vertex stride incompatible with layout", slot, stride);
             const auto end = std::uint64_t(vb.binding.offset) + maximum * stride + elementEnd;
+            const auto begin = std::uint64_t(vb.binding.offset) + minimum * stride;
             const bool stream = vb.identity.gpuOrdered && (vb.identity.buffer.BindFlags & D3D11_BIND_STREAM_OUTPUT);
-            const auto* alternate = package && (stream || retained.dispatchWriteEnd) ? retained.PackageVertexStream() : nullptr;
+            const bool extendsNativeWrite = end > retained.streamWriteEnd || begin < retained.streamWriteBegin;
+            const bool exactSavedIa0 = !slot && (saved.vertexCaptured & 1u) && saved.vertices[0].Get() == vb.buffer &&
+                saved.strides[0] == stride && saved.offsets[0] == vb.binding.offset;
+            Dx11PhysicalTailAction tail;
+            bool physicalTail = false;
+            if (package && stream && !slot && !retained.dispatchWriteEnd && extendsNativeWrite && end <= vb.binding.byteSize &&
+                vb.identity.origin == ResourceOrigin::Game && resources[simulatedIndex].statics && exactSavedIa0 && !simulatedExplicitIa0)
+            {
+                tail = {UINT(begin), UINT(end), indexed->action.program, true, exactSavedIa0, simulatedExplicitIa0};
+                physicalTail = r.owner->CoversPhysicalPackageTail(retained, resources[simulatedIndex], tail);
+            }
+            const auto* alternate = package && !physicalTail && (stream || retained.dispatchWriteEnd) ? retained.PackageVertexStream() : nullptr;
             const auto capacity = alternate ? alternate->byteWidth : vb.binding.byteSize;
             if (end > capacity)
                 return Fail(Dx11ExecutionError::VertexBounds, "input vertex buffer range", slot, capacity);
             const bool compute = retained.dispatchWriteEnd && (!retained.dispatchStream || alternate);
-            const auto begin = std::uint64_t(vb.binding.offset) + minimum * stride;
             if (package && retained.dispatchHistoryPrimary &&
                 (slot != DispatchHistoryVertexSlot || !alternate || !primary.stream || !primary.stream->dispatchStream ||
                  primary.stream->value.binding.object != retained.dispatchHistoryPrimary ||
@@ -1732,7 +1750,7 @@ struct Dx11ExecutionLease::Storage
                                                          alternate != nullptr, Dx11MeshReadOutcome::OutsideWrite, primary, "compute-write-range");
                 return Fail(Dx11ExecutionError::VertexBounds, "input vertex outside current compute write", slot, UINT(end));
             }
-            if (stream)
+            if (stream && !physicalTail)
             {
                 const auto writeBegin = alternate ? retained.packageWriteBegin : retained.streamWriteBegin;
                 const auto writeEnd = alternate ? retained.packageWriteEnd : retained.streamWriteEnd;
@@ -1755,7 +1773,12 @@ struct Dx11ExecutionLease::Storage
                     return Fail(Dx11ExecutionError::VertexBounds, "package index requires current replacement stream", slot, UINT(end));
                 }
             }
-            if (customDraw && !slot && (stream || (compute && alternate))) primary = {&retained, UINT(begin), UINT(end)};
+            if (physicalTail)
+            {
+                indexed->physicalTail = tail;
+                indexed->physicalTailIndex = simulatedIndex;
+            }
+            if (!physicalTail && customDraw && !slot && (stream || (compute && alternate))) primary = {&retained, UINT(begin), UINT(end)};
             if (alternate) indexed->packageVertexMask |= 1u << slot;
             if (customDraw && (stream || compute))
             {
@@ -1961,7 +1984,8 @@ struct Dx11ExecutionLease::Storage
     {
         if (!r.isolatePackageStream) return true;
         const auto* contract = r.pipeline.streamContract;
-        if (!batch.final || !batch.skipOriginal || !r.draw.vertexCount || r.draw.drawIndexed || r.draw.instanced ||
+        if (!batch.final || !batch.skipOriginal || !r.draw.vertexCount || r.draw.drawIndexed ||
+            (r.draw.instanced && !SingleInstancedStreamDraw(r.draw)) ||
             streams.mask != 1 || !contract || !contract->vertexPassthrough || contract->maxVertices != 1 ||
             contract->instances != 1 || !contract->strides[0] || pipeline.vertexReplacement || pipeline.pixelReplacement)
             return Fail(Dx11ExecutionError::Unsupported, "package stream isolation contract");
@@ -1988,6 +2012,8 @@ struct Dx11ExecutionLease::Storage
             !OnDevice(isolatedStream->buffer.Get(), r.device))
             return Fail(Dx11ExecutionError::Retention, "package stream allocation unavailable");
         nativeStreamBytes = nativeBytes;
+        plannedPhysicalTail = r.owner->PreparePhysicalPackageTail(target, static_cast<UINT>(nativeBytes),
+            replacementBytes, *contract);
         return true;
     }
     bool PrepareTape(const Dx11ExecutionRequest& r, const BatchView& batch) noexcept
@@ -2065,7 +2091,11 @@ struct Dx11ExecutionLease::Storage
                     if (!ResolveOriginalPixel(r, a.binding, a.destination, prepared.resource)) return false;
                 }
                 else if (!Resolve(r, a.binding, prepared.resource) || !Bindable(prepared.resource, a.destination)) return false;
-                if (a.destination.kind == TargetKind::VertexBuffer) simulatedVertices[a.destination.index] = prepared.resource;
+                if (a.destination.kind == TargetKind::VertexBuffer)
+                {
+                    simulatedVertices[a.destination.index] = prepared.resource;
+                    if (!a.destination.index) simulatedExplicitIa0 = true;
+                }
                 else if (a.destination.kind == TargetKind::IndexBuffer) simulatedIndex = prepared.resource;
                 else if (a.destination.kind == TargetKind::VertexTexture)
                     simulatedVertexTextures[a.destination.index] = prepared.resource;
@@ -2264,6 +2294,8 @@ const std::array<std::uint64_t, D3D11_SO_BUFFER_SLOT_COUNT>& Dx11ExecutionLease:
 const std::shared_ptr<const Dx11PackageStream>& Dx11ExecutionLease::PackageStream() const noexcept { return state_->isolatedStream; }
 Dx11PackagePoseKey Dx11ExecutionLease::PackagePoseKey() const noexcept { return state_->packagePose; }
 std::uint64_t Dx11ExecutionLease::NativeStreamBytesIssued() const noexcept { return state_->nativeStreamBytes; }
+Dx11PhysicalPackageTail Dx11ExecutionLease::PhysicalPackageTailPlanned() const noexcept { return state_->plannedPhysicalTail; }
+Dx11PhysicalPackageTail Dx11ExecutionLease::PhysicalPackageTailIssued() const noexcept { return state_->issuedPhysicalTail; }
 bool Dx11ExecutionLease::UsesRasterBatch() const noexcept { return state_->rasterBatch; }
 bool Dx11ExecutionLease::KeepRasterOwners(Dx11RasterOwners& owners) const noexcept { return state_->KeepRasterOwners(owners); }
 void Dx11ExecutionLease::Retire() const noexcept { state_->ReleaseInvocation(); }
@@ -2313,8 +2345,13 @@ Dx11ExecutionResult Dx11Executor::ExecuteInvocation(const Dx11ExecutionRequest& 
     retryLegacy = false;
     Dx11ExecutionResult result;
     if (!r.enabled) { result.error = Dx11ExecutionError::Disabled; return result; }
+    const bool instancedStream = r.draw.instanced && !r.draw.drawIndexed;
+    if (instancedStream && (!SingleInstancedStreamDraw(r.draw) || !r.submitInstancedStream || !r.originalDraw ||
+        !r.isolatePackageStream || !r.requirePackageCheck || r.privateComputeObservation ||
+        r.pipeline.pixelShader || r.pipeline.topology != D3D11_PRIMITIVE_TOPOLOGY_POINTLIST))
+    { result.error = Dx11ExecutionError::Unsupported; return result; }
     if (!r.device || !r.context || !r.commands || !r.programs || !r.programCount || !r.statics ||
-        !r.resources || !r.owner || (r.draw.instanced ? !r.originalInstanced : r.draw.drawIndexed ? !r.original : !r.originalDraw) ||
+        !r.resources || !r.owner || (!instancedStream && (r.draw.instanced ? !r.originalInstanced : r.draw.drawIndexed ? !r.original : !r.originalDraw)) ||
         !r.commands->PlanOwner() || !r.statics->Files() ||
         r.commands->PlanOwner().get() != r.statics->Files()->PlanOwner().get())
     { result.error = Dx11ExecutionError::InvalidRequest; return result; }
@@ -2328,7 +2365,7 @@ Dx11ExecutionResult Dx11Executor::ExecuteInvocation(const Dx11ExecutionRequest& 
     if (r.context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !OnDevice(r.context, r.device))
     { result.error = Dx11ExecutionError::WrongContext; return result; }
     if ((!r.draw.instanced && (r.draw.instanceCount != 1 || r.draw.firstInstance)) ||
-        (r.draw.instanced && (!r.draw.drawIndexed || !r.owner->SupportsIndexedInstanced())) ||
+        (r.draw.instanced && r.draw.drawIndexed && !r.owner->SupportsIndexedInstanced()) ||
         r.commands->PlanOwner()->Limits().actions > state_->capacity)
     { result.error = Dx11ExecutionError::Unsupported; return result; }
     // Every reached reader image is frozen and retained by its packet before
@@ -2460,8 +2497,18 @@ Dx11ExecutionResult Dx11Executor::ExecuteInvocation(const Dx11ExecutionRequest& 
             {
                 // Keep the native pose current for any consumer that takes the
                 // original path; replacement output goes to a separate target.
+                const bool physicalNativeTarget = work.plannedPhysicalTail &&
+                    ExactPhysicalSo(r.context, work.streams.targets[0].buffer);
+                if (instancedStream)
+                {
+                    if (!r.submitInstancedStream(r.context, r.draw.vertexCount, r.draw.instanceCount,
+                        r.draw.firstVertex, r.draw.firstInstance))
+                    { executionError = Dx11ExecutionError::Raster; break; }
+                    result.originalCalled = true;
+                }
+                else r.originalDraw(r.context, r.draw.vertexCount, r.draw.firstVertex);
                 gpuIssued = segmentIssued = true;
-                r.originalDraw(r.context, r.draw.vertexCount, r.draw.firstVertex);
+                work.nativeTailSourceSubmitted = physicalNativeTarget;
             }
         }
         else if (!r.owner->Extend(reservation, expectedRevision))
@@ -2627,12 +2674,35 @@ Dx11ExecutionResult Dx11Executor::ExecuteInvocation(const Dx11ExecutionRequest& 
             command.instances = instances; command.firstInstance = firstInstance;
             command.originalBoundary = original;
             command.draw = r.originalDraw; command.indexed = r.original; command.instanced = r.originalInstanced;
+            if (prepared.physicalTailIndex != NoResource)
+            {
+                const auto& vertex = work.resources[prepared.meshStreamVertices[0]];
+                const auto& indexLease = work.resources[prepared.physicalTailIndex];
+                const auto& index = indexLease.value;
+                ComPtr<ID3D11Buffer> actualVertex, actualIndex;
+                UINT actualStride = 0, actualOffset = 0, indexOffset = 0;
+                DXGI_FORMAT indexFormat{};
+                r.context->IAGetVertexBuffers(0, 1, &actualVertex, &actualStride, &actualOffset);
+                r.context->IAGetIndexBuffer(&actualIndex, &indexFormat, &indexOffset);
+                auto tail = prepared.physicalTail;
+                tail.actualSavedIa0 = actualVertex.Get() == vertex.value.buffer && actualVertex.Get() == work.saved.vertices[0].Get() &&
+                    actualStride == vertex.value.binding.stride && actualOffset == vertex.value.binding.offset;
+                tail.explicitIa0 = (work.saved.vertexChanged & 1u) != 0;
+                tail.selectedCustomIndex = actualIndex.Get() == index.buffer && indexOffset == index.binding.offset &&
+                    indexFormat == static_cast<DXGI_FORMAT>(index.binding.format);
+                if (!r.owner->CoversPhysicalPackageTail(vertex, indexLease, tail))
+                { successful = false; executionError = Dx11ExecutionError::OwnerChanged; break; }
+                command.guardVertex = vertex.value.buffer; command.guardStride = vertex.value.binding.stride; command.guardOffset = vertex.value.binding.offset;
+                command.guardIndex = index.buffer; command.guardIndexFormat = indexFormat; command.guardIndexOffset = indexOffset;
+            }
             if (work.isolatedStream)
             {
                 auto* output = work.isolatedStream->buffer.Get();
                 constexpr UINT offset = 0;
                 r.context->SOSetTargets(1, &output, &offset);
             }
+            const bool physicalPackageTarget = work.nativeTailSourceSubmitted &&
+                ExactPhysicalSo(r.context, work.isolatedStream->buffer.Get());
             const auto bindPackageVertices = [&](bool replacement) noexcept {
                 for (auto mask = prepared.packageVertexMask; mask; mask &= mask - 1)
                 {
@@ -2661,14 +2731,31 @@ Dx11ExecutionResult Dx11Executor::ExecuteInvocation(const Dx11ExecutionRequest& 
             }
             bindPackageVertices(true);
             const auto raster = r.owner->SubmitRaster(r.context, command);
+            bool restoredStream = true;
             if (work.isolatedStream)
             {
                 auto* output = work.streams.targets[0].buffer;
-                constexpr UINT append = UINT(-1);
-                r.context->SOSetTargets(1, &output, &append);
+                if (work.plannedPhysicalTail)
+                {
+                    const auto tail = physicalPackageTarget && raster.called && raster.completed &&
+                        r.owner->Current(r.device, r.context, work.pipeline.epochs) ? work.plannedPhysicalTail : Dx11PhysicalPackageTail{};
+                    const auto transfer = TransferPhysicalPackageTail(r.context, output, work.isolatedStream->buffer.Get(), tail);
+                    if (transfer) work.issuedPhysicalTail = tail;
+                    restoredStream = transfer.restored;
+                }
+                else
+                {
+                    constexpr UINT append = UINT(-1);
+                    r.context->SOSetTargets(1, &output, &append);
+                }
             }
             bindPackageVertices(false);
             gpuIssued |= raster.effects || raster.called; segmentIssued |= raster.effects || raster.called;
+            if (!restoredStream)
+            {
+                work.Fail(Dx11ExecutionError::Raster, "physical-tail native SO restore failed");
+                successful = false; executionError = Dx11ExecutionError::Raster; break;
+            }
             if (raster.called)
             {
                 ++result.rasterCalls;
@@ -2681,7 +2768,8 @@ Dx11ExecutionResult Dx11Executor::ExecuteInvocation(const Dx11ExecutionRequest& 
                         const auto begin = binding.offset + std::uint64_t(prepared.meshMinimum) * binding.stride;
                         const auto end = binding.offset + std::uint64_t(prepared.meshMaximum) * binding.stride + work.pipeline.layout->Ends()[slot];
                         r.owner->ObserveMeshRead(vertex, slot, UINT(begin), UINT(end), a,
-                                                 (prepared.packageVertexMask & (1u << slot)) != 0, Dx11MeshReadOutcome::Submitted,
+                                                 (prepared.packageVertexMask & (1u << slot)) != 0,
+                                                 !slot && prepared.physicalTailIndex != NoResource ? Dx11MeshReadOutcome::PhysicalTailSubmitted : Dx11MeshReadOutcome::Submitted,
                                                  {}, nullptr);
                     }
                 for (UINT slot = 0; slot < work.streamIssued.size(); ++slot) work.streamIssued[slot] += prepared.streamBytes[slot];

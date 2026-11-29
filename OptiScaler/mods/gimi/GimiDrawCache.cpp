@@ -300,7 +300,8 @@ struct DrawCache::Storage
     MatchStatus Qualify(const IndexedDrawSnapshot& d) const noexcept
     {
         if (!d.immediate || d.drawIndexed != d.draw.drawIndexed || d.internal || (!d.draw.instanced && (d.draw.instanceCount != 1 || d.draw.firstInstance)) ||
-            (d.draw.instanced && !d.drawIndexed) ||
+            (d.draw.instanced && !d.drawIndexed &&
+                (!SingleInstancedStreamDraw(d.draw) || d.topology != D3D11_PRIMITIVE_TOPOLOGY_POINTLIST)) ||
             d.topology != topology) return MatchStatus::Unsupported;
         if (d.epochs.plan != generation || !d.epochs.consumer || !d.epochs.device || !d.epochs.context ||
             d.layout.knowledge != Knowledge::Known || !d.layout.object || d.layout.contract != layout->IdValue() ||

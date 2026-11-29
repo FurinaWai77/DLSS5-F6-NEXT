@@ -374,7 +374,7 @@ void Configure(Selection selection)
 {
     auto& state = Store();
     std::lock_guard lock(state.requestMutex);
-    if (state.selection == selection) return;
+    if (state.selection == selection && wanted.load(std::memory_order_acquire) == (selection.enabled && !selection.packs.empty())) return;
     state.selection = std::move(selection);
     requested.fetch_add(1, std::memory_order_acq_rel);
     wanted.store(state.selection.enabled && !state.selection.packs.empty(), std::memory_order_release);

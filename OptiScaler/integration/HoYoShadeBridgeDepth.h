@@ -20,7 +20,7 @@ public:
     void Quarantine() noexcept override { if (input) input->Quarantine(); }
 };
 inline Input FromBridge(const interop::SharedInputReadRef& input, uint32_t width, uint32_t height,
-                        bool reversed) noexcept
+                        bool reversed, bool yFlipped = false) noexcept
 {
     try {
         if (!input || !input->Current() || !input->depth) return {};
@@ -39,9 +39,7 @@ inline Input FromBridge(const interop::SharedInputReadRef& input, uint32_t width
         }
         a.stateKnown = a.directionKnown = true; a.reversed = reversed;
         a.sharedShaderRead = true; // Same shared resource and reader used for the copy path.
-        // NGX DX11 color/depth inputs share texture coordinates. Their common
-        // top-left origin is preserved; no camera/FOV/linearization is invented.
-        a.yFlipped = false;
+        a.yFlipped = yFlipped;
         a.queue = input->queue.Get(); a.readyFence = input->ready.Get(); a.readyValue = input->readyValue;
         a.owner = input->stream; a.generation = input->generation; a.frame = input->frame; a.epoch = input->cacheFrame;
         a.reader = std::make_shared<BridgeReader>(input);

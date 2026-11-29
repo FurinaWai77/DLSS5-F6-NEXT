@@ -93,6 +93,25 @@ check("CopySlotAdmission copyAdmission;" in present and
       "_CopyDx11SharedToDx12FGBackBuffer(" in present and
       len(re.findall(r"_CopyDx11(?:BackBufferToShared|SharedToDx12FGBackBuffer)\(\s*\w+\s*,\s*copyAdmission(?:\s*,\s*copiedColour\.GetAddressOf\(\))?\s*\)", present)) == 2,
       "both copies share a fresh local proof in PresentFrame")
+check(present.index("_copyDeviceFailure.load(") < present.index("_InitInteropObjects()") and
+      "return FAILED(failure) ? failure : DXGI_ERROR_DEVICE_REMOVED;" in present,
+      "known device loss blocks later copies and the detecting frame returns the actual failure")
+copy_fault = function(source, "void Dx11wDx12SC::_ReportCopyFenceFault(")
+check("GetDeviceRemovedReason()" in copy_fault and "completed == UINT64_MAX" in copy_fault and
+      "if (FAILED(deviceFailure))" in copy_fault and "_copyDeviceFailure.compare_exchange_strong(" in copy_fault,
+      "an incomplete but healthy fence does not latch device loss")
+check(copy_fault.index("if (FAILED(deviceFailure))") < copy_fault.index("_sourceCopyUncertain.store(true") and
+      "_copyDeviceFailure.load(" in block(present, "_ApplyNativeInputToFGBackBuffer();", "_WaitForInteropCopyOnPresentQueue()"),
+      "device loss during an optional overwrite prevents lending the old raw receipt to a consumer")
+bridge = (ROOT / "OptiScaler/upscalers/IFeature_Dx11wDx12.cpp").read_text(encoding="utf-8-sig")
+prepare = function(bridge, "bool IFeature_Dx11wDx12::ProcessDx11Textures(")
+evaluate = function(bridge, "bool IFeature_Dx11wDx12::EvaluateWithOutput(")
+check(prepare.index("FramePipeline::FenceCompletion::Invalid") < prepare.index("PrepareUpscalerResources(") <
+      prepare.index("Dx12CommandAllocator[commandFrame]->Reset()"),
+      "invalid bridge completion prevents the first DX11 upload and allocator reset")
+check(evaluate.index("currentInputMetadata.reset();") < evaluate.index("if (interopDeviceLost) return false;") <
+      evaluate.index("HoYoShade::BeginBeforeSrSource("),
+      "later Evaluate calls revoke stale receipts before skipping work on the lost device")
 check(submission.index("ExecuteCommandLists(") < submission.index("colorQueue->Signal(") <
       submission.index("if (FAILED(result))") < submission.index(uncertain) <
       submission.index("_lastInteropCopyFenceValue = signalValue;"),

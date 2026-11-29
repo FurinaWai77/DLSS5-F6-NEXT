@@ -5,6 +5,7 @@
 #include <framegen/Dx12InputPresent.h>
 #include <framegen/GuideOrientation.h>
 #include "DlssgInputContinuity.h"
+#include "StarRailRecoveryTrace.h"
 #include "DlssgOptionsPolicy.h"
 #include "ZzzFrameScope.h"
 #include "FgColourJoin.h"
@@ -341,13 +342,17 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     // Source pause, SDK suppression and final GPU retirement are independent.
     // Protected by continuity. No cached token/resource gets a new lifetime.
     bool _starRailRuntimeOwner = false, _starRailGapOffAccepted = false;
+    uint64_t _starRailBackendRevision = 0;
+    std::weak_ptr<const uint64_t> _exposureRebuild;
     struct StarRailRecovery
     {
         bool active = false, offRetried = false, resumeAttempted = false;
         UINT64 warningFrame = 0, warningGeneration = 0;
         UINT64 lastPresented = 0, presentedGeneration = 0;
         unsigned sourcePresents = 0;
+        dlssg::recovery::Trace trace;
     } _starRailRecovery;
+    void ReportStarRailRecovery(dlssg::recovery::Step step, int sdkResult = -1, int64_t presentResult = -1);
     bool _starRailGapSuppressing = false; // Prevent reentrant On during the Off/null-tag transaction.
     bool _starRailDispatchPending = false;
     UINT64 _starRailDispatchFrame = 0, _starRailDispatchGeneration = 0;
@@ -486,6 +491,7 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     // Final admission returns that successful Dispatch's exact source frame for
     // PresentStart/End/Sleep, never a later FrameCount read after callbacks.
     StarRailPresent PrepareStarRailPresent(bool beforeSdkPresent = false, UINT64* dispatchedFrame = nullptr);
+    bool HoldExposureRebuild(const std::shared_ptr<const uint64_t>& revision);
     struct StarRailRecoveryPresent
     {
         dlssg::options::ProviderOwner provider;
@@ -494,7 +500,7 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
         bool base = false;
     };
     StarRailRecoveryPresent CaptureStarRailRecoveryPresent(IDXGISwapChain* chain, UINT flags,
-        bool base, UINT64 dispatchedFrame) const;
+        bool base, UINT64 dispatchedFrame);
     void CompleteStarRailRecoveryPresent(const StarRailRecoveryPresent& present, HRESULT result);
     // Caller holds the existing Present execution guard.
     bool UsesStarRailF5DsScheduling() const { return IsStarRailF5DsOwner(); }
@@ -503,6 +509,7 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     // Does not request teardown of an otherwise active provider.
     FGHookRetirementResult CompletePendingTeardownForHook(bool terminal);
     bool PrepareForSwapchainChange(bool terminal = false) override final;
+    bool CompletePendingSwapchainResize(IDXGISwapChain* chain) override final;
 
     // Called only after same-present ticket/depth/MV/final-color authentication.
     // Ordinary selected-SR guides. Genshin cannot enter this API; its sealed
@@ -513,6 +520,7 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void ObservePresentReturned(IDXGISwapChain* chain, UINT flags, HRESULT result) override final;
     FGExecutionGuard BeginNativeUpscalerInputs(ID3D12Device* device, FG_Constants& fgConstants);
     bool NativeGuidePresentToken(sl::FrameToken*& token, dlssg::NativeSource& source);
+    dlssg::NativeSource DispatchedNativeGuideSource();
     bool BeginNativeGuidePresent(const dlssg::NativeSource& source);
     bool NativeGuideBasePresentSafe();
     bool PrepareNativeGuideGapPresent();
@@ -561,19 +569,8 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void* FrameGenerationContext() override final;
     void* SwapchainContext() override final;
 
-    DLSSG_Dx12() : IFGFeature_Dx12(), IFGFeature()
-    {
-        _maxInterpolationCount = 0; // No capability until this provider's GetState succeeds.
-        _framesToInterpolate = 0; // No acknowledged configuration yet.
-        if (StreamlineProxy::Module() == nullptr)
-            StreamlineProxy::LoadStreamline();
-
-        if (StreamlineProxy::Module() != nullptr && !StreamlineProxy::IsD3D12Inited() &&
-            State::Instance().currentD3D12Device != nullptr)
-        {
-            StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device);
-        }
-    }
+    static DLSSG_Dx12* Create();
+    DLSSG_Dx12();
 
     ~DLSSG_Dx12();
 

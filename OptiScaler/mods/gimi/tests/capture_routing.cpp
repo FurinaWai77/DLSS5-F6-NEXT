@@ -6,6 +6,7 @@
 #include <mods/gimi/GimiIdentity.h>
 #include <mods/gimi/GimiIndexContent.h>
 #include <mods/gimi/GimiSkinningContract.h>
+#include <mods/gimi/GimiTextureEvents.h>
 #include <mods/gimi/MiGame.h>
 #include <mods/MiWorkLane.h>
 #include <runtime/ModuleLifetime.h>
@@ -30,11 +31,21 @@
 
 using Microsoft::WRL::ComPtr;
 using namespace gimi::runtime;
+using gimi::CpuImage;
 using gimi::FormatElementBytes;
+using gimi::FormatSurface;
+using gimi::HashPolicy;
+using gimi::HashTexture2D;
+using gimi::IdentityRecord;
 using gimi::IsObservedIndexUav;
+using gimi::Knowledge;
 using gimi::ResourceIdentity;
+using gimi::SurfaceLayout;
+using gimi::TextureHashLayout;
 namespace gimi {
 // FORMAT: std::uint32_t FormatElementBytes(
+// FORMAT: static unsigned BlockBytes(
+// FORMAT: bool FormatSurface(
 }
 unsigned checks = 0;
 unsigned coverageWarnings = 0;
@@ -49,12 +60,16 @@ std::atomic_bool enabled{true}, presentNeeded{true}, mapCaptureLive{false}, stre
 std::atomic<std::uint64_t> contractRevision{1};
 std::atomic<unsigned> constantMapCount{0};
 CaptureRouting captureRouting;
+std::array<TextureRouteMaps, CaptureRouting::Capacity> textureRouteMaps;
 bool Enabled() noexcept { return enabled.load(); }
 bool CaptureEnabled() noexcept { return Enabled(); }
 bool NeedsPresent() noexcept { return presentNeeded.load(); }
+Game fixtureGame = Game::Genshin;
+Game CurrentGame() noexcept { return fixtureGame; }
 namespace mi::textures { bool Enabled() noexcept { return false; } bool NeedsBoundary() noexcept { return false; } }
 std::uint64_t Ids() noexcept { static std::uint64_t id = 1; return id++; }
 constexpr std::size_t RegistryProbeLimit = 32;
+constexpr std::size_t CpuBudget = 128u * 1024u * 1024u;
 constexpr UINT ConstantByteLimit = 65536;
 namespace zzmi
 {
@@ -64,19 +79,50 @@ void InputFrame(const OptiInput::KeyboardFrame&, bool) noexcept {}
 }
 // HEADER: struct CreationHookRequest
 // HEADER: class CpuContentSubmission final
+// HEADER: class RasterReturnScope final
 // PRODUCTION: CaptureRoute DeviceEvent(
 // PRODUCTION: CaptureRoute ContextEvent(
 // PRODUCTION: std::size_t Bucket(
+using gimi::IndexWindow;
+constexpr std::size_t WindowCapacity = 512;
+// PRODUCTION: struct WindowJob
+// PRODUCTION: bool SameWindow(
+// PRODUCTION: std::size_t WindowBucket(
+// PRODUCTION: struct WindowEntry
+// PRODUCTION: struct WindowSet
+
+void CheckWindowCollision()
+{
+    WindowJob a{true, {}, DXGI_FORMAT_R16_UINT, 0, 46005, 23994};
+    a.identity.object = 1;
+    a.identity.contentGeneration = 1;
+    auto b = a;
+    b.first = 5694;
+    b.count = 30;
+    while (b.identity.object < 65536 && WindowBucket(a) != WindowBucket(b)) ++b.identity.object;
+    Check(WindowBucket(a) == WindowBucket(b) && !SameWindow(a,b), "two distinct index windows collide");
+    WindowSet set;
+    IndexWindow first{}, second{};
+    first.known = second.known = true;
+    first.maximum = 123;
+    second.maximum = 456;
+    const auto find = [&](const WindowJob& key) {
+        for (const auto& entry : set.entries) if (SameWindow(entry.key, key)) return entry.window.maximum;
+        return 0u;
+    };
+    for (unsigned frame = 0; frame < 8; ++frame) {
+        set.Store(a,first); set.Store(b,second);
+        Check(find(a) == 123 && find(b) == 456, "same-set reads retain independent ranges across frames");
+    }
+    ++a.identity.contentGeneration;
+    Check(find(a) == 0, "a write invalidates the previous generation");
+}
 // PRODUCTION: template<class T> std::uint64_t Pointer(
 // PRODUCTION: struct alignas(16) ConstantBlock
 // PRODUCTION: struct ConstantContent
 // PRODUCTION: bool CopyConstantCpu(
-struct Identity
-{
-    unsigned writes = 0;
-    void OpaqueWrite() noexcept { ++writes; }
-    ResourceIdentity Snapshot() const noexcept { return {}; }
-};
+// PRODUCTION: struct GameCaptureBudget
+// PRODUCTION: struct GameCaptureCharge
 template<class T> struct TestAddress
 {
     T* pointer = nullptr;
@@ -87,16 +133,24 @@ template<class T> struct TestAddress
 // PRODUCTION: struct DynamicBufferMap
 struct GameResource
 {
+    GameCaptureCharge charge;
     TestAddress<ID3D11Resource> resource;
     TestAddress<ID3D11Buffer> nativeBuffer;
     bool buffer = false;
     std::atomic_bool streamTextureValid{false};
     D3D11_BUFFER_DESC bufferDesc{};
+    D3D11_TEXTURE2D_DESC textureDesc{};
+    std::uint32_t streamTextureDataHash = 0;
+    const char* initialContent = "not-texture";
     std::unique_ptr<ConstantContent> constant;
-    Identity record;
-    bool mapped = false, vertexReadOnly = true, gpuBuffer = false, capturedInput = true;
+    IdentityRecord record;
+    TextureEvents textureEvents;
+    bool mapped = false, vertexReadOnly = false, gpuBuffer = false, capturedInput = false;
     bool gpuOrdered = false, soCursorKnown = false;
     std::uint64_t soGap = UINT64_MAX;
+    struct { std::uint64_t session = 0; } meshWriter;
+    // PRODUCTION: struct NativeStreamWrite
+    NativeStreamWrite nativeStreamWrite;
     unsigned soRouteSlot = 0;
     // PRODUCTION: bool StreamProofCurrent()
     std::uint64_t gpuRevision = 1, soCursorUpper = 0, readGeneration = 0;
@@ -111,7 +165,7 @@ struct GameResource
     DynamicBufferMap dynamicMap;
     // PRODUCTION: bool CoverageUnknown()
     // PRODUCTION: bool UsesDynamicMap()
-    // PRODUCTION: bool Mapped() const noexcept { return UsesDynamicMap()
+    // PRODUCTION: bool Mapped() const noexcept
     // PRODUCTION: bool CpuWitnessCurrent()
     // PRODUCTION: bool Unavailable()
     // PRODUCTION: bool HasDispatchWrite(
@@ -132,7 +186,6 @@ struct Shader { gimi::ShaderIdentity identity; gimi::Dx11StreamOutputContract st
 // PRODUCTION: std::shared_ptr<const Shader> FindGameShader(
 struct HookServices { bool (*internal)(ID3D11DeviceContext*) noexcept = nullptr; };
 namespace gimi::runtime { struct Selection { bool enabled = true; unsigned model = 1; }; }
-Game CurrentGame() noexcept { return Game::Genshin; }
 void RepairSelectionPaths(Selection&, Game) noexcept {}
 struct LayoutElement
 {
@@ -162,6 +215,7 @@ struct Capture
     std::array<std::shared_ptr<GameResource>, D3D11_SO_BUFFER_SLOT_COUNT> streamTargets{};
     std::array<ComPtr<ID3D11Buffer>, D3D11_SO_BUFFER_SLOT_COUNT> streamBuffers{};
     std::array<UINT, D3D11_SO_BUFFER_SLOT_COUNT> streamOffsets{};
+    std::shared_ptr<GameCaptureBudget> gameBudget = std::make_shared<GameCaptureBudget>();
     void Stop(const char*) noexcept { exhausted = true; }
     void ReportStop() {}
 };
@@ -173,10 +227,12 @@ struct Capture
 struct Commands
 {
     bool previous = false, pending = false;
-    unsigned pressed = 0;
+    unsigned pressed = 0, accepted = 0, discarded = 0;
     bool CanInitialize() const { return !pending; }
-    void Discard() {}
-    void ReleaseKeyHolds() noexcept {}
+    void Accept() { pending = false; ++accepted; }
+    void Discard() { pending = false; ++discarded; }
+    unsigned releasedHolds = 0;
+    void ReleaseKeyHolds() noexcept { ++releasedHolds; }
     void PrimeKeyEdges(const std::array<bool, 256>& keys) { previous = keys[VK_F1]; }
     bool ApplyKeyCycles(const std::array<bool, 256>& keys, bool)
     { pressed += keys[VK_F1] && !previous; previous = keys[VK_F1]; return true; }
@@ -191,6 +247,7 @@ struct InputPlan
 };
 struct State;
 struct SelectionLoad;
+// PRODUCTION: struct InputInbox
 struct Session
 {
     State& root;
@@ -202,16 +259,20 @@ struct Session
     std::unique_ptr<Commands> commands = std::make_unique<Commands>();
     UserState userState;
     std::uint64_t generation = Ids();
+    std::uint64_t invocation = 0, observedContract = 0, drawResourceGap = 0, drawStreamGap = 0, drawTextureEpoch = 0;
+    struct { int epochs = 0; } snapshot;
     DWORD thread = GetCurrentThreadId();
-    bool accepting = true, captureLossReported = false;
+    bool accepting = true, captureLossReported = false, quarantined = false;
     unsigned retireCalls = 0, saves = 0, preparations = 0, model = 0;
     void ServicePackets() { ++retireCalls; }
     bool HasPackets() const { return packets.front().state != PacketState::Empty; }
     std::unique_ptr<InputPlan> plan = std::make_unique<InputPlan>();
     bool dispatchShaders = false;
+    bool localMeshPackage = false;
     struct InputPacket { OptiInput::KeyboardFrame frame; bool accepting = false; };
     std::array<InputPacket, 64> inputPackets{};
     std::uint32_t inputHead = 0, inputCount = 0;
+    bool inputGap = false;
     std::uint64_t lastInputGeneration = 0;
     InputRoot inputOwner;
     std::weak_ptr<const NativePresentSource> inputSource;
@@ -226,21 +287,25 @@ struct Session
     { ++saves; if (!saveSucceeds) return false; userState.dirty = false; return true; }
     void PrepareDescriptors() { ++preparations; }
     void PrepareWindows() { ++preparations; }
-    void PreparePipeline() { ++preparations; }
+    void PreparePipelines(std::unique_lock<std::mutex>&, const NativePresentSourcePtr&) { ++preparations; }
     void ReportAdmission() {} // logging is outside this routing/content fixture
-    void Quarantine(const char*) { accepting = false; }
+    void Quarantine(const char*) { accepting = false; quarantined = true; }
+    bool Current(ID3D11Device*, ID3D11DeviceContext*, int) const
+    { return accepting && !captureRouting.Lost(); }
 };
 struct State
 {
     PresentSources presentSources;
     std::mutex ownerMutex, requestMutex;
+    InputInbox inputInbox;
     std::shared_ptr<Capture> capture;
     std::array<std::shared_ptr<Capture>, CaptureRouting::Capacity> candidates{};
     bool captureConfirmed = false;
     std::shared_ptr<Session> active;
     std::array<std::shared_ptr<Session>, 2> retired{};
     Selection selection;
-    std::uint64_t loaded = 0, attempted = 0, revision = 1, nativePresentTicket = 0, observedRasterTicket = 0;
+    std::uint64_t loaded = 0, attempted = 0, revision = 1, nativePresentTicket = 0;
+    RasterReturnReceipt observedRaster;
     mi::WorkLane prepareLane;
     std::shared_ptr<mi::WorkLane::Task<SelectionLoad>> preparing;
     std::uint64_t preparingRevision = 0;
@@ -249,7 +314,7 @@ struct State
         char message[768]{}, hostRoot[8]{};
         unsigned hostNativeSettings = 0, hostSourceSettings = 0, hostInactiveSettings = 0;
         unsigned pending = 0, quarantined = 0;
-        std::uint64_t matched = 0, executed = 0;
+        std::uint64_t matched = 0, executed = 0, unknown = 0;
         unsigned inputRejected = 0, inputSnapshots = 0, inputConsumed = 0;
     } observation;
     unsigned parks = 0, loads = 0;
@@ -287,13 +352,17 @@ NativePresentSourcePtr OwnerToken(ID3D11Device* device,ID3D11DeviceContext* cont
     auto token=std::make_shared<NativePresentSource>(); token->device=device;token->context=context;token->generation=Ids();return token;
 }
 // PRODUCTION: std::shared_ptr<Capture> Captured(
+// PRODUCTION: HashPolicy TextureHashPolicy(
+// PRODUCTION: bool AuthorizeTextures(
 // PRODUCTION: void RefreshCaptureFlags(
 // PRODUCTION: void LostCoverage(
+// PRODUCTION: void ConsumeRasterReturn(
 // PRODUCTION: void CreationCoverageLocked(
 // PRODUCTION: void DeviceCreated(
 // PRODUCTION: void CreationCoverage(
 // PRODUCTION: CreationHookRequest ClaimCreationHooks(
 // PRODUCTION: void CompleteCreationHooks(
+// PRODUCTION: void TextureCreated(
 // PRODUCTION: void LayoutCreated(
 // PRODUCTION: void StreamOutputCoverage(
 // PRODUCTION: void StreamOutputTargets(
@@ -302,6 +371,8 @@ NativePresentSourcePtr OwnerToken(ID3D11Device* device,ID3D11DeviceContext* cont
 // PRODUCTION: void StreamOutputUnknownDraw(
 // PRODUCTION: void StreamOutputCleared(
 // PRODUCTION: static void InvalidateReadWrite(
+// PRODUCTION: static void ReportTextureGap(
+// PRODUCTION: static bool TextureEventOwner(
 // PRODUCTION: static bool OwnsDynamicMap(
 // PRODUCTION: static CaptureRoute AdoptDynamicConstantMap(
 // PRODUCTION: std::uint64_t VertexMapStarting(
@@ -317,6 +388,10 @@ NativePresentSourcePtr OwnerToken(ID3D11Device* device,ID3D11DeviceContext* cont
 // PRODUCTION: CpuContentSubmission CpuContentSubmission::Unmap(
 // PRODUCTION: void CpuContentSubmission::Returned(
 // PRODUCTION: void OpaqueBoundary(
+// PRODUCTION: bool RasterReturnScope::Arm(
+// PRODUCTION: RasterReturnScope::~RasterReturnScope(
+// PRODUCTION: void RasterReturnScope::Returned(
+// PRODUCTION: void RasterReturnScope::Complete(
 // PRODUCTION: void InputFrame(
 void Present(ID3D11Device*, ID3D11DeviceContext*, UINT, UINT, const NativePresentSourcePtr&, HWND = nullptr) noexcept;
 // PRODUCTION: void Present(
@@ -336,7 +411,7 @@ void Fresh(Device& device)
 {
     auto& s = Store(); s.active.reset(); s.retired = {}; s.capture.reset(); s.candidates = {}; s.captureConfirmed = false; captureRouting.Clear();
     s.loaded = s.attempted = 0; ++s.revision; contractRevision = s.revision;
-    s.parks = s.loads = 0; s.nativePresentTicket = s.observedRasterTicket = 0;
+    s.parks = s.loads = 0; s.nativePresentTicket = 0; s.observedRaster.Clear();
     s.selection = {}; s.preparing.reset(); enabled = presentNeeded = true; s.observation = {};
     DeviceCreated(device.device.Get(), device.context.Get(), {}, true, CaptureSource::DeviceCreation,{});
     CreationCoverage(device.device.Get(), true);
@@ -374,8 +449,10 @@ std::shared_ptr<GameResource> TestBuffer(Device& device, const D3D11_BUFFER_DESC
     game->bufferDesc = desc;
     Check(SUCCEEDED(device.device->CreateBuffer(&desc, nullptr, &fixture->buffer)), "create real test buffer");
     game->resource.pointer = game->nativeBuffer.pointer = fixture->buffer.Get();
-    game->buffer = true;
+    game->buffer = game->vertexReadOnly = game->capturedInput = true;
     game->readGeneration = generation;
+    game->readObject = Ids();
+    Check(game->record.CreateBufferDescriptor(game->readObject, generation, desc), "initialize the real buffer identity");
     Check(AttachGameTag(fixture->buffer.Get(), ResourceTag, game), "publish resource generation");
     return {fixture, game.get()};
 }
@@ -402,6 +479,339 @@ template<class F> void BusyOnOwner(F&& call)
     try { call(); }
     catch (...) { done.release(); holder.join(); throw; }
     done.release(); holder.join();
+}
+constexpr UINT TextureWidth = 4;
+constexpr UINT TextureRowBytes = TextureWidth * sizeof(std::uint32_t);
+constexpr std::uint32_t InitialPixel = 0xFF121242u, UpdatedPixel = 0xFFF08241u;
+struct TextureProbe
+{
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11ShaderResourceView> view;
+    std::shared_ptr<GameResource> owner;
+};
+auto TexturePixels(std::uint32_t color)
+{
+    std::array<std::uint32_t, TextureWidth * TextureWidth> pixels;
+    pixels.fill(color);
+    return pixels;
+}
+TextureProbe TestTexture(Device& owner, D3D11_USAGE usage = D3D11_USAGE_DEFAULT)
+{
+    TextureProbe probe;
+    const D3D11_TEXTURE2D_DESC desc{TextureWidth, TextureWidth, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, {1, 0},
+        usage, D3D11_BIND_SHADER_RESOURCE, usage == D3D11_USAGE_DYNAMIC ? D3D11_CPU_ACCESS_WRITE : 0u, 0};
+    const auto pixels = TexturePixels(InitialPixel);
+    const D3D11_SUBRESOURCE_DATA initial{pixels.data(), TextureRowBytes, 0};
+    Check(SUCCEEDED(owner.device->CreateTexture2D(&desc, &initial, &probe.texture)), "create real WARP SRV texture");
+    TextureCreated(owner.device.Get(), probe.texture.Get(), &desc, &initial);
+    probe.owner = FindGameResource(probe.texture.Get(), Store().capture->generation);
+    Check(bool(probe.owner) && !probe.owner->Unavailable(), "creation publishes a usable texture lease");
+    Check(SUCCEEDED(owner.device->CreateShaderResourceView(probe.texture.Get(), nullptr, &probe.view)), "create real WARP texture view");
+    return probe;
+}
+void CheckTextureBytes(Device& owner, const TextureProbe& probe, std::uint32_t color)
+{
+    D3D11_TEXTURE2D_DESC desc{};
+    probe.texture->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    Check(SUCCEEDED(owner.device->CreateTexture2D(&desc, nullptr, &staging)), "create real staging texture");
+    owner.context->CopyResource(staging.Get(), probe.texture.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(owner.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "read back real WARP texture");
+    const auto expected = TexturePixels(color);
+    bool matches = true;
+    for (UINT row = 0; row < TextureWidth; ++row)
+        matches &= std::memcmp(static_cast<const std::byte*>(mapped.pData) + row * mapped.RowPitch,
+            expected.data() + row * TextureWidth, TextureRowBytes) == 0;
+    owner.context->Unmap(staging.Get(), 0);
+    Check(matches, "WARP reads the actual expected texels");
+}
+void CheckUnchangedTexture(const TextureProbe& probe, const ResourceIdentity& before)
+{
+    const auto after = GameIdentity(*probe.owner);
+    Check(!probe.owner->Unavailable() && after.knowledge == Knowledge::Known && after.object == before.object &&
+        after.deviceGeneration == before.deviceGeneration && after.contentGeneration == before.contentGeneration &&
+        after.contentKnown == before.contentKnown && after.hashKnown == before.hashKnown && after.upstreamHash == before.upstreamHash &&
+        after.creationHash == before.creationHash, "read or failed Map leaves the exact texture epoch and original identity unchanged");
+}
+void ArmRaster(Device& owner, RasterReturnScope& receipt)
+{
+    auto& state = Store();
+    auto& active = *state.active;
+    std::lock_guard lock(state.ownerMutex);
+    active.invocation = Ids();
+    active.observedContract = state.loaded;
+    active.drawResourceGap = captureRouting.ResourceGapEpoch(active.capture->routeSlot);
+    active.drawStreamGap = captureRouting.StreamGapEpoch(active.capture->routeSlot);
+    active.drawTextureEpoch = active.capture->gameBudget->textureEpoch.Read();
+    active.commands->pending = true;
+    Check(receipt.Arm(owner.context.Get(), active.invocation), "arm the original raster receipt");
+}
+void CoveredTextureWrite(Device& owner, bool contended)
+{
+    const auto probe = TestTexture(owner), unrelated = TestTexture(owner);
+    auto* context = owner.context.Get();
+    const auto before = GameIdentity(*probe.owner), unrelatedIdentity = GameIdentity(*unrelated.owner);
+    Check(before.contentKnown && before.hashKnown && before.creationHashKnown && before.stableTextureCreationHash,
+          "creation captures authentic texels and their legacy match hash");
+    auto* view = probe.view.Get();
+    context->PSSetShaderResources(4, 1, &view);
+    const auto pixels = TexturePixels(UpdatedPixel);
+    const auto update = [&] {
+        Written(context, probe.texture.Get());
+        context->UpdateSubresource(probe.texture.Get(), 0, nullptr, pixels.data(), TextureRowBytes, 0);
+    };
+    if (contended) BusyOnOwner(update); else update();
+    ComPtr<ID3D11ShaderResourceView> bound;
+    context->PSGetShaderResources(4, 1, &bound);
+    context->ClearState();
+    Check(bound.Get() == view, "the real ps-t4 binding survives an ordered upload");
+    CheckTextureBytes(owner, probe, UpdatedPixel);
+    CheckUnchangedTexture(unrelated, unrelatedIdentity);
+    const auto after = GameIdentity(*probe.owner);
+    Check(!captureRouting.Lost() && !probe.owner->Unavailable() && !probe.owner->CoverageUnknown(),
+          "an observed immediate-owner upload is not a coverage gap even with ownerMutex held");
+    Check(after.knowledge == Knowledge::Known && after.object == before.object &&
+        after.contentGeneration == before.contentGeneration + 1 && !after.contentKnown &&
+        !probe.owner->streamTextureValid.load(), "the new texture version cannot certify the pre-upload bytes or stream");
+    Check(after.creationHashKnown && after.hashKnown && after.stableTextureCreationHash &&
+        after.creationHash == before.creationHash && after.upstreamHash == before.upstreamHash,
+        "track_texture_updates=0 retains only the legitimate creation hash");
+}
+void FailedTextureMap(Device& owner, bool contended, bool foreignThread = false)
+{
+    const auto probe = TestTexture(owner);
+    const auto before = GameIdentity(*probe.owner);
+    auto* context = owner.context.Get();
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT result = S_OK;
+    bool pending = false;
+    const auto attempt = [&] {
+        const auto ticket = VertexMapStarting(context, probe.texture.Get(), 0, D3D11_MAP_WRITE_DISCARD);
+        pending = ticket == Store().capture->generation && probe.owner->Mapped() && probe.owner->Unavailable();
+        result = context->Map(probe.texture.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        if (FAILED(result)) VertexMapFailed(context, probe.texture.Get(), 0, ticket);
+        else
+        {
+            ConstantMapped(context, probe.texture.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped, result, ticket, false);
+            context->Unmap(probe.texture.Get(), 0);
+            VertexUnmapped(context, probe.texture.Get(), 0);
+        }
+    };
+    if (foreignThread) Busy(attempt); else if (contended) BusyOnOwner(attempt); else attempt();
+    Check(FAILED(result), "WARP rejects WRITE_DISCARD on a DEFAULT texture");
+    CheckTextureBytes(owner, probe, InitialPixel);
+    Check(pending && !captureRouting.Lost() && !probe.owner->CoverageUnknown(), "failed Map closes its latch without losing coverage");
+    CheckUnchangedTexture(probe, before);
+    Check(probe.owner->streamTextureValid.load() && AuthorizeTextures(context), "failed Map does not revoke streaming after its return");
+}
+void CoveredTextureRead(Device& owner)
+{
+    const auto probe = TestTexture(owner);
+    const auto before = GameIdentity(*probe.owner);
+    auto* context = owner.context.Get();
+    D3D11_FEATURE_DATA_D3D11_OPTIONS2 options{};
+    const bool defaultMap = SUCCEEDED(owner.device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &options, sizeof(options))) &&
+        options.MapOnDefaultTextures;
+    bool realMap = false;
+    BusyOnOwner([&] {
+        const auto ticket = VertexMapStarting(context, probe.texture.Get(), 0, D3D11_MAP_READ);
+        Check(ticket && probe.owner->Mapped() && probe.owner->Unavailable() && !AuthorizeTextures(context) &&
+            GameIdentity(*probe.owner).knowledge == Knowledge::Unknown, "pending READ excludes texture use");
+        realMap = defaultMap && SUCCEEDED(context->Map(probe.texture.Get(), 0, D3D11_MAP_READ, 0, nullptr));
+        ConstantMapped(context, probe.texture.Get(), 0, D3D11_MAP_READ, 0, nullptr, S_OK, ticket, false);
+        Check(probe.owner->Mapped() && probe.owner->Unavailable() && !AuthorizeTextures(context), "successful READ receipt stays mapped");
+        auto receipt = CpuContentSubmission::Unmap(context, probe.texture.Get(), 0, true);
+        Check(!receipt && probe.owner->Mapped(), "pre-Unmap cannot release the driver's mapped interval");
+        if (realMap) context->Unmap(probe.texture.Get(), 0);
+        VertexUnmapped(context, probe.texture.Get(), 0);
+        receipt.Returned();
+    });
+    CheckTextureBytes(owner, probe, InitialPixel);
+    CheckUnchangedTexture(probe, before);
+    Check(probe.owner->streamTextureValid.load() && AuthorizeTextures(context), "read-only Unmap restores streaming without a new hash");
+    std::printf("READ source: %s\n", realMap ? "real WARP default Map" : "synthetic successful receipt; real WARP staging readback");
+}
+void CoveredTextureMapWrite(Device& owner)
+{
+    const auto probe = TestTexture(owner, D3D11_USAGE_DYNAMIC);
+    auto* context = owner.context.Get();
+    const auto before = probe.owner->textureEvents.Read().Revision();
+    bool pending = false, active = false, preReturn = false;
+    BusyOnOwner([&] {
+        const auto ticket = VertexMapStarting(context, probe.texture.Get(), 0, D3D11_MAP_WRITE_DISCARD);
+        pending = ticket && probe.owner->Mapped() && probe.owner->Unavailable();
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const auto result = context->Map(probe.texture.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        if (FAILED(result)) VertexMapFailed(context, probe.texture.Get(), 0, ticket);
+        Check(SUCCEEDED(result), "WARP returns real writable texture storage");
+        ConstantMapped(context, probe.texture.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped, result, ticket, false);
+        active = probe.owner->Mapped() && probe.owner->Unavailable();
+        const auto pixels = TexturePixels(UpdatedPixel);
+        for (UINT row = 0; row < TextureWidth; ++row)
+            std::memcpy(static_cast<std::byte*>(mapped.pData) + row * mapped.RowPitch,
+                pixels.data() + row * TextureWidth, TextureRowBytes);
+        auto receipt = CpuContentSubmission::Unmap(context, probe.texture.Get(), 0, true);
+        preReturn = !receipt && probe.owner->Mapped();
+        context->Unmap(probe.texture.Get(), 0);
+        VertexUnmapped(context, probe.texture.Get(), 0);
+        receipt.Returned();
+    });
+    CheckTextureBytes(owner, probe, UpdatedPixel);
+    Check(pending && active && preReturn && !probe.owner->Unavailable() && !captureRouting.Lost(),
+          "covered WRITE Map is withheld until real Unmap without permanently poisoning the texture");
+    Check(probe.owner->textureEvents.Read().Revision() == before + 1 && !GameIdentity(*probe.owner).contentKnown,
+          "real WRITE Map advances exactly one revision and cannot invent a CPU witness");
+}
+void TextureOwnerAndGeneration(Device& owner)
+{
+    auto* context = owner.context.Get();
+    const auto old = TestTexture(owner);
+    const auto stale = Store().capture->generation;
+    Fresh(owner);
+    ApplyInitial(owner);
+    const auto current = TestTexture(owner);
+    const auto before = GameIdentity(*current.owner);
+    const auto route = RouteOf(*Store().capture);
+    const auto gap = captureRouting.ResourceGapEpoch(route.slot);
+    BusyOnOwner([&] {
+        Written(context, old.texture.Get());
+        VertexMapFailed(context, current.texture.Get(), 0, stale);
+    });
+    Check(!FindGameResource(old.texture.Get(), route.generation) && !captureRouting.Lost(route) &&
+        captureRouting.ResourceGapEpoch(route.slot) == gap, "stale generation cannot claim a new capture's texture or event");
+    CheckUnchangedTexture(current, before);
+    Busy([&] { Written(context, current.texture.Get()); });
+    Check(captureRouting.FirstLoss(route) == CaptureLoss::WriteOwnership, "wrong immediate thread is not a local known texture event");
+    Fresh(owner);
+    ApplyInitial(owner);
+    const auto foreignContext = TestTexture(owner);
+    BusyOnOwner([&] { Written(owner.deferred.Get(), foreignContext.texture.Get()); });
+    Check(captureRouting.FirstLoss(captureRouting.Read()) == CaptureLoss::WriteOwnership, "deferred context cannot certify a texture event");
+}
+void GenuineTextureGap(Device& owner)
+{
+    const auto probe = TestTexture(owner);
+    const auto route = RouteOf(*Store().capture);
+    MissedResourceEvent(route, *probe.owner, owner.context.Get(), CaptureLoss::MapContention, CaptureLoss::MapOwnership);
+    Check(probe.owner->Unavailable() && probe.owner->CoverageUnknown() && GameIdentity(*probe.owner).knowledge == Knowledge::Unknown,
+          "an actual loss of per-texture coverage remains fail-closed");
+    OpaqueBoundary(owner.deferred.Get(), CaptureLoss::FinishCommandList);
+    Check(captureRouting.FirstLoss(route) == CaptureLoss::FinishCommandList, "unknown deferred replay still invalidates the capture");
+}
+void UnpairedTextureSuccess(Device& owner)
+{
+    const auto probe = TestTexture(owner);
+    auto* context = owner.context.Get();
+    const auto route = RouteOf(*Store().capture);
+    ConstantMapped(context, probe.texture.Get(), 0, D3D11_MAP_READ, 0, nullptr, S_OK, route.generation, false);
+    Check(captureRouting.FirstLoss(route) == CaptureLoss::MapOwnership && probe.owner->CoverageUnknown() && !AuthorizeTextures(context),
+          "an unpaired Map success cannot certify a texture or a streaming route");
+}
+void TextureRasterEpoch(Device& owner)
+{
+    const auto probe = TestTexture(owner);
+    auto* context = owner.context.Get();
+    RasterReturnScope receipt(context);
+    ArmRaster(owner, receipt);
+    const auto pixels = TexturePixels(UpdatedPixel);
+    BusyOnOwner([&] {
+        Written(context, probe.texture.Get());
+        context->UpdateSubresource(probe.texture.Get(), 0, nullptr, pixels.data(), TextureRowBytes, 0);
+        receipt.Returned();
+    });
+    {
+        std::lock_guard lock(Store().ownerMutex);
+        ConsumeRasterReturn(Store());
+    }
+    const auto& active = *Store().active;
+    Check(!captureRouting.Lost() && !probe.owner->CoverageUnknown() && !active.commands->pending && !active.commands->accepted &&
+          active.commands->discarded == 1, "a known texture write rejects a stale raster receipt without losing the capture");
+}
+bool TextureEventTracking(Device& owner)
+{
+    fixtureGame = Game::StarRail;
+    unsigned failed = 0;
+    const auto run = [&](const char* name, auto&& test) {
+        try
+        {
+            Fresh(owner);
+            ApplyInitial(owner);
+            test();
+            std::printf("PASS texture: %s\n", name);
+        }
+        catch (const std::exception& error)
+        {
+            ++failed;
+            std::fprintf(stderr, "FAIL texture: %s: %s\n", name, error.what());
+        }
+    };
+    run("covered ps-t4 Write", [&] { CoveredTextureWrite(owner, false); });
+    run("contended immediate-owner ps-t4 Write", [&] { CoveredTextureWrite(owner, true); });
+    run("real failed Map", [&] { FailedTextureMap(owner, false); });
+    run("real failed Map with ownerMutex held", [&] { FailedTextureMap(owner, true); });
+    run("real failed Map from non-owner thread is non-mutating", [&] { FailedTextureMap(owner, true, true); });
+    run("covered READ success receipt and WARP readback", [&] { CoveredTextureRead(owner); });
+    run("contended writable WARP Map through real Unmap", [&] { CoveredTextureMapWrite(owner); });
+    run("wrong thread, context and stale generation", [&] { TextureOwnerAndGeneration(owner); });
+    run("genuine resource gap and opaque replay", [&] { GenuineTextureGap(owner); });
+    run("unpaired Map success is a genuine gap", [&] { UnpairedTextureSuccess(owner); });
+    run("covered Write invalidates a prepared raster receipt", [&] { TextureRasterEpoch(owner); });
+    fixtureGame = Game::Genshin;
+    return failed == 0;
+}
+void RasterReturnContention(Device& main)
+{
+    RasterReturnReceipt slot;
+    const auto old = slot.Arm(1);
+    slot.Clear();
+    const auto current = slot.Arm(1);
+    slot.Publish(old, true);
+    Check(old && current && !slot.Take().ticket, "late draw return cannot complete a new session's first invocation");
+    slot.Publish(current, true);
+    Check(slot.Take().returned, "only the current scope closes the reused invocation");
+    Fresh(main); ApplyInitial(main);
+    auto& s = Store(); auto& active = *s.active;
+    auto* context = main.context.Get();
+    const auto source = OwnerToken(main.device.Get(), context);
+    const auto present = [&] { Present(main.device.Get(), context, 16, 16, source); };
+    const auto arm = [&](RasterReturnScope& receipt) { ArmRaster(main, receipt); };
+    RasterReturnScope completed(context);
+    arm(completed);
+    present();
+    Check(active.commands->pending && active.commands->accepted == 0, "unreturned draw cannot commit");
+    BusyOnOwner([&] { completed.Returned(); });
+    Check(!captureRouting.Lost() && active.commands->pending, "contended return must preserve coverage and defer commit");
+    std::thread foreign(present); foreign.join();
+    Check(active.commands->pending, "foreign Present cannot consume the completion");
+    present(); present();
+    Check(!s.observedRaster && active.commands->accepted == 1 && s.observation.executed == 1,
+          "serial Present applies the contended return once");
+
+    auto cancelled = std::make_unique<RasterReturnScope>(context);
+    arm(*cancelled);
+    BusyOnOwner([&] { cancelled.reset(); });
+    present();
+    Check(!captureRouting.Lost() && !s.observedRaster && active.commands->accepted == 1 && active.commands->discarded == 1,
+          "contended cancellation discards only its own journal");
+
+    RasterReturnScope stale(context);
+    arm(stale);
+    BusyOnOwner([&] { stale.Returned(); });
+    contractRevision.store(s.loaded + 1);
+    present();
+    Check(active.commands->accepted == 1 && active.commands->discarded == 2, "changed contract rejects a delayed return");
+
+    RasterReturnScope revoked(context);
+    arm(revoked);
+    BusyOnOwner([&] { revoked.Returned(); });
+    OpaqueBoundary(context, CaptureLoss::ExecuteCommandList);
+    present();
+    Check(captureRouting.Lost() && !active.accepting && !s.observedRaster && active.commands->discarded == 3,
+          "actual capture loss still quarantines and discards the pending journal");
 }
 void StreamBindingContention(Device& main)
 {
@@ -445,8 +855,14 @@ void StreamBindingContention(Device& main)
     Check(AttachGameTag<const Shader>(gs.Get(), ShaderTag, std::move(shader)), "attach real geometry shader metadata");
     context->GSSetShader(gs.Get(), nullptr, 0);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
-    StreamOutputDrawn(context, 3, 1);
+    StreamOutputDrawn(context, 3, 1, "Draw");
     Check(GameIdentity(*producer).gpuOrdered && producer->soCursorUpper == 48, "bounded draw receipt uses actual SO geometry and offset");
+    const auto writtenRevision = producer->gpuRevision;
+    context->GSSetShader(nullptr, nullptr, 0);
+    StreamOutputDrawn(context, 3, 1, "Draw");
+    Check(producer->gpuRevision == writtenRevision && producer->soCursorUpper == 48 && GameIdentity(*producer).gpuOrdered,
+          "bound SO target without a GS preserves the last writer and its range");
+    context->GSSetShader(gs.Get(), nullptr, 0);
     bind(0, nullptr, nullptr);
     Check(!streamCaptureLive && GameIdentity(*producer).gpuOrdered, "observed unbind preserves earlier write receipt");
 
@@ -465,15 +881,15 @@ void StreamBindingContention(Device& main)
     ApplyInitial(main);
     Check(s.active && s.active->accepting, "nonterminal SO gap leaves session eligible");
     bind(1, &buffer, &append);
-    StreamOutputDrawn(context, 3, 1);
+    StreamOutputDrawn(context, 3, 1, "Draw");
     Check(capture.streamTargets[0] == producer && !producer->soCursorKnown && !GameIdentity(*producer).gpuOrdered,
           "authentic append does not restore lost cursor or producer proof");
     bind(1, &buffer, &start);
     Check(producer->soCursorKnown && !GameIdentity(*producer).gpuOrdered, "explicit offset restores only cursor");
-    StreamOutputDrawn(context, 2, 1);
+    StreamOutputDrawn(context, 2, 1, "Draw");
     Check(GameIdentity(*producer).gpuOrdered && producer->soCursorUpper == 32, "new bounded write restores producer proof");
-    BusyOnOwner([&] { StreamOutputUnknownDraw(context); });
-    StreamOutputDrawn(context, 1, 1);
+    BusyOnOwner([&] { StreamOutputUnknownDraw(context, "DrawAuto"); });
+    StreamOutputDrawn(context, 1, 1, "Draw");
     Check(!captureRouting.Lost() && !GameIdentity(*producer).gpuOrdered && producer->soCursorUpper == 32,
           "lost draw receipt cannot advance old binding after the gap");
     BusyOnOwner([&] { context->ClearState(); StreamOutputCleared(context); });
@@ -483,7 +899,7 @@ void StreamBindingContention(Device& main)
     bind(1, &buffer, &start);
     context->GSSetShader(gs.Get(), nullptr, 0);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
-    StreamOutputDrawn(context, 2, 1);
+    StreamOutputDrawn(context, 2, 1, "Draw");
     bind(0, nullptr, nullptr);
     Check(GameIdentity(*producer).gpuOrdered, "SO producer has a fresh proof before the resource write gap");
     const auto beforeWrite = captureRouting.ResourceGapEpoch(route.slot);
@@ -499,7 +915,7 @@ void StreamBindingContention(Device& main)
     Check(!GameIdentity(*producer).gpuOrdered, "the old SO receipt cannot resolve as a GPU read after a keyed write gap");
     const auto beforeRebind = producer->gpuRevision;
     bind(1, &buffer, &start);
-    StreamOutputDrawn(context, 1, 1);
+    StreamOutputDrawn(context, 1, 1, "Draw");
     Check(capture.streamTargets[0] == producer && actualBinding().Get() == producer->nativeBuffer.Get() &&
           producer->gpuRevision == beforeRebind && !GameIdentity(*producer).gpuOrdered,
           "a poisoned target remains visible as bound but cannot publish a new SO receipt");
@@ -670,8 +1086,8 @@ void Events(Device& main, Device& auxiliary)
     Busy([&] {
         OpaqueBoundary(auxiliary.context.Get(), CaptureLoss::ExecuteCommandList);
         StreamOutputTargets(auxiliary.context.Get(), 0, nullptr, nullptr);
-        StreamOutputDrawn(auxiliary.context.Get(), 3, 1);
-        StreamOutputUnknownDraw(auxiliary.context.Get());
+    StreamOutputDrawn(auxiliary.context.Get(), 3, 1, "Draw");
+    StreamOutputUnknownDraw(auxiliary.context.Get(), "DrawAuto");
         StreamOutputCleared(auxiliary.context.Get());
         Written(auxiliary.context.Get(), game->resource.Get());
         VertexMapFailed(auxiliary.context.Get(), game->resource.Get(), 0, generation);
@@ -694,7 +1110,7 @@ void Events(Device& main, Device& auxiliary)
     Check(captureRouting.Lost() && capture->streamRevision == 1, "foreign context cannot overwrite primary SO snapshot");
     Fresh(main); game = Resource(main); capture = Store().capture;
     Written(main.context.Get(), game->resource.Get());
-    Check(!captureRouting.Lost() && game->record.writes == 1 && capture->vertexReadRevision == 2, "primary write revokes actual resource identity");
+    Check(!captureRouting.Lost() && game->record.Snapshot().contentGeneration == 2 && capture->vertexReadRevision == 2, "primary write revokes actual resource identity");
     Busy([&] { Written(main.context.Get(), game->resource.Get()); });
     Check(!captureRouting.Lost() && game->CoverageUnknown(), "a known primary write gap revokes its exact resource");
 }
@@ -751,7 +1167,7 @@ void ProvisionalOrder(Device& main, Device& auxiliary)
     Check(!provisional->creations && !captureRouting.Lost(route) && mapCaptureLive,
           "creation coverage loss before policy publication preserves tracked writes");
     Written(main.context.Get(), game->resource.Get());
-    Check(game->record.writes == 1 && !captureRouting.Lost(route), "provisional writes revoke original bytes before promotion");
+    Check(game->record.Snapshot().contentGeneration == 2 && !captureRouting.Lost(route), "provisional writes revoke original bytes before promotion");
     std::array<std::uint8_t, 16> input{}; input.fill(43);
     auto update = CpuContentSubmission::Update(main.context.Get(), game->resource.Get(), 0, nullptr, input.data(), 0);
     Check(bool(update), "prepare non-first provisional constant update");
@@ -787,7 +1203,7 @@ void ProvisionalOrder(Device& main, Device& auxiliary)
     Check(!s.loads && !s.captureConfirmed, "unconfirmed auxiliary Present cannot load interpreter");
     DeviceCreated(main.device.Get(), main.context.Get(), {}, true, CaptureSource::PresentOwner,OwnerToken(main.device.Get(), main.context.Get()));
     Check(s.capture == provisional && s.capture->generation == generation && s.captureConfirmed, "selected Present promotes existing creation history without a new generation");
-    Check(FindGameResource(game->resource.Get(), s.capture->generation) == game && game->record.writes == 1, "promotion preserves resource identity and actual write history");
+    Check(FindGameResource(game->resource.Get(), s.capture->generation) == game && game->record.Snapshot().contentGeneration == 2, "promotion preserves resource identity and actual write history");
     Check(FindGameLayout(layout.Get(), s.capture->generation) == layoutOwner, "promotion retains actual creation observer's layout owner");
     Check(copied->constant->generation == generation && dynamic->constant->generation == generation &&
           !std::memcmp(copied->constant->Data(), input.data(), input.size()) &&
@@ -1256,7 +1672,7 @@ void InputAuthority(Device& main)
     };
     sample(first.handle, false); // first usable sample establishes a baseline
     sample(second.handle, true);
-    Check(native->accepting && !native->inputCount && !native->commands->pressed && s.observation.inputRejected,
+    Check(native->accepting && !native->inputCount && !native->commands->pressed && s.inputInbox.rejected,
           "unrelated window cannot drive keys or shut down the interpreter");
     std::thread sampler([&] { sample(first.handle, true); }); sampler.join();
     Check(native->inputCount == 1 && !native->commands->pressed,
@@ -1266,10 +1682,10 @@ void InputAuthority(Device& main)
     sample(first.handle, false);
     sample(first.handle, true, false); sample(first.handle, true, true, false);
     Check(native->commands->pressed == 1, "menu and background snapshots do not fire cycles");
-    s.observedRasterTicket = 10;
+    Check(s.observedRaster.Arm(10), "reserve the raster interpreter");
     sample(first.handle, true);
     Check(native->inputCount == 1 && native->commands->pressed == 1, "pending raster cannot consume a key edge");
-    s.observedRasterTicket = 0;
+    s.observedRaster.Clear();
     present(second.handle);
     Check(native->accepting && !native->inputCount && native->commands->pressed == 1,
           "native window transition drops queued old-window edges");
@@ -1287,22 +1703,45 @@ void InputAuthority(Device& main)
     Check(native->commands->pressed == 2, "overflow baseline does not replay a pressed key");
     sample(second.handle, false); sample(second.handle, true);
     Check(native->commands->pressed == 3, "keys recover after overflow");
+    Busy([&] { sample(second.handle, false); sample(second.handle, true); sample(second.handle, false); });
+    Check(native->commands->pressed == 3, "contended producer cannot interpret its samples");
+    present(second.handle); present(second.handle);
+    Check(native->commands->pressed == 4, "contended short press and release survive until native consumption exactly once");
+    Busy([&] { sample(second.handle, true); });
+    present(first.handle); present(second.handle);
+    Check(native->commands->pressed == 4, "pending ingress does not survive an owner switch");
+    const auto releases = native->commands->releasedHolds;
+    s.nativePresentTicket = 12;
+    Busy([&] { for (unsigned i = 0; i < 65; ++i) sample(second.handle, true); });
+    sample(second.handle, true);
+    Check(native->commands->releasedHolds == releases, "inbox overflow cannot release holds inside native PRE/POST");
+    s.nativePresentTicket = 0;
+    present(second.handle);
+    Check(native->commands->releasedHolds == releases + 1 && native->commands->pressed == 4,
+          "inbox overflow releases holds and seeds a new baseline once");
     std::const_pointer_cast<NativePresentSource>(source)->live.store(false);
     sample(second.handle, false); sample(second.handle, true);
-    Check(native->commands->pressed == 3 && !native->inputCount && native->accepting && !captureRouting.Lost(),
+    Check(native->commands->pressed == 4 && !native->inputCount && native->accepting && !captureRouting.Lost(),
           "revoked Present source cannot authorize input or revoke graphics capture");
 }
-int main()
+int main(int argc, char** argv)
 {
     try
     {
+        if (argc == 2 && std::strcmp(argv[1], "--texture-only") == 0)
+        {
+            Device owner;
+            return TextureEventTracking(owner) ? 0 : 1;
+        }
+        CheckWindowCollision();
         Device main, auxiliary;
-        StreamBindingContention(main);
+        RasterReturnContention(main); StreamBindingContention(main);
         DeviceAndPresent(main, auxiliary); LiveSelection(main); Events(main, auxiliary); ProvisionalOrder(main, auxiliary);
         StaleMapsAndReturns(main); ConstantWitnessContention(main); DefaultConstantBindingContention(main);
         ResourceTrackingContention(main);
         DynamicConstantContention(main); DynamicSkinningInputContention(main);
         InputAuthority(main); PublicationRace();
+        if (!TextureEventTracking(main)) return 1;
         std::printf("PASS: %u production routing/content checks; 100000 concurrent publications\n", checks);
         return 0;
     }

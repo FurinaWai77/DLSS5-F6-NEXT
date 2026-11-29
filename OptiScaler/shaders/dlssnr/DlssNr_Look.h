@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 // CPU-side mapping for the reviewed independent F5 final-edit shader. This does
 // not change model parameters, history, feature lifetime, or provider selection.
@@ -52,6 +53,33 @@ void FillRegions(DlssNrConstants& params, const Configuration& config)
     params.SkinProtection = !config.DlssNrSkinProtection.value_or_default() ? DlssNrSkinProtection_Off :
         (config.DlssNrSkinFaithful.value_or_default() ? DlssNrSkinProtection_Faithful : DlssNrSkinProtection_Classic);
     params.ShowSkinMask = config.DlssNrShowSkinMask.value_or_default();
+    const auto validTarget = [](int rgb) { return rgb >= 0 && rgb <= 0xFFFFFF; };
+    int target = config.DlssNrSkinTargetRgb.value_or_default();
+    size_t next = 0;
+    std::fill_n(params.SkinTargetExtra, std::size(params.SkinTargetExtra), 0u);
+    if (params.SkinProtection == DlssNrSkinProtection_Faithful)
+    {
+        static_assert(std::tuple_size_v<std::remove_cvref_t<decltype(config.DlssNrExtraSkinTargets)>> ==
+                      std::extent_v<decltype(DlssNrConstants::SkinTargetExtra)>);
+        for (const auto& swatch : config.DlssNrExtraSkinTargets)
+        {
+            const int rgb = swatch.value_or_default();
+            if (!validTarget(rgb))
+                continue;
+            if (!validTarget(target))
+                target = rgb;
+            else
+                params.SkinTargetExtra[next++] = static_cast<uint32_t>(rgb) + 1u;
+        }
+    }
+    const float range = config.DlssNrSkinTargetRange.value_or_default();
+    params.SkinTargetRange = params.SkinProtection == DlssNrSkinProtection_Faithful && validTarget(target)
+        ? (std::isfinite(range) ? std::clamp(range, .01f, .50f) : .12f) : 0.f;
+    if (!params.SkinTargetRange)
+        target = 0;
+    params.SkinTargetR = ((target >> 16) & 255) / 255.f;
+    params.SkinTargetG = ((target >> 8) & 255) / 255.f;
+    params.SkinTargetB = (target & 255) / 255.f;
     params.SkinDetail = DlssNr::Profiles::BoundedSkinScalar(config.DlssNrSkinDetail.value_or_default());
     params.SkinColour = config.DlssNrSkinToneEnabled.value_or_default()
         ? DlssNr::Profiles::BoundedSkinScalar(config.DlssNrSkinColour.value_or_default()) : 0.0f;
@@ -110,6 +138,8 @@ inline uint64_t Revision(const DlssNrConstants& params)
     append(&params.ColourStrength, sizeof(params.ColourStrength));
     append(&params.SkinProtection, sizeof(params.SkinProtection));
     append(&params.ShowSkinMask, sizeof(params.ShowSkinMask));
+    append(reinterpret_cast<const unsigned char*>(&params) + offsetof(DlssNrConstants, SkinTargetR), 4 * sizeof(float));
+    append(params.SkinTargetExtra, sizeof(params.SkinTargetExtra));
     append(&params.SkinDetail, sizeof(params.SkinDetail));
     append(&params.SkinColour, sizeof(params.SkinColour));
     append(&params.EnvironmentDetail, sizeof(params.EnvironmentDetail));

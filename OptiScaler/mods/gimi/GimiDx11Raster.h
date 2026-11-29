@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <array>
 #include <cstdint>
+#include <wrl/client.h>
 
 namespace gimi
 {
@@ -41,6 +42,22 @@ struct Dx11RasterCommand
     std::array<MeshRead, 2> poseReads{}; // current vb0 and previous vb3
     void* observer = nullptr;
     void (*observeAndInvoke)(void*, ID3D11DeviceContext*, const Dx11RasterCommand&) noexcept = nullptr;
+    ID3D11Buffer* guardVertex = nullptr;
+    ID3D11Buffer* guardIndex = nullptr;
+    UINT guardStride = 0, guardOffset = 0, guardIndexOffset = 0;
+    DXGI_FORMAT guardIndexFormat = DXGI_FORMAT_UNKNOWN;
+
+    bool CurrentPhysicalBindings(ID3D11DeviceContext* context) const noexcept
+    {
+        if (!guardVertex) return true;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> vertex, index;
+        UINT stride = 0, offset = 0, indexOffset = 0;
+        DXGI_FORMAT indexFormat{};
+        context->IAGetVertexBuffers(0, 1, &vertex, &stride, &offset);
+        context->IAGetIndexBuffer(&index, &indexFormat, &indexOffset);
+        return vertex.Get() == guardVertex && stride == guardStride && offset == guardOffset &&
+            index.Get() == guardIndex && indexFormat == guardIndexFormat && indexOffset == guardIndexOffset;
+    }
 
     bool Valid() const noexcept
     {

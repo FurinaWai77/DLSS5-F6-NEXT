@@ -66,7 +66,7 @@ struct Config {
     Setting<float> DlssNrPresentedTemporalDepthTolerance {.08f}, DlssNrPresentedTemporalColourTolerance {.08f},
         DlssNrPresentedTemporalMotionTolerance {2}, DlssNrPresentedTemporalNoiseFloor {.01f};
     Setting<bool> DlssNrReconstruction {false};
-    std::optional<float> DlssNrReconstructionDepthTolerance, DlssNrReconstructionMotionTolerance;
+    std::optional<float> DlssNrReconstructionDepthTolerance, DlssNrReconstructionMotionTolerance, DlssNrReconstructionColourTolerance;
     Setting<uint32_t> DlssNrReconstructionHistoryMs {100};
     Setting<float> DlssNrReconstructionStrength {.85f}, DlssNrReconstructionSpatial {.45f}, DlssNrReconstructionResponse {.75f};
     Setting<float> DlssNrReconstructionFinalStabilityMix {0.f};
@@ -127,18 +127,20 @@ struct Pass {
         std::array<ID3D12Resource*, 9> resources;
         DlssNrDetailStabilitySample previous, next;
         ID3D12Resource* oldLighting = nullptr; ID3D12Resource* newLighting = nullptr;
+        bool legacyGenshinScene = false;
     };
-    struct SceneCall { DlssNrConstants constants; std::array<ID3D12Resource*,10> resources; };
+    struct SceneCall { DlssNrConstants constants; std::array<ID3D12Resource*,11> resources; bool legacyGenshinScene; };
     std::vector<SceneCall> sceneCalls;
     unsigned failSceneCall = 0;
     bool inPlaceScene = false;
-    bool PrepareSceneComposeInPlace(const D3D12_RESOURCE_DESC&) const { return inPlaceScene; }
+    bool PrepareSceneComposeInPlace(const D3D12_RESOURCE_DESC&, bool) const { return inPlaceScene; }
     bool DispatchPass(ID3D12GraphicsCommandList*, const DlssNrConstants& c, ID3D12Resource* source,
                       ID3D12Resource* model, ID3D12Resource* original, ID3D12Resource* depth, ID3D12Resource* fullRaw,
                       ID3D12Resource* target, ID3D12Resource* keep, ID3D12Resource* priorVisibility=nullptr,
-                      ID3D12Resource* sceneMotion=nullptr, ID3D12Resource* sceneMotionChange=nullptr)
+                      ID3D12Resource* sceneMotion=nullptr, ID3D12Resource* sceneMotionChange=nullptr,
+                      ID3D12Resource* cameraFit=nullptr, bool legacyGenshinScene=false)
     {
-        sceneCalls.push_back({c,{source,model,original,target,keep,depth,fullRaw,priorVisibility,sceneMotion,sceneMotionChange}});
+        sceneCalls.push_back({c,{source,model,original,target,keep,depth,fullRaw,priorVisibility,sceneMotion,sceneMotionChange,cameraFit},legacyGenshinScene});
         return sceneCalls.size() != failSceneCall;
     }
     bool ready = true;
@@ -212,10 +214,10 @@ struct Pass {
         ID3D12Resource* output, ID3D12Resource* secondary = nullptr, ID3D12Resource* depth = nullptr,
         ID3D12Resource* birthContext = nullptr,
         DlssNrDetailStabilitySample oldStability = {}, DlssNrDetailStabilitySample newStability = {},
-        ID3D12Resource* oldLighting = nullptr, ID3D12Resource* newLighting = nullptr)
+        ID3D12Resource* oldLighting = nullptr, ID3D12Resource* newLighting = nullptr, bool legacyGenshinScene = false)
     {
         calls.push_back({constants, {input, answer, detail, colour, motion, output, secondary, depth, birthContext},
-                         oldStability, newStability, oldLighting, newLighting});
+                         oldStability, newStability, oldLighting, newLighting, legacyGenshinScene});
         if (failCall && calls.size() == failCall) return false;
         for (auto* resource : {output, secondary, birthContext, newStability.residual, newStability.raw, newLighting}) {
             if (!resource) continue;
@@ -259,6 +261,8 @@ struct Frame {
         nativeGuidePhaseVerified = true, preSrProducerQueueVerified = true,
         orderedNativeQueue = false, exposureContractKnown = true;
     bool sceneDomain = false;
+    bool cameraFitDepth = false;
+    bool legacyGenshinScene = false, fullModelRequired = false;
     ID3D12Resource* sceneOutput = nullptr;
     bool vulkan = false, unsupportedVulkanGameOrigin = false, edgeCompression = false,
         blocked = false, depthInverted = false, passthrough = false, modelReset = false;
@@ -577,11 +581,19 @@ static void FinishedNativeRoute()
     DetailHistory::Release(); TickRetired();
 }
 static void SceneDomain(bool failCompose = false, bool packed = false, bool reconstruction = false,
-                        bool inPlace = false)
+                        bool inPlace = false, bool borrowed = false, bool genshinSource = false,
+                        bool legacyGenshinScene = false)
 {
     World world;
     world.pass.inPlaceScene = inPlace;
     world.config.DlssNrReconstruction.value=reconstruction;
+    const bool cameraRoute=reconstruction && !borrowed;
+    if(cameraRoute)
+    {
+        world.motion.Attach(CreateScratch(world.device.Get(),DXGI_FORMAT_R32G32_FLOAT,256,256));
+        world.depth.Attach(CreateScratch(world.device.Get(),DXGI_FORMAT_R32_FLOAT,256,256));
+        world.info.RenderSubrectWidth=world.info.RenderSubrectHeight=256;
+    }
     auto first=world.New(), second=world.New();
     const auto make=[&](Recording& record,uint64_t source) {
         auto frame=world.Frame(record,source);
@@ -589,15 +601,52 @@ static void SceneDomain(bool failCompose = false, bool packed = false, bool reco
         world.info.SceneGuideOwner[0]=0x101;world.info.SceneGuideOwner[1]=0x202;world.info.SceneGuideOwner[2]=73;
         frame.beforeUpscale=false;frame.finishedPicture=true;frame.nativePreSrRoute=false;frame.orderedNativeQueue=true;
         frame.sceneDomain=true;frame.sceneOutput=world.fresh.Get();
+        frame.legacyGenshinScene = legacyGenshinScene;
+        if(cameraRoute){frame.cameraFitDepth=true;frame.motionWidth=frame.motionHeight=frame.depthWidth=frame.depthHeight=256;}
+        if (genshinSource)
+        {
+            world.info.FinishedPicture = frame.finishedPicture = false;
+            world.info.SourceOutput = true;
+            frame.fullModelRequired = world.info.BridgeSourceGuidesMatchEvaluate = legacyGenshinScene;
+            auto unverified = frame;
+            unverified.cameraFitDepth = false;
+            Check(!DetailHistory::UseGenshinSourceVisibility(unverified), "other games keep ordinary visibility");
+            world.info.MotionIsPictureFlow = true;
+            Check(!DetailHistory::UseGenshinSourceVisibility(frame), "picture flow is not native scene motion");
+            world.info.MotionIsPictureFlow = false;
+        }
+        if (borrowed)
+        {
+            world.info.FinishedPicture = frame.finishedPicture = false;
+            world.info.SourceOutput = world.info.BorrowedSourceRecording = true;
+            frame.temporalQueue = nullptr;
+            frame.orderedNativeQueue = false;
+        }
         frame.edgeCompression=packed;
         return frame;
     };
     DlssNrConstants c {};c.Width=8;c.Height=4;c.MaxRatio=1;c.LookMode=1;c.LookStrength=1.4f;
+    if (legacyGenshinScene)
+    {
+        auto refused = world.New();
+        auto invalid = make(refused, 37);
+        world.info.BridgeSourceGuidesMatchEvaluate = false;
+        DetailHistory::AfterScene(invalid, c, true);
+        invalid = make(refused, 38);
+        invalid.orderedNativeQueue = false;
+        DetailHistory::AfterScene(invalid, c, true);
+        invalid = make(refused, 39);
+        DetailHistory::AfterScene(invalid, c, false);
+        Check(world.pass.calls.empty() && world.pass.sceneCalls.empty(),
+            "legacy source without the bridge proof, ordered queue or complete answer does not dispatch");
+        world.Reset(refused);
+    }
     auto a=make(first,40);
     if (packed) {
         Check(!DetailHistory::Before(a).active,"packed model input remains forbidden before unpack/resolve");
     }
     DetailHistory::AfterScene(a,c,true);
+    if(cameraRoute) Check(world.pass.calls.size()==1 && !world.pass.sceneCalls.front().resources[10],"seed records no camera fit");
     Check(DetailHistory::Status().recorded&&!DetailHistory::Status().historyUsable,"scene route records its first seed");
     Check(world.pass.sceneCalls.size()==1&&world.pass.sceneCalls[0].constants.Mode==(reconstruction ? DlssNrMode_LightVisibilitySeed : DlssNrMode_HistoryScene),
         "scene seed prepares history without composing or copying to the resolved frame");
@@ -618,7 +667,14 @@ static void SceneDomain(bool failCompose = false, bool packed = false, bool reco
             world.pass.sceneCalls[0].resources[8]==a.motion,"seed owns only the current full-size visibility, not the delivery target");
         static_assert(NrDetailHistoryPolicy::ReconstructionSceneExtent(7)==4 && NrDetailHistoryPolicy::ReconstructionSceneExtent(1)==1);
     }
-    world.Execute(first);
+    if (borrowed)
+    {
+        world.Execute(first,world.otherQueue.Get());
+        Check(DetailHistory::recordings.current.retirementQueue.Get()==world.otherQueue.Get(),
+            "borrowed SR recording binds the actual executing queue");
+        world.Drain(world.otherQueue.Get()); world.Reset(first); DetailHistory::Collect();
+    }
+    else world.Execute(first);
     auto b=make(second,41);
     if(failCompose)world.pass.failSceneCall=reconstruction ? 2 : 3;
     c.WhitePoint=37;c.UseExposureWhitePoint=1; // changing meter never changes the fixed-domain key
@@ -628,6 +684,23 @@ static void SceneDomain(bool failCompose = false, bool packed = false, bool reco
                           (inPlace ? DlssNrMode_HistoryComposeInPlace : DlssNrMode_HistoryCompose)),
         "adjacent scene source records correction after exposure restoration");
     const auto& compose=world.pass.sceneCalls.back();
+    Check(bool(compose.constants.LayerLookFlags & DetailHistory::GenshinSourceVisibility) == (genshinSource && !legacyGenshinScene),
+        "only verified native Genshin source output selects conservative full-resolution visibility");
+    if(cameraRoute && !legacyGenshinScene) Check(world.pass.calls.size()==3 && world.pass.calls[1].constants.Mode==DlssNrDetailReuse_CameraFit &&
+        world.pass.calls[1].resources[5]==DetailHistory::cameraFit && world.pass.calls.back().oldLighting==DetailHistory::cameraFit &&
+        compose.resources[10]==DetailHistory::cameraFit && (compose.constants.LayerLookFlags & 512u),"one current camera fit shared by both consumers");
+    if (legacyGenshinScene)
+    {
+        Check(world.pass.calls.size() == 2 && world.pass.calls.front().legacyGenshinScene &&
+            world.pass.calls.back().legacyGenshinScene && world.pass.sceneCalls.front().legacyGenshinScene &&
+            compose.legacyGenshinScene && !DetailHistory::cameraFit && !compose.resources[10] &&
+            compose.constants.LookStrength == 0.f && compose.constants.LayerLookFlags == 0u,
+            "legacy resolve, seed and compose select only the frozen family without current camera fit or visibility overrides");
+        Check(world.pass.calls.back().constants.ReconstructionStrength == .85f &&
+            world.pass.calls.back().constants.ReconstructionResponse == .75f &&
+            Near(world.pass.calls.back().constants.FeedbackStabilitySeconds, .1f),
+            "legacy kernel keeps active reconstruction controls rather than the accepted session preset");
+    }
     if (reconstruction) Check(compose.resources[7]==world.pass.sceneCalls.front().resources[3] &&
         compose.resources[4]==DetailHistory::visibility[DetailHistory::activeWrite] && compose.resources[7]!=compose.resources[4] &&
         compose.resources[8]==b.motion && compose.resources[9]==DetailHistory::motionChange &&
@@ -651,7 +724,8 @@ static void SceneDomain(bool failCompose = false, bool packed = false, bool reco
     world.Execute(second);
     world.Drain();
     Check(!DetailHistory::SafeToRelease(),"scene adapter allocations survive completed executable command lists");
-    world.Reset(first);world.Reset(second);DetailHistory::Collect();
+    if (!borrowed) world.Reset(first);
+    world.Reset(second);DetailHistory::Collect();
     if (reconstruction && !failCompose)
     {
         auto changed = world.New();
@@ -662,14 +736,31 @@ static void SceneDomain(bool failCompose = false, bool packed = false, bool reco
             world.pass.sceneCalls.size() == callsBeforeEdit+1 && world.pass.sceneCalls.back().constants.Mode==DlssNrMode_LightVisibilitySeed,
             "changing final highlights seeds the new edit without composing the old Look");
         world.Execute(changed);
+        if (borrowed) { world.Drain(); world.Reset(changed); DetailHistory::Collect(); }
         auto settled = world.New();
+        if(cameraRoute && !legacyGenshinScene) world.pass.failCall=unsigned(world.pass.calls.size()+1);
         DetailHistory::AfterScene(make(settled,43),c,true);
         Check(DetailHistory::Status().recorded && DetailHistory::Status().historyUsable,
             "the next adjacent source reuses the new Look");
+        if(cameraRoute) Check(!(world.pass.sceneCalls.back().constants.LayerLookFlags & 512u) &&
+            !world.pass.sceneCalls.back().resources[10] && !world.pass.calls.back().oldLighting &&
+            !(world.pass.calls.back().constants.SceneColourContract & 512u),"failed camera dispatch never reads a previous fit");
         world.Execute(settled);
         world.Drain();
-        world.Reset(changed);world.Reset(settled);
+        if (!borrowed) world.Reset(changed);
+        world.Reset(settled);
         DetailHistory::Collect();
+    }
+    if (legacyGenshinScene)
+    {
+        auto switched = world.New();
+        auto frame = make(switched, 44);
+        frame.legacyGenshinScene = false;
+        DetailHistory::AfterScene(frame,c,true);
+        Check(DetailHistory::Status().recorded && !DetailHistory::Status().historyUsable &&
+            !world.pass.calls.back().legacyGenshinScene && !world.pass.sceneCalls.back().legacyGenshinScene,
+            "switching to current reconstruction seeds the new kernel without sampling legacy history");
+        world.Finish(switched);
     }
     Check(DetailHistory::SafeToRelease(),"scene pair and full-size scratch retire after completion and Reset");
     DetailHistory::Release();TickRetired();
@@ -1053,8 +1144,9 @@ static void ReconstructionContract()
 }
 static const char* cases[] {
     "missing-contract", "illumination-ownership", "reconstruction-contract", "reconstruction-scene-domain",
-    "cached-feature-change", "detail-only-ownership", "reconstruction-zero",
-    "fresh", "adjacent", "finished-native-route", "scene-domain", "scene-compose-failure", "scene-packed",
+    "cached-feature-change", "detail-only-ownership", "reconstruction-zero", "genshin-source-visibility",
+    "genshin-legacy-scene", "genshin-legacy-scene-in-place",
+    "fresh", "adjacent", "finished-native-route", "scene-domain", "scene-compose-failure", "scene-packed", "borrowed-sr-output",
     "scene-in-place", "scene-in-place-failure", "scene-incomplete", "pending", "completion-only", "wrong-queue", "history-signal", "registry-signal",
     "replay", "reconfigure-strength", "reconfigure-revision", "reconfigure-encoding", "reconfigure-mapping",
     "reconfigure-duration-zero", "duration-zero", "strength-zero", "dispatch-failure"
@@ -1081,6 +1173,9 @@ int main(int argc, char** argv)
         else if (name == "reconstruction-contract") ReconstructionContract();
         else if (name == "reconstruction-zero") ZeroWeight(true,true);
         else if (name == "reconstruction-scene-domain") SceneDomain(false,false,true);
+        else if (name == "genshin-source-visibility") SceneDomain(false,true,true,true,false,true);
+        else if (name == "genshin-legacy-scene") SceneDomain(false,true,true,false,false,true,true);
+        else if (name == "genshin-legacy-scene-in-place") SceneDomain(false,true,true,true,false,true,true);
         else if (name == "cached-feature-change") CachedFeatureChange();
         else if (name == "detail-only-ownership") DetailOnlyOwnership();
         else if (name == "fresh") Fresh();
@@ -1089,6 +1184,7 @@ int main(int argc, char** argv)
         else if (name == "scene-domain") SceneDomain();
         else if (name == "scene-compose-failure") SceneDomain(true);
         else if (name == "scene-packed") SceneDomain(false,true);
+        else if (name == "borrowed-sr-output") SceneDomain(false,true,true,true,true);
         else if (name == "scene-in-place") SceneDomain(false,true,true,true);
         else if (name == "scene-in-place-failure") SceneDomain(true,false,false,true);
         else if (name == "scene-incomplete") SceneIncomplete();

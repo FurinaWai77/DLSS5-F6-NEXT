@@ -24,7 +24,12 @@ cbuffer Params : register(b0)
     float4 gMotionRect;
     float2 gMotionScale;
     float2 gPadding0;
+#if defined(SPATIAL_GUIDES) && !defined(VK_MODE)
+    float2 gGuidePhaseUv;
+    float2 gPadding1;
+#else
     float4 gPadding1;
+#endif
 };
 
 #ifdef VK_MODE
@@ -121,6 +126,9 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     if (gMode != 101) return;
     float2 nativePixel = PwUnpack(pixel);
     float2 nativeUv = nativePixel / gNativeWorkSize.xy;
+#ifndef VK_MODE
+    nativeUv += gGuidePhaseUv;
+#endif
     int2 depthLo = int2(gDepthRect.xy), motionLo = int2(gMotionRect.xy);
     int2 depthHi = int2(gDepthRect.xy + gDepthRect.zw) - 1;
     int2 motionHi = int2(gMotionRect.xy + gMotionRect.zw) - 1;

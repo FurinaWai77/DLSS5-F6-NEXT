@@ -142,17 +142,17 @@ Result InspectDirections(const CompiledDefinitions& compiled,reshade::api::effec
     return canTransform || transform == Transform::None ? Result{Outcome::Ready, false, transform} : Result{};
 }
 Result InspectCurrent(const CompiledDefinitions& compiled, reshade::api::effect_runtime* runtime, const Selection::Source& source,
-                      const Access* input, bool beforeSr, ReloadCounter counter) noexcept
+                      const Access* input, bool beforeSr, ReloadCounter counter, bool flipDepth) noexcept
 {
     try {
         if (!input || !input->reader || !input->resource || !Compatible(input->resource->GetDesc(), *input) ||
             !input->reader->Validate(*input)) return {};
-        return InspectDirections(compiled, runtime, source, input->reversed, input->yFlipped,
+        return InspectDirections(compiled, runtime, source, input->reversed, input->yFlipped != flipDepth,
             beforeSr && !input->validityPaired && input->typedFormat == DXGI_FORMAT_R32_FLOAT, counter);
     } catch (...) { return {}; }
 }
 Result Project(State& state, reshade::api::effect_runtime* runtime, uint64_t generation,
-    Selection::Source& source, const Access* input, ReloadCounter counter) noexcept
+    Selection::Source& source, const Access* input, ReloadCounter counter, bool flipDepth) noexcept
 {
     Key key;
     key.runtime = reinterpret_cast<uintptr_t>(runtime); key.runtimeGeneration = generation;
@@ -165,7 +165,7 @@ Result Project(State& state, reshade::api::effect_runtime* runtime, uint64_t gen
             input->generation && input->epoch && Compatible(input->resource->GetDesc(), *input) &&
             input->reader->Validate(*input)) {
             key.valid = true; key.producer = input->owner; key.producerGeneration = input->generation;
-            key.epoch = input->epoch; key.reversed = input->reversed; key.yFlipped = input->yFlipped;
+            key.epoch = input->epoch; key.reversed = input->reversed; key.yFlipped = input->yFlipped != flipDepth;
         }
         Port port{runtime, source, counter};
         const auto result = state.controller.Update(port, key);

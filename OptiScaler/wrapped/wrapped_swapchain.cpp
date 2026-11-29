@@ -1,5 +1,8 @@
 ﻿#include <runtime/ComIdentity.h>
 #include "pch.h"
+#ifdef F6_HOSTED_NEO
+#include <integration/neo/HostedFrontend.h>
+#endif
 #include <runtime/ModuleLifetime.h>
 #include <runtime/SourcePresent.h>
 #include <framegen/FinalOutputEndpoint.h>
@@ -1136,6 +1139,9 @@ WrappedIDXGISwapChain4::WrappedIDXGISwapChain4(IDXGISwapChain* real, IUnknown* p
     : SwapchainHookBoundary(OperationsFor<WrappedIDXGISwapChain4>()),
       _real(real), _device(pDevice), _handle(hWnd), _refcount(1), _uwp(isUWP), _composition(isComposition)
 {
+#ifdef F6_HOSTED_NEO
+    F6Neo::OnDevice(nullptr, nullptr, real);
+#endif
     _id = ++scCount;
     _lastFlags = flags;
     _frameLatencyFlags.requestedKnown = applicationFlags.has_value();

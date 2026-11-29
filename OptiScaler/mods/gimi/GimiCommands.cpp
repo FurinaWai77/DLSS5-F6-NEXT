@@ -538,8 +538,10 @@ struct CommandState::Storage
                     // stricter BindingOf ownership contract.
                     const bool metadata = queries->readMetadataBinding &&
                         (target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture);
-                    if (!(metadata ? MetadataBinding(target, binding) : BindingOf(target, binding))) return false;
-                    if (!binding.object) v = -0.0f; // upstream's known-null marker
+                    bool noCandidates = false;
+                    if (!(metadata ? MetadataBinding(target, binding, &noCandidates) : BindingOf(target, binding))) return false;
+                    if (noCandidates) v = 0.0f;
+                    else if (!binding.object) v = -0.0f; // upstream's known-null marker
                     else
                     {
                         if (!queries->filterIndex) return Error(ExecutionError::QueryUnavailable);

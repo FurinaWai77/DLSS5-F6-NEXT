@@ -7,6 +7,7 @@ If the destination is in use, stage the candidate beside it as OptiScaler.dll.ne
 [CmdletBinding()]
 param(
     [string]$Artifact,
+    [string]$ReShadePairManifest,
     [ValidatePattern('^(?:official/F6|local/[A-Za-z0-9_-]+)$')]
     [string]$BuildId = 'official/F6',
     [string]$InstallationRoot = 'D:/APPS/test/TEST/HoYoShadeHub_Portable_1.4.5.0_x64_Full',
@@ -14,6 +15,11 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($ReShadePairManifest) {
+    if ($BuildId -ne 'local/F6-ASI' -or $Artifact -or $ExpectedInstalledSha256) { throw 'The paired manifest supplies both artifacts and previous hashes for local/F6-ASI.' }
+    & (Join-Path $PSScriptRoot 'Deploy-F6ReShadePair.ps1') -Manifest $ReShadePairManifest -InstallationRoot $InstallationRoot
+    return
+}
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 if (!$Artifact) { $Artifact = Join-Path $projectRoot 'build/out/OptiScaler.dll' }
 $artifactPath = (Get-Item -LiteralPath $Artifact -ErrorAction Stop).FullName

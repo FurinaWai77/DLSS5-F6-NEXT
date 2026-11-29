@@ -58,7 +58,7 @@ struct Image
     const Pixel& At(UINT x, UINT y) const { return pixels.at(static_cast<size_t>(y) * width + x); }
     const Pixel& Probe() const { return At(kProbeX, kProbeY); }
 };
-using Inputs = std::array<Image, 8>;
+using Inputs = std::array<Image, 9>;
 
 bool Near(float a, float b)
 {
@@ -148,7 +148,7 @@ struct DispatchResult
 // their full-precision oracle. Copyback uses a separate, exact-format resource.
 struct TextureStorage
 {
-    std::array<DXGI_FORMAT, 8> inputs;
+    std::array<DXGI_FORMAT, 9> inputs;
     DXGI_FORMAT output = DXGI_FORMAT_R32G32B32A32_FLOAT;
     bool copyback = false;
     TextureStorage() { inputs.fill(DXGI_FORMAT_R32G32B32A32_FLOAT); }
@@ -219,7 +219,7 @@ Pixel Unpack(const void* data, DXGI_FORMAT format)
 class Fixture
 {
 public:
-    Fixture(const std::string& source = {})
+    Fixture(const std::string& source = {}, bool footprintOnly = false)
     {
         D3D_FEATURE_LEVEL level {};
         RequireHr(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
@@ -244,6 +244,7 @@ public:
         // first dispatch; these are the same mode-14 and resolve pixel paths.
         for (unsigned mode : {0u, 1u, 2u, 12u, 14u, 15u, 16u, 18u, 20u, 21u})
         {
+            if (footprintOnly && mode > 2u) continue;
             const auto modePath = mode >= 15u ? shaderPath.parent_path() / "dlssnr_scene_history.hlsl" : shaderPath;
             auto specialized = text;
             if (mode >= 15u)
@@ -485,6 +486,65 @@ Inputs FinalInputs(const Image& base, const Image& answer, const Constants& c)
     return {base, answer, original, Image(), Image(), Image()};
 }
 
+void SdrFootprintTrial(Fixture& production, Fixture& linear, Checks& checks)
+{
+    Image game;
+    for (UINT y = 0; y < game.height; ++y) for (UINT x = 0; x < game.width; ++x)
+    {
+        const bool dark = (x + y) % 2 == 0;
+        game.At(x, y) = dark ? Pixel{0, .125f, .25f, .375f} : Pixel{1, .625f, .75f, .875f};
+    }
+    auto encode = Settings(0, true);
+    encode.Mode = DlssNrMode_Encode;
+    TextureStorage half;
+    half.inputs[0] = half.inputs[1] = half.inputs[2] = half.output = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const auto encoded = production.Run({game}, encode, half);
+    auto down = encode;
+    down.Mode = DlssNrMode_Downsample;
+    down.Width /= 2;
+    down.Height /= 2;
+    const auto current = production.Run({encoded.primary}, down, half).primary;
+    const auto reference = linear.Run({encoded.primary}, down, half).primary;
+    const auto midpoint = [](double dark, double bright) {
+        return static_cast<float>(SrgbCode((SrgbLight(dark) + SrgbLight(bright)) * .5));
+    };
+    checks.PixelEquals(current.Probe(), {.5f, .375f, .5f, .375f}, "production SDR averages encoded samples");
+    const auto trial = reference.Probe();
+    checks.Expect(std::abs(trial.r - midpoint(0, 1)) < .0005f &&
+                  std::abs(trial.g - midpoint(.125, .625)) < .0005f &&
+                  std::abs(trial.b - midpoint(.25, .75)) < .0005f && Near(trial.a, .375f),
+                  "trial averages light and returns encoded RGB; the centre alpha is untouched");
+    std::cout << "SDR .5-footprint red: encoded-mean " << current.Probe().r
+              << ", linear-mean encoded " << trial.r << '\n';
+
+    auto resolve = encode;
+    resolve.Mode = DlssNrMode_Resolve;
+    resolve.Transfer = 1;
+    resolve.ModelWorkScale = .5f;
+    resolve.LookMidtones = 1.6f;
+    resolve.LookHighlights = 1.7f;
+    resolve.LookTone = 1.5f;
+    resolve.LookColour = .59f;
+    resolve.LookDetailRadius = .25f;
+    for (unsigned look : {0u, 1u})
+    {
+        resolve.LookMode = look;
+        const auto currentImage = production.Run({current, current, encoded.colourDepth}, resolve, half).primary;
+        const auto referenceImage = linear.Run({reference, reference, encoded.colourDepth}, resolve, half).primary;
+        checks.ImageEquals(referenceImage, currentImage, "trial introduces no resolve or Look change at zero model edit");
+        bool withinStorageStep = true;
+        for (size_t index = 0; index < game.pixels.size(); ++index)
+        {
+            const auto original = game.pixels[index];
+            const auto actual = currentImage.pixels[index];
+            withinStorageStep &= std::abs(original.r - actual.r) <= .0005f &&
+                                 std::abs(original.g - actual.g) <= .0005f &&
+                                 std::abs(original.b - actual.b) <= .0005f && original.a == actual.a;
+        }
+        checks.Expect(withinStorageStep, "zero model edit preserves full-size input to one FP16 step, with exact alpha");
+    }
+}
+
 // A model that returns its input has no edit to transfer, at any working size
 // or signal range. These are actual typed Encode/Downsample/Resolve dispatches;
 // no claim is made about a vendor model or the game's colour transfer.
@@ -635,6 +695,9 @@ struct RegionConfig
     template <typename T> struct Option { T v; T value_or_default() const { return v; } };
     Option<bool> DlssNrSkinProtection{true}, DlssNrSkinFaithful{false}, DlssNrShowSkinMask{false},
         DlssNrSkinToneEnabled{true};
+    Option<int> DlssNrSkinTargetRgb{-1};
+    std::array<Option<int>, 3> DlssNrExtraSkinTargets{{{-1}, {-1}, {-1}}};
+    Option<float> DlssNrSkinTargetRange{.12f};
     Option<float> DlssNrSkinDetail{1}, DlssNrSkinColour{1}, DlssNrEnvironmentDetail{1}, DlssNrEnvironmentColour{1};
 };
 
@@ -682,6 +745,13 @@ void FaithfulSkin(Fixture& f, Checks& checks)
         {.08f, .04f, .02f, .37f}, // very dark warm colour
         {.92f, .38f, .08f, .37f}, // saturated orange
     }};
+    // Display RGB sampled from the Star Rail portrait: cheek, shoulder,
+    // skin in shadow, hair, cloth, and a saturated red control.
+    constexpr std::array<Pixel, 6> portrait {{
+        {225/255.f,185/255.f,181/255.f,.37f}, {230/255.f,195/255.f,197/255.f,.37f},
+        {116/255.f,76/255.f,72/255.f,.37f}, {96/255.f,82/255.f,143/255.f,.37f},
+        {26/255.f,16/255.f,62/255.f,.37f}, {1.f,.1f,.1f,.37f},
+    }};
     constexpr Pixel recoloured {.18f, .42f, .53f, .37f};
     const auto luminance = [](Pixel p) { return .2126 * p.r + .7152 * p.g + .0722 * p.b; };
     Image sdrMask;
@@ -711,7 +781,7 @@ void FaithfulSkin(Fixture& f, Checks& checks)
         for (UINT y = 0; y < kHeight; ++y)
             for (UINT x = 0; x < kWidth; ++x)
             {
-                const auto rgb = palette.at(x / 4);
+                const auto rgb = (y < kHeight / 2 ? palette : portrait).at(x / 4);
                 source.At(x, y) = scene(rgb);
                 base.At(x, y) = proxy(rgb);
             }
@@ -731,11 +801,40 @@ void FaithfulSkin(Fixture& f, Checks& checks)
             "Oklab mask selects pale skin and can include similarly coloured material");
         checks.Expect(mask.At(10, 4).r == 0 && mask.At(14, 4).r == 0 && mask.At(18, 4).r == 0 &&
             mask.At(22, 4).r / c.WhitePoint < .30f, "white, green, deep shadow and saturated orange are rejected or downweighted");
+        for (UINT i = 0; i < portrait.size(); ++i)
+        {
+            const float weight = mask.At(i * 4 + 2, 12).r / c.WhitePoint;
+            checks.Expect(i < 3 ? weight > .90f : weight < .01f,
+                "portrait mask covers rose cheek, shoulder and shadow while rejecting hair, cloth and red");
+        }
         if (sdr) sdrMask = mask;
         else for (UINT x = 2; x < kWidth; x += 4)
             checks.Expect(Near(mask.At(x, 4).r / c.WhitePoint, sdrMask.At(x, 4).r),
                 "HDR normalized-light mask matches the equivalent SDR colour");
 
+        cfg.DlssNrSkinTargetRgb.v = 0x60528F; // hair swatch
+        cfg.DlssNrSkinTargetRange.v = .02f;
+        DlssNrLook::FillRegions(c, cfg);
+        const auto selected = run();
+        checks.Expect(selected.At(14, 12).r / c.WhitePoint > .99f && selected.At(2, 12).r == 0,
+            "custom colour replaces built-in skin selection in both working domains");
+        const auto oneTargetRevision = DlssNrLook::Revision(c);
+        cfg.DlssNrExtraSkinTargets[0].v = 0xE1B9B5; // cheek swatch
+        DlssNrLook::FillRegions(c, cfg);
+        const auto combined = run();
+        checks.Expect(combined.At(14, 12).r / c.WhitePoint > .99f &&
+                      combined.At(2, 12).r / c.WhitePoint > .99f && combined.At(18, 12).r == 0 &&
+                      DlssNrLook::Revision(c) != oneTargetRevision, "both custom colours contribute to one mask");
+        cfg.DlssNrSkinTargetRgb.v = -1;
+        DlssNrLook::FillRegions(c, cfg);
+        checks.Expect(run().At(2, 12).r / c.WhitePoint > .99f && run().At(14, 12).r == 0,
+            "deleting the first colour leaves the remaining swatch active");
+        cfg.DlssNrSkinTargetRgb.v = 0x60528F;
+        cfg.DlssNrExtraSkinTargets[0].v = -1;
+        cfg.DlssNrSkinTargetRange.v = .50f;
+        DlssNrLook::FillRegions(c, cfg);
+        checks.Expect(run().At(10, 4).r > selected.At(10, 4).r, "wider custom tolerance includes nearby shades");
+        cfg.DlssNrSkinTargetRgb.v = -1;
         cfg.DlssNrShowSkinMask.v = false;
         DlssNrLook::FillRegions(c, cfg);
         const Pixel faithful = light(run().At(2, 4));
@@ -1096,6 +1195,11 @@ void SceneDomainHistory(Fixture& f, Checks& checks)
     checks.Expect(SceneDomain(domain, encode), "packed HDR is a post-unpack scene history candidate");
     domain.linearHdr = false; encode.Passthrough = 1;
     checks.Expect(SceneDomain(domain, encode), "packed passthrough uses the post-resolve scene grid too");
+    auto finished = domain;
+    finished.sourceOutput = false;
+    checks.Expect(!SceneDomain(finished, encode), "packed finished picture requires authenticated scene output");
+    finished.verifiedFinishedScene = true;
+    checks.Expect(SceneDomain(finished, encode), "current SR output reconstructs after spatial unpack");
     domain.linearHdr = true; domain.spatial = false; encode.Passthrough = 0;
     checks.Expect(!Independent(domain, encode), "HDR never bypasses the ordinary proxy exposure gate");
     for (unsigned n=0; n<8; ++n)
@@ -1186,6 +1290,54 @@ void SceneDomainHistory(Fixture& f, Checks& checks)
         return f.Run({surface,light,current,depthNow,source,prior,motion,common},params,visibilityStorage).primary;
     };
     Image scaled=current;
+    {
+        auto spatial=compact;spatial.LookStrength=1;
+        auto blocked=prior;for(auto& pixel:blocked.pixels)pixel.a=.9f;
+        Image marks({0,0,0,-1383},surface.width,surface.height);
+        auto flicker=source;float originalSwing=0, filteredSwing=0;
+        for(float sign : {-1.f,1.f})
+        {
+            for(unsigned row=0;row<flicker.height;++row)for(unsigned col=0;col<flicker.width;++col)
+            {
+                const float factor=std::exp2(.16f*sign*(((row+col)%2) ? -1.f : 1.f));
+                auto& pixel=flicker.At(col,row);pixel=source.At(col,row);pixel.r*=factor;pixel.g*=factor;pixel.b*=factor;
+            }
+            const auto result=f.Run({surface,marks,flicker,depthNow,source,blocked,motion,common},spatial,visibilityStorage).primary;
+            originalSwing+=sign*flicker.At(2,2).r;filteredSwing+=sign*result.At(2,2).r;
+            checks.Expect(result.At(2,2).a==flicker.At(2,2).a,"foliage denoising leaves alpha unchanged");
+        }
+        checks.Expect(std::abs(filteredSwing)<.1f*originalSwing,"current-only filter suppresses alternating leaf shimmer with rejected history");
+        auto foreground=depthNow;foreground.At(2,2).r=.7f;
+        const auto protectedEdge=f.Run({surface,marks,flicker,foreground,source,blocked,motion,common},spatial,visibilityStorage).primary;
+        checks.PixelEquals(protectedEdge.At(2,2),flicker.At(2,2),"unwitnessed depth receives no foliage correction");
+    }
+    {
+        auto audit=compact; audit.Mode=DlssNrMode_LightVisibilityInspect; audit.LookMode=7;
+        auto recorded=common; for(auto& value:recorded.pixels)value.a=9.1875f;
+        auto fitted=audit;fitted.LayerLookFlags=512u;
+        Image camera({},4,1);camera.At(0,0)={1,0,0,0};camera.At(1,0)={0,1,0,0};
+        camera.At(2,0)={0,0,1,0};camera.At(3,0)={.88f,0,0,0};
+        auto transported=prior;for(auto& value:transported.pixels)value.a=.352f;
+        auto fittedAtlas=f.Run({surface,light,current,depthNow,source,transported,motion,recorded,camera},fitted,visibilityStorage).primary;
+        checks.Expect(fittedAtlas.At(0,0).g==0 && std::abs(fittedAtlas.At(0,0).a-.88f)<.001f,
+            "full-resolution visibility independently transports its own depth even without compact scale");
+        camera.At(0,0).b=.1f;
+        fittedAtlas=f.Run({surface,light,current,depthNow,source,transported,motion,recorded,camera},fitted,visibilityStorage).primary;
+        checks.Expect(fittedAtlas.At(0,0).g!=0 && fittedAtlas.At(0,0).a==1,
+            "full-resolution motion inconsistent with fitted camera never borrows its depth");
+        auto atlas=f.Run({surface,light,current,depthNow,source,prior,motion,recorded},audit,visibilityStorage).primary;
+        checks.PixelEquals(atlas.At(0,0),{9.1875f,0,1,1},"gate atlas preserves compact foreground subreason independently of passing full gate");
+        const auto measured=atlas.At(3,0);
+        checks.Expect(measured.r==1 && std::abs(measured.g-prior.At(0,0).a)<.00025f && measured.b>=0 && measured.b<.00025f && measured.a==0,
+            "gate atlas reports previous FP16 primary tap weight, depth, appearance and motion");
+        auto blocker=prior;blocker.At(0,0).a=.8f;
+        atlas=f.Run({surface,light,current,depthNow,source,blocker,motion,recorded},audit,visibilityStorage).primary;
+        checks.PixelEquals(atlas.At(0,0),{9.1875f,16,1,1},"gate atlas keeps both failures instead of showing just the compact reason");
+        checks.Expect(atlas.At(2,0).a==11,"full hard depth veto identifies its first effective tap");
+        audit.LookMode=8;
+        atlas=f.Run({surface,light,current,depthNow,source,prior,motion,recorded},audit,visibilityStorage).primary;
+        checks.PixelEquals(atlas.At(0,0),{-1,-1,-1,-1},"a seed frame carries no invented visibility decision");
+    }
     for (auto& pixel:scaled.pixels) {pixel.r*=std::exp2(.02f);pixel.g*=std::exp2(.02f);pixel.b*=std::exp2(.02f);}
     checks.ImageEquals(compactResult(),scaled,"compact compose keeps exact current RGB proportions, fine texture and alpha in HDR");
     for (auto& pixel:depthNow.pixels) pixel.r=.35f;
@@ -1221,7 +1373,11 @@ void SceneDomainHistory(Fixture& f, Checks& checks)
         compact.SceneMotionTolerance=.25f;
         checks.PixelEquals(compactResult().Probe(),current.Probe(),"tight motion threshold vetoes a local mismatch at full resolution");
         checks.PixelEquals(compactResult(DlssNrMode_LightVisibilityInspect).Probe(),{1,0,1,1},"full-size debug marks a local motion mismatch purple");
+        compact.LookMode=6;
+        checks.PixelEquals(compactResult(DlssNrMode_LightVisibilityInspect).Probe(),{0,0,0,1},"final weight excludes full-resolution veto");
         compact.SceneMotionTolerance=64.f;
+        checks.PixelEquals(compactResult(DlssNrMode_LightVisibilityInspect).Probe(),{0,.8f,0,1},"final weight includes accepted full-resolution support");
+        compact.LookMode=0;
         checks.PixelEquals(compactResult().Probe(),scaled.Probe(),"relaxed motion threshold applies to the authenticated local error");
         prior.At(kProbeX,kProbeY)={-shiftX,-shiftY,prior.Probe().b,.44f};
         checks.PixelEquals(compactResult().Probe(),current.Probe(),"same-colour foreground cannot transfer residual to newly exposed ground at maximum depth");
@@ -1231,6 +1387,76 @@ void SceneDomainHistory(Fixture& f, Checks& checks)
         checks.PixelEquals(compactResult(DlssNrMode_LightVisibilityInspect).Probe(),{.82f,.82f,.82f,1},"invalid motion is not a purple threshold rejection");
         motion.At(kProbeX,kProbeY).r=0.f;
     }
+    for (auto& pixel:prior.pixels) pixel={0,0,prior.At(0,0).b,.364f};
+    for (auto& pixel:common.pixels) pixel={0,0,-.91f,0};
+    for (UINT y=0;y<kHeight;++y) for (UINT x=0;x<kWidth;++x)
+        motion.At(x,y)={-.09f*(x+.5f-.5f*kWidth),-.09f*(y+.5f-.5f*kHeight),0,0};
+    compact.sceneDepth.tolerance=.03f;
+    checks.ImageEquals(compactResult(),scaled,"forward plane survives the full-resolution visibility check");
+    for (auto& pixel:prior.pixels) pixel.a=.48f;
+    checks.ImageExact(compactResult(),current,"forward zoom cannot transfer same-colour occluder history");
+    for (auto& pixel:depthNow.pixels) pixel.r=.5f;
+    for (auto& pixel:surface.pixels) pixel.a=.5f;
+    for (auto& pixel:common.pixels) pixel={0,0,-.9f,0};
+    for (auto& pixel:light.pixels) pixel.a=130.f;
+    for (UINT y=0;y<kHeight;++y) for (UINT x=0;x<kWidth;++x)
+        motion.At(x,y)={-.1f*(x+.5f-.5f*kWidth),-.1f*(y+.5f-.5f*kHeight),0,0};
+    compact.sceneDepth.tolerance=.2f;
+    for (auto& pixel:prior.pixels) pixel.a=.465f;
+    checks.ImageEquals(compactResult(),scaled,"previous depth lies inside the current near span after camera transport");
+    for (auto& pixel:prior.pixels) pixel.a=.49f;
+    checks.ImageExact(compactResult(),current,"foreground outside transported footprint stays fresh");
+    const UINT yawX = 3*kWidth/4, yawY = kHeight/2;
+    const float focalLength = .5f*kWidth, cosine = std::cos(.12f), sine = std::sin(.12f);
+    for (UINT y=0;y<kHeight;++y) for (UINT x=0;x<kWidth;++x)
+    {
+        const float horizontal = (x+.5f-focalLength)/focalLength;
+        const float denominator = cosine-horizontal*sine;
+        depthNow.At(x,y).r=.4f*denominator;
+        motion.At(x,y)={focalLength*((horizontal*cosine+sine)/denominator-horizontal),
+                        (y+.5f-.5f*kHeight)*(1.f/denominator-1.f),0,0};
+    }
+    for (UINT y=0;y<surface.height;++y) for (UINT x=0;x<surface.width;++x)
+    {
+        const float depth=depthNow.At(2*x+1,2*y+1).r;
+        surface.At(x,y).a=depth;
+        common.At(x,y)={0,0,-.4f/depth,0};
+    }
+    for (auto& pixel:prior.pixels) pixel.a=.4f;
+    for (auto& pixel:light.pixels) pixel.a=1.f;
+    checks.PixelEquals(compactResult().At(yawX,yawY),scaled.At(yawX,yawY),"yawed wall visible in the full resolution composition");
+    for (auto& pixel:prior.pixels) pixel.a=.54f;
+    checks.PixelEquals(compactResult().At(yawX,yawY),current.At(yawX,yawY),"yawed wall cannot inherit a same-colour foreground");
+    const float cp=std::cos(.085f), sp=std::sin(.085f);
+    for (UINT y=0;y<kHeight;++y) for (UINT x=0;x<kWidth;++x)
+    {
+        const float a=(x+.5f-focalLength)/focalLength, b=(y+.5f-.5f*kHeight)/focalLength;
+        const float z=cosine-sine*a, previousZ=sp*b+cp*z;
+        depthNow.At(x,y).r=.4f*previousZ;
+        motion.At(x,y)={focalLength*((cosine*a+sine)/previousZ-a),focalLength*((cp*b-sp*z)/previousZ-b),0,0};
+    }
+    for (UINT y=0;y<surface.height;++y) for (UINT x=0;x<surface.width;++x)
+    {
+        surface.At(x,y).a=depthNow.At(2*x+1,2*y+1).r;
+        common.At(x,y).b=-.4f/surface.At(x,y).a;
+    }
+    for (auto& pixel:prior.pixels) pixel.a=.4f;
+    checks.PixelEquals(compactResult().At(yawX,yawY),scaled.At(yawX,yawY),"combined turn survives full-resolution visibility");
+    for (auto& pixel:prior.pixels) pixel.a=.54f;
+    checks.PixelEquals(compactResult().At(yawX,yawY),current.At(yawX,yawY),"combined turn vetoes occluding foreground at full resolution");
+    for (auto& pixel:common.pixels) pixel={};
+    for (auto& pixel:surface.pixels) pixel.a=.4f;
+    for (auto& pixel:motion.pixels) pixel={1.55f,0,0,0};
+    for (UINT row=0;row<kHeight;++row) for (UINT col=0;col<kWidth;++col)
+    {
+        const float offset=float(col)-kProbeX;
+        depthNow.At(col,row).r=std::clamp(.4f+.05f*offset,.05f,.9f);
+        prior.At(col,row).a=std::clamp(.4f+.05f*(offset-1.55f),.05f,.9f);
+    }
+    checks.PixelEquals(compactResult().Probe(),scaled.Probe(),"full-resolution visibility follows a continuous subpixel slope");
+    for (UINT row=0;row<kHeight;++row) for (UINT col=0;col<kWidth;++col)
+        prior.At(col,row).a=.4f+.05f*((col<=kProbeX+1?1.f:2.f)-1.55f);
+    checks.PixelEquals(compactResult().Probe(),current.Probe(),"full-resolution visibility rejects a same-colour depth step");
     auto fused=expectedFresh;for(auto& p:fused.pixels){p.r+=.02f;p.g-=.01f;p.b+=.03f;}
     const auto corrected=f.Run({expectedFresh,fused,current,Image(),Image(),Image()},compose).primary;
     Image expected=current;
@@ -1275,6 +1501,24 @@ int main(int argc, char** argv)
         const bool negative = argc > 1 && std::string(argv[1]) == "--negative-control";
         const bool rangeOnly = argc > 1 && std::string(argv[1]) == "--hdr-range";
         std::string source;
+        if (argc > 1 && std::string(argv[1]) == "--sdr-footprint-trial")
+        {
+            source = ReadSource(std::filesystem::path(__FILE__).parent_path().parent_path() / "precompile/dlssnr.hlsl");
+            auto candidate = source;
+            const auto replace = [&](const std::string& marker, const std::string& before, const std::string& after) {
+                const auto start = candidate.find(marker);
+                if (start == std::string::npos) throw std::runtime_error("Production trial shader helper missing");
+                const auto end = candidate.find("\n}", start);
+                const auto pos = candidate.find(before, start);
+                if (pos == std::string::npos || pos >= end) throw std::runtime_error("Production SDR branch missing");
+                candidate.replace(pos, before.size(), after);
+            };
+            replace("float3 DecodeProxyToLinear(", "return c;", "return SrgbDecodeUnclipped(c);");
+            replace("float3 EncodeLinearToProxy(", "return n;", "return SrgbEncodeUnclipped(n);");
+            Fixture production(source, true), linear(candidate, true);
+            SdrFootprintTrial(production, linear, checks);
+            return checks.Finish();
+        }
         if (rangeOnly && argc > 2) source = ReadSource(argv[2]);
         if (negative)
         {

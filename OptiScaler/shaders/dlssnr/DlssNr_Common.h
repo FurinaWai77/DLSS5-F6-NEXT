@@ -280,10 +280,15 @@ struct alignas(256) DlssNrConstants
     } sceneMotion;
     float SceneMotionTolerance;
     float SceneRasterOffsetUvX, SceneRasterOffsetUvY;
+    float SkinTargetR, SkinTargetG, SkinTargetB, SkinTargetRange;
+    uint32_t SkinTargetExtra[3];
 };
 static_assert(offsetof(DlssNrConstants, sceneDepth) == 312);
 static_assert(offsetof(DlssNrConstants, SceneMotionTolerance) == 360);
 static_assert(offsetof(DlssNrConstants, SceneRasterOffsetUvY) == 368);
+static_assert(offsetof(DlssNrConstants, SkinTargetR) == 372);
+static_assert(offsetof(DlssNrConstants, SkinTargetRange) == 384);
+static_assert(offsetof(DlssNrConstants, SkinTargetExtra) == 388);
 static_assert(sizeof(DlssNrConstants) == 512);
 static_assert(offsetof(DlssNrConstants, LookMode) == 240);
 static_assert(offsetof(DlssNrConstants, LookHalo) == 300);

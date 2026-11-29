@@ -13,6 +13,7 @@ struct Input {
     unsigned compare=0,debug=0,inputEncoding=0,colourEncoding=0;
     bool encodingKnown=true,encodingForced=false;
     float preExposure=1;
+    bool verifiedFinishedScene=false;
 };
 inline bool Independent(const Input& f,const DlssNrConstants& encode) {
     const bool domain=((f.colourEncoding==0||f.colourEncoding==2)&&f.inputEncoding==0) ||
@@ -26,7 +27,8 @@ inline bool Independent(const Input& f,const DlssNrConstants& encode) {
 // These are route candidates only: the scene adapter still requires a complete
 // current resolve before admitting its ordinary, unpacked history grid.
 inline bool SceneDomain(const Input& f, const DlssNrConstants& encode) {
-    return f.feedback && f.sourceOutput && !f.beforeUpscale && !f.nativePreSr &&
+    return f.feedback && (f.sourceOutput || (f.finishedPicture && f.verifiedFinishedScene)) &&
+        !f.beforeUpscale && !f.nativePreSr &&
         (f.linearHdr || f.spatial) && !f.compare && !f.debug &&
         encode.Mode == DlssNrMode_Encode && encode.Passthrough == (f.linearHdr ? 0u : 1u) &&
         encode.InputEncoding == f.inputEncoding &&

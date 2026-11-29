@@ -21,7 +21,7 @@ struct Binding
 // Upstream DrawCallInfo.h exposes these stable numbers through draw_type.
 // DrawCommandType is a DIFFERENT enum and must never supply these values.
 // Only authentic entry points currently owned by this runtime are represented.
-enum class PhysicalDrawCall : std::uint8_t { Unknown = 0, Draw = 1, DrawIndexed = 2, DrawIndexedInstanced = 4, Dispatch = 8 };
+enum class PhysicalDrawCall : std::uint8_t { Unknown = 0, Draw = 1, DrawIndexed = 2, DrawInstanced = 3, DrawIndexedInstanced = 4, Dispatch = 8 };
 
 struct DrawContext
 {
@@ -37,6 +37,11 @@ struct DrawContext
     PhysicalDrawCall physicalCall = PhysicalDrawCall::Unknown;
     std::array<std::uint32_t, 3> groups{};
 };
+inline bool SingleInstancedStreamDraw(const DrawContext& draw) noexcept
+{
+    return draw.physicalCall == PhysicalDrawCall::DrawInstanced && !draw.drawIndexed && draw.instanced &&
+        draw.vertexCount && draw.instanceCount == 1 && !draw.firstInstance && !draw.baseVertex;
+}
 inline bool PhysicalDrawType(const DrawContext& draw, float& value) noexcept
 {
     switch (draw.physicalCall)
@@ -46,6 +51,9 @@ inline bool PhysicalDrawType(const DrawContext& draw, float& value) noexcept
         break;
     case PhysicalDrawCall::DrawIndexed:
         if (!draw.drawIndexed || draw.instanced) return false;
+        break;
+    case PhysicalDrawCall::DrawInstanced:
+        if (!SingleInstancedStreamDraw(draw)) return false;
         break;
     case PhysicalDrawCall::DrawIndexedInstanced:
         if (!draw.drawIndexed || !draw.instanced) return false;

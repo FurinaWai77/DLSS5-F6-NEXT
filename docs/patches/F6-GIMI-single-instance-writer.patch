@@ -1,0 +1,551 @@
+--- a/OptiScaler/mods/gimi/GimiCommands.h
++++ b/OptiScaler/mods/gimi/GimiCommands.h
+@@ -21,7 +21,7 @@
+ // Upstream DrawCallInfo.h exposes these stable numbers through draw_type.
+ // DrawCommandType is a DIFFERENT enum and must never supply these values.
+ // Only authentic entry points currently owned by this runtime are represented.
+-enum class PhysicalDrawCall : std::uint8_t { Unknown = 0, Draw = 1, DrawIndexed = 2, DrawIndexedInstanced = 4, Dispatch = 8 };
++enum class PhysicalDrawCall : std::uint8_t { Unknown = 0, Draw = 1, DrawIndexed = 2, DrawInstanced = 3, DrawIndexedInstanced = 4, Dispatch = 8 };
+ 
+ struct DrawContext
+ {
+@@ -37,6 +37,11 @@
+     PhysicalDrawCall physicalCall = PhysicalDrawCall::Unknown;
+     std::array<std::uint32_t, 3> groups{};
+ };
++inline bool SingleInstancedStreamDraw(const DrawContext& draw) noexcept
++{
++    return draw.physicalCall == PhysicalDrawCall::DrawInstanced && !draw.drawIndexed && draw.instanced &&
++        draw.vertexCount && draw.instanceCount == 1 && !draw.firstInstance && !draw.baseVertex;
++}
+ inline bool PhysicalDrawType(const DrawContext& draw, float& value) noexcept
+ {
+     switch (draw.physicalCall)
+@@ -46,6 +51,9 @@
+         break;
+     case PhysicalDrawCall::DrawIndexed:
+         if (!draw.drawIndexed || draw.instanced) return false;
++        break;
++    case PhysicalDrawCall::DrawInstanced:
++        if (!SingleInstancedStreamDraw(draw)) return false;
+         break;
+     case PhysicalDrawCall::DrawIndexedInstanced:
+         if (!draw.drawIndexed || !draw.instanced) return false;
+--- a/OptiScaler/mods/gimi/GimiDrawCache.cpp
++++ b/OptiScaler/mods/gimi/GimiDrawCache.cpp
+@@ -301,7 +301,8 @@
+     MatchStatus Qualify(const IndexedDrawSnapshot& d, bool boundaryCheck = false) const noexcept
+     {
+         if (!d.immediate || d.drawIndexed != d.draw.drawIndexed || d.internal || (!d.draw.instanced && (d.draw.instanceCount != 1 || d.draw.firstInstance)) ||
+-            (d.draw.instanced && !d.drawIndexed) ||
++            (d.draw.instanced && !d.drawIndexed &&
++                (!SingleInstancedStreamDraw(d.draw) || d.topology != D3D11_PRIMITIVE_TOPOLOGY_POINTLIST)) ||
+             d.topology != topology) return MatchStatus::Unsupported;
+         if (d.epochs.plan != generation || !d.epochs.consumer || !d.epochs.device || !d.epochs.context ||
+             d.layout.knowledge != Knowledge::Known || !d.layout.object || d.layout.contract != layout->IdValue() ||
+--- a/OptiScaler/mods/gimi/GimiDx11Executor.cpp
++++ b/OptiScaler/mods/gimi/GimiDx11Executor.cpp
+@@ -2001,7 +2001,8 @@
+     {
+         if (!r.isolatePackageStream) return true;
+         const auto* contract = r.pipeline.streamContract;
+-        if (!batch.final || !batch.skipOriginal || !r.draw.vertexCount || r.draw.drawIndexed || r.draw.instanced ||
++        if (!batch.final || !batch.skipOriginal || !r.draw.vertexCount || r.draw.drawIndexed ||
++            (r.draw.instanced && !SingleInstancedStreamDraw(r.draw)) ||
+             streams.mask != 1 || !contract || !contract->vertexPassthrough || contract->maxVertices != 1 ||
+             contract->instances != 1 || !contract->strides[0] || pipeline.vertexReplacement || pipeline.pixelReplacement)
+             return Fail(Dx11ExecutionError::Unsupported, "package stream isolation contract");
+@@ -2365,8 +2366,13 @@
+     if (!r.enabled) { result.error = Dx11ExecutionError::Disabled; return result; }
+     if (r.temporaryScene && !r.useRasterBatch && !r.skipOnlyUnderPressure)
+     { result.error = Dx11ExecutionError::Unsupported; return result; }
++    const bool instancedStream = r.draw.instanced && !r.draw.drawIndexed;
++    if (instancedStream && (!SingleInstancedStreamDraw(r.draw) || !r.submitInstancedStream || !r.originalDraw ||
++        !r.isolatePackageStream || !r.requirePackageCheck || r.temporaryScene || r.privateComputeObservation ||
++        r.pipeline.pixelShader || r.pipeline.topology != D3D11_PRIMITIVE_TOPOLOGY_POINTLIST))
++    { result.error = Dx11ExecutionError::Unsupported; return result; }
+     if (!r.device || !r.context || !r.commands || !r.programs || !r.programCount || !r.statics ||
+-        !r.resources || !r.owner || (r.draw.instanced ? !r.originalInstanced : r.draw.drawIndexed ? !r.original : !r.originalDraw) ||
++        !r.resources || !r.owner || (!instancedStream && (r.draw.instanced ? !r.originalInstanced : r.draw.drawIndexed ? !r.original : !r.originalDraw)) ||
+         !r.commands->PlanOwner() || !r.statics->Files() ||
+         r.commands->PlanOwner().get() != r.statics->Files()->PlanOwner().get())
+     { result.error = Dx11ExecutionError::InvalidRequest; return result; }
+@@ -2380,7 +2386,7 @@
+     if (r.context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !OnDevice(r.context, r.device))
+     { result.error = Dx11ExecutionError::WrongContext; return result; }
+     if ((!r.draw.instanced && (r.draw.instanceCount != 1 || r.draw.firstInstance)) ||
+-        (r.draw.instanced && (!r.draw.drawIndexed || !r.owner->SupportsIndexedInstanced())) ||
++        (r.draw.instanced && r.draw.drawIndexed && !r.owner->SupportsIndexedInstanced()) ||
+         r.commands->PlanOwner()->Limits().actions > state_->capacity)
+     { result.error = Dx11ExecutionError::Unsupported; return result; }
+     // Every reached reader image is frozen and retained by its packet before
+@@ -2520,10 +2526,17 @@
+             {
+                 // Keep the native pose current for any consumer that takes the
+                 // original path; replacement output goes to a separate target.
+-                gpuIssued = segmentIssued = true;
+                 const bool physicalNativeTarget = work.plannedPhysicalTail &&
+                     ExactPhysicalSo(r.context, work.streams.targets[0].buffer);
+-                r.originalDraw(r.context, r.draw.vertexCount, r.draw.firstVertex);
++                if (instancedStream)
++                {
++                    if (!r.submitInstancedStream(r.context, r.draw.vertexCount, r.draw.instanceCount,
++                        r.draw.firstVertex, r.draw.firstInstance))
++                    { executionError = Dx11ExecutionError::Raster; break; }
++                    result.originalCalled = true;
++                }
++                else r.originalDraw(r.context, r.draw.vertexCount, r.draw.firstVertex);
++                gpuIssued = segmentIssued = true;
+                 work.nativeTailSourceSubmitted = physicalNativeTarget;
+             }
+         }
+--- a/OptiScaler/mods/gimi/GimiDx11Executor.h
++++ b/OptiScaler/mods/gimi/GimiDx11Executor.h
+@@ -135,6 +135,8 @@
+     UINT vertexConstantFirst = 0, vertexConstantCount = 0, vertexConstantRequired = 0;
+     explicit operator bool() const noexcept { return error == Dx11ExecutionError::None; }
+ };
++
++using Dx11SubmitInstancedStream = bool (*)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT) noexcept;
+ 
+ struct Dx11ExecutionRequest
+ {
+@@ -174,6 +176,7 @@
+     std::uint32_t inheritedVertexSlots = 0;
+     bool useRasterBatch = false;
+     bool temporaryScene = false;
++    Dx11SubmitInstancedStream submitInstancedStream = nullptr;
+ };
+ 
+ // Serially appended during Execute, read-only after Finish; arrays and COM owners were
+--- a/OptiScaler/mods/gimi/GimiRuntime.cpp
++++ b/OptiScaler/mods/gimi/GimiRuntime.cpp
+@@ -513,6 +513,13 @@
+         Id rule = InvalidId;
+         std::string_view stage;
+     } meshAttempt;
++    struct NativeStreamWrite
++    {
++        std::uint64_t revision = 0, shader = 0;
++        UINT count = 0, instances = 0;
++        bool bounded = false;
++        const char* api = nullptr;
++    } nativeStreamWrite;
+     void PublishStreamWrite(std::uint64_t upper) noexcept
+     {
+         soWriteBegin = soSequenceBegin;
+@@ -653,6 +660,7 @@
+     ColdBirth coldBirth;
+     ShaderIdentity identity;
+     bool plain = false, iniParameterSlotUnused = false;
++    bool readsInstanceId = false;
+     ShaderModel model = ShaderModel::Unknown; // authentic creation reflection only
+     std::shared_ptr<const ShaderSource> source; // original bytes/signature, never a replacement
+     ShaderSourceStatus sourceStatus = ShaderSourceStatus::Unknown;
+@@ -1049,26 +1057,28 @@
+     std::array<Packet, 64> draining{};
+     std::atomic_uint64_t epoch{0};
+     InputRoot owner;
++    DWORD consumerThread = 0;
+     std::uint64_t contract = 0;
+     unsigned count = 0, rejected = 0;
+     bool gap = false;
+ 
+-    void Bind(InputRoot next) noexcept
++    void Bind(InputRoot next, DWORD thread) noexcept
+     {
+         std::lock_guard lock(mutex);
+-        owner = next; count = rejected = 0; contract = 0; gap = false;
++        owner = next; consumerThread = thread; count = rejected = 0; contract = 0; gap = false;
+         epoch.fetch_add(1, std::memory_order_release);
+     }
+-    void Publish(const OptiInput::KeyboardFrame& frame, InputRoot from, bool accepting,
++    bool Publish(const OptiInput::KeyboardFrame& frame, InputRoot from, bool accepting,
+                  std::uint64_t sampledEpoch, std::uint64_t revision) noexcept
+     {
+         std::lock_guard lock(mutex);
+         if (!revision || revision != contractRevision.load(std::memory_order_acquire) ||
+-            sampledEpoch != epoch.load(std::memory_order_relaxed)) return;
+-        if (from != owner) { ++rejected; return; }
++            sampledEpoch != epoch.load(std::memory_order_relaxed)) return false;
++        if (from != owner) { ++rejected; return false; }
+         if (contract != revision) { count = 0; gap = false; contract = revision; }
+         if (count == packets.size()) { count = 0; gap = true; ++rejected; }
+         packets[count++] = {frame, accepting};
++        return !consumerThread || consumerThread == frame.thread;
+     }
+ };
+ struct State
+@@ -1390,6 +1400,7 @@
+         Count
+     };
+     std::array<std::uint64_t, static_cast<unsigned>(StreamAdmission::Count)> streamAdmission{};
++    bool reportedInstancedStream = false;
+     struct MeshDiagnostics
+     {
+         struct Segment
+@@ -1729,7 +1740,7 @@
+         if (inputOwner == owner && inputSource.lock() == source) return;
+         commands->ReleaseKeyHolds();
+         inputOwner = owner; inputSource = source;
+-        root.inputInbox.Bind(owner);
++        root.inputInbox.Bind(owner, localMeshPackage && CurrentGame() == Game::Genshin ? thread : 0);
+         ResetInputQueue();
+     }
+     void QueueInput(const OptiInput::KeyboardFrame& frame, InputRoot owner, bool allow) noexcept
+@@ -2828,6 +2839,11 @@
+         const auto* primaryWriter = primaryRef && primaryRef->metadata && primaryRef->metadata->meshWriter.session == generation ?
+             &primaryRef->metadata->meshWriter : nullptr;
+         const auto suppressed = submitted ? 0 : std::exchange(meshReadFailures.suppressed, 0);
++        if (!submitted && resource.nativeStreamWrite.revision && resource.nativeStreamWrite.revision == retained.value.identity.contentGeneration)
++        {
++            const auto& native = resource.nativeStreamWrite;
++            LOG_INFO("MI native SO writer: capture={} session={} frame={} consumerDraw={} object={} revision={} api={} gs={:016X} count={} instances={} bounded={} range={}:{}", capture->generation, generation, meshFrame, invocation, retained.value.binding.object, native.revision, native.api, native.shader, native.count, native.instances, native.bounded, native.bounded ? resource.soWriteBegin : 0, native.bounded ? resource.soWriteEnd : 0);
++        }
+         LOG_INFO("MI mesh read: pid={} capture={} session={} frame={} draw={} rule={} commandProgram={} command={} issued={} object={} rev={} bytes={}:{} published={}:{} writer={} writerFrame={} writerDraw={} sameFrame={} indexFirst={} indexCount={} baseVertex={} slot={} stream={} result={} lastWriter={} lastWriterFrame={} lastWriterDraw={} lastWriterRev={} lastWriterBytes={}:{} attemptRule={} attemptFrame={} attemptDraw={} attemptStage={} previousPose={} previousSource={} refusal={} poseSource={} primaryObject={} primaryRev={} primaryBytes={}:{} primaryWriterFrame={} primaryWriterDraw={} primaryWriterRev={} primaryWriterBytes={}:{} suppressed={}",
+             GetCurrentProcessId(), capture->generation, generation, meshFrame, invocation, plan->Programs()[rule].name,
+             program, action.command, submitted, retained.value.binding.object, retained.value.identity.contentGeneration,
+@@ -4374,14 +4390,17 @@
+     bool Raster(ID3D11DeviceContext* c, UINT count, UINT first, INT base, bool indexed,
+                 Dx11OriginalDrawIndexed original, Dx11OriginalDraw originalDraw, bool instanced = false,
+                 UINT instances = 1, UINT firstInstance = 0, Dx11OriginalDrawIndexedInstanced originalInstanced = nullptr,
+-                RasterReturnScope* returned = nullptr) noexcept
++                RasterReturnScope* returned = nullptr, Dx11SubmitInstancedStream submitInstancedStream = nullptr) noexcept
+     {
+         if (!original) original = capture->hooks.drawIndexed;
+         if (!originalDraw) originalDraw = capture->hooks.draw;
+         if (!originalInstanced) originalInstanced = capture->hooks.drawIndexedInstanced;
+-        if (instanced && (!indexed || !originalInstanced || !SupportsIndexedInstanced()))
++        const bool instancedStream = instanced && !indexed;
++        if (instancedStream && (!submitInstancedStream || !originalDraw || !SupportsRaster(false) || instances != 1 ||
++            firstInstance || base || !packageSelection || shaderSelection || temporaryScene || quarantined)) return false;
++        if (instanced && indexed && (!originalInstanced || !SupportsIndexedInstanced()))
+         { root.Message("UNKNOWN: authentic indexed-instanced trampoline/typed observer bridge unavailable; original call preserved"); return false; }
+-        if (!accepting || !commands || !executor || (instanced ? !originalInstanced : indexed ? !original : !originalDraw) ||
++        if (!accepting || !commands || !executor || (!instanced && (indexed ? !original : !originalDraw)) ||
+             c != capture->context.Get() || GetCurrentThreadId() != thread) return false;
+         HookCpuTiming::Scope timing(HookCpuTiming::Stage::MiRaster);
+         if (!selectedCount && !packageSelection) return false;
+@@ -4400,7 +4419,7 @@
+         snapshot.draw.instanced = instanced; snapshot.draw.instanceCount = instances; snapshot.draw.firstInstance = firstInstance;
+         // Stamp the authentic outer boundary once. Nested run/check/replacement
+         // commands keep this value even when they issue a different Draw kind.
+-        snapshot.draw.physicalCall = instanced ? PhysicalDrawCall::DrawIndexedInstanced :
++        snapshot.draw.physicalCall = instancedStream ? PhysicalDrawCall::DrawInstanced : instanced ? PhysicalDrawCall::DrawIndexedInstanced :
+             indexed ? PhysicalDrawCall::DrawIndexed : PhysicalDrawCall::Draw;
+         if (indexed) { snapshot.draw.firstIndex = first; snapshot.draw.indexCount = count; snapshot.draw.baseVertex = base; }
+         else { snapshot.draw.firstVertex = first; snapshot.draw.vertexCount = count; }
+@@ -4419,6 +4438,7 @@
+         ComPtr<ID3D11GeometryShader> gs;
+         ComPtr<ID3D11HullShader> hs; ComPtr<ID3D11DomainShader> ds;
+         c->VSGetShader(&vs, nullptr, nullptr); c->PSGetShader(&ps, nullptr, nullptr);
++        if (instancedStream && ps) return false;
+         const auto getShader = [&](ID3D11DeviceChild* shader, std::shared_ptr<const Shader>& coldOwner) {
+             const auto ordinary = FindGameTag<const Shader>(shader, ShaderTag);
+             if (ordinary) return ordinary->identity.generation == capture->generation ? ordinary : nullptr;
+@@ -4427,6 +4447,7 @@
+             return coldOwner = std::move(cold);
+         };
+         const auto vertex = getShader(vs.Get(), invocationColdVS);
++        if (instancedStream && (!vertex || !vertex->inputs.qualified || vertex->readsInstanceId)) return false;
+         const auto pixel = getShader(ps.Get(), invocationColdPS);
+         if (vertex) snapshot.vertexShader = vertex->identity;
+         if (pixel) snapshot.pixelShader = pixel->identity;
+@@ -4563,6 +4584,7 @@
+             }
+         }
+         bool trackMeshAttempt = false;
++        if (instancedStream && (observing || !streamProbe || meshRule == InvalidId)) return false;
+         const auto noteStream = [&](StreamAdmission step, const Dx11ExecutionResult* result = nullptr) {
+             if (!streamProbe) return;
+             constexpr std::array<std::string_view, static_cast<unsigned>(StreamAdmission::Count)> stages{
+@@ -4572,12 +4594,19 @@
+             if (trackMeshAttempt)
+                 for (const auto& output : capture->streamTargets) if (output)
+                     output->meshAttempt = {generation, meshFrame, invocation, meshRule, stages[stage]};
+-            const bool firstStage = ++streamAdmission[stage] == 1;
+-            if (meshRule != InvalidId ? !FirstMeshSample(meshRule, stage) : !firstStage) return;
++            if (instancedStream)
++            {
++                if (step != StreamAdmission::Submitted || std::exchange(reportedInstancedStream, true)) return;
++            }
++            else
++            {
++                const bool firstStage = ++streamAdmission[stage] == 1;
++                if (meshRule != InvalidId ? !FirstMeshSample(meshRule, stage) : !firstStage) return;
++            }
+             const auto geom = FindGameShader(gs.Get(), capture->generation);
+             const auto& position = snapshot.vertexIdentities[0];
+             const auto& blend = snapshot.vertexIdentities[1];
+-            LOG_INFO("MI stream producer: pid={} session={} vs={:016X} gs={:016X} first={} count={} vb0={:08X}/{} vb1={:08X}/{} stage={} execution={} prepare={} reason={} slot={} detail={} reader={} readerObject={} frame={} draw={} rule={}",
++            LOG_INFO("MI stream producer: pid={} session={} vs={:016X} gs={:016X} first={} count={} vb0={:08X}/{} vb1={:08X}/{} stage={} execution={} prepare={} reason={} slot={} detail={} reader={} readerObject={} frame={} draw={} rule={} outerDrawType={}",
+                 GetCurrentProcessId(), generation, vertex->identity.hash, geom ? geom->identity.hash : 0,
+                 first, count, position.upstreamHash, position.hashKnown, blend.upstreamHash, blend.hashKnown,
+                 stages[stage], result ? static_cast<unsigned>(result->error) : 0,
+@@ -4586,7 +4615,7 @@
+                 result ? result->failureSlot : UINT_MAX, result ? result->failureDetail : 0,
+                 result && vertexReaderRefusal ? vertexReaderRefusal : "none", result && vertexReaderRefusal ? vertexReaderObject : 0,
+                 meshFrame, invocation,
+-                meshRule != InvalidId ? plan->Programs()[meshRule].name : "unknown");
++                meshRule != InvalidId ? plan->Programs()[meshRule].name : "unknown", static_cast<unsigned>(snapshot.draw.physicalCall));
+         };
+         bool privateCompute = false;
+         if (observing)
+@@ -4617,6 +4646,8 @@
+         if (gs && (!geometry || !geometry->stream.qualified || !capture->streamCoverage))
+         { noteStream(StreamAdmission::StageContract); ++root.observation.unknown; root.Message("Unsupported: unknown GS/SO automatic-stage contract"); return SrmiFallback("geometry-stage"); }
+         trackMeshAttempt = streamProbe && meshRule != InvalidId && geometry && drawStreamGap == capture->streamBindingGap;
++        if (instancedStream && (!trackMeshAttempt || !gameLayout || gameLayout->failure || !geometry->stream.vertexPassthrough ||
++            geometry->stream.maxVertices != 1 || geometry->stream.instances != 1 || !geometry->stream.strides[0])) return false;
+         if (trackMeshAttempt)
+             for (const auto& output : capture->streamTargets) if (output)
+                 output->packageProducerSession = generation;
+@@ -4678,6 +4709,8 @@
+                     c->IAGetVertexBuffers(slot, 1, &buffer, &stride, &offset);
+                     const auto owner = FindGameResource(buffer.Get(), capture->generation);
+                     const auto seen = owner ? GameIdentity(*owner) : ResourceIdentity{};
++                    if (owner && owner->gpuBuffer)
++                        LOG_INFO("MI vertex proof: session={} frame={} draw={} object={} revision={} mapped={} resourceGap={} routeGap={} bindingGap={} effectiveOrdered={}", generation, meshFrame, invocation, owner->readObject, owner->gpuRevision, owner->Mapped(), owner->soGap, captureRouting.StreamGapEpoch(owner->soRouteSlot), capture->streamBindingGap, seen.gpuOrdered);
+                     LOG_INFO("MI indexed vertex read refused: session={} frame={} draw={} rule={} first={} count={} slot={} stride={} offset={} tracked={} object={} revision={} writerFrame={} writerRevision={} currentWrite={} unavailable={} missedWrite={} bindingStage={} streamCoverage={} gpuOrdered={} soBytes={}:{} packageWriterFrame={} packageWriterDraw={} packageWriterRev={} packageBytes={}:{} capturedInput={} contentKnown={} hashKnown={} usage={} bind={}",
+                         generation, meshFrame, invocation, plan->Programs()[meshRule].name, first, count, slot, stride, offset,
+                         bool(owner), owner ? owner->readObject : 0, owner ? owner->gpuRevision : 0,
+@@ -4869,6 +4902,7 @@
+             request.pipeline.geometryInputs = &geometry->inputs; request.pipeline.streamContract = &geometry->stream;
+         }
+         request.resources = this; request.owner = this; request.original = original; request.originalDraw = originalDraw; request.originalInstanced = originalInstanced;
++        request.submitInstancedStream = submitInstancedStream;
+         vertexReaderRefusal = nullptr;
+         if (!ColdInvocationCurrent()) return false;
+         const auto result = executor->Execute(request);
+@@ -5593,13 +5627,10 @@
+     CaptureRoute faultRoute;
+     try
+     {
+-        s.inputInbox.Publish(frame, owner, accepting, epoch, revision);
+-        // Menu/physical Present can run at 120-140 Hz on an async FG thread.
+-        // Never block that thread on ownerMutex (avoids 80ms+ stalls during
+-        // PreparePipelines and avoids triggering NoteStreamGap on the render thread).
++        if (!s.inputInbox.Publish(frame, owner, accepting, epoch, revision)) return;
+         std::unique_lock lock(s.ownerMutex, std::try_to_lock);
+         if (!lock.owns_lock()) return;
+-        if (!Enabled() || !s.active || s.loaded != contractRevision.load(std::memory_order_acquire)) return;
++        if (!Enabled() || !s.active || s.loaded != revision || revision != contractRevision.load(std::memory_order_acquire)) return;
+         faultRoute = captureRouting.Read();
+         ConsumeRasterReturn(s);
+         // No disk IO or GPU call here, even if a native PRE/POST spans the menu.
+@@ -6097,7 +6128,7 @@
+     auto& state = Store(); std::unique_lock lock(state.ownerMutex, std::try_to_lock);
+     if (lock.owns_lock() && captureRouting.Current(event) && state.active) state.active->PrepareStreamVertex(lock);
+ }
+-static void AdvanceStreamOutputs(Capture& c, UINT count, UINT instances, bool known) noexcept
++static void AdvanceStreamOutputs(Capture& c, UINT count, UINT instances, bool known, const char* api) noexcept
+ {
+     if (known && (!count || !instances)) return; // authentic zero-work draw writes nothing
+     if (c.streamBindingGap != captureRouting.StreamGapEpoch(c.routeSlot)) return;
+@@ -6128,11 +6159,13 @@
+         // a bounded producer. Never turn such output into an IA/SRV reader.
+         game->gpuOrdered = c.streamCoverage && fits;
+         if (game->gpuRevision == UINT64_MAX) c.Stop("gpu-resource-revision"); else ++game->gpuRevision;
++        if (game->meshWriter.session)
++            game->nativeStreamWrite = {game->gpuRevision, shader ? shader->identity.hash : 0, count, instances, fits, api};
+     }
+     if (c.invalidation == UINT64_MAX || c.vertexReadRevision == UINT64_MAX) c.Stop("stream-write-revision");
+     else { ++c.invalidation; ++c.vertexReadRevision; }
+ }
+-void StreamOutputDrawn(ID3D11DeviceContext* context, UINT count, UINT instances) noexcept
++void StreamOutputDrawn(ID3D11DeviceContext* context, UINT count, UINT instances, const char* api) noexcept
+ {
+     if (!Enabled() || !streamCaptureLive.load(std::memory_order_acquire)) return;
+     const auto event = ContextEvent(context); if (!event) return;
+@@ -6144,9 +6177,9 @@
+     if (context != c.context.Get() || (state.active && state.active->thread != GetCurrentThreadId()))
+     { captureRouting.Lose(event, CaptureLoss::StreamOwner); return; }
+     if (c.hooks.internal && c.hooks.internal(context)) return; // executor journals physical calls in its packet
+-    AdvanceStreamOutputs(c, count, instances, true);
+-}
+-void StreamOutputUnknownDraw(ID3D11DeviceContext* context) noexcept
++    AdvanceStreamOutputs(c, count, instances, true, api);
++}
++void StreamOutputUnknownDraw(ID3D11DeviceContext* context, const char* api) noexcept
+ {
+     if (!Enabled() || !streamCaptureLive.load(std::memory_order_acquire)) return;
+     const auto event = ContextEvent(context); if (!event) return;
+@@ -6157,7 +6190,7 @@
+     if (context != captured->context.Get() || (state.active && state.active->thread != GetCurrentThreadId()))
+     { captureRouting.Lose(event, CaptureLoss::StreamOwner); return; }
+     if (captured->hooks.internal && captured->hooks.internal(context)) return;
+-    AdvanceStreamOutputs(*captured, 0, 0, false);
++    AdvanceStreamOutputs(*captured, 0, 0, false, api);
+ }
+ void StreamOutputCleared(ID3D11DeviceContext* context) noexcept
+ {
+@@ -6540,7 +6573,7 @@
+     return true;
+ }
+ static Dx11VertexInputs ReflectVertexInputs(ID3D11ShaderReflection& reflection, const D3D11_SHADER_DESC& desc,
+-                                          const char*& failure, bool vertex = true) noexcept
++                                          const char*& failure, bool vertex = true, bool* readsInstanceId = nullptr) noexcept
+ {
+     Dx11VertexInputs out;
+     constexpr UINT cbSlots = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+@@ -6559,6 +6592,7 @@
+         if (input.SystemValueType == D3D_NAME_VERTEX_ID || input.SystemValueType == D3D_NAME_INSTANCE_ID)
+         {
+             if (input.ComponentType != D3D_REGISTER_COMPONENT_UINT32 || input.Mask != 1) return out;
++            if (readsInstanceId && input.SystemValueType == D3D_NAME_INSTANCE_ID) *readsInstanceId = true;
+         }
+         else if (input.SystemValueType != D3D_NAME_UNDEFINED) return out;
+     }
+@@ -6772,7 +6806,7 @@
+                 if (vertex)
+                 {
+                     owner->iniParameterSlotUnused = IniParameterSlotUnused(*reflection.Get(), desc);
+-                    owner->inputs = ReflectVertexInputs(*reflection.Get(), desc, owner->vertexInputFailure);
++                    owner->inputs = ReflectVertexInputs(*reflection.Get(), desc, owner->vertexInputFailure, true, &owner->readsInstanceId);
+                 }
+                 else
+                     owner->iniParameterSlotUnused = owner->pixelInputs.qualified &&
+@@ -8093,6 +8127,27 @@
+     if (s.nativePresentTicket || s.observedRaster) return false;
+     return s.active->Raster(c, count, first, base, true, nullptr, nullptr, true, instances, firstInstance, original, returned);
+ }
++bool TryDrawInstancedStream(ID3D11DeviceContext* c, UINT count, UINT instances, UINT first, UINT firstInstance,
++                            Dx11SubmitInstancedStream submit) noexcept
++{
++    if (!count || instances != 1 || firstInstance || !submit || !Enabled() ||
++        !streamCaptureLive.load(std::memory_order_acquire) || CurrentGame() != Game::Genshin) return false;
++    const auto event = captureRouting.Read();
++    if (!event || event.context != Pointer(c)) return false;
++    auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
++    if (!lock.owns_lock() || !captureRouting.Current(event)) return false;
++    if (captureRouting.Lost()) { LostCoverage(s); return false; }
++    if (!s.active || !s.capture || s.capture->opaque || s.capture->exhausted || !s.active->packageSelection) return false;
++    if (!s.capture->streamTargets[0]) return false;
++    if (c == s.capture->context.Get() && GetCurrentThreadId() != s.active->thread)
++    { captureRouting.Lose(event, CaptureLoss::RasterThread); LostCoverage(s); return false; }
++    D3D11_PRIMITIVE_TOPOLOGY topology{};
++    c->IAGetPrimitiveTopology(&topology);
++    if (topology != D3D11_PRIMITIVE_TOPOLOGY_POINTLIST) return false;
++    ConsumeRasterReturn(s);
++    if (s.nativePresentTicket || s.observedRaster) return false;
++    return s.active->Raster(c, count, first, 0, false, nullptr, nullptr, true, instances, firstInstance, nullptr, nullptr, submit);
++}
+ bool TryDraw(ID3D11DeviceContext* c, UINT count, UINT first, Dx11OriginalDraw original, RasterReturnScope* returned) noexcept
+ {
+     if (!Enabled()) return false; // before Store, lock, getters or plan queries
+--- a/OptiScaler/mods/gimi/GimiRuntime.h
++++ b/OptiScaler/mods/gimi/GimiRuntime.h
+@@ -92,8 +92,8 @@
+ void StreamOutputCoverage(ID3D11Device*, ID3D11DeviceContext*, bool) noexcept;
+ void PhysicalTailWriteCoverage(ID3D11Device*, ID3D11DeviceContext*, bool) noexcept;
+ void StreamOutputTargets(ID3D11DeviceContext*, UINT, ID3D11Buffer* const*, const UINT*) noexcept;
+-void StreamOutputDrawn(ID3D11DeviceContext*, UINT count, UINT instances = 1) noexcept;
+-void StreamOutputUnknownDraw(ID3D11DeviceContext*) noexcept;
++void StreamOutputDrawn(ID3D11DeviceContext*, UINT count, UINT instances, const char* api) noexcept;
++void StreamOutputUnknownDraw(ID3D11DeviceContext*, const char* api) noexcept;
+ void StreamOutputCleared(ID3D11DeviceContext*) noexcept;
+ void TextureCreated(ID3D11Device*, ID3D11Texture2D*, const D3D11_TEXTURE2D_DESC*,
+                     const D3D11_SUBRESOURCE_DATA*) noexcept;
+@@ -169,6 +169,8 @@
+ bool TryDrawIndexedInstanced(ID3D11DeviceContext*, UINT count, UINT instances, UINT first, INT base,
+                             UINT firstInstance, Dx11OriginalDrawIndexedInstanced, RasterReturnScope* = nullptr) noexcept;
+ bool TryDraw(ID3D11DeviceContext*, UINT vertexCount, UINT firstVertex, Dx11OriginalDraw original, RasterReturnScope* = nullptr) noexcept;
++bool TryDrawInstancedStream(ID3D11DeviceContext*, UINT count, UINT instances, UINT first, UINT firstInstance,
++                            Dx11SubmitInstancedStream) noexcept;
+ using Dx11OriginalDispatch = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT);
+ bool TryDispatch(ID3D11DeviceContext*, UINT, UINT, UINT, Dx11OriginalDispatch) noexcept;
+ void DispatchWrites(ID3D11DeviceContext*) noexcept;
+--- a/OptiScaler/resource_tracking/GenericDepth_Dx11.cpp
++++ b/OptiScaler/resource_tracking/GenericDepth_Dx11.cpp
+@@ -540,9 +540,10 @@
+ template<class Original>
+ bool PhysicalRaster(ID3D11DeviceContext* context,const DrawObservationDx11::Draw& draw,
+                     bool mi,bool scene,Original original,gimi::runtime::RasterReturnScope* returned=nullptr,
+-                    mi::textures::SlotMask explicitSlots={},const gimi::Dx11RasterCommand* guard=nullptr) noexcept
+-{
+-    const bool external=scene && (mi || !TrackingInternal());
++                    mi::textures::SlotMask explicitSlots={},const gimi::Dx11RasterCommand* guard=nullptr,
++                    bool nativeInsideMi=false) noexcept
++{
++    const bool external=scene && (mi || nativeInsideMi || !TrackingInternal());
+     const bool watched=external && context==g_context;
+     // Request selection has already finished. These are the only TAA scopes
+     // around this authentic operation; no TAA registry lock spans MI execution.
+@@ -564,7 +565,7 @@
+         if(observing){++rasterDiagnostics.observed;if(mi)++rasterDiagnostics.miObserved;}
+     } else if(mi && !scene)++rasterDiagnostics.miOverlay;
+     if(watched) {
+-        if(mi || taaPass.Capturing())SyncRasterBindings(context);
++        if(mi || nativeInsideMi || taaPass.Capturing())SyncRasterBindings(context);
+         g_core.OnDraw(reinterpret_cast<uint64_t>(context),draw.count,draw.instances);
+         native::lowlatency::OnFirstSubmit();
+         if(g_core.Active()){++rasterDiagnostics.depth;if(mi)++rasterDiagnostics.miDepth;}
+@@ -597,7 +598,7 @@
+     if (gimi::runtime::Enabled() && !TrackingInternal() && gimi::runtime::TryDraw(c,count,first,o_Draw.Forward,&returned))
+     {SyncRasterBindings(c);return;}
+     PhysicalRaster(c,{DrawObservationDx11::Kind::Draw,count,first},false,true,[&]() noexcept {o_Draw(c,count,first);},&returned);
+-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count);
++    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,1,"Draw");
+ }
+ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* c, UINT count, UINT first, INT base)
+ {
+@@ -605,13 +606,21 @@
+     if (gimi::runtime::Enabled() && !TrackingInternal() && gimi::runtime::TryDrawIndexed(c,count,first,base,o_DrawIndexed.Forward,&returned))
+     {SyncRasterBindings(c);return;}
+     PhysicalRaster(c,{DrawObservationDx11::Kind::Indexed,count,first,base},false,true,[&]() noexcept {o_DrawIndexed(c,count,first,base);},&returned);
+-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count);
++    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,1,"DrawIndexed");
+ }
+ void STDMETHODCALLTYPE hkDrawInstanced(ID3D11DeviceContext* c, UINT count, UINT instances, UINT first, UINT firstInstance)
+ {
++    if (gimi::runtime::Enabled() && !TrackingInternal() &&
++        gimi::runtime::TryDrawInstancedStream(c,count,instances,first,firstInstance,
++            [](ID3D11DeviceContext* context, UINT vertices, UINT number, UINT start, UINT startInstance) noexcept {
++                if (context != g_context || !t_modExecuting) return false;
++                return PhysicalRaster(context,{DrawObservationDx11::Kind::Instanced,vertices,start,0,number,startInstance},false,true,
++                    [&]() noexcept {o_DrawInstanced(context,vertices,number,start,startInstance);},nullptr,{},nullptr,true);
++            }))
++    {SyncRasterBindings(c);return;}
+     PhysicalRaster(c,{DrawObservationDx11::Kind::Instanced,count,first,0,instances,firstInstance},false,true,
+         [&]() noexcept {o_DrawInstanced(c,count,instances,first,firstInstance);});
+-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,instances);
++    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,instances,"DrawInstanced");
+ }
+ void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* c, UINT count, UINT instances, UINT first, INT base, UINT firstInstance)
+ {
+@@ -620,7 +629,7 @@
+     {SyncRasterBindings(c);return;}
+     PhysicalRaster(c,{DrawObservationDx11::Kind::IndexedInstanced,count,first,base,instances,firstInstance},false,true,
+         [&]() noexcept {o_DrawIndexedInstanced(c,count,instances,first,base,firstInstance);},&returned);
+-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,instances);
++    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputDrawn(c,count,instances,"DrawIndexedInstanced");
+ }
+ void STDMETHODCALLTYPE hkDrawAuto(ID3D11DeviceContext* c)
+ {
+@@ -630,7 +639,7 @@
+     taa::ConsumerScope consumer(c,{},Watched(c)&&!taaPass.Capturing());
+     mi::textures::DrawScope textures(c,o_TextureResources.Forward,Watched(c)&&!taaPass.Capturing()&&!consumer.Active());
+     o_DrawAuto(c); textures.Restore(); observed.Returned(); consumer.Returned(); taaPass.Returned();
+-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c);
++    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c,"DrawAuto");
+ }
+ void STDMETHODCALLTYPE hkDrawIndexedInstancedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset)
+ {
+@@ -640,7 +649,7 @@
+     taa::ConsumerScope consumer(c,{},Watched(c)&&!taaPass.Capturing());
+     mi::textures::DrawScope textures(c,o_TextureResources.Forward,Watched(c)&&!taaPass.Capturing()&&!consumer.Active());
+     o_DrawIndexedInstancedIndirect(c,args,offset); textures.Restore(); observed.Returned(); consumer.Returned(); taaPass.Returned();
+-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c);
++    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c,"DrawIndexedInstancedIndirect");
+ }
+ void STDMETHODCALLTYPE hkDrawInstancedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset)
+ {
+@@ -650,7 +659,7 @@
+     taa::ConsumerScope consumer(c,{},Watched(c)&&!taaPass.Capturing());
+     mi::textures::DrawScope textures(c,o_TextureResources.Forward,Watched(c)&&!taaPass.Capturing()&&!consumer.Active());
+     o_DrawInstancedIndirect(c,args,offset); textures.Restore(); observed.Returned(); consumer.Returned(); taaPass.Returned();
+-    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c);
++    if (gimi::runtime::Enabled() && !TrackingInternal()) gimi::runtime::StreamOutputUnknownDraw(c,"DrawInstancedIndirect");
+ }
+ void STDMETHODCALLTYPE hkDispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z)
+ {

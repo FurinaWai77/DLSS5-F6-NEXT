@@ -207,6 +207,53 @@ def no_duplicates(pairs):
     return result
 
 
+def read_export(path):
+    require(path.stat().st_size <= 64*1024*1024, "export exceeds 64 MiB bound")
+    raw = path.read_bytes()
+    return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=no_duplicates,
+                      parse_constant=lambda value: (_ for _ in ()).throw(ValueError("non-JSON number: " + value))), hashlib.sha256(raw).hexdigest()
+
+
+def analyze_aligned(directory, images_dir=None):
+    lanes = {}
+    reference = None
+    for index, name in enumerate(("source", "nr-model", "fg", "nr-history")):
+        document, digest = read_export(directory / (name + ".json"))
+        report = analyze(document)
+        frames = document["frames"]
+        require(all(f["stream"] == index for f in frames), name + " stream mismatch")
+        keys = ("context", "feature", "generation", "evaluateFrame", "inputDepth", "inputMotion")
+        raw_keys = []
+        for frame in frames:
+            raw = frame["stamp"].get("rawSource")
+            require(isinstance(raw, dict) and all(integer(raw.get(k)) and raw[k] for k in keys),
+                    name + " missing producer identity")
+            raw_keys.append(tuple(raw[k] for k in keys))
+        a, b = raw_keys
+        require(a[:3] == b[:3] and b[3] == a[3] + 1, name + " producer changed or evaluate gap")
+        identity = (document["identity"]["pid"], document["identity"]["diskDllSHA"], raw_keys)
+        if reference is None:
+            reference = identity
+        require(reference == identity, name + " belongs to different evaluates")
+        if name == "nr-history":
+            measurements = []
+            for frame in frames:
+                require(frame["contributionPresent"], "missing fresh/final comparison")
+                values = [v for v in frame["contribution"] if finite(v) and v >= 0]
+                measurements.append({"validPixels": len(values), "samplePixels": frame["width"] * frame["height"],
+                                     "changedPixels": sum(v > 1e-5 for v in values),
+                                     "meanAbsoluteChange": sum(values)/len(values) if values else None})
+            report["sceneContribution"] = measurements
+        report["inputSHA256"] = digest
+        lanes[name] = report
+    if images_dir:
+        for name, report in lanes.items():
+            document, digest = read_export(directory / (name + ".json"))
+            require(digest == report["inputSHA256"], "export changed during analysis")
+            report["images"] = write_images(document, images_dir / name)
+    return {"schema": "f6.aligned-guide-report.v1", "evaluates": [k[3] for k in reference[2]], "lanes": lanes}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
@@ -215,13 +262,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         require(not args.output or args.output.resolve() != args.input.resolve(), "cannot overwrite input export")
-        raw = args.input.read_bytes()
-        require(len(raw) <= 64*1024*1024, "export exceeds 64 MiB bound")
-        document = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=no_duplicates,
-                              parse_constant=lambda value: (_ for _ in ()).throw(ValueError("non-JSON number: " + value)))
-        report = analyze(document)
-        report["inputSHA256"] = hashlib.sha256(raw).hexdigest()
-        report["images"] = write_images(document, args.images_dir) if args.images_dir else []
+        if args.input.is_dir():
+            require(not args.output or args.output.resolve() not in
+                    {(args.input / (name + ".json")).resolve() for name in ("source","nr-model","fg","nr-history")},
+                    "cannot overwrite a lane export")
+            report = analyze_aligned(args.input, args.images_dir)
+        else:
+            document, digest = read_export(args.input)
+            report = analyze(document)
+            report["inputSHA256"] = digest
+            report["images"] = write_images(document, args.images_dir) if args.images_dir else []
         text = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)

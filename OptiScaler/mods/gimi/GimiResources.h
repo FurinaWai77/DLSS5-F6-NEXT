@@ -101,6 +101,12 @@ public:
     void ReleaseParameterPages(unsigned count) const noexcept
     { if (count) parameterPages_.fetch_sub(count, std::memory_order_relaxed); }
     bool Resolve(Binding binding, Dx11LeaseView& out) const noexcept;
+    Id SourceId(const Dx11LeaseView& view) const noexcept
+    {
+        Dx11LeaseView owned;
+        return view.binding.object && Resolve(view.binding, owned) && owned.buffer == view.buffer && owned.resource == view.resource ?
+            static_cast<Id>(view.binding.object - firstLease_) : InvalidId;
+    }
     bool Get(Id resource, Dx11LeaseView& out) const noexcept;
     bool Indices(const Dx11LeaseView&, DXGI_FORMAT, std::uint32_t offset,
                  std::uint32_t first, std::uint32_t count, IndexWindow&) const noexcept;

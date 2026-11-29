@@ -1,5 +1,6 @@
 #pragma once
 #include <runtime/SourceNrReceipt.h>
+#include <runtime/NrBridgeSourceBindings.h>
 #include <runtime/GuideCapture.h>
 
 #include "PassLimits.h"
@@ -92,7 +93,8 @@ void EvaluateAfterUpscale(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Paramete
 // caller still owns Execute, Signal, DX11 handoff and GPU retirement.
 source_colour::Result EvaluateSourceOutput(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* params,
                           ID3D12Resource* recordedOutput, ID3D12CommandQueue* queue,
-                          unsigned long long sourceOrdinal, bool rayReconstruction, UpscaleSource source);
+                          unsigned long long sourceOrdinal, bool rayReconstruction, UpscaleSource source,
+                          const source_colour::BridgeSourceBindings* bridgeBindings = nullptr);
 
 // Ordinary ZZZ NGX source-call receipt. Begin precedes the existing before-SR capture;
 // Complete receives the actual SR result. Zero is a no-op on every other game/route.
@@ -101,6 +103,9 @@ uint64_t BeginZzzFinishedPictureSource(ID3D12GraphicsCommandList* cmd, NVSDK_NGX
                                       UpscaleSource source);
 void CompleteZzzFinishedPictureSource(uint64_t attempt, ID3D12GraphicsCommandList* cmd,
                                      NVSDK_NGX_Parameter* params, UpscaleSource source, bool succeeded);
+void EvaluateZzzSourceOutput(uint64_t attempt, ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params,
+                             ID3D12Resource* output, UpscaleSource source, bool rayReconstruction,
+                             std::optional<D3D12_RESOURCE_STATES> outputState);
 
 // Runs the same pass over Color immediately before SR or RR+SR consumes it. The call is a no-op
 // unless RunBeforeSR is enabled. Color is returned in its original readable state.
@@ -147,6 +152,8 @@ void RetryAfterFailure();
 std::string FinishedPictureStatus();
 bool WaitForFinishedPicture();
 void FinishedPictureResetCommandList(ID3D12CommandList* cmd);
+uint64_t BeginExternalSrTiming(ID3D12Device* device, ID3D12GraphicsCommandList* list);
+void EndExternalSrTiming(ID3D12GraphicsCommandList* list, uint64_t generation);
 // The caller owns this list/allocator and has drained its actual submission
 // queue. Poll all remaining NR executions, then really Reset and close the old
 // executable generation before its owner destroys it. Failure retains owners.
@@ -167,7 +174,7 @@ bool CaptureFinishedPictureDx11Bridge(ID3D12GraphicsCommandList* cmd, ID3D12Comm
 void FinishedPictureDx11BridgeOutputHandoff(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* cmd);
 // orderedProducerQueue is covered by the wrapper's successful DX11->copy->present wait chain.
 FinishedPictureOutcome ApplyToFinishedPictureDx11Bridge(IDXGISwapChain* swapchain, ID3D12CommandQueue* queue,
-                                     ID3D12CommandQueue* orderedProducerQueue,
+                                     ID3D12CommandQueue* orderedProducerQueue, IDXGISwapChain* unmodifiedCopySource,
                                      GuideSourceMetadata::Ptr selectedSource = {});
 
 // Finished Picture while the game's own frame generation runs: the edit is applied to the
@@ -415,7 +422,8 @@ bool CaptureInProgress();
 
 // One current output. DX12 Present is supported with NR on/off; DX11 uses
 // the authenticated NR final-output seam. Vulkan is disabled for this feature.
-void RequestCurrentOutputCapture();
+enum class CurrentCaptureKind { Output, Stages, RegionBurst };
+void RequestCurrentOutputCapture(CurrentCaptureKind kind);
 struct CurrentOutputCaptureInfo
 {
     unsigned long long revision = 0;

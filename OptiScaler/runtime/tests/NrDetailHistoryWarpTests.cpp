@@ -8,10 +8,13 @@
 #endif
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <DirectXPackedVector.h>
 #include <wrl/client.h>
 #pragma warning(push)
 #pragma warning(disable : 4324) // Production constants occupy a 256-byte CB slot.
 #include <shaders/dlssnr/DlssNr_DetailReuseConstants.h>
+#include <shaders/dlssnr/DlssNr_GuideCoordinates.h>
+#include <shaders/dlssnr/DlssNr_NativeSpatialPack.h>
 #pragma warning(pop)
 #include <d3d11shader.h>
 #include <algorithm>
@@ -140,7 +143,8 @@ struct DispatchResult
 class Fixture
 {
 public:
-    explicit Fixture(const std::filesystem::path& overrideShader = {}, bool reconstructionOnly = false)
+    explicit Fixture(const std::filesystem::path& overrideShader = {}, bool reconstructionOnly = false,
+                     bool cameraFit = false, bool spatialGuides = false)
     {
         D3D_FEATURE_LEVEL level {};
         RequireHr(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
@@ -152,14 +156,19 @@ public:
         // shader from it so running the executable does not depend on cwd.
         const auto shaderPath = overrideShader.empty() ?
             std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
-                "shaders/dlssnr/precompile/dlssnr_detail_history_test.hlsl" : overrideShader;
+                (spatialGuides ? "shaders/dlssnr/precompile/dlssnr_spatial.hlsl" :
+                 cameraFit ? "shaders/dlssnr/precompile/dlssnr_camera_fit.hlsl" : "shaders/dlssnr/precompile/dlssnr_detail_history_test.hlsl") : overrideShader;
         std::cout << "Compiling production HLSL once: " << shaderPath << std::endl;
         // Compile each production algorithm separately; FXC has pathological
         // optimization cost on the combined entrypoint. Full DXIL O3 routing
         // is exercised separately by the physical-GPU runtime fixture.
         ComPtr<ID3DBlob> code, errors;
-        const auto result = D3DCompileFromFile(shaderPath.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                             reconstructionOnly ? "ReconstructionTestMain" : "HistoryTestMain", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+        const D3D_SHADER_MACRO spatialMacros[] {{"SPATIAL_GUIDES", "1"}, {nullptr, nullptr}};
+        const auto result = D3DCompileFromFile(shaderPath.c_str(), spatialGuides ? spatialMacros : nullptr,
+                                             D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                             spatialGuides ? "CSMain" : cameraFit ? "CameraFitMain" :
+                                             reconstructionOnly ? "ReconstructionTestMain" : "HistoryTestMain",
+                                             "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
         if (errors)
             std::cerr.write(static_cast<const char*>(errors->GetBufferPointer()),
                             static_cast<std::streamsize>(errors->GetBufferSize()));
@@ -179,7 +188,7 @@ public:
             {"reconstructionSpatial",244}, {"reconstructionResponse",248},
             {"reconstructionFinalStabilityMix",252}
         }};
-        for (const auto& [name, offset] : offsets)
+        if (!spatialGuides) for (const auto& [name, offset] : offsets)
         {
             D3D11_SHADER_VARIABLE_DESC variable {};
             RequireHr(cb->GetVariableByName(name)->GetDesc(&variable), "Reflect feedback constant");
@@ -198,6 +207,20 @@ public:
 
     DispatchResult Run(const Inputs& inputs, const Constants& constants, bool productionFormats=false)
     {
+        return RunDispatch(inputs, constants, constants.WorkWidth, constants.WorkHeight, productionFormats,
+                           constants.Reconstruction == 2, false);
+    }
+
+    DispatchResult RunSpatial(const Inputs& inputs, const DlssNr::Spatial::Constants& constants)
+    {
+        return RunDispatch(inputs, constants, constants.width, constants.height, false, false, true);
+    }
+
+private:
+    template<class DispatchConstants>
+    DispatchResult RunDispatch(const Inputs& inputs, const DispatchConstants& constants, UINT width, UINT height,
+                               bool productionFormats, bool feedbackVisibility, bool spatialGuides)
+    {
         std::array<ComPtr<ID3D11Texture2D>, std::tuple_size_v<Inputs>> textures;
         std::array<ComPtr<ID3D11ShaderResourceView>, std::tuple_size_v<Inputs>> views;
         std::array<ID3D11ShaderResourceView*, std::tuple_size_v<Inputs>> rawViews {};
@@ -215,16 +238,18 @@ public:
             rawViews[i] = views[i].Get();
         }
 
-        auto desc = TextureDesc(constants.WorkWidth, constants.WorkHeight);
+        auto desc = TextureDesc(width, height);
         desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
         std::array<ComPtr<ID3D11Texture2D>, 5> outputs;
         std::array<ComPtr<ID3D11UnorderedAccessView>, 5> uavs;
         std::array<ID3D11UnorderedAccessView*, 5> rawUavs {};
         const float clear[4] {};
-        for (size_t i = 0; i < outputs.size(); ++i)
+        const UINT outputCount = spatialGuides ? 2 : static_cast<UINT>(outputs.size());
+        for (UINT i = 0; i < outputCount; ++i)
         {
-            desc.Format = productionFormats && i != 2 && i != 4 && !(i == 3 && constants.Reconstruction == 2)
-                ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT;
+            desc.Format = spatialGuides ? (i == 0 ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R32G32_FLOAT) :
+                productionFormats && i != 2 && i != 4 && !(i == 3 && feedbackVisibility)
+                    ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT;
             RequireHr(device->CreateTexture2D(&desc, nullptr, &outputs[i]), "Create output texture");
             RequireHr(device->CreateUnorderedAccessView(outputs[i].Get(), nullptr, &uavs[i]), "Create output UAV");
             context->ClearUnorderedAccessViewFloat(uavs[i].Get(), clear);
@@ -244,20 +269,22 @@ public:
         context->CSSetConstantBuffers(0, 1, &rawBuffer);
         context->CSSetSamplers(0, 1, &rawSampler);
         context->CSSetShaderResources(0, static_cast<UINT>(rawViews.size()), rawViews.data());
-        context->CSSetUnorderedAccessViews(0, static_cast<UINT>(rawUavs.size()), rawUavs.data(), nullptr);
-        context->Dispatch((constants.WorkWidth + 7) / 8, (constants.WorkHeight + 7) / 8, 1);
+        context->CSSetUnorderedAccessViews(0, outputCount, rawUavs.data(), nullptr);
+        context->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
         context->ClearState();
 
         DispatchResult result;
         result.primary = Readback(outputs[0].Get());
         result.secondary = Readback(outputs[1].Get());
-        result.birthContext = Readback(outputs[2].Get());
-        result.stability = Readback(outputs[3].Get());
-        result.adjacentRaw = Readback(outputs[4].Get());
+        if (!spatialGuides)
+        {
+            result.birthContext = Readback(outputs[2].Get());
+            result.stability = Readback(outputs[3].Get());
+            result.adjacentRaw = Readback(outputs[4].Get());
+        }
         return result;
     }
 
-private:
     static D3D11_TEXTURE2D_DESC TextureDesc(UINT width, UINT height)
     {
         D3D11_TEXTURE2D_DESC desc {};
@@ -304,6 +331,13 @@ private:
                     }
                     result.At(x,y)={decoded[0],decoded[1],decoded[2],decoded[3]};
                 }
+            }
+            else if (desc.Format == DXGI_FORMAT_R32_FLOAT || desc.Format == DXGI_FORMAT_R32G32_FLOAT)
+            {
+                const unsigned channels = desc.Format == DXGI_FORMAT_R32_FLOAT ? 1 : 2;
+                const auto* values = reinterpret_cast<const float*>(row);
+                for (UINT x = 0; x < desc.Width; ++x)
+                    result.At(x, y) = {values[x * channels], channels == 2 ? values[x * channels + 1] : 0.f};
             }
             else std::memcpy(result.pixels.data()+static_cast<size_t>(y)*desc.Width,row,
                              static_cast<size_t>(desc.Width)*sizeof(Pixel));
@@ -1711,6 +1745,159 @@ void TestTaaLowResolutionModelGuides(Fixture& gpu, Checks& checks)
             "0.6 TAA model keeps current source DeviceZ and its independent jitter address phase");
     }
 }
+
+void TestGuideOrientation(Fixture& sceneGpu, Fixture& spatialGpu, Checks& checks)
+{
+    namespace Coordinates = DlssNr::GuideCoordinates;
+    constexpr DlssNr::GuideRegions regions {{1, 2, 8, 4}, {3, 1, kWidth, kHeight}};
+    auto scene = FeedbackConstants();
+    scene.Mode = DlssNrDetailReuse_PrepareSceneGuides;
+    scene.DepthBaseX = regions.depth.x; scene.DepthBaseY = regions.depth.y;
+    scene.DepthWidth = regions.depth.width; scene.DepthHeight = regions.depth.height;
+    scene.MotionBaseX = regions.motion.x; scene.MotionBaseY = regions.motion.y;
+    scene.MotionWidth = scene.ScenePictureWidth = kWidth;
+    scene.MotionHeight = scene.ScenePictureHeight = kHeight;
+    scene.MvScaleX = 2; scene.MvScaleY = -3;
+    auto inputs = FlatInputs();
+    inputs[3] = Image({64, 64}, kWidth + 5, kHeight + 3);
+    inputs[4] = Image({-1}, 12, 10);
+    for (UINT row = 0; row < scene.MotionHeight; ++row)
+        for (UINT column = 0; column < scene.MotionWidth; ++column)
+            inputs[3].At(column + scene.MotionBaseX, row + scene.MotionBaseY) =
+                {float(column + 1) / 8, -float(row + 5) / 2};
+    for (UINT row = 0; row < scene.DepthHeight; ++row)
+        for (UINT column = 0; column < scene.DepthWidth; ++column)
+            inputs[4].At(column + scene.DepthBaseX, row + scene.DepthBaseY) =
+                {.125f + float(row * scene.DepthWidth + column) / 64};
+
+    Inputs spatialInputs{};
+    spatialInputs[1] = inputs[4]; spatialInputs[2] = inputs[3];
+    for (unsigned settings = 0; settings < 8; ++settings)
+    {
+        const bool depthRows = (settings & 1u) != 0, motionRows = (settings & 2u) != 0;
+        const bool negateY = (settings & 4u) != 0;
+        const auto native = Coordinates::Resolve(depthRows, motionRows, negateY, true, false, false);
+        const auto extracted = spatialGpu.RunSpatial(spatialInputs,
+            DlssNr::Spatial::NormalizeGuides(regions, native.depthRowsFlip, native.motionRowsFlip));
+        scene.SceneGuideFlags = native.key;
+        for (const bool reversedZ : {false, true})
+        {
+            scene.DepthInverted = reversedZ;
+            const auto prepared = sceneGpu.Run(inputs, scene);
+            for (UINT row = 0; row < kHeight; ++row)
+                for (UINT column = 0; column < kWidth; ++column)
+                {
+                    const UINT depthY = depthRows ? scene.DepthHeight - 1 - row / 2 : row / 2;
+                    const UINT motionY = motionRows ? kHeight - 1 - row : row;
+                    const auto depth = inputs[4].At(column / 2 + scene.DepthBaseX, depthY + scene.DepthBaseY);
+                    const auto motion = inputs[3].At(column + scene.MotionBaseX, motionY + scene.MotionBaseY);
+                    checks.PixelEquals(extracted.primary.At(column / 2, row / 2), depth,
+                        "raw row extraction preserves DeviceZ, including reversed-Z input");
+                    checks.PixelEquals(extracted.secondary.At(column, row), motion,
+                        "raw row extraction preserves MV XY units and sign");
+                    checks.PixelEquals(prepared.secondary.At(column, row), depth,
+                        "scene guide model DeviceZ stays raw under either depth convention");
+                    checks.PixelEquals(prepared.primary.At(column, row),
+                        {motion.r * 2, motion.g * (negateY ? 3.f : -3.f), reversedZ ? depth.r : 1.f - depth.r, 1},
+                        "scene guide history flips each row once, negates only MV Y, and preserves near/far");
+                }
+        }
+    }
+
+    const auto picture = Coordinates::Resolve(true, true, true, true, true, false);
+    const auto pictureGuides = spatialGpu.RunSpatial(spatialInputs,
+        DlssNr::Spatial::NormalizeGuides(regions, picture.depthRowsFlip, picture.motionRowsFlip));
+    checks.PixelEquals(pictureGuides.primary.At(1, 0), inputs[4].At(1 + scene.DepthBaseX, 3 + scene.DepthBaseY),
+        "native scene depth may still need row extraction when paired with finished-picture motion");
+    checks.PixelEquals(pictureGuides.secondary.At(1, 0), inputs[3].At(1 + scene.MotionBaseX, scene.MotionBaseY),
+        "finished-picture motion bypasses native MV row and sign overrides");
+
+    scene.SceneGuideFlags = Coordinates::Resolve(true, true, true, true, false, false).key | 8u;
+    scene.DepthInverted = 1;
+    inputs[2] = Image{};
+    inputs[5] = Image{};
+    for (UINT row = 0; row < kHeight; ++row)
+        for (UINT column = 0; column < kWidth; ++column)
+        {
+            const auto motion = inputs[3].At(column + scene.MotionBaseX, kHeight - 1 - row + scene.MotionBaseY);
+            inputs[5].At(column, row) = {motion.r * 2, motion.g * 3};
+        }
+    const auto conditionallySupported = sceneGpu.Run(inputs, scene);
+    checks.Expect(Near(conditionallySupported.primary.At(1, 0).a, 1) &&
+        Near(conditionallySupported.primary.At(1, kHeight - 1).a, 1),
+        "conditioned native MV matches independently sampled unflipped finished-picture flow");
+    inputs[5].At(1, 0).g *= -1;
+    const auto flowDisagreement = sceneGpu.Run(inputs, scene);
+    checks.Expect(Near(flowDisagreement.primary.At(1, 0).a, 0) &&
+        Near(flowDisagreement.primary.At(1, kHeight - 1).a, 1),
+        "a final-picture sign error rejects only the disagreeing sample rather than flipping it with native MV");
+}
+
+void TestSpatialNativeSceneGuides(Fixture& gpu, Checks& checks)
+{
+    namespace Spatial = DlssNr::Spatial;
+    Spatial::Settings settings{};
+    settings.enabled = true;
+    settings.centerX = settings.centerY = 70.f;
+    settings.workX = settings.workY = 80.f;
+    const auto layout = Spatial::Build(settings, 320, 200, .79f);
+    checks.Expect(layout.active, "native scene fixture uses a nonlinear packed layout");
+    constexpr UINT renderWidth = 192, renderHeight = 120;
+    const DlssNr::GuideRegions regions {{2, 4, renderWidth, renderHeight}, {7, 3, renderWidth, renderHeight}};
+    Inputs inputs{};
+    inputs[1] = Image({-.1f}, renderWidth + 5, renderHeight + 7);
+    inputs[2] = Image({50.f, 50.f}, renderWidth + 9, renderHeight + 5);
+    for (UINT sourceY = 0; sourceY < renderHeight; ++sourceY)
+        for (UINT sourceX = 0; sourceX < renderWidth; ++sourceX)
+        {
+            inputs[1].At(sourceX + regions.depth.x, sourceY + regions.depth.y) =
+                {.25f + float(sourceY * renderWidth + sourceX) / 65536.f};
+            inputs[2].At(sourceX + regions.motion.x, sourceY + regions.motion.y) =
+                {.09375f + float(sourceY % 3) / 256.f, -.0625f - float(sourceX % 5) / 256.f};
+        }
+    const auto legacy = gpu.RunSpatial(inputs, Spatial::MakeConstants(layout, 101, regions, renderWidth, renderHeight));
+    const auto corrected = gpu.RunSpatial(inputs, Spatial::NativeSceneGuidePack(layout, regions, renderWidth, renderHeight,
+                                                                             .5f / renderWidth, -.5f / renderHeight));
+    const auto unitsOnly = gpu.RunSpatial(inputs, Spatial::NativeSceneGuidePack(layout, regions, renderWidth, renderHeight, 0.f, 0.f));
+    const auto sample = [](float pixel, const pw::Axis& axis, UINT renderSize, float jitter) {
+        return UINT(std::clamp(int(std::floor(pixel / axis.nativeExtent * renderSize + jitter)), 0, int(renderSize) - 1));
+    };
+    unsigned phaseChangedPixels = 0, crossingPixels = 0;
+    for (const UINT row : {2u, 17u, layout.modelH / 2u, layout.modelH - 2u})
+        for (const UINT column : {2u, 17u, layout.modelW / 2u, layout.modelW - 2u})
+        {
+            const float nativeX = pw::Unpack(column + .5f, layout.warp.x);
+            const float nativeY = pw::Unpack(row + .5f, layout.warp.y);
+            const UINT shiftedX = sample(nativeX, layout.warp.x, renderWidth, .5f);
+            const UINT shiftedY = sample(nativeY, layout.warp.y, renderHeight, -.5f);
+            const UINT sourceX = sample(nativeX, layout.warp.x, renderWidth, 0.f);
+            const UINT sourceY = sample(nativeY, layout.warp.y, renderHeight, 0.f);
+            phaseChangedPixels += (shiftedX != sourceX || shiftedY != sourceY);
+            checks.PixelEquals(corrected.primary.At(column, row),
+                inputs[1].At(shiftedX + regions.depth.x, shiftedY + regions.depth.y),
+                "packed model DeviceZ point-load uses current jitter and depth subrect");
+            checks.PixelEquals(unitsOnly.primary.At(column, row), legacy.primary.At(column, row),
+                "motion unit conversion alone does not alter depth sampling");
+            const auto verifyMotion = [&](const DispatchResult& result, UINT motionX, UINT motionY,
+                                          float extentX, float extentY, const char* name) {
+                const auto raw = inputs[2].At(motionX + regions.motion.x, motionY + regions.motion.y);
+                const auto warped = result.secondary.At(column, row);
+                const float expectedX = pw::Pack(nativeX + raw.r * extentX, layout.warp.x) - pw::Pack(nativeX, layout.warp.x);
+                const float expectedY = pw::Pack(nativeY + raw.g * extentY, layout.warp.y) - pw::Pack(nativeY, layout.warp.y);
+                checks.Expect(std::abs(warped.r - expectedX) < 0.0003f && std::abs(warped.g - expectedY) < 0.0003f, name);
+            };
+            verifyMotion(corrected, shiftedX, shiftedY, 320.f, 200.f, "phase-shifted native MV packs both display-coordinate endpoints");
+            verifyMotion(unitsOnly, sourceX, sourceY, 320.f, 200.f, "raw motion unit conversion is independent of current jitter");
+            verifyMotion(legacy, sourceX, sourceY, renderWidth, renderHeight, "legacy packing keeps explicitly passed scale and phase zero");
+            const auto rawMotion = inputs[2].At(shiftedX + regions.motion.x, shiftedY + regions.motion.y);
+            const float centerStart = layout.centerBounds.left * 320.f;
+            const float centerEnd = layout.centerBounds.right * 320.f;
+            crossingPixels += (nativeX < centerStart && nativeX + rawMotion.r * 320.f >= centerStart) ||
+                              (nativeX < centerEnd && nativeX + rawMotion.r * 320.f >= centerEnd);
+        }
+    checks.Expect(phaseChangedPixels > 0, "fixture crosses source texel boundaries after jitter");
+    checks.Expect(crossingPixels > 0, "fixture crosses a nonlinear pack boundary using the corrected motion endpoints");
+}
 #include "NrReconstructionWarpCases.inl"
 #include "NrIlluminationWarpCases.inl"
 } // namespace
@@ -1719,6 +1906,55 @@ int main(int argc, char** argv)
 {
     try
     {
+        if (argc == 2 && std::string(argv[1]) == "--guide-orientation")
+        {
+            Checks checks;
+            Fixture guideGpu, spatialGpu({}, false, false, true);
+            TestGuideOrientation(guideGpu, spatialGpu, checks);
+            return checks.Finish();
+        }
+        if (argc == 2 && std::string(argv[1]) == "--spatial-native-guides")
+        {
+            Checks checks;
+            Fixture spatialGpu({}, false, false, true);
+            TestSpatialNativeSceneGuides(spatialGpu, checks);
+            return checks.Finish();
+        }
+        if (argc==2 && std::string(argv[1])=="--camera-samples")
+        {
+            Fixture fitter({},false,true); unsigned frame; unsigned count=0;
+            while(std::cin>>frame)
+            {
+                auto cfg=ReconstructionConstants();cfg.WorkWidth=4;cfg.WorkHeight=1;
+                cfg.MotionWidth=cfg.DepthWidth=1536;cfg.MotionHeight=cfg.DepthHeight=960;
+                cfg.ScenePictureWidth=2560;cfg.ScenePictureHeight=1600;cfg.MvScaleX=1536;cfg.MvScaleY=960;cfg.DepthInverted=1;
+                auto inputs=FlatInputs(); inputs[4]=Image({},1536,960);inputs[5]=Image({},1536,960);
+                for(unsigned row=0;row<96;++row)for(unsigned col=0;col<16;++col)
+                {
+                    float depth,horizontal,vertical;if(!(std::cin>>depth>>horizontal>>vertical))return 2;
+                    inputs[5].At(col*96+48,row*10+5).r=depth;
+                    inputs[4].At(col*96+48,row*10+5)={horizontal/2560,vertical/1600,0,0};
+                }
+                const auto fitted=fitter.Run(inputs,cfg).primary;
+                std::cout<<"camera-samples frame="<<frame<<" norm="<<fitted.At(3,0).r<<std::endl;
+                if(!(fitted.At(3,0).r>0)) return 1;
+                ++count;
+            }
+            return count ? 0 : 2;
+        }
+        if (argc==2 && std::string(argv[1])=="--mixed-camera")
+        {
+            Fixture reconstruction({},true); Checks checks;
+            TestMixedCameraFit(reconstruction,checks);
+            return checks.Finish();
+        }
+        if ((argc == 2 || argc == 3) && std::string(argv[1]) == "--quantized-camera")
+        {
+            Fixture reconstruction(argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{}, true);
+            Checks checks;
+            TestQuantizedCameraTurn(reconstruction, checks);
+            return checks.Finish();
+        }
         if ((argc == 2 || argc == 3) && std::string(argv[1]) == "--turn-brightness")
         {
             Fixture reconstruction(argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{}, true);
@@ -1788,11 +2024,16 @@ int main(int argc, char** argv)
         TestEmptyResidualChannel(gpu,checks);
         TestModelGuidePhase(gpu,checks);
         TestTaaLowResolutionModelGuides(gpu,checks);
+        Fixture spatialGuides({}, false, false, true);
+        TestGuideOrientation(gpu, spatialGuides, checks);
+        TestSpatialNativeSceneGuides(spatialGuides, checks);
         Fixture reconstruction({}, true);
         TestReconstruction(reconstruction,checks);
         TestIllumination(reconstruction,checks);
         TestCompactSceneLight(reconstruction,checks);
-    TestCompactCameraChanges(reconstruction,checks);
+        TestCompactCameraChanges(reconstruction,checks);
+        TestQuantizedCameraTurn(reconstruction,checks);
+        TestMixedCameraFit(reconstruction,checks);
         return checks.Finish();
     }
     catch (const std::exception& error)

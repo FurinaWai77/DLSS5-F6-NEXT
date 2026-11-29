@@ -3,7 +3,8 @@
 param(
     [string]$DevCmd = 'D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat',
     [string]$Python = 'D:/APPS/conda/python.exe',
-    [string]$BaselineShader = ''
+    [string]$BaselineShader = '',
+    [switch]$SdrFootprintTrial
 )
 
 # Standalone test executable only. Compile production HLSL in WARP memory;
@@ -27,6 +28,11 @@ foreach ($path in @($DevCmd, $exe, $source, $object, $include, $sdk)) {
 $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /utf-8 /std:c++20 /EHsc /W4 /WX /O2 /I"{1}" /Fe:"{2}" /Fo:"{3}" "{4}" /I"{5}" /I"{6}" /link d3d11.lib d3dcompiler.lib' -f $DevCmd,$include,$exe,$object,$source,$sdk,(Join-Path $root 'build/common-core-tests')
 & cmd.exe /d /s /c $command
 if ($LASTEXITCODE -ne 0) { throw "Look WARP fixture compile failed: $LASTEXITCODE" }
+if ($SdrFootprintTrial) {
+    & $exe --sdr-footprint-trial | Tee-Object -FilePath (Join-Path $out 'sdr-footprint-trial.log')
+    if ($LASTEXITCODE -ne 0) { throw "SDR footprint WARP trial failed: $LASTEXITCODE" }
+    exit 0
+}
 $arguments = @()
 if ($BaselineShader) { $arguments += [IO.Path]::GetFullPath($BaselineShader) }
 & $exe @arguments | Tee-Object -FilePath (Join-Path $out 'warp.log')

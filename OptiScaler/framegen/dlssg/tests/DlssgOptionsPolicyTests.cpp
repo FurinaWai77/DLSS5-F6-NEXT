@@ -2,6 +2,7 @@
 // types; only submission callbacks are fake. No SDK library/device is loaded.
 // Lead can compile with C++20 /EHsc /W4 /WX and external/streamline on the include path.
 #include "../DlssgOptionsPolicy.h"
+#include <framegen/DlssgStateSample.h>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -19,6 +20,117 @@ void Check(bool value, int line)
     if (!value) { std::fprintf(stderr, "contract failed at line %d\n", line); std::abort(); }
 }
 #define CHECK(value) Check(static_cast<bool>(value), __LINE__)
+
+void RunningOptionsPreserveOnlyObservedOutput()
+{
+    using namespace framegen;
+    DlssgStateQueries queries;
+    OutputCounterOptions accepted;
+    DlssgStateSample sample;
+    sl::DLSSGOptions options;
+    options.mode = sl::DLSSGMode::eOn;
+    options.numFramesToGenerate = 5;
+    constexpr uintptr_t getApi = 0x1234, setApi = 0x5678;
+    constexpr uint32_t viewport = 3;
+    uint64_t nowNs = 1;
+    unsigned setCalls = 0, getCalls = 0;
+    auto submit = [&](uintptr_t api, uint32_t id, bool success = true) {
+        return queries.SubmitOptions([&] { return accepted.Begin(api, id, options); }, [&] {
+            ++setCalls;
+            if (success) accepted.Acknowledge(api, id, options);
+            return success;
+        });
+    };
+    auto query = [&](uint32_t frames, uint32_t status = 0, uintptr_t api = 0) {
+        nowNs += 50'000'000;
+        CHECK(queries.Query(api ? api : getApi, viewport, DlssgStateQueryReason::Provider, sample, [&](auto& value) {
+            ++getCalls;
+            value.succeeded = true;
+            value.actuallyPresented = frames;
+            value.status = status;
+        }, [&] { return nowNs; }));
+    };
+    auto checkReset = [&] {
+        CHECK(queries.Read(getApi, viewport, sample) && !sample.outputRate.known);
+        query(7);
+        CHECK(!sample.counterIntervalKnown && !sample.outputRate.known);
+    };
+    auto fill = [&] {
+        for (unsigned index = 0; index < 5; ++index) { CHECK(submit(setApi, viewport)); query(index); }
+        CHECK(sample.outputRate.known && sample.outputRate.frames == 10 && sample.outputRate.hz == 40.0);
+    };
+
+    CHECK(submit(setApi, viewport));
+    query(200);
+    CHECK(!sample.counterIntervalKnown);
+    fill();
+    CHECK(setCalls == 6 && getCalls == 6);
+    CHECK(submit(setApi, viewport, false));
+    checkReset();
+    CHECK(submit(setApi, viewport));
+    query(7);
+    CHECK(!sample.counterIntervalKnown);
+    fill();
+    ++options.colorWidth;
+    CHECK(submit(setApi, viewport));
+    checkReset();
+    fill();
+    options.flags = sl::DLSSGFlags::eShowOnlyInterpolatedFrame;
+    CHECK(submit(setApi, viewport));
+    checkReset();
+    fill();
+    CHECK(submit(setApi + 1, viewport));
+    checkReset();
+    CHECK(submit(setApi, viewport));
+    query(7);
+    fill();
+    CHECK(submit(setApi, viewport + 1));
+    checkReset();
+    CHECK(submit(setApi, viewport));
+    query(7);
+    fill();
+    options.structVersion = sl::kStructVersion4;
+    CHECK(submit(setApi, viewport));
+    checkReset();
+    CHECK(submit(setApi, viewport));
+    query(7);
+    CHECK(!sample.counterIntervalKnown);
+    options.structVersion = sl::kStructVersion5;
+    CHECK(submit(setApi, viewport));
+    query(7);
+    fill();
+    bool threw = false;
+    try {
+        queries.SubmitOptions([&] { return accepted.Begin(setApi, viewport, options); },
+                              []() -> bool { throw std::runtime_error("vendor"); });
+    }
+    catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw);
+    checkReset();
+    CHECK(submit(setApi, viewport));
+    query(7);
+    fill();
+    options.mode = sl::DLSSGMode::eOff;
+    CHECK(submit(setApi, viewport));
+    checkReset();
+    options.mode = sl::DLSSGMode::eOn;
+    CHECK(submit(setApi, viewport));
+    query(7);
+    fill();
+    query(125, 1);
+    CHECK(!sample.counterIntervalKnown && !sample.outputRate.known);
+    query(125);
+    CHECK(!sample.counterIntervalKnown && !sample.outputRate.known);
+    fill();
+    CHECK(submit(setApi, viewport));
+    query(125, 0, getApi + 1);
+    CHECK(!sample.counterIntervalKnown && !sample.outputRate.known);
+    CHECK(queries.Read(getApi, viewport, sample) && !sample.outputRate.known);
+    CHECK(submit(setApi, viewport));
+    query(125);
+    CHECK(!sample.counterIntervalKnown && !sample.outputRate.known);
+    fill();
+}
 
 ProviderOwner Owner()
 {
@@ -190,6 +302,11 @@ void StarRailPauseClearsSixfoldOptions()
     CHECK(paused.dynamicTargetFrameRate == 0);
     CHECK(paused.numBackBuffers == running.numBackBuffers);
     CHECK(running.numFramesToGenerate == 5);
+    running.flags |= sl::DLSSGFlags::eEnableFullscreenMenuDetection;
+    const auto release = StarRailReleasePauseOptions(running);
+    CHECK(!Running(release));
+    CHECK(!(release.flags & sl::DLSSGFlags::eEnableFullscreenMenuDetection));
+    CHECK(!(release.flags & sl::DLSSGFlags::eRetainResourcesWhenOff));
 }
 
 void FgOnlyInvalidationPreservesReflexScopeAndKeepalive()
@@ -816,6 +933,7 @@ void ProviderReflexUsesQualifiedSdkDefaults()
 
 int main()
 {
+    RunningOptionsPreserveOnlyObservedOutput();
     SuccessfulAcknowledgementIsReusedAcrossSlots();
     UnownedSdkRequiresARealCallEverySource();
     SixfoldSourcesReuseOptionsButFreshGapRecoveryReallyReenables();

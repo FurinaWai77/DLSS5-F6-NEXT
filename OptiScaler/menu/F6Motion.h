@@ -16,7 +16,6 @@ namespace F6Motion
 inline constexpr float kTabGlideSpeed = 18.0f;
 inline constexpr float kToggleSpeed = 20.0f;
 inline constexpr float kHoverSpeed = 16.0f;
-inline constexpr float kPageFadeSpeed = 14.0f;
 inline constexpr float kSnapEpsilon = 0.002f;
 
 inline float ClampedDeltaTime()

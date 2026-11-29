@@ -15,6 +15,20 @@ static_assert(DetailReuse::kEncodedContractBytes == offsetof(DlssNrConstants, Lo
 using Recording = DlssNrGpuLifetime::HistoryRecord<Key>;
 using Clock = std::chrono::steady_clock;
 
+constexpr uint32_t GenshinSourceVisibility = 8192u;
+bool UseGenshinSourceVisibility(const Frame& frame)
+{
+    return !frame.legacyGenshinScene && frame.cameraFitDepth && frame.orderedNativeQueue && frame.info && frame.info->SourceOutput &&
+        !frame.info->MotionIsPictureFlow && !frame.beforeUpscale && !frame.finishedPicture && !frame.nativePreSrRoute;
+}
+
+bool LegacyGenshinSceneAuthorized(const Frame& frame, const NrDetailHistoryPolicy::Phase& phase)
+{
+    return frame.sceneDomain && phase.verified && phase.placement == NrDetailHistoryPolicy::Placement::SourceOutputCanonical &&
+        frame.orderedNativeQueue && frame.temporalQueue && frame.fullModelRequired && frame.info &&
+        frame.info->BridgeSourceGuidesMatchEvaluate && !frame.info->RayReconstruction;
+}
+
 struct Plan { bool active = false, historyUsable = false, composeInPlace = false; };
 struct Snapshot
 {
@@ -36,6 +50,7 @@ ID3D12Resource* lighting[2] {}; // low-frequency mean RGB + warmup count; depth 
 ID3D12Resource* fused = nullptr;
 ID3D12Resource* visibility[2] {};
 ID3D12Resource* motionChange = nullptr;
+ID3D12Resource* cameraFit = nullptr;
 ID3D12Resource* sceneRaw = nullptr;
 ID3D12Resource* sceneFresh = nullptr;
 ID3D12Resource* sceneCompose = nullptr;
@@ -170,7 +185,7 @@ void ParkAll()
         Park(visibility[i]);
     }
     Park(fused);
-    Park(sceneRaw); Park(sceneFresh); Park(sceneCompose); Park(motionChange);
+    Park(sceneRaw); Park(sceneFresh); Park(sceneCompose); Park(motionChange); Park(cameraFit);
     resourceDevice = nullptr; width = height = 0; allocatedBytes = 0;
 }
 D3D12_RESOURCE_DESC ScratchDesc(DXGI_FORMAT format, unsigned w, unsigned h)
@@ -193,7 +208,8 @@ bool PrepareResources(const Frame& f, const D3D12_RESOURCE_DESC* copyTarget)
     const auto current = sceneCompose ? sceneCompose->GetDesc() : D3D12_RESOURCE_DESC {};
     const bool composeMatches = copyTarget ? sceneCompose && current.Width == copyTarget->Width &&
         current.Height == copyTarget->Height && current.Format == copyTarget->Format : !sceneCompose;
-    const bool sceneMatches = encodedPair == bool(sceneRaw && sceneFresh) && composeMatches;
+    const bool fitRequested = compact && f.cameraFitDepth && !f.legacyGenshinScene;
+    const bool sceneMatches = encodedPair == bool(sceneRaw && sceneFresh) && composeMatches && fitRequested==bool(cameraFit);
     if (resourceDevice == f.device && width == f.workWidth && height == f.workHeight &&
         detail[0] && detail[1] && colourDepth[0] && colourDepth[1] && fused &&
         reconstruct == (lighting[0] && lighting[1]) && sceneMatches && visibilityMatches) return true;
@@ -214,7 +230,8 @@ bool PrepareResources(const Frame& f, const D3D12_RESOURCE_DESC* copyTarget)
     const auto visibilityDesc = compact ? ScratchDesc(d.Format,f.info->OutputWidth,f.info->OutputHeight) : D3D12_RESOURCE_DESC{};
     const auto visibilityBytes = compact ? AllocationBytes(f.device,visibilityDesc) : 0;
     const auto compactBytes = compact ? AddBytes(db, AddBytes(visibilityBytes, visibilityBytes)) : 0;
-    const auto required = AddBytes(AddBytes(passBytes, lightingBytes), AddBytes(sceneBytes, compactBytes));
+    const auto fitBytes=fitRequested ? AllocationBytes(f.device,ScratchDesc(c.Format,4,1)) : 0;
+    const auto required = AddBytes(AddBytes(passBytes, lightingBytes), AddBytes(sceneBytes, AddBytes(compactBytes,fitBytes)));
     const auto retired = ParkedBytes();
     snapshot.bytes = AddBytes(required, retired);
     if (!NrDetailHistoryPolicy::FitsBudget(required, retired))
@@ -228,6 +245,7 @@ bool PrepareResources(const Frame& f, const D3D12_RESOURCE_DESC* copyTarget)
     }
     fused = CreateScratch(f.device, d.Format, f.workWidth, f.workHeight);
     if (compact) motionChange = CreateScratch(f.device, d.Format, f.workWidth, f.workHeight);
+    if (fitRequested) cameraFit=CreateScratch(f.device,c.Format,4,1);
     if (encodedPair)
     {
         sceneRaw = CreateScratch(f.device, d.Format, f.workWidth, f.workHeight);
@@ -237,7 +255,7 @@ bool PrepareResources(const Frame& f, const D3D12_RESOURCE_DESC* copyTarget)
         sceneCompose = CreateScratch(f.device, composeDesc.Format, static_cast<unsigned>(composeDesc.Width), composeDesc.Height);
     if (!detail[0] || !detail[1] || !colourDepth[0] || !colourDepth[1] || !fused ||
         (reconstruct && (!lighting[0] || !lighting[1])) ||
-        (compact && (!motionChange || !visibility[0] || !visibility[1])) ||
+        (fitRequested && !cameraFit) || (compact && (!motionChange || !visibility[0] || !visibility[1])) ||
         (encodedPair && (!sceneRaw || !sceneFresh)) || (copyTarget && !sceneCompose))
     { ParkAll(); snapshot.reason = "history-allocation-failed"; return false; }
     resourceDevice = f.device; width = f.workWidth; height = f.workHeight;
@@ -320,12 +338,13 @@ Key Contract(const Frame& f, const NrDetailHistoryPolicy::Phase& phase,
         f.info->DepthSubrectBaseX, f.info->DepthSubrectBaseY,
         f.info->MotionSubrectBaseX, f.info->MotionSubrectBaseY,
         fb(f.info->MvScaleX), fb(f.info->MvScaleY), f.info->NativeFeatureFlags,
-        f.info->RayReconstruction ? 1ull : 0ull, coordinateControls,
+        f.info->RayReconstruction ? 1ull : 0ull,
+        coordinateControls | (UseGenshinSourceVisibility(f) ? 32ull : 0ull) | (f.legacyGenshinScene ? 64ull : 0ull),
         static_cast<uint64_t>(sourceFormat), f.reversibleMode,
         f.passthrough ? 1ull : 0ull, f.beforeUpscale ? 1ull : 0ull, f.finishedPicture ? 1ull : 0ull };
     i.settings = { fb(settings.durationSeconds), fb(settings.maxAgeSeconds), fb(settings.strength),
         fb(DlssNr::HistoryThresholds::Depth(*f.cfg)),
-        fb(f.cfg->DlssNrPresentedTemporalColourTolerance.value_or_default()),
+        fb(DlssNr::HistoryThresholds::Colour(*f.cfg)),
         fb(DlssNr::HistoryThresholds::Motion(*f.cfg)),
         fb(f.cfg->DlssNrPresentedTemporalNoiseFloor.value_or_default()),
         fb(settings.stabilitySeconds),
@@ -397,10 +416,11 @@ Plan Before(const Frame& f, const DlssNrConstants* sceneResolve = nullptr)
     }
     // Keep the missing fact visible. A single aggregate reason hid the exposure
     // domain refusal behind the same message as a missing depth or producer.
+    const bool borrowed = f.info && f.info->SourceOutput && f.info->BorrowedSourceRecording && !f.temporalQueue;
     const char* missing = !f.cfg ? "missing-current-config" :
         !f.info ? "missing-current-frame-info" : !f.pass ? "missing-current-pass" :
         !f.cmdList ? "missing-current-command-list" : !f.device ? "missing-current-device" :
-        !f.temporalQueue ? "missing-current-queue" : !f.modelInput ? "missing-current-model-input" :
+        (!f.temporalQueue && !borrowed) ? "missing-current-queue" : !f.modelInput ? "missing-current-model-input" :
         !f.depth ? "missing-current-depth" : !f.motion ? "missing-current-motion" :
         !f.exposureContractKnown ? "unknown-current-exposure-domain" : !f.owner ? "missing-current-owner" : nullptr;
     if (missing) { Invalidate(); return reject(missing); }
@@ -414,11 +434,14 @@ Plan Before(const Frame& f, const DlssNrConstants* sceneResolve = nullptr)
     {debugFrame.phase=phase.verified;debugFrame.duration=settings.durationSeconds;
      debugFrame.maxAge=settings.maxAgeSeconds;debugFrame.strength=settings.strength;
      debugFrame.depthTolerance=DlssNr::HistoryThresholds::Depth(*f.cfg);
-     debugFrame.colourTolerance=f.cfg->DlssNrPresentedTemporalColourTolerance.value_or_default();
+     debugFrame.colourTolerance=DlssNr::HistoryThresholds::Colour(*f.cfg);
      debugFrame.motionTolerance=DlssNr::HistoryThresholds::Motion(*f.cfg);
      debugFrame.stabilitySeconds=settings.stabilitySeconds;}
     if (!phase.verified || !settings.Valid())
     { Invalidate(); return reject(!phase.verified ? phase.reason : "invalid-feedback-settings"); }
+    if (f.legacyGenshinScene && (!sceneResolve || !f.cfg->DlssNrReconstruction.value_or_default() ||
+                                !LegacyGenshinSceneAuthorized(f, phase)))
+    { Invalidate(); return reject("legacy-genshin-scene-source-unverified"); }
     if (!NrDetailHistoryPolicy::ValidSerial(f.frameNumber) || f.info->SourceCaptureSerial != f.frameNumber ||
         !NrDetailHistoryPolicy::ValidSerial(f.info->SourceCaptureEpoch) ||
         (!f.nativePreSrRoute && !NrDetailHistoryPolicy::ValidSerial(f.info->SceneGuideOwner[2])) ||
@@ -432,9 +455,9 @@ Plan Before(const Frame& f, const DlssNrConstants* sceneResolve = nullptr)
     { Invalidate(); return reject("current-resource-view"); }
     auto* list = RealList(f.cmdList);
     auto* queue = RealQueue(f.temporalQueue);
-    if (!DlssNrGpuLifetime::SameDevice(list, queue) || !DlssNrGpuLifetime::SameDevice(f.depth, queue) ||
-        !DlssNrGpuLifetime::SameDevice(f.motion, queue) || !DlssNrGpuLifetime::SameDevice(f.modelInput, queue) ||
-        queue->GetDesc().Type != list->GetType() || list->GetType() == D3D12_COMMAND_LIST_TYPE_COPY)
+    if (!list || (!borrowed && (!DlssNrGpuLifetime::SameDevice(list, queue) || queue->GetDesc().Type != list->GetType())) ||
+        !DlssNrGpuLifetime::SameDevice(f.depth, list) || !DlssNrGpuLifetime::SameDevice(f.motion, list) ||
+        !DlssNrGpuLifetime::SameDevice(f.modelInput, list) || list->GetType() == D3D12_COMMAND_LIST_TYPE_COPY)
     { Invalidate(); return reject("queue-device-or-list-type"); }
     activeKey = Contract(f, phase, settings, sourceEntrySeconds, modelInputDesc.Format, sceneResolve);
     const bool authenticatedProducer = f.nativePreSrRoute ? f.preSrProducerQueueVerified : f.orderedNativeQueue;
@@ -467,15 +490,15 @@ Plan Before(const Frame& f, const DlssNrConstants* sceneResolve = nullptr)
     {
         if (f.sceneOutput) sceneOutputDesc = f.sceneOutput->GetDesc();
         if (!ViewFits(sceneOutputDesc, 0, 0, f.info->OutputWidth, f.info->OutputHeight) ||
-            !DlssNrGpuLifetime::SameDevice(f.sceneOutput, queue))
+            !DlssNrGpuLifetime::SameDevice(f.sceneOutput, list))
         { Invalidate(); return reject("invalid-current-scene-output"); }
-        composeInPlace = f.pass->PrepareSceneComposeInPlace(sceneOutputDesc);
+        composeInPlace = f.pass->PrepareSceneComposeInPlace(sceneOutputDesc, f.legacyGenshinScene);
     }
     if (!PrepareResources(f, f.sceneDomain && !composeInPlace ? &sceneOutputDesc : nullptr)) return {};
     auto& slot = recordings.current;
     const auto use = NrRecording(f.device, f.cmdList);
     if (!DlssNrGpuLifetime::Retain(use, { detail[0], detail[1], colourDepth[0], colourDepth[1],
-                                         fused, lighting[0], lighting[1], visibility[0], visibility[1], motionChange, sceneRaw, sceneFresh, sceneCompose,
+                                         fused, lighting[0], lighting[1], visibility[0], visibility[1], motionChange, cameraFit, sceneRaw, sceneFresh, sceneCompose,
                                           f.sceneOutput, f.modelInput, f.motion, f.depth }))
         return reject("feedback-recording-owner-unavailable");
     const auto history = NrDetailHistoryPolicy::Select(activeKey, publishedKey, historyPublished, f.modelReset, step, settings);
@@ -484,6 +507,7 @@ Plan Before(const Frame& f, const DlssNrConstants* sceneResolve = nullptr)
     activeWrite = publishedWrite ^ 1u;
     slot = {};
     slot.commands = list; slot.commandOwner = list; slot.queue = queue; slot.resourceUse = use;
+    slot.bindQueueAtSubmit = borrowed;
     slot.contract = activeKey; slot.ordinal = f.frameNumber; slot.generation = ++generation;
     slot.bytes = AddBytes(allocatedBytes, ParkedBytes()); slot.write = activeWrite;
     slot.pending = true; slot.ordered = authenticatedProducer;
@@ -502,7 +526,7 @@ Plan Before(const Frame& f, const DlssNrConstants* sceneResolve = nullptr)
     constants.NativeDepthPhaseUvX = f.nativeDepthPhaseUvX;
     constants.NativeDepthPhaseUvY = f.nativeDepthPhaseUvY;
     constants.DepthTolerance = DlssNr::HistoryThresholds::Depth(*f.cfg);
-    constants.ClipGamma = f.cfg->DlssNrPresentedTemporalColourTolerance.value_or_default();
+    constants.ClipGamma = DlssNr::HistoryThresholds::Colour(*f.cfg);
     constants.MotionReject = DlssNr::HistoryThresholds::Motion(*f.cfg);
     constants.SigmaFloor = f.cfg->DlssNrPresentedTemporalNoiseFloor.value_or_default();
     constants.Reconstruction = f.cfg->DlssNrReconstruction.value_or_default() ? (f.sceneDomain ? 3u : 2u) : 0u;
@@ -552,11 +576,12 @@ void After(const Frame& f, bool complete, ID3D12Resource*& finalAnswer, Inspecto
     if (lighting[publishedWrite]) Barrier(f.cmdList, lighting[publishedWrite],
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     constants.Mode = NrDetailHistoryPolicy::ResolveMode;
+    auto* currentLighting=constants.Reconstruction==3u && (constants.SceneColourContract & 512u) ? cameraFit : lighting[publishedWrite];
     const bool resolved = f.pass->DispatchDetailReuse(f.cmdList, constants, f.workWidth, f.workHeight,
         f.modelInput, finalAnswer, detail[publishedWrite], colourDepth[publishedWrite], f.motion,
-        fused, detail[activeWrite], f.depth, colourDepth[activeWrite], {}, {}, lighting[publishedWrite],
-        constants.Reconstruction == 3u ? motionChange : lighting[activeWrite]);
-    if(resolved&&inspect)inspect(f,constants,slot,finalAnswer,detail[publishedWrite],colourDepth[publishedWrite],{},lighting[publishedWrite]);
+        fused, detail[activeWrite], f.depth, colourDepth[activeWrite], {}, {}, currentLighting,
+        constants.Reconstruction == 3u ? motionChange : lighting[activeWrite], f.legacyGenshinScene);
+    if(resolved&&inspect)inspect(f,constants,slot,finalAnswer,detail[publishedWrite],colourDepth[publishedWrite],{},currentLighting);
     if (lighting[publishedWrite]) Barrier(f.cmdList, lighting[publishedWrite],
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Barrier(f.cmdList, colourDepth[publishedWrite], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -626,11 +651,32 @@ void AfterScene(const Frame& source, const DlssNrConstants& resolve, bool comple
     {
         auto sceneFrame = f;
         ID3D12Resource* answer = f.sceneOutput;
+        bool fitRecorded=false;
         if (reconstruct)
         {
             constants.SceneColourContract = resolve.InputEncoding | (resolve.OriginalIsGameColour ? 256u : 0u);
             constants.ScenePictureWidth = resolve.Width;
             constants.ScenePictureHeight = resolve.Height;
+            if (UseGenshinSourceVisibility(f))
+            {
+                constants.SceneColourContract |= GenshinSourceVisibility;
+                params.LayerLookFlags |= GenshinSourceVisibility;
+            }
+            if (!f.legacyGenshinScene)
+                params.LookStrength=constants.ReconstructionStrength*std::clamp(2.f*constants.ReconstructionSpatial-1.f,0.f,1.f);
+            if (cameraFit && plan.historyUsable && f.depthWidth==f.motionWidth && f.depthHeight==f.motionHeight &&
+                f.depthWidth>=256 && f.depthHeight>=256 && f.nativeDepthPhaseUvX==f.nativeMotionPhaseUvX &&
+                f.nativeDepthPhaseUvY==f.nativeMotionPhaseUvY)
+            {
+                auto fit=constants; fit.Mode=DlssNrDetailReuse_CameraFit;
+                fitRecorded=f.pass->DispatchDetailReuse(f.cmdList,fit,8,8,f.modelInput,nullptr,nullptr,nullptr,f.motion,
+                    cameraFit,nullptr,f.depth,nullptr,{}, {}, nullptr,nullptr);
+                if(fitRecorded)
+                {
+                    Barrier(f.cmdList,cameraFit,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    constants.SceneColourContract|=512u; params.LayerLookFlags|=512u;
+                }
+            }
             params.sceneMotion = {f.motionBaseX,f.motionBaseY,f.nativeMotionPhaseUvX,f.nativeMotionPhaseUvY};
             params.MvScaleX = f.mvScaleX; params.MvScaleY = f.mvScaleY;
             params.GuideWidth = f.motionWidth; params.GuideHeight = f.motionHeight;
@@ -650,8 +696,9 @@ void AfterScene(const Frame& source, const DlssNrConstants& resolve, bool comple
         {
             params.Width = resolve.Width; params.Height = resolve.Height; params.Mode = DlssNrMode_LightVisibilitySeed;
             if (!f.pass->DispatchPass(f.cmdList,params,f.modelInput,nullptr,nullptr,f.depth,f.modelInput,
-                    visibility[activeWrite],nullptr,nullptr,f.motion))
+                    visibility[activeWrite],nullptr,nullptr,f.motion,nullptr,nullptr,f.legacyGenshinScene))
             { Invalidate(); snapshot.recorded = false; snapshot.reason = "scene-visibility-seed-failed"; }
+            else if(inspectScene) inspectScene(f,params,recordings.current,f.modelInput,f.modelInput,nullptr,nullptr);
         }
         // All modes seed without altering the resolved frame. Preserve its
         // full-resolution colour/alpha without a compose and full-size copy.
@@ -678,7 +725,8 @@ void AfterScene(const Frame& source, const DlssNrConstants& resolve, bool comple
             const bool composed = f.pass->DispatchPass(f.cmdList, params, composeGuide, answer, sceneReadable ? f.sceneOutput : nullptr,
                                       f.depth, reconstruct ? f.modelInput : nullptr, sceneReadable ? sceneCompose : f.sceneOutput,
                                       reconstruct ? visibility[activeWrite] : nullptr, reconstruct ? visibility[publishedWrite] : nullptr,
-                                      reconstruct ? f.motion : nullptr, reconstruct ? motionChange : nullptr);
+                                      reconstruct ? f.motion : nullptr, reconstruct ? motionChange : nullptr,
+                                      fitRecorded ? cameraFit : nullptr, f.legacyGenshinScene);
             if (!composed)
             { Invalidate(); snapshot.recorded = false; snapshot.reason = "scene-history-compose-failed"; }
             else if (sceneReadable)
@@ -706,6 +754,7 @@ void AfterScene(const Frame& source, const DlssNrConstants& resolve, bool comple
                 Barrier(f.cmdList, visibility[publishedWrite], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
         }
+        if(fitRecorded) Barrier(f.cmdList,cameraFit,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         AfterResolve(f.cmdList);
         if (!reconstruct)
         {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "GimiPhysicalPackageTail.h"
+
 #include "GimiDx11Resources.h"
 #include "GimiDx11Raster.h"
 #include "GimiBufferCompute.h"
@@ -30,7 +32,13 @@ public:
 };
 
 enum class Dx11ExecutionOutcome : std::uint8_t { NoGpuWork, Submitted, Quarantine };
-enum class Dx11MeshReadOutcome : std::uint8_t { Submitted, OutsideWrite, UnprovenWriter };
+enum class Dx11MeshReadOutcome : std::uint8_t { Submitted, OutsideWrite, UnprovenWriter, PhysicalTailSubmitted };
+struct Dx11PhysicalTailAction
+{
+    UINT begin = 0, end = 0;
+    Id program = InvalidId;
+    bool selectedCustomIndex = false, actualSavedIa0 = false, explicitIa0 = false;
+};
 struct Dx11MeshReadRange
 {
     const Dx11RetainedBinding* stream = nullptr;
@@ -90,8 +98,12 @@ public:
     virtual bool SupportsRaster(bool indexed) const noexcept { return indexed; }
     virtual const char* PackageMeshReadRefusal(const Dx11RetainedBinding&, UINT, UINT,
                                               const Dx11RetainedBinding* currentPosition) const noexcept { return nullptr; }
+    virtual bool CoversPhysicalPackageTail(const Dx11RetainedBinding&, const Dx11RetainedBinding&,
+                                           Dx11PhysicalTailAction) const noexcept { return false; }
     virtual std::shared_ptr<const Dx11PackageStream> AcquirePackageStream(const Dx11StreamOutputTarget&,
                                                                          UINT requiredBytes) noexcept { return {}; }
+    virtual Dx11PhysicalPackageTail PreparePhysicalPackageTail(const Dx11StreamOutputTarget&,
+        UINT nativeBytes, UINT replacementBytes, const Dx11StreamOutputContract&) noexcept { return {}; }
     virtual void ObserveMeshRead(const Dx11RetainedBinding&, UINT slot, UINT begin, UINT end, const Action&,
                                  bool replacement, Dx11MeshReadOutcome, Dx11MeshReadRange primary, const char* refusal) noexcept {}
 };
@@ -122,6 +134,8 @@ struct Dx11ExecutionResult
     UINT vertexConstantFirst = 0, vertexConstantCount = 0, vertexConstantRequired = 0;
     explicit operator bool() const noexcept { return error == Dx11ExecutionError::None; }
 };
+
+using Dx11SubmitInstancedStream = bool (*)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT) noexcept;
 
 struct Dx11ExecutionRequest
 {
@@ -158,6 +172,7 @@ struct Dx11ExecutionRequest
     bool isolatePackageStream = false;
     bool skipOnlyUnderPressure = false;
     bool useRasterBatch = false;
+    Dx11SubmitInstancedStream submitInstancedStream = nullptr;
 };
 
 // Serially appended during Execute, read-only after Finish; arrays and COM owners were
@@ -187,6 +202,8 @@ public:
     const std::shared_ptr<const Dx11PackageStream>& PackageStream() const noexcept;
     Dx11PackagePoseKey PackagePoseKey() const noexcept;
     std::uint64_t NativeStreamBytesIssued() const noexcept;
+    Dx11PhysicalPackageTail PhysicalPackageTailPlanned() const noexcept;
+    Dx11PhysicalPackageTail PhysicalPackageTailIssued() const noexcept;
     bool UsesRasterBatch() const noexcept;
     bool KeepRasterOwners(Dx11RasterOwners&) const noexcept;
     // The serial retirement owner calls this only after the packet fence.

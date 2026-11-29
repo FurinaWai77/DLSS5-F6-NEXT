@@ -13,9 +13,19 @@ struct Picture { uint64_t hash; std::array<unsigned, 4> hud, center; };
 unsigned serial = 0, eval = 0, writes = 0, sentinelWrites = 0, sources = 0;
 bool sentinel = false, rawOnly = false;
 bool requireStable = false, haveSourceNr = false;
+bool finishedBridge = false, sawFinishedWrite = false, sawFinishedSubmission = false;
+Stage expectedBridgeStage = Stage::RawCopy;
+uint64_t bridgeChainIdentity = 0, bridgeColourIdentity = 0;
 const char* change = "unchanged";
 Picture raw {}, filtered {};
 Picture sourceNr {};
+
+uint64_t Identity(IUnknown* object)
+{
+    ComPtr<IUnknown> identity;
+    Hr(object->QueryInterface(IID_PPV_ARGS(&identity)), "fixture canonical COM identity");
+    return reinterpret_cast<uintptr_t>(identity.Get());
+}
 
 void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
                 D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
@@ -30,6 +40,18 @@ void WINAPI Observe(const Sample* sample)
 {
     Check(sample && sample->color && sample->queue, "probe borrows actual FG color and queue");
     const bool sourceStage = sample->stage == Stage::SourceOutput;
+    if (finishedBridge) {
+        Check(sample->stage == expectedBridgeStage, "same Present must provide RawCopy, AfterNr, then FgInput; no SourceOutput");
+        if (sample->stage == Stage::RawCopy) {
+            bridgeChainIdentity = Identity(sample->chain);
+            bridgeColourIdentity = Identity(sample->color);
+        } else {
+            Check(bridgeChainIdentity == Identity(sample->chain) && bridgeColourIdentity == Identity(sample->color),
+                "all stages must observe the same endpoint and backbuffer");
+        }
+        expectedBridgeStage = sample->stage == Stage::RawCopy ? Stage::AfterNr :
+            sample->stage == Stage::AfterNr ? Stage::FgInput : Stage::RawCopy;
+    }
     ComPtr<ID3D12Resource> actual;
     if (sourceStage) actual = sample->color;
     else Hr(sample->chain->GetBuffer(sample->fgIndex, IID_PPV_ARGS(&actual)), "query actual FG buffer");
@@ -108,7 +130,30 @@ void WINAPI Observe(const Sample* sample)
     }
     if (sample->stage == Stage::AfterNr) {
         filtered = picture;
-        Check(sample->nrResult == 0 && filtered.hash == raw.hash, "Present has no independent NR writer");
+        if (!finishedBridge)
+            Check(sample->nrResult == 0 && filtered.hash == raw.hash, "Present has no independent NR writer");
+    }
+    if (finishedBridge) {
+        if (sample->stage == Stage::AfterNr) {
+            sawFinishedWrite = sample->nrResult == 1;
+            sawFinishedSubmission = sample->fence != nullptr || sample->value != 0;
+            if (sawFinishedWrite) {
+                Check(sample->fence && sample->value && sample->value != UINT64_MAX, "NR write has its actual queue fence");
+                const auto done = sample->fence->GetCompletedValue();
+                Check(done != UINT64_MAX && done >= sample->value, "actual NR fence completed before the readback");
+                std::printf("bridge-write evaluate=%u present=%u owner=%llu color=%llu queue=%llu fence=%llu fenceValue=%llu changed=%u\n",
+                    eval, serial, Identity(sample->chain), Identity(sample->color), Identity(sample->queue),
+                    Identity(sample->fence), sample->value, unsigned(filtered.hash != raw.hash));
+            } else {
+                Check(sample->nrResult == 0 && filtered.hash == raw.hash,
+                    "NR NoWrite leaves this exact copied source unchanged");
+            }
+        }
+        if (sample->stage == Stage::FgInput) {
+            Check((sample->nrResult == 1) == sawFinishedWrite && picture.hash == filtered.hash,
+                "writeback bytes survive to the actual pre-Present input resource");
+        }
+        return;
     }
     if (sample->stage == Stage::FgInput) {
         // Opti's own composition is between these observations. Preserve both
@@ -141,26 +186,45 @@ struct StarRailRecoveryFixture
 {
     static inline uint64_t faultFrame = 0;
     static inline unsigned warnings = 0;
+    static inline unsigned releaseCalls = 0;
     static inline HWND target = nullptr;
     static inline HWND presentedWindow = nullptr;
+    static inline IDXGISwapChain1* source = nullptr;
+    static inline bool resizeContended = false;
     static void WINAPI ObserveTarget(const Sample* sample)
     {
         if (sample->stage != Stage::FgInput) return;
+        if (source && !resizeContended && eval >= 5)
+        {
+            HRESULT result = E_UNEXPECTED;
+            std::thread window([&] { result = source->ResizeBuffers(1, 1024, 1024, DXGI_FORMAT_R8G8B8A8_UNORM, 0); });
+            window.join();
+            Check(result == DXGI_ERROR_WAS_STILL_DRAWING, "concurrent source resize returns while present is active");
+            resizeContended = true;
+        }
         Check(sample->chain && SUCCEEDED(sample->chain->GetHwnd(&presentedWindow)) &&
             presentedWindow == target, "the FG presenter owns the visible fixture window");
     }
     static BOOL WINAPI Fault(StarRailFault stage, uint64_t frame)
     {
-        if (stage == StarRailFault::Capability && eval >= 12 && !faultFrame)
+        if (stage == StarRailFault::TeardownOff) return TRUE;
+        if (stage == StarRailFault::Capability &&
+            ((!faultFrame && eval >= 12) || (warnings == 1 && eval == 20 && frame != faultFrame)))
         {
             faultFrame = frame;
             std::printf("test capability unavailable: source=%llu evaluate=%u\n",
                 static_cast<unsigned long long>(frame), eval);
             return TRUE;
         }
-        if (stage == StarRailFault::RetainedOff && frame == faultFrame && !warnings)
+        if (stage == StarRailFault::RetainedOff && frame == faultFrame && warnings < 2)
         {
             ++warnings;
+            return TRUE;
+        }
+        if (stage == StarRailFault::ReleaseOff)
+        {
+            Check(frame > faultFrame, "release Off follows the rejected source");
+            ++releaseCalls;
             return TRUE;
         }
         return FALSE;
@@ -198,15 +262,17 @@ struct StarRailRecoveryFixture
     }
 };
 
-void Run(HMODULE module, bool useSentinel, bool stable, bool rawControl = false, bool starRailRecovery = false)
+void Run(HMODULE module, bool useSentinel, bool stable, bool rawControl = false, bool starRailRecovery = false,
+         bool productionResize = false, bool finishedPictureBridge = false)
 {
     sentinel = useSentinel;
     rawOnly = rawControl;
     requireStable = stable;
+    finishedBridge = finishedPictureBridge;
     std::printf("probe require_stable=%u sentinel=%u\n", requireStable ? 1u : 0u, sentinel ? 1u : 0u);
     if (starRailRecovery)
         Entry<void (WINAPI*)(InjectStarRailFault)>(module, "F6_Test_SetStarRailRecoveryFault")(&StarRailRecoveryFixture::Fault);
-    else
+    else if (!productionResize)
         Entry<Install>(module, "F6_Test_SetPresentationProbe")(&Observe);
     const auto createFactory = Entry<decltype(&CreateDXGIFactory1)>(module, "CreateDXGIFactory1");
     ComPtr<IDXGIFactory2> factory;
@@ -235,8 +301,22 @@ void Run(HMODULE module, bool useSentinel, bool stable, bool rawControl = false,
     DXGI_SWAP_CHAIN_DESC1 desc {}; desc.Width = desc.Height = 1024; desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = desc.BufferCount = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
     desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    if (productionResize) {
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        desc.BufferCount = 2;
+    }
     ComPtr<IDXGISwapChain1> chain;
     Hr(factory->CreateSwapChainForHwnd(device.Get(), hwnd, &desc, nullptr, nullptr, &chain), "actual ForHwnd");
+    if (starRailRecovery) StarRailRecoveryFixture::source = chain.Get();
+    ComPtr<IDXGISwapChain2> latency;
+    HANDLE sourceWait = nullptr;
+    if (productionResize) {
+        Hr(chain.As(&latency), "latency interface");
+        sourceWait = latency->GetFrameLatencyWaitableObject();
+        Check(sourceWait != nullptr, "initial source waitable");
+        Hr(latency->SetMaximumFrameLatency(2), "source depth");
+    }
     MEMORY_BASIC_INFORMATION info {};
     auto** table = *reinterpret_cast<void***>(chain.Get());
     Check(VirtualQuery(table[7], &info, sizeof(info)) && info.AllocationBase == module, "actual F6 wrapper identity");
@@ -251,15 +331,72 @@ void Run(HMODULE module, bool useSentinel, bool stable, bool rawControl = false,
     p->Set(NVSDK_NGX_Parameter_Width, 512u); p->Set(NVSDK_NGX_Parameter_Height, 512u);
     p->Set(NVSDK_NGX_Parameter_OutWidth, 1024u); p->Set(NVSDK_NGX_Parameter_OutHeight, 1024u);
     p->Set(NVSDK_NGX_Parameter_PerfQualityValue, NVSDK_NGX_PerfQuality_Value_MaxPerf);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, int(NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
+    p->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, int((productionResize ? 0 : NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) |
         NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted));
     NVSDK_NGX_Handle* handle = nullptr;
     Ngx(Entry<decltype(&NVSDK_NGX_D3D11_CreateFeature)>(module, "NVSDK_NGX_D3D11_CreateFeature")(
         context.Get(), NVSDK_NGX_Feature_SuperSampling, p, &handle), "real SR feature");
     const auto evaluate = Entry<F6EvaluateV1>(module, k_f6_evaluate_v1);
+    if (finishedBridge) {
+        unsigned consecutiveWrites = 0;
+        for (eval = 1; eval <= 24; ++eval) {
+            frame.Fill(context.Get(), {256u + eval % 2 * 8u, 512u, 800u});
+            frame.Bind(p);
+            p->Set(NVSDK_NGX_Parameter_Reset, eval == 1 ? 1 : 0);
+            F6EvalReceiptV1 receipt;
+            Ngx(evaluate(context.Get(), handle, p, nullptr, eval, &receipt), "fresh bridge SR Evaluate");
+            Check(f6_output_status(receipt, eval, handle, context.Get(), frame.output.Get()) == F6OutputStatus::current_output_ordered,
+                "finished-picture fixture receives a current SR source");
+            context->CopyResource(back.Get(), frame.output.Get());
+            ++serial;
+            Hr(chain->Present(0, 0), "first Present of current SR source");
+            Check(expectedBridgeStage == Stage::RawCopy, "first Present completed the probe sequence");
+            consecutiveWrites = sawFinishedWrite ? consecutiveWrites + 1 : 0;
+            if (consecutiveWrites >= 4 && filtered.hash != raw.hash) break;
+        }
+        Check(consecutiveWrites >= 4 && filtered.hash != raw.hash, "warm fixture observed consecutive real NR writes with a changed endpoint");
+        ++serial;
+        const DXGI_PRESENT_PARAMETERS parameters {};
+        Hr(chain->Present1(0, 0, &parameters), "repeat using Present1 with no new Evaluate");
+        Check(expectedBridgeStage == Stage::RawCopy && !sawFinishedWrite && !sawFinishedSubmission && filtered.hash == raw.hash,
+            "repeat copies current game colour and must not run NR a second time or replay an older picture");
+        std::puts("PASS bridge finished-picture writeback and repeat; FG consumer and scanout unknown");
+        std::fflush(stdout);
+        return;
+    }
+    if (productionResize) {
+        const auto compareObjects = reinterpret_cast<decltype(&CompareObjectHandles)>(
+            GetProcAddress(GetModuleHandleW(L"KernelBase.dll"), "CompareObjectHandles"));
+        Check(compareObjects != nullptr, "Windows handle comparison API");
+        const auto sameWaitObject = [&] {
+            const auto handle = latency->GetFrameLatencyWaitableObject();
+            const bool same = handle && compareObjects(sourceWait, handle);
+            if (handle && handle != sourceWait) CloseHandle(handle);
+            return same;
+        };
+        for (eval = 1; eval <= 20; ++eval) {
+            frame.Fill(context.Get(), {256u,512u,800u});
+            frame.Bind(p);
+            F6EvalReceiptV1 receipt;
+            Ngx(evaluate(context.Get(), handle, p, nullptr, eval, &receipt), "production SR Evaluate");
+            Check(sameWaitObject(), "same source waitable after SR binding");
+            if (eval == 12) {
+                context->ClearState(); rtv.Reset(); back.Reset(); context->Flush();
+                Hr(chain->ResizeBuffers(2,1024,1024,desc.Format,desc.Flags), "equivalent resize");
+                UINT depth = 0;
+                Hr(latency->GetMaximumFrameLatency(&depth), "read source depth");
+                Check(depth == 2 && sameWaitObject(), "stable source owner after resize");
+            }
+            Hr(chain->Present(0,0), "post-evaluate Present");
+        }
+        CloseHandle(sourceWait);
+        std::puts("PASS StarRail production resize and 20 source Presents");
+        std::fflush(stdout);
+        return;
+    }
     if (starRailRecovery)
     {
-        unsigned before = 0, after = 0;
+        unsigned before = 0, after = 0, afterSecond = 0;
         for (eval = 1; eval <= 24; ++eval)
         {
             frame.Fill(context.Get(), {256u, 512u, 800u});
@@ -279,15 +416,17 @@ void Run(HMODULE module, bool useSentinel, bool stable, bool rawControl = false,
             }
             Check(result == S_OK, "actual StarRail visible Present");
             if (!StarRailRecoveryFixture::warnings) ++before;
-            else if (after < 2)
+            else if (after < 2 || StarRailRecoveryFixture::warnings == 2)
             {
                 StarRailRecoveryFixture::CheckDisplayed(hwnd, green ? RGB(0,255,0) : RGB(0,0,255));
                 std::printf("displayed base source after warning: evaluate=%u green=%u\n", eval, green);
-                ++after;
+                if (StarRailRecoveryFixture::warnings == 2) ++afterSecond;
+                else ++after;
             }
         }
-        Check(before >= 2 && after == 2 && StarRailRecoveryFixture::warnings == 1,
-            "real presenter exercised warning and two changing base frames");
+        Check(StarRailRecoveryFixture::resizeContended && before >= 2 && after == 2 && afterSecond >= 3 && StarRailRecoveryFixture::warnings == 2 &&
+            StarRailRecoveryFixture::releaseCalls == 2,
+            "second warning stays on visible changing source frames");
         std::puts("PASS StarRail displayed two source frames after retained Off warning");
         return;
     }

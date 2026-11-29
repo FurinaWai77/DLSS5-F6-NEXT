@@ -8,7 +8,7 @@ parser.add_argument('--output',type=Path,default=root/'build/common-core-tests/N
 args=parser.parse_args()
 source=args.source.read_text(encoding='utf-8-sig')
 start=source.index('    // Count only a contiguous set of ready, separate feature histories.')
-end=source.index('    // The upscaler has just written this, so it is a UAV.')
+end=source.index('    const bool calibrationWanted = CalibrationWanted();', start)
 if start>=end:
     raise SystemExit('FAIL: complete NVFP4 admission must precede colour and guide work')
 body=source[start:end]

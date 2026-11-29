@@ -543,6 +543,7 @@ template<class Release> HRESULT RetireFGForCreate(FGSwapchainOwner* owner, Relea
 
 static bool CheckForFGStatus(HWND outputWindow)
 {
+    bool loadingStreamline = false;
     if (State::Instance().activeFgInput == FGInput::NoFG || State::Instance().activeFgInput == FGInput::NvngxFG)
         return false;
 
@@ -569,8 +570,9 @@ static bool CheckForFGStatus(HWND outputWindow)
         Config::Instance()->FGOutput.set_volatile_value(FGOutput::NoFG);
         State::Instance().activeFgOutput = Config::Instance()->FGOutput.value_or_default();
     }
-    else if (State::Instance().activeFgOutput == FGOutput::DLSSG && !StreamlineProxy::LoadStreamline())
+    else if (State::Instance().activeFgOutput == FGOutput::DLSSG && !StreamlineProxy::LoadStreamline(&loadingStreamline))
     {
+        if (loadingStreamline) return false;
         ImGui::InsertNotification(
             { ImGuiToastType::Error, 20000, "Can't init DLSSG Output\nAre you missing the streamline folder?" });
 
@@ -675,7 +677,7 @@ HRESULT FGHooks::CreateSwapChain(IDXGIFactory* pFactory, IUnknown* pDevice, DXGI
         }
         else if (State::Instance().activeFgOutput == FGOutput::DLSSG)
         {
-            State::Instance().currentFG = new DLSSG_Dx12();
+            State::Instance().currentFG = DLSSG_Dx12::Create();
         }
     }
 
@@ -825,7 +827,7 @@ HRESULT FGHooks::CreateSwapChainForHwnd(IDXGIFactory* pFactory, IUnknown* pDevic
         }
         else if (State::Instance().activeFgOutput == FGOutput::DLSSG)
         {
-            State::Instance().currentFG = new DLSSG_Dx12();
+            State::Instance().currentFG = DLSSG_Dx12::Create();
         }
     }
 
@@ -894,6 +896,18 @@ HRESULT FGHooks::CreateSwapChainForHwnd(IDXGIFactory* pFactory, IUnknown* pDevic
 HRESULT FGHooks::SwapchainHookStatus() noexcept
 {
     return fgHookStatus.load(std::memory_order_acquire);
+}
+
+bool FGHooks::HoldStarRailExposureRebuild(ID3D11Device* source, const std::shared_ptr<const uint64_t>& revision)
+{
+    std::unique_lock lifetime(fgLifetimeMutex, std::try_to_lock);
+    auto& state = State::Instance();
+    if (!lifetime.owns_lock() || !fgOwner || fgOwner->quarantined || fgLifecycleCallback ||
+        fgOwner->retireStage != FGSwapchainOwner::RetireStage::Idle ||
+        fgOwner->provider != state.currentFG || !fgOwner->pin || fgOwner->pin != state.currentFGSwapchain ||
+        !source || !SameComObject(source, state.currentD3D11Device)) return false;
+    auto* fg = dynamic_cast<DLSSG_Dx12*>(fgOwner->provider);
+    return fg && fg->HoldExposureRebuild(revision);
 }
 
 HRESULT FGHooks::SetFGSwapchain(IDXGISwapChain* pSwapChain, HWND hWnd)
@@ -2126,6 +2140,8 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
             zzmi::DrawOverlay(This, gameQueue, _hwnd);
     };
     bool zzmiOverlayWritten = false;
+    uint64_t nrEndpoint = 0, nrColour = 0, nrScene = 0, nrSnapshot = 0;
+    unsigned nrOutcome = 0, nrReason = 0;
     if (fgPresentAdmitted || zzzNrSourcePresent)
     {
         if (fgPresentAdmitted && state.activeFgInput == FGInput::FSRFG)
@@ -2139,6 +2155,12 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         const auto colourSource=colourOwner ? colourOwner->CurrentUpscalerColourSource() :
             DLSSG_Dx12::UpscalerColourSourcePtr{};
         const auto finishedPicture = DlssNr::ApplyToFinishedPicture(This, gameQueue);
+        if (zzzNrSourcePresent)
+        {
+            nrEndpoint = finishedPicture.endpointSerial; nrColour = finishedPicture.color;
+            nrScene = finishedPicture.sceneAttempt; nrSnapshot = finishedPicture.sceneSnapshot;
+            nrOutcome = unsigned(finishedPicture.result); nrReason = unsigned(finishedPicture.reason);
+        }
         if (HoYoShade::ColorConsumers(This) != HoYoShade::ConsumerAccess::Safe) return E_FAIL;
         if (colourOwner && state.currentFG==colourOwner)
             colourOwner->JoinUpscalerFinalColour(colourSource,This,gameQueue,finishedPicture);
@@ -2155,15 +2177,16 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
             if (nativeZzzDlssg)
             {
                 if (dispatched && state.currentFG==nativeZzzDlssg)
-                    tokenResult=nativeZzzDlssg->NativeGuidePresentToken(localToken,nativeZzzMarkerSource) ?
-                        sl::Result::eOk : sl::Result::eErrorInvalidState;
-                nativeZzzSourceFailed=!dispatched || tokenResult!=sl::Result::eOk;
+                    nativeZzzMarkerSource = nativeZzzDlssg->DispatchedNativeGuideSource();
+                nativeZzzSourceFailed=!dispatched || !nativeZzzMarkerSource;
                 if (nativeZzzSourceFailed && state.currentFG==nativeZzzDlssg)
                     nativeZzzDlssg->RejectUpscalerGuideSource("native-present-no-fresh-source");
-                if (nativeZzzMarkerSource && tokenResult==sl::Result::eOk && localToken &&
+                if (nativeZzzMarkerSource &&
                     (!ReflexHooks::gameIsSendingMarkers() || !config->FGDLSSGUseGamesReflexMarkers.value_or_default()) &&
-                    StreamlineProxy::PCLSetMarker())
+                    StreamlineProxy::PCLSetMarker() &&
+                    nativeZzzDlssg->NativeGuidePresentToken(localToken,nativeZzzMarkerSource))
                 {
+                    tokenResult = sl::Result::eOk;
                     // The native source's SDK frame is distinct from FrameCount.
                     // Pacing is optional: a missing lease never rejects FG input.
                     if (sourcePacingScope.Owns() && nativeZzzMarkerSource.sdkFrame <= UINT32_MAX)
@@ -2212,7 +2235,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     // All DLSSG physical outputs may run on an SDK worker while this source
     // holds continuity inside SDK Present. Update once here after Dispatch has
     // applied its count, including Off/paused release, never from that worker.
-    if (willPresent && !starRailF5DsScheduling && !state.externalFrameGeneration && This == state.currentFGSwapchain &&
+    if (willPresent && !nativeZzzDlssg && !starRailF5DsScheduling && !state.externalFrameGeneration && This == state.currentFGSwapchain &&
         state.activeFgOutput == FGOutput::DLSSG && executionOwner != nullptr && state.currentFG == fg &&
         dynamic_cast<DLSSG_Dx12*>(fg) != nullptr)
         ReflexHooks::update(fgPacingActive(), state.swapchainInteropApi == SwapchainInteropApi::VkwDx12);
@@ -2361,7 +2384,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     if(collectStarRailPacing){
         starRailSdkContext.attribution.sync=SyncInterval;starRailSdkContext.attribution.flags=Flags;
     }
-    const bool nativeZzzBasePresentSafe=!willPresent || !nativeZzzDlssg ||
+    const bool nativeZzzBasePresentSafe=nativeZzzSourceAttempted || !willPresent || !nativeZzzDlssg ||
         (state.currentFG==nativeZzzDlssg && nativeZzzDlssg->NativeGuideBasePresentSafe());
     const auto nativeZzzAction=dlssg::zzz::ResolvePresent(nativeZzzSourceAttempted,!nativeZzzSourceFailed,
         nativeZzzBasePresentSafe,[&] {
@@ -2372,8 +2395,6 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     });
     nativeZzzSourceFailed=nativeZzzAction==dlssg::zzz::PresentAction::UnsafeFailure;
     nativeSourcePacingAdmitted = !nativeZzzDlssg || nativeZzzAction == dlssg::zzz::PresentAction::Consume;
-    if (willPresent && nativeZzzDlssg && !nativeSourcePacingAdmitted && state.currentFG == nativeZzzDlssg)
-        ReflexHooks::update(false, state.swapchainInteropApi == SwapchainInteropApi::VkwDx12);
     if (nativeZzzSourceAttempted && nativeZzzAction!=dlssg::zzz::PresentAction::Consume)
     {
         // No generated/source receipt or End/Sleep may survive a base fallback
@@ -2406,6 +2427,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     bool sourceReflexCalled=false,sourceLimiterCalled=false;
     uint32_t sourceReflexResult=0;
     bool sdkPresentReturned = false;
+    double fgPresentWallMs = 0.0;
     const bool collectSdkPresent=collectStarRailPacing || GenshinFgTimingRequested(Flags);
     if (starRailSourceFailed)
         result = DXGI_ERROR_INVALID_CALL; // Unknown input cannot consume stale guides.
@@ -2424,8 +2446,8 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                     ? o_FGSCPresent(This, SyncInterval, Flags)
                     : o_FGSCPresent1((IDXGISwapChain1*) This, SyncInterval, Flags, effectivePresentParameters);
                 const auto apiLastError = GetLastError();
-                PipelineTiming::PublishStage(PipelineTiming::Stage::FgPresentCpu,
-                    PipelineTiming::QpcDeltaMs(fgPresentBegin, PipelineTiming::QpcNow()));
+                fgPresentWallMs = PipelineTiming::QpcDeltaMs(fgPresentBegin, PipelineTiming::QpcNow());
+                PipelineTiming::PublishStage(PipelineTiming::Stage::FgPresentCpu, fgPresentWallMs);
                 sourceSdkEnd=sourcePacingTick();
                 sdkPresentReturned = true;
                 if (starRailSdkCpu) {
@@ -2443,6 +2465,24 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                 pPresentParameters?framegen::input_present::Api::Present1:framegen::input_present::Api::Present,forward) : forward();
         });
     const auto starRailSdkResult=static_cast<uint32_t>(result); // Freeze the actual SDK return before postwork.
+    if (zzzNrSourcePresent && nrEndpoint && (nrEndpoint <= 240 || nrEndpoint % 120 == 0))
+    {
+        const auto savedError = GetLastError();
+        LOG_INFO("ZZZ NR source presentation: endpoint={} attempt={} snapshot={} color=0x{:x} nrResult={} nrReason={} "
+                 "providerSerial={} action={} calledPresent={} result=0x{:x} displayPixels=UNKNOWN",
+                 nrEndpoint, nrScene, nrSnapshot, nrColour, nrOutcome, nrReason, nativeZzzMarkerSource.serial,
+                 unsigned(nativeZzzAction), sdkPresentReturned, starRailSdkResult);
+        SetLastError(savedError);
+    }
+    // NVAPI can reenter during the cap update. Consume the admitted source at
+    // the real Present first, then apply its cap before this source's Sleep.
+    if (willPresent && nativeZzzDlssg && state.currentFG == nativeZzzDlssg &&
+        !state.externalFrameGeneration && This == state.currentFGSwapchain)
+    {
+        const auto savedError = GetLastError();
+        ReflexHooks::update(sdkPresentReturned && SUCCEEDED(result) && fgPacingActive(), false);
+        SetLastError(savedError);
+    }
     // Flush bounded CPU counters after the SDK timing adapter has stopped.
     if (starRailSdkCpu) starRailSdkCpu->Finish();
     if (sdkPresentReturned && willPresent && executionOwner && state.currentFG == executionOwner)
@@ -2521,9 +2561,26 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     if (result == S_OK)
     {
         LOG_DEBUG("Result: {:X}", result);
+        if (sdkPresentReturned && fgPresentWallMs >= 100.0)
+        {
+            LOG_WARN("FGPresent slow SDK Present: pid={} tid={} sc={:X} frame={} flags={:X} fallback={} sdk_wall_ms={:.3f} hr=0x{:08X}",
+                     GetCurrentProcessId(), GetCurrentThreadId(), (size_t)This, pacingPresentFrame, Flags,
+                     starRailSourceFallback, fgPresentWallMs, (uint32_t)result);
+        }
     }
     else
     {
+        const char* faultClass = "other";
+        if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)
+            faultClass = "device-removed";
+        else if (result == DXGI_ERROR_INVALID_CALL)
+            faultClass = sdkPresentReturned ? "sdk-invalid-call" : "f6-invalid-call";
+        else if (result == DXGI_ERROR_WAS_STILL_DRAWING)
+            faultClass = "was-still-drawing";
+        LOG_WARN("FGPresent non-OK: class={} pid={} tid={} sc={:X} frame={} flags={:X} sdk_returned={} sr_failed={} sr_fallback={} sdk_wall_ms={:.3f} hr=0x{:08X}",
+                 faultClass, GetCurrentProcessId(), GetCurrentThreadId(), (size_t)This, pacingPresentFrame, Flags,
+                 sdkPresentReturned, starRailSourceFailed, starRailSourceFallback, fgPresentWallMs,
+                 (uint32_t)result);
         if (result == DXGI_ERROR_DEVICE_REMOVED && state.currentD3D12Device != nullptr)
             Util::GetDeviceRemovedReason(state.currentD3D12Device);
     }

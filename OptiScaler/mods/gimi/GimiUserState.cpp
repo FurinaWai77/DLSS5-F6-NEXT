@@ -257,7 +257,7 @@ std::filesystem::path CanonicalSelectionPath(std::string_view value)
 
 bool RepairSelectionPaths(runtime::Selection& selection, runtime::Game game, HostGraphicsApi api)
 {
-    if (game == runtime::Game::Unknown || !selection.PackageMode() ||
+    if (game == runtime::Game::Unknown || !selection.bundledHost.empty() || !selection.scanRoot.empty() || !selection.PackageMode() ||
         !selection.libraries.empty() || !selection.namespaceRoot.empty() || !selection.importRoot.empty()) return false;
     LoadRequest input;
     input.hostApi = api;
@@ -339,6 +339,11 @@ bool LoadSelections(const std::filesystem::path& path, std::vector<runtime::Sele
         for (const auto& [key, field] : SelectionFields)
             choice.*field = ini.GetValue(section.c_str(), key, (choice.*field).c_str());
         if (!ValidSelection(choice)) return Fail(error, "Invalid entry in MI selection history");
+        // This URI belonged to the removed embedded importer. It is never an external package path.
+        const auto entries = ParsePackagePaths(choice.ini);
+        if (std::any_of(entries.begin(), entries.end(), [](const auto& entry) {
+                return LowerAscii(PathUtf8(entry)).starts_with("f6-builtin:");
+            })) continue;
         loaded.push_back(std::move(choice));
     }
     history = std::move(loaded);

@@ -6,7 +6,7 @@
 
 float NrTemporalDepthLimit()
 {
-    return clamp(depthTolerance, 1e-5, 0.20);
+    return clamp(depthTolerance, 1e-5, 1.60);
 }
 
 // Source appearance is authenticated at the illumination scale. High-frequency
@@ -124,7 +124,7 @@ bool NrLightMotionField(uint2 p, float2 mv, out float coverageConfidence)
     if (!DhMotionField(mv, neighbours, 0.0, confidence)) return false;
     [branch] if (reconstructionFinalStabilityMix > 0.0)
     {
-        const float limit = clamp(motionReject, 0.05, 32.0);
+        const float limit = clamp(motionReject, 0.05, 256.0);
         const float2 size = float2(workWidth, workHeight);
         float jump = 0.0;
         [unroll] for (uint index = 0; index < 4; ++index)
@@ -160,7 +160,7 @@ struct NrIlluminationObservation
 float NrLightSourceConfidence(float3 reference, float3 previousCentre, float2 previousUv,
     float3 a, float3 b, float3 av, float3 bv, float3 covariance)
 {
-    const float colourScale = clamp(clipGamma / 0.08, 1.0, 6.25);
+    const float colourScale = clamp(clipGamma / 0.08, 1.0, 25.0);
     const float brightness = 1.0 - smoothstep(0.004 * colourScale, 0.012 * colourScale, DhPeak(abs(a - b)));
     const float3 correlation = clamp(covariance / sqrt(max(av * bv, 1e-12)), -1.0, 1.0);
     const float3 energy = min(av, bv) / max(max(av, bv), 1e-6);
@@ -322,7 +322,7 @@ float NrFinalStabilityLight(float2 uv, float3 raw, float z, out float light, out
     if (!DhFinite2(uv) || any(uv < 0.0) || any(uv >= 1.0) ||
         !DhWorkTexture(t3) || !DhWorkTexture(t6)) return 0.0;
     const float depthLimit = NrTemporalDepthLimit();
-    const float colourLimit = clamp(clipGamma, 0.005, 0.50);
+    const float colourLimit = clamp(clipGamma, 0.005, 2.0);
     int2 base; float2 phase;
     DhFootprint(uv, base, phase);
     float mass = 0.0, depthTrust = 1.0, colourError = 0.0;

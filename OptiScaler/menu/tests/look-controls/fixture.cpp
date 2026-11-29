@@ -33,6 +33,7 @@ inline void PushID(const char* id) { UiTest::scopes.emplace_back(id); }
 inline void PushID(int id) { UiTest::scopes.push_back(std::to_string(id)); }
 inline void PopID() { UiTest::scopes.pop_back(); }
 inline void SameLine() {}
+inline bool IsItemHovered() { return false; }
 inline void BeginDisabled(bool) {}
 inline void EndDisabled() {}
 inline bool SmallButton(const char* label) { return UiTest::Click(label); }
@@ -46,12 +47,22 @@ inline bool Combo(const char* label, int* value, const char*) {
 namespace MenuText {
 inline void SeparatorText(const char*) {}
 inline void TextWrapped(const char*, const char*) { ++UiTest::notices; }
+inline void ItemHelp(bool, const char*) {}
 inline bool SmallButton(const char* label, bool visible = true) {
     return visible && UiTest::Click(label);
 }
 inline bool Checkbox(const char* label, bool* value) {
     if (!UiTest::Click(label)) return false;
     *value = !*value; return true;
+}
+inline bool CheckboxInline(const char* label, bool* value) {
+    return Checkbox(label, value);
+}
+inline bool Button(const char* label) { return UiTest::Click(label); }
+inline bool RadioButton(const char* label, bool) { return UiTest::Click(label); }
+inline bool Combo(const char* label, int* value, const char* const*, int) {
+    if (!UiTest::Click(label)) return false;
+    *value = 1; return true;
 }
 inline bool SliderFloat(const char* label, float* value, float, float, const char*, int flags, const char* = nullptr) {
     assert(flags == 0);

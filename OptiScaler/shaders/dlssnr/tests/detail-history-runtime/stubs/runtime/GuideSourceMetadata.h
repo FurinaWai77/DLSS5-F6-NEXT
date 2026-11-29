@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <cstdint>
 #include <memory>
-// DlssNrFrameInfo only stores this opaque observation. Avoid importing NGX,
-// Config or the diagnostics implementation into the lifecycle fixture.
 namespace GuideSourceMetadata {
-struct Descriptor;
+struct Descriptor { std::uint64_t feature=0, context=0, generation=0, evaluateFrame=0; };
 using Ptr = std::shared_ptr<const Descriptor>;
 }

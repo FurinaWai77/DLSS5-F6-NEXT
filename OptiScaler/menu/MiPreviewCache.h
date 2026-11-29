@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -64,7 +65,39 @@ inline bool IsSupportedImageExt(std::wstring_view extLower)
            extLower == L".webp" || extLower == L".bmp" || extLower == L".gif";
 }
 
-inline int ScorePreviewCandidate(const fs::path& file, const std::wstring& modDirLower, bool inRoot, bool inPreviewSubdir)
+inline std::wstring Utf8ToWide(std::string_view text)
+{
+    if (text.empty())
+        return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (needed <= 0)
+        return {};
+    std::wstring wide(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), needed);
+    return wide;
+}
+
+inline fs::path CustomCoverPath(const fs::path& package)
+{
+    std::error_code error;
+    if (fs::is_directory(package, error)) return package / L"f6-preview.png";
+    if (fs::is_regular_file(package, error) && ToLowerW(package.extension().wstring()) == L".ini")
+        return package.parent_path() / (package.stem().wstring() + L".f6-preview.png");
+    return {};
+}
+
+inline bool IsPlainPath(const fs::path& path)
+{
+    if (!path.is_absolute() || path != path.lexically_normal()) return false;
+    for (auto part = path; part != part.root_path(); part = part.parent_path())
+    {
+        const auto attrs = GetFileAttributesW(part.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    }
+    return true;
+}
+
+inline int ScorePreviewCandidate(const fs::path& file, int depth, bool inPreviewSubdir, bool pairedWithIni)
 {
     const std::wstring ext = ToLowerW(file.extension().wstring());
     if (!IsSupportedImageExt(ext))
@@ -72,116 +105,135 @@ inline int ScorePreviewCandidate(const fs::path& file, const std::wstring& modDi
 
     std::error_code ec;
     const auto bytes = fs::file_size(file, ec);
-    if (ec || bytes < 2048 || bytes > 32ull * 1024ull * 1024ull)
+    if (ec || bytes == 0 || bytes > 32ull * 1024ull * 1024ull)
         return -10000;
 
     const std::wstring stem = ToLowerW(file.stem().wstring());
     const std::wstring filename = ToLowerW(file.filename().wstring());
-    int score = 0;
-
-    if (inRoot) score += 60;
-    if (inPreviewSubdir) score += 90;
-
-    if (ContainsAny(stem, { L"preview", L"cover", L"thumb", L"showcase", L"poster", L"banner", L"icon",
-                            L"\x9884\x89c8", L"\x5c01\x9762", L"\x6548\x679c\x56fe", L"\x5c55\x793a", L"\x7f29\x7565" }))
-        score += 220;
-
-    if (!modDirLower.empty() && modDirLower.size() >= 2 && stem.find(modDirLower) != std::wstring::npos)
-        score += 65;
+    const bool namedPreview = ContainsAny(stem, { L"preview", L"cover", L"thumb", L"showcase", L"poster", L"screenshot",
+                               L"预览", L"封面", L"效果图", L"展示", L"缩略" });
+    if (!namedPreview && !inPreviewSubdir && !pairedWithIni) return -10000;
+    int score = (namedPreview ? 240 : 0) + (inPreviewSubdir ? 90 : 0) + (depth == 0 ? 50 : 20);
 
     if (ext == L".jpg" || ext == L".jpeg" || ext == L".webp")
         score += 35;
+
+    // Penalize documentation images and in-mod UI/HUD icon sprites so they don't beat character avatars.
+    if (ContainsAny(stem, { L"readme", L"tutorial", L"credit", L"button", L"border", L"push", L"selected",
+                            L"delete", L"randomize", L"icon", L"mod_name_image", L"mod_kind_image",
+                            L"color_reference", L"background", L"load1", L"load2", L"load3", L"save1", L"save2" }))
+        score -= 180;
 
     // Penalize raw 3D model texture maps so we avoid showing normal/lightmap/diffuse UVs as MOD covers.
     if (ContainsAny(stem, { L"diffuse", L"lightmap", L"normalmap", L"normal_map", L"shadowramp", L"metalmap",
                             L"materialmap", L"texcoord", L"alphamask", L"facehead", L"bodydiffuse", L"hairdiffuse",
                             L"dressdiffuse" }) ||
         ContainsAny(filename, { L"_d.", L"_n.", L"_l.", L"_m.", L"diffuse.", L"lightmap.", L"normalmap." }))
-        score -= 220;
+        score -= 260;
 
-    // Mild preference for typical screenshot sizes (30 KB .. 10 MB)
-    if (bytes >= 30ull * 1024ull && bytes <= 10ull * 1024ull * 1024ull)
+    // Mild preference for typical screenshot sizes (30 KB .. 12 MB)
+    if (bytes >= 30ull * 1024ull && bytes <= 12ull * 1024ull * 1024ull)
         score += 20;
 
     return score;
 }
 
-inline fs::path FindBestPreviewImage(const std::string& selectionIni)
+inline fs::path FirstPackagePath(const std::string& selectionIni)
 {
-    if (selectionIni.empty())
-        return {};
+    return fs::path(Utf8ToWide(selectionIni.substr(0, selectionIni.find('|'))));
+}
 
-    // Selection may list multiple paths separated by '|'; inspect the first entry.
-    const auto sep = selectionIni.find('|');
-    const std::string first = sep == std::string::npos ? selectionIni : selectionIni.substr(0, sep);
-    if (first.empty())
+inline fs::path FindBestPreviewImage(const std::string& selectionIni, bool useCustomCover = true)
+{
+    auto root = FirstPackagePath(selectionIni);
+    if (root.empty())
         return {};
-
-    // Convert UTF-8 path to wide string safely on Windows.
-    const int needed = MultiByteToWideChar(CP_UTF8, 0, first.data(), static_cast<int>(first.size()), nullptr, 0);
-    if (needed <= 0)
-        return {};
-    std::wstring wide(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, first.data(), static_cast<int>(first.size()), wide.data(), needed);
-
     std::error_code ec;
-    fs::path root(wide);
-    if (!fs::exists(root, ec))
-        return {};
-    if (fs::is_regular_file(root, ec))
-        root = root.parent_path();
-    if (!fs::is_directory(root, ec))
-        return {};
+    const bool hasRootDir = IsPlainPath(root);
+    const auto customCover = hasRootDir ? CustomCoverPath(root) : fs::path{};
+    if (useCustomCover && !customCover.empty())
+    {
+        if (IsPlainPath(customCover) && fs::is_regular_file(customCover, ec) &&
+            ScorePreviewCandidate(customCover, 0, false, true) > -10000) return customCover;
+    }
+    const auto fileStem = hasRootDir && fs::is_regular_file(root, ec) ? ToLowerW(root.stem().wstring()) : std::wstring{};
+    if (!fileStem.empty()) root = root.parent_path();
 
-    const std::wstring modDirLower = ToLowerW(root.filename().wstring());
     fs::path bestPath;
     int bestScore = -40; // Reject obvious raw texture maps when no actual preview exists.
-    unsigned scanned = 0;
-    constexpr unsigned kMaxEntries = 140;
 
-    auto scanDir = [&](const fs::path& dir, bool inRoot, bool inPreviewSubdir, std::vector<fs::path>* subdirs) {
-        std::error_code itEc;
-        for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, itEc), end;
-             !itEc && it != end && scanned < kMaxEntries; it.increment(itEc))
+    if (hasRootDir && fs::is_directory(root, ec))
+    {
+        unsigned scanned = 0;
+        constexpr unsigned kMaxEntries = 320;
+        constexpr int kMaxDepth = 4;
+
+        auto isPreviewFolder = [](const fs::path& p) {
+            const std::wstring n = ToLowerW(p.filename().wstring());
+            return ContainsAny(n, { L"preview", L"screenshot", L"cover",
+                                    L"\x9884\x89c8", L"\x6548\x679c\x56fe", L"\x5c01\x9762" });
+        };
+        auto isLowPriorityFolder = [](const fs::path& p) {
+            const std::wstring n = ToLowerW(p.filename().wstring());
+            return n == L"res" || n == L"resources" || n == L"textures" || n == L"texture" || n == L"rocket";
+        };
+
+        struct QueueItem { fs::path dir; int depth; bool inPreview; };
+        std::vector<QueueItem> queue;
+        queue.push_back({ root, 0, false });
+
+        for (size_t qi = 0; qi < queue.size() && scanned < kMaxEntries; ++qi)
         {
-            ++scanned;
-            std::error_code stEc;
-            const auto status = it->symlink_status(stEc);
-            if (stEc) continue;
-            if (fs::is_regular_file(status))
+            const QueueItem cur = queue[qi];
+            std::vector<fs::path> nextDirs;
+            std::error_code itEc;
+            for (fs::directory_iterator it(cur.dir, fs::directory_options::skip_permission_denied, itEc), end;
+                 !itEc && it != end && scanned < kMaxEntries; it.increment(itEc))
             {
-                const int score = ScorePreviewCandidate(it->path(), modDirLower, inRoot, inPreviewSubdir);
-                if (score > bestScore)
+                ++scanned;
+                std::error_code stEc;
+                const auto status = it->symlink_status(stEc);
+                if (stEc || (GetFileAttributesW(it->path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+                if (fs::is_regular_file(status))
                 {
-                    bestScore = score;
-                    bestPath = it->path();
+                    const auto filename = ToLowerW(it->path().filename().wstring());
+                    if (filename == L"f6-preview.png" || filename.ends_with(L".f6-preview.png")) continue;
+                    if (!fileStem.empty())
+                    {
+                        const auto stem = ToLowerW(it->path().stem().wstring());
+                        if (stem != fileStem && stem != fileStem + L".preview" && stem != fileStem + L"-preview" && stem != fileStem + L"_preview") continue;
+                    }
+                    const int score = ScorePreviewCandidate(it->path(), cur.depth, cur.inPreview, !fileStem.empty());
+                    if (score > bestScore || (score == bestScore && !bestPath.empty() && it->path() < bestPath))
+                    {
+                        bestScore = score;
+                        bestPath = it->path();
+                    }
+                }
+                else if (fileStem.empty() && cur.depth < kMaxDepth && fs::is_directory(status))
+                {
+                    nextDirs.push_back(it->path());
                 }
             }
-            else if (subdirs && fs::is_directory(status))
+
+            if (!nextDirs.empty())
             {
-                subdirs->push_back(it->path());
+                std::stable_partition(nextDirs.begin(), nextDirs.end(), isPreviewFolder);
+                auto firstNonPreview = std::find_if_not(nextDirs.begin(), nextDirs.end(), isPreviewFolder);
+                std::stable_partition(firstNonPreview, nextDirs.end(),
+                                      [&](const fs::path& p) { return !isLowPriorityFolder(p); });
+                for (const auto& sub : nextDirs)
+                    queue.push_back({ sub, cur.depth + 1, cur.inPreview || isPreviewFolder(sub) });
             }
         }
-    };
-
-    std::vector<fs::path> subdirs;
-    scanDir(root, true, false, &subdirs);
-
-    // Prioritize likely preview folders first when scanning depth-1 subdirectories.
-    auto isPreviewFolder = [](const fs::path& p) {
-        const std::wstring n = ToLowerW(p.filename().wstring());
-        return ContainsAny(n, { L"preview", L"image", L"screenshot", L"img", L"pic", L"cover",
-                                L"\x9884\x89c8", L"\x56fe\x7247", L"\x6548\x679c\x56fe", L"\x5c01\x9762" });
-    };
-    std::stable_partition(subdirs.begin(), subdirs.end(), isPreviewFolder);
-
-    for (const auto& sub : subdirs)
-    {
-        if (scanned >= kMaxEntries) break;
-        scanDir(sub, false, isPreviewFolder(sub), nullptr);
     }
 
-    return bestPath;
+    // Dedicated MOD preview found (e.g. preview.png / cover.jpg even at depth 2+).
+    if (!bestPath.empty() && bestScore >= 120)
+        return bestPath;
+
+    // Never use a character portrait or another shared asset as a MOD preview.
+    return {};
 }
 
 struct DecodedImage
@@ -273,11 +325,93 @@ inline bool DecodeThumbnailWic(const fs::path& imagePath, DecodedImage& out, uin
     return true;
 }
 
+inline void SaveCustomCover(const fs::path& package, const fs::path& image)
+{
+    using Microsoft::WRL::ComPtr;
+    const auto destination = CustomCoverPath(package);
+    const auto attrs = GetFileAttributesW(destination.c_str());
+    if (destination.empty() || !IsPlainPath(package) ||
+        (attrs != INVALID_FILE_ATTRIBUTES && (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))))
+        throw std::runtime_error("Cannot write a cover in this Mod folder.");
+    DecodedImage decoded;
+    if (ScorePreviewCandidate(image, 0, false, true) == -10000 || !DecodeThumbnailWic(image, decoded, 640))
+        throw std::runtime_error("Cannot read this cover image (maximum source size 32 MiB).");
+
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE)
+        throw std::runtime_error("Cannot initialize the image encoder.");
+    struct Apartment { HRESULT status; ~Apartment() { if (SUCCEEDED(status)) CoUninitialize(); } } apartment{initialized};
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(destination.parent_path().c_str(), L"f6p", 0, temporary))
+        throw std::runtime_error("Cannot create a temporary cover file in the Mod folder.");
+    struct TempFile { const wchar_t* path; ~TempFile() { DeleteFileW(path); } } temp{temporary};
+    {
+        ComPtr<IWICImagingFactory> factory;
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapEncoder> encoder;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+            FAILED(factory->CreateStream(&stream)) || FAILED(stream->InitializeFromFilename(temporary, GENERIC_WRITE)) ||
+            FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
+            FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
+            FAILED(encoder->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+            FAILED(frame->SetSize(decoded.width, decoded.height)))
+            throw std::runtime_error("Cannot open the PNG cover encoder.");
+        WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+        for (size_t index = 0; index < decoded.rgba.size(); index += 4)
+            std::swap(decoded.rgba[index], decoded.rgba[index + 2]);
+        if (FAILED(frame->SetPixelFormat(&format)) || format != GUID_WICPixelFormat32bppBGRA ||
+            FAILED(frame->WritePixels(decoded.height, decoded.width * 4, static_cast<UINT>(decoded.rgba.size()), decoded.rgba.data())) ||
+            FAILED(frame->Commit()) || FAILED(encoder->Commit()))
+            throw std::runtime_error("Cannot encode the Mod cover as PNG.");
+    }
+    if (!MoveFileExW(temporary, destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        throw std::runtime_error("Cannot save the Mod cover.");
+}
+
 class Cache
 {
 public:
     static constexpr size_t kMaxLiveTextures = 40;
-    static constexpr unsigned kMaxUploadsPerFrame = 2;
+    static constexpr size_t kMaxResidentTextures = 64;
+    static constexpr size_t kMaxDecodeJobs = 8;
+    static constexpr unsigned kMaxUploadsPerFrame = 1;
+
+    bool NeedsMaintenance() const { return awaitingCreate_ || !retiring_.empty(); }
+
+    void BeginFrame()
+    {
+        auto* ctx = ImGui::GetCurrentContext();
+        if (ownerCtx_ != ctx) ResetForNewContext(ctx);
+        if (lastMaintenanceFrame_ == ImGui::GetFrameCount()) return;
+        lastMaintenanceFrame_ = ImGui::GetFrameCount();
+        uploadsThisFrame_ = 0;
+        if (awaitingCreate_ && awaitingCreate_->Status == ImTextureStatus_OK)
+        {
+            awaitingCreate_->DestroyPixels();
+            awaitingCreate_ = nullptr;
+        }
+        if (awaitingCreate_ && awaitingCreate_->Status == ImTextureStatus_Destroyed)
+            for (auto& [key, entry] : entries_)
+                if (entry.texture == awaitingCreate_)
+                {
+                    QueueRetire(entry.texture);
+                    entry.texture = nullptr;
+                    entry.phase = EntryPhase::Missing;
+                    --liveTextureCount_;
+                    break;
+                }
+        const auto jobs = AsyncJob::outstanding.load(std::memory_order_relaxed);
+        if (jobs >= kMaxDecodeJobs || (jobs && lastMaintenanceFrame_ % 60 == 0))
+            std::erase_if(entries_, [&](const auto& item) {
+                const auto& entry = item.second;
+                return entry.phase == EntryPhase::Pending && entry.lastUsedFrame < lastMaintenanceFrame_ - 2 &&
+                       entry.job->done.load(std::memory_order_acquire);
+            });
+        ReapRetiredTextures();
+    }
+
+    void ContextDestroyed() { ResetForNewContext(nullptr); }
 
     LookupResult Query(const std::string& key)
     {
@@ -296,42 +430,54 @@ public:
             ResetForNewContext(ctx);
 
         const int frame = ImGui::GetFrameCount();
-        if (lastMaintenanceFrame_ != frame)
-        {
-            lastMaintenanceFrame_ = frame;
-            uploadsThisFrame_ = 0;
-            ReapRetiredTextures();
-        }
+        BeginFrame();
 
         auto& entry = entries_[key];
         entry.lastUsedFrame = frame;
 
+        if (entry.phase == EntryPhase::Uploaded && entry.texture->Status == ImTextureStatus_Destroyed)
+        {
+            QueueRetire(entry.texture);
+            entry.texture = nullptr;
+            entry.phase = EntryPhase::Idle;
+            --liveTextureCount_;
+        }
+
         // 1. Start async discovery/decode once per key.
         if (entry.phase == EntryPhase::Idle)
         {
-            entry.phase = EntryPhase::Pending;
+            if (AsyncJob::outstanding.load(std::memory_order_relaxed) >= kMaxDecodeJobs)
+                return { LookupResult::State::Loading };
             entry.job = std::make_shared<AsyncJob>();
+            entry.phase = EntryPhase::Pending;
             entry.job->key = key;
-            struct Context { std::shared_ptr<AsyncJob> job; };
+            struct Context { std::shared_ptr<AsyncJob> job; HMODULE module{}; };
             auto* jobCtx = new Context{ entry.job };
-            if (!TrySubmitThreadpoolCallback(
-                    [](PTP_CALLBACK_INSTANCE, void* raw) noexcept {
+            const PTP_SIMPLE_CALLBACK callback = [](PTP_CALLBACK_INSTANCE instance, void* raw) noexcept {
                         const std::unique_ptr<Context> holder(static_cast<Context*>(raw));
+                        FreeLibraryWhenCallbackReturns(instance, holder->module);
                         auto& job = *holder->job;
                         try
                         {
                             const fs::path img = FindBestPreviewImage(job.key);
                             if (!img.empty())
                                 job.ok = DecodeThumbnailWic(img, job.decoded);
+                            if (!job.ok && !img.empty() && img == CustomCoverPath(FirstPackagePath(job.key)))
+                            {
+                                const auto fallback = FindBestPreviewImage(job.key, false);
+                                if (!fallback.empty()) job.ok = DecodeThumbnailWic(fallback, job.decoded);
+                            }
                         }
                         catch (...)
                         {
                             job.ok = false;
                         }
                         job.done.store(true, std::memory_order_release);
-                    },
-                    jobCtx, nullptr))
+                    };
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(callback), &jobCtx->module) ||
+                !TrySubmitThreadpoolCallback(callback, jobCtx, nullptr))
             {
+                if (jobCtx->module) FreeLibrary(jobCtx->module);
                 delete jobCtx;
                 entry.phase = EntryPhase::Missing;
                 entry.job.reset();
@@ -346,9 +492,11 @@ public:
                 entry.phase = EntryPhase::Missing;
                 entry.job.reset();
             }
-            else if (uploadsThisFrame_ < kMaxUploadsPerFrame)
+            else if (uploadsThisFrame_ < kMaxUploadsPerFrame && (!awaitingCreate_ || awaitingCreate_->Status != ImTextureStatus_WantCreate) &&
+                     liveTextureCount_ + retiring_.size() < kMaxResidentTextures)
             {
                 EvictIfNeeded(frame);
+                if (liveTextureCount_ >= kMaxLiveTextures) return { LookupResult::State::Loading };
                 auto* tex = new ImTextureData();
                 tex->Create(ImTextureFormat_RGBA32, entry.job->decoded.width, entry.job->decoded.height);
                 std::memcpy(tex->GetPixels(), entry.job->decoded.rgba.data(), entry.job->decoded.rgba.size());
@@ -356,6 +504,7 @@ public:
                 tex->RefCount = 1;
                 tex->SetStatus(ImTextureStatus_WantCreate);
                 ImGui::RegisterUserTexture(tex);
+                awaitingCreate_ = tex;
 
                 entry.texture = tex;
                 entry.width = entry.job->decoded.width;
@@ -406,6 +555,9 @@ private:
 
     struct AsyncJob
     {
+        inline static std::atomic_size_t outstanding{};
+        AsyncJob() { outstanding.fetch_add(1, std::memory_order_relaxed); }
+        ~AsyncJob() { outstanding.fetch_sub(1, std::memory_order_relaxed); }
         std::string key;
         DecodedImage decoded;
         bool ok = false;
@@ -434,6 +586,7 @@ private:
         retiring_.clear();
         liveTextureCount_ = 0;
         ownerCtx_ = nextCtx;
+        awaitingCreate_ = nullptr;
         lastMaintenanceFrame_ = -1;
         uploadsThisFrame_ = 0;
     }
@@ -441,8 +594,7 @@ private:
     void QueueRetire(ImTextureData* tex)
     {
         if (!tex) return;
-        tex->SetStatus(ImTextureStatus_WantDestroy);
-        tex->UnusedFrames = 0;
+        if (awaitingCreate_ == tex) awaitingCreate_ = nullptr;
         retiring_.push_back(tex);
     }
 
@@ -451,6 +603,12 @@ private:
         for (auto it = retiring_.begin(); it != retiring_.end();)
         {
             ImTextureData* tex = *it;
+            if (tex->Status != ImTextureStatus_Destroyed && tex->Status != ImTextureStatus_WantDestroy)
+            {
+                tex->SetStatus(!tex->BackendUserData && tex->TexID == ImTextureID_Invalid ?
+                    ImTextureStatus_Destroyed : ImTextureStatus_WantDestroy);
+                tex->UnusedFrames = 0;
+            }
             if (tex->Status == ImTextureStatus_Destroyed)
             {
                 ImGui::UnregisterUserTexture(tex);
@@ -489,6 +647,7 @@ private:
     }
 
     ImGuiContext* ownerCtx_ = nullptr;
+    ImTextureData* awaitingCreate_ = nullptr;
     int lastMaintenanceFrame_ = -1;
     unsigned uploadsThisFrame_ = 0;
     size_t liveTextureCount_ = 0;

@@ -52,8 +52,9 @@ require("(!bridgeScene || (nativeIdentity && slot.serial == latestNativeSerial))
 scene = block(late, "if (bridgeScene)\n        {")
 require("frame.NativeSceneRoute = true" in scene and "PopulateNativeSceneContract" in scene,
         "source carries scene identity to actual consumer validation")
-flow_condition = re.search(r"if \(\(\(!bridgeScene.*?PictureHistoryReady", late, re.S)
-require(flow_condition is not None, "ordinary NGX scene route cannot silently replace model MV with optical flow")
+require("if ((zzzFlowRequested || (!bridgeScene && slot.dx11Bridge) || residentFlowRequested)" in late and
+        "if ((!orderedDisplayFlow || (nativeZzz && zzzLegacyFlowRequested && !zzzReconstruction)) || residentFlowRequested)" in late,
+        "ordinary NGX scene and presented reconstruction cannot silently replace model MV with optical flow")
 require("if (bridgeScene || (nativeFreshColorRoute" in late,
         "scene endpoint commits its own owner/shape so history does not reset every frame")
 require("if (g_nr.feature == nullptr && !g_nrGpuWork.Empty())\n        Late::RetireCompletedPrivateRecordings();" in late,
@@ -63,7 +64,17 @@ require(re.search(r"if\s*\(!freshColorFallback\s*&&\s*\(DetailReuse::PendingReco
         "source rollover progresses both private histories without resetting the current recording")
 require("if (Late::DirectDlssSceneBridgeEnabled() || Late::IsStarRailProcess())" in late,
         "a rejected new NGX offer revokes the prior capture attempt")
-present = block(interop, "HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(")
+require("PresentImpl(SyncInterval, Flags, false)" in block(interop, "HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(")
+        and "PresentFrame(SyncInterval, Flags, present1, modPresent)" in block(interop, "HRESULT Dx11wDx12SC::PresentImpl("),
+        "the public source Present reaches the frame observing copy and NR")
+present = block(interop, "HRESULT Dx11wDx12SC::PresentFrame(")
+require(present.index("_WaitForInteropCopyOnPresentQueue()") <
+        present.index("nrPresentQueue = _interopPresentQueue ? _interopPresentQueue.Get() : _dx12CommandQueue") <
+        present.index("DlssNr::ApplyToFinishedPictureDx11Bridge(_fgSwapChain, nrPresentQueue, guideProducer"),
+        "NR uses the waited queue, or the copy queue when no separate queue was adopted")
+require("nrFilterSource(rawCopyUnchanged ? _real : nullptr" in present and
+        "_copyFence, copiedValue, copiedColour.Get())" in present,
+        "an optional native overwrite cannot borrow the unmodified DX11 source, target or raw fence receipt")
 require(present.index("_CopyDx11SharedToDx12FGBackBuffer") < present.index("DlssNr::ApplyToFinishedPictureDx11Bridge"),
         "NR operates on the uploaded current provider color")
 require(present.index("DlssNr::ApplyToFinishedPictureDx11Bridge") < present.index("_fgSwapChain->Present"),
@@ -102,7 +113,8 @@ require("recordedOutput && recordedOutput == outputCopy.source" in feature,
 require(source_feature.index("sourceNrResult = DlssNr::EvaluateSourceOutput") < source_feature.index("const auto closeResult = cmdList->Close()") <
         source_feature.index("Dx12CommandQueue->ExecuteCommandLists") < source_feature.index("if (!CopyBackOutput(outputCopy, canDeliver))"),
         "NR records before the same source Execute and original DX11 handoff")
-require("(sourceOutputNr || orderedOutput) ? &recordedOutput : nullptr" in feature,
+require("(sourceOutputNr || orderedOutput) ? IFeature_Dx12::OutputPolicy::RequireCompleteChain" in feature and
+        "dx12Feature->Evaluate(cmdList, InParameters, &recordedOutput, policy)" in feature,
         "legacy and receipt ABI both require the provider's current written output")
 require("currentSourceNr = {};" in feature and feature.index("if (!CopyBackOutput(outputCopy, canDeliver))") <
         feature.index("currentSourceNr = { sourceNrResult"),
@@ -124,6 +136,8 @@ require("if (!DispatchPass(cmdList, encodeParams" in backend and "if (!DispatchP
         "failed encode/resize cannot read old scratch as a current model input")
 require("composed = DispatchPass(cmdList, resolveParams" in backend and "if (composed && !targetSupportsUav)" in backend,
         "only a recorded current resolve authorizes final copyback")
-require("GameRouting::UseGenshinSourceOutput(" in backend and "DlssNrGenshinPresentPipeline.value_or_default()" in backend,
-        "the persisted compatibility setting maps to the tested source-output placement")
+require("GameRouting::ResolveNrPlacement(" in backend and "DlssNrGenshinPresentPipeline.ReadObserved()" in backend and
+        "DlssNrFinishedPicture.ReadObserved()" in backend and
+        "SelectedPlacement() == GameRouting::NrPlacement::SourceOutput" in backend,
+        "source-output placement resolves distinct explicit and auto INI values")
 print(f"Direct DLSS scene wiring: {checks} checks passed (static only)")

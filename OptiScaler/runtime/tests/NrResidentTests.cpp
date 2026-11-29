@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../NrResident.h"
+#include "../../native/NrConsumerFilterPolicy.h"
+#include "../../shaders/dlssnr/DlssNr_BridgeOrdering.h"
 #include "../../shaders/dlssnr/DlssNr_FinishedReady.h"
 #include "../../shaders/dlssnr/DlssNr_FrameInfo.h"
 #include <cstdio>
@@ -16,6 +18,35 @@ void Check(bool value)
 
 int main()
 {
+    for (unsigned flags = 0; flags < 32; ++flags)
+        Check(DlssNr::GenshinBridgeCompressionRecording(flags & 1, flags & 2, flags & 4, flags & 8, flags & 16) ==
+            (flags == 15));
+    using namespace native::nrfilter;
+    const Key zeroEpochCopy {1, 2, 2, 0, 3};
+    Check(MatchesOrderedCopyScope(zeroEpochCopy, zeroEpochCopy));
+    Check(!Matches(zeroEpochCopy, zeroEpochCopy));
+    Check(FinalCopyReceiptValid(4801, 4801) && ReadyValueValid(4801, 4800));
+    Check(!FinalCopyReceiptValid(4801, 4802) && !ReadyValueValid(4801, UINT64_MAX));
+    Check(!ReadyValueValid(0, 4800) && !ReadyValueValid(UINT64_MAX, 4800));
+    const Key nestedCopy {4, 2, 2, 0, 3};
+    Check(MatchesOrderedCopyScope(nestedCopy, nestedCopy));
+    Check(!MatchesOrderedCopyScope(nestedCopy, zeroEpochCopy));
+    Check(!MatchesOrderedCopyScope(zeroEpochCopy, {1, 4, 2, 0, 3}));
+    Check(!MatchesOrderedCopyScope(zeroEpochCopy, {1, 2, 4, 0, 3}));
+    Check(!MatchesOrderedCopyScope(zeroEpochCopy, {1, 2, 2, 1, 3}));
+    Check(!MatchesOrderedCopyScope(zeroEpochCopy, {1, 2, 2, 0, 4}));
+    const Key invalidCopy {1, 2, 2, UINT64_MAX, 3};
+    Check(!MatchesOrderedCopyScope(invalidCopy, invalidCopy));
+    const Key ordinaryScope {1, 2, 2, 1, 3};
+    Check(Matches(ordinaryScope, ordinaryScope));
+    for (unsigned flags = 0; flags < 8; ++flags)
+        Check(DlssNr::ZzzUsesOwnedSourcePresent(flags & 1, flags & 2, flags & 4) == (flags == 6));
+    Check(!DlssNr::FreshSuccessfulSource(0, 0, 0, true));
+    Check(!DlssNr::FreshSuccessfulSource(37, 36, 35, true));
+    Check(!DlssNr::FreshSuccessfulSource(37, 37, 36, false));
+    Check(!DlssNr::FreshSuccessfulSource(37, 37, 37, true));
+    for (uint64_t attempt = 38; attempt < 1118; ++attempt)
+        Check(DlssNr::FreshSuccessfulSource(attempt, attempt, attempt - 1, true));
     // Other games, disabled NR and the independent optical owner stay separate.
     for (unsigned bits = 0; bits < 16; ++bits)
         Check(Requested((bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0) == (bits == 7));

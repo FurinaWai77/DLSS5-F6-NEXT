@@ -72,9 +72,14 @@ constexpr Transform ToDirection(bool sourceReversed, bool sourceFlipped, bool re
 }
 inline constexpr D3D12_RESOURCE_STATES ShaderRead = static_cast<D3D12_RESOURCE_STATES>(
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+constexpr bool ScalarDepthView(DXGI_FORMAT view) noexcept
+{
+    return view == DXGI_FORMAT_R32_FLOAT || view == DXGI_FORMAT_R16_FLOAT || view == DXGI_FORMAT_R16_UNORM ||
+        view == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS || view == DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+}
 // Deliberately narrow: exact 2D, one plane/mip/array/sample. No arbitrary
-// subresource reinterpretation, MSAA guess or stencil. Transform is separate
-// and only permitted for a scalar R32_FLOAT depth plane.
+// subresource reinterpretation, MSAA guess or stencil sampling. The transform
+// reads a scalar depth SRV and always writes its result into R32_FLOAT.
 inline bool TypedFormatCompatible(DXGI_FORMAT resource, DXGI_FORMAT view) noexcept
 {
     switch (view) {
@@ -157,7 +162,7 @@ public:
     // The core may drain its queue to update descriptors. Bind before the
     // caller joins the producer or records any access to its resources.
     bool Bind(reshade::api::effect_runtime*);
-    bool Record(reshade::api::effect_runtime*, reshade::api::command_list*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*);
+    bool Record(reshade::api::effect_runtime*, reshade::api::command_list*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, bool flipDepth = false);
     void End(reshade::api::effect_runtime*, reshade::api::command_list*, ID3D12GraphicsCommandList*);
     bool Complete(ID3D12Fence*, uint64_t) noexcept;
     bool SamplesSource() const noexcept { return samplesSource_; }

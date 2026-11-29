@@ -1,6 +1,7 @@
 #pragma once
 #include <Windows.h>
 #include <array>
+#include <atomic>
 #include <cstdint>
 
 // CPU observations only. Fixed thread-local sampler state; no graphics queries or synchronization.
@@ -11,6 +12,15 @@
 
 namespace CallerCpuTrace
 {
+// Separate sampling and log-emission gates so cost comparisons can isolate
+// QPC/counter overhead from logger formatting and file I/O.
+inline std::atomic<bool> samplingEnabled { true };
+inline std::atomic<bool> loggingEnabled { true };
+
+inline bool SamplingEnabled() noexcept { return samplingEnabled.load(std::memory_order_relaxed); }
+inline bool LoggingEnabled() noexcept { return loggingEnabled.load(std::memory_order_relaxed); }
+inline void SetSamplingEnabled(bool enabled) noexcept { samplingEnabled.store(enabled, std::memory_order_relaxed); }
+inline void SetLoggingEnabled(bool enabled) noexcept { loggingEnabled.store(enabled, std::memory_order_relaxed); }
 enum class Op : unsigned
 {
     Evaluate, EvaluateInterval, EvaluateOutside, Init, CreateObjects, PrepareResources,
@@ -81,16 +91,19 @@ inline void RollWindow(uint64_t now)
 {
     auto& s = threadState;
     if (s.window && now - s.window < s.hz * 5) return;
-    uint64_t utc, before, after; Anchor(utc, before, after);
-    if (!s.window)
-        CALLER_CPU_TRACE_LOG("CallerCPU schema=1 marker=STAR-STALLS-CPU-8 pid={} tid={} hz={} utcFiletime100ns={} anchorQpcBefore={} anchorQpcAfter={} coverageComplete=false cpuOnly=true nested=true boundaryContinuity=thread_local budgetsPer5s=32ge50_8ge20 perOp=4ge50_1ge20 tailCountersMayBeUnflushed=true", s.pid, s.tid, s.hz, utc, before, after);
-    else
+    if (LoggingEnabled())
     {
-        for (unsigned i = 0; i < s.counts.size(); ++i)
+        uint64_t utc, before, after; Anchor(utc, before, after);
+        if (!s.window)
+            CALLER_CPU_TRACE_LOG("CallerCPU schema=1 marker=STAR-STALLS-CPU-8 pid={} tid={} hz={} utcFiletime100ns={} anchorQpcBefore={} anchorQpcAfter={} coverageComplete=false cpuOnly=true nested=true boundaryContinuity=thread_local budgetsPer5s=32ge50_8ge20 perOp=4ge50_1ge20 tailCountersMayBeUnflushed=true", s.pid, s.tid, s.hz, utc, before, after);
+        else
         {
-            const auto& c = s.counts[i];
-            if (c.ge20)
-                CALLER_CPU_TRACE_LOG("CallerCPU stats op={} pid={} tid={} hz={} qpc={} utcFiletime100ns={} anchorQpcBefore={} anchorQpcAfter={} calls={} ge20={} ge50={} emitted={} sampleDrops={} maxMs={:.3f} maxStart={} maxEnd={} maxOwner=0x{:X} maxHandle={} maxFrame={} maxSlot={} boundaryEvictions={} boundaryMissing={} counters=cumulative_thread_operation", Names[i], s.pid, s.tid, s.hz, now, utc, before, after, c.calls, c.ge20, c.ge50, c.emitted, c.dropped, Ms(c.maxTicks,s.hz), c.maxStart,c.maxEnd,c.max.owner,c.max.handle,c.max.frame,c.max.slot,s.evictions,s.missingBoundary);
+            for (unsigned i = 0; i < s.counts.size(); ++i)
+            {
+                const auto& c = s.counts[i];
+                if (c.ge20)
+                    CALLER_CPU_TRACE_LOG("CallerCPU stats op={} pid={} tid={} hz={} qpc={} utcFiletime100ns={} anchorQpcBefore={} anchorQpcAfter={} calls={} ge20={} ge50={} emitted={} sampleDrops={} maxMs={:.3f} maxStart={} maxEnd={} maxOwner=0x{:X} maxHandle={} maxFrame={} maxSlot={} boundaryEvictions={} boundaryMissing={} counters=cumulative_thread_operation", Names[i], s.pid, s.tid, s.hz, now, utc, before, after, c.calls, c.ge20, c.ge50, c.emitted, c.dropped, Ms(c.maxTicks,s.hz), c.maxStart,c.maxEnd,c.max.owner,c.max.handle,c.max.frame,c.max.slot,s.evictions,s.missingBoundary);
+            }
         }
     }
     s.window = now; s.highBudget = s.lowBudget = 0;
@@ -99,6 +112,7 @@ inline void RollWindow(uint64_t now)
 inline void Observe(Op op, const Stamp& stamp, uint64_t start, uint64_t end,
                     uint64_t result = 0, bool resultKnown = false, uint64_t previousFrame = UINT64_MAX)
 {
+    if (!SamplingEnabled()) return;
     auto& s = threadState;
     if (!s.hz || end < start) return;
     RollWindow(end);
@@ -113,18 +127,20 @@ inline void Observe(Op op, const Stamp& stamp, uint64_t start, uint64_t end,
     auto& totalUsed = high ? s.highBudget : s.lowBudget;
     if (used >= (high ? 4u : 1u) || totalUsed >= (high ? 32u : 8u)) { ++c.dropped; return; }
     ++used; ++totalUsed; ++c.emitted;
+    if (!LoggingEnabled()) return;
     uint64_t utc, before, after; Anchor(utc,before,after);
     CALLER_CPU_TRACE_LOG("CallerCPU span op={} pid={} tid={} owner=0x{:X} handle={} frame={} previousFrame={} slot={} qpcStart={} qpcEnd={} hz={} cpuMs={:.3f} ge50={} requiredFence={} completedBefore={} completedBeforeKnown={} resultKnown={} result={} utcFiletime100ns={} anchorQpcBefore={} anchorQpcAfter={} sampleDrops={} boundaryEvictions={} boundaryMissing={}", Names[static_cast<unsigned>(op)],s.pid,s.tid,stamp.owner,stamp.handle,stamp.frame,previousFrame,stamp.slot,start,end,s.hz,ms,high,stamp.required,stamp.completed,stamp.completedKnown,resultKnown,result,utc,before,after,c.dropped,s.evictions,s.missingBoundary);
 }
 class Scope
 {
-    Op _op; Stamp _stamp; uint64_t _start, _end = 0, _result = 0; bool _done = false, _resultKnown = false; Boundary* _boundary = nullptr;
+    Op _op; Stamp _stamp; uint64_t _start, _end = 0, _result = 0; bool _done = false, _resultKnown = false, _sampled = false; Boundary* _boundary = nullptr;
 public:
     Scope(Op op, const void* owner, uint64_t handle, uint64_t frame, uint64_t slot = UINT64_MAX,
           uint64_t required = 0, uint64_t completed = 0, bool boundary = false, bool completedKnown = false)
-        : _op(op), _stamp{reinterpret_cast<uint64_t>(owner),handle,frame,slot,required,completed,completedKnown}, _start(Tick())
+        : _op(op), _stamp{reinterpret_cast<uint64_t>(owner),handle,frame,slot,required,completed,completedKnown},
+          _start(SamplingEnabled() ? Tick() : 0), _sampled(_start != 0)
     {
-        if (!boundary) return;
+        if (!_sampled || !boundary) return;
         auto& s=threadState;
         for (auto& b:s.boundaries)
             if (b.op==op && b.owner==_stamp.owner && b.handle==handle) { _boundary=&b; break; }
@@ -146,14 +162,16 @@ public:
     }
     Scope(const Scope&)=delete; Scope& operator=(const Scope&)=delete;
     void Result(uint64_t result) { _result=result; _resultKnown=true; }
-    void Stop() { if (!_end) _end=Tick(); }
+    void Stop() { if (_sampled && !_end) _end=Tick(); }
     // R897: reuse already observed CPU endpoints; no clock/resource query.
     uint64_t BeginQpc() const noexcept { return _start; }
     uint64_t EndQpc() const noexcept { return _end; }
     void Finish(uint64_t result = 0, bool resultKnown = false)
     {
         if (_done) return;
-        _done=true; Stop(); const auto end=_end;
+        _done=true;
+        if (!_sampled) return;
+        Stop(); const auto end=_end;
         // Recursive re-entry/eviction must not attach another invocation's exit to this entry.
         if (_boundary && _boundary->entry==_start && _boundary->owner==_stamp.owner && _boundary->op==_op)
             _boundary->exit=end;

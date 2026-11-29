@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 
 namespace
 {
@@ -117,6 +118,18 @@ void FailedResizeCannotAuthenticateProxyBuffers()
 
 int main()
 {
+    std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    {
+        Dx11InteropSwapchain::SourceOperation present(busy);
+        Check(bool(present), "first present acquires source");
+        Dx11InteropSwapchain::SourceOperation recursiveResize(busy);
+        Check(!recursiveResize, "window callback cannot resize its presenting source");
+        bool concurrent = true;
+        std::thread window([&] { concurrent = bool(Dx11InteropSwapchain::SourceOperation(busy)); });
+        window.join();
+        Check(!concurrent, "window thread returns without waiting for source present");
+    }
+    Check(bool(Dx11InteropSwapchain::SourceOperation(busy)), "resize can retry after present");
     PresenterArguments();
     PresenterCreationFlags();
     FailedResizeCannotAuthenticateProxyBuffers();

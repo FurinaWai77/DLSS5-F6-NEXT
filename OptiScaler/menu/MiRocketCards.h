@@ -60,14 +60,23 @@ inline std::string FirstGlyphUtf8(const std::string& name)
 
 inline const gimi::RocketPackage* DrawMiRocketCards(
     const std::vector<gimi::RocketPackage>& packages,
-    const gimi::runtime::Selection& applied,
-    const char* applyHint,
-    const char* selectedHint,
+    const gimi::runtime::Selection& selection,
     const char* groupId = "###mi.rocket.cards",
     const ImGuiTextFilter* searchFilter = nullptr,
-    float maxHeight = 0.0f)
+    float maxHeight = 0.0f,
+    const char* coverLabel = nullptr,
+    const gimi::RocketPackage** coverRequested = nullptr,
+    const char* addCoverLabel = nullptr)
 {
     if (packages.empty()) return nullptr;
+
+    static thread_local std::string lastSelection;
+    static thread_local std::vector<std::string> selectedPaths;
+    if (lastSelection != selection.ini) {
+        selectedPaths.clear();
+        for (const auto& path : gimi::ParsePackagePaths(selection.ini)) selectedPaths.push_back(gimi::CatalogPathKey(path));
+        lastSelection = selection.ini;
+    }
 
     std::vector<size_t> visibleIndices;
     visibleIndices.reserve(packages.size());
@@ -94,22 +103,24 @@ inline const gimi::RocketPackage* DrawMiRocketCards(
     int columns = std::max(1, static_cast<int>(std::floor((availW + gap) / (targetCardW + gap))));
     columns = std::min(columns, 5);
     if (visibleIndices.size() == 1)
-        columns = std::min(columns, 4); // Keep single built-in card cleanly proportioned as a vertical card.
+        columns = std::min(columns, 4);
 
     const float scrollbarReserve = visibleIndices.size() > static_cast<size_t>(columns * 2) ? style.ScrollbarSize + 4.0f : 0.0f;
     const float gridW = std::max(1.0f, availW - scrollbarReserve);
     const float cardW = std::max(80.0f, std::floor((gridW - gap * (columns - 1)) / static_cast<float>(columns)));
-    const float previewH = std::floor(cardW * 1.18f);
-    const float footerH = ImGui::GetTextLineHeight() * 2.35f + style.FramePadding.y * 2.4f;
+    const float previewH = std::floor(cardW * 1.15f);
+    const float footerH = ImGui::GetTextLineHeight() + style.FramePadding.y * 1.9f;
     const float cardH = previewH + footerH;
+    const bool hasCoverAction = addCoverLabel && coverRequested;
+    const float rowH = cardH + (hasCoverAction ? style.ItemSpacing.y + ImGui::GetFrameHeight() : 0.0f);
     const int totalRows = static_cast<int>((visibleIndices.size() + columns - 1) / columns);
-    const float contentH = totalRows * cardH + std::max(0, totalRows - 1) * gap;
+    const float contentH = totalRows * rowH + std::max(0, totalRows - 1) * gap;
 
     float childH = contentH;
     if (maxHeight > 0.0f)
         childH = std::min(contentH, maxHeight);
     else if (totalRows > 2)
-        childH = std::min(contentH, cardH * 2.15f + gap * 2.0f);
+        childH = std::min(contentH, rowH * 2.15f + gap * 2.0f);
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     if (ImGui::BeginChild(groupId, ImVec2(0.0f, childH), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground))
@@ -126,12 +137,12 @@ inline const gimi::RocketPackage* DrawMiRocketCards(
         const ImVec4 winBg = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
 
         ImGuiListClipper clipper;
-        clipper.Begin(totalRows, cardH + gap);
+        clipper.Begin(totalRows, rowH + gap);
         while (clipper.Step())
         {
             for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
             {
-                const float rowY = ImGui::GetCursorPosY();
+                const ImVec2 rowStart = ImGui::GetCursorScreenPos();
                 for (int col = 0; col < columns; ++col)
                 {
                     const size_t idxInVisible = static_cast<size_t>(row * columns + col);
@@ -139,13 +150,10 @@ inline const gimi::RocketPackage* DrawMiRocketCards(
                         break;
 
                     const auto& package = packages[visibleIndices[idxInVisible]];
-                    const bool isSelected = package.selection == applied;
+                    const auto pathKey = gimi::CatalogPathKey(std::filesystem::u8path(package.selection.ini));
+                    const bool isSelected = std::find(selectedPaths.begin(), selectedPaths.end(), pathKey) != selectedPaths.end();
 
-                    if (col > 0)
-                    {
-                        ImGui::SameLine(0.0f, gap);
-                        ImGui::SetCursorPosY(rowY);
-                    }
+                    ImGui::SetCursorScreenPos(ImVec2(rowStart.x + col * (cardW + gap), rowStart.y));
 
                     ImGui::PushID(package.selection.ini.c_str());
                     const ImVec2 pMin = ImGui::GetCursorScreenPos();
@@ -155,6 +163,7 @@ inline const gimi::RocketPackage* DrawMiRocketCards(
 
                     const ImGuiID itemId = ImGui::GetItemID();
                     const bool hovered = ImGui::IsItemHovered();
+                    const bool focused = ImGui::IsItemFocused();
                     const float hovT = F6Motion::Approach(itemId ^ 0x8101u, hovered ? 1.0f : 0.0f, F6Motion::kHoverSpeed);
                     const float selT = F6Motion::Approach(itemId ^ 0x8102u, isSelected ? 1.0f : 0.0f, F6Motion::kToggleSpeed);
 
@@ -217,22 +226,15 @@ inline const gimi::RocketPackage* DrawMiRocketCards(
                                               dotR, ImGui::GetColorU32(F6Motion::WithAlpha(accent, selT)), 16);
                     }
 
-                    // Bottom caption area: title + subtle status hint
+                    // Minimalist single-line title footer (no redundant action subtitle)
                     const float textPadX = style.FramePadding.x * 1.1f;
-                    const float textPadY = style.FramePadding.y * 0.85f;
-                    const ImVec2 titleMin(pMin.x + textPadX, pMin.y + previewH + textPadY);
-                    const ImVec2 titleMax(pMax.x - textPadX, pMin.y + previewH + textPadY + ImGui::GetTextLineHeight() * 1.15f);
+                    const float textH = ImGui::GetTextLineHeight();
+                    const float titleY = pMin.y + previewH + (footerH - textH) * 0.5f;
+                    const ImVec2 titleMin(pMin.x + textPadX, titleY);
+                    const ImVec2 titleMax(pMax.x - textPadX, titleY + textH * 1.15f);
                     draw->PushClipRect(titleMin, titleMax, true);
                     ImGui::RenderTextEllipsis(draw, titleMin, titleMax, titleMax.x,
                                               package.name.c_str(), package.name.c_str() + package.name.size(), nullptr);
-                    draw->PopClipRect();
-
-                    const char* subText = isSelected ? selectedHint : applyHint;
-                    const ImVec2 subMin(titleMin.x, titleMax.y + 2.0f);
-                    const ImVec2 subMax(pMax.x - textPadX, pMax.y - textPadY * 0.5f);
-                    const ImU32 subCol = ImGui::GetColorU32(isSelected ? accent : textDim);
-                    draw->PushClipRect(subMin, subMax, true);
-                    draw->AddText(subMin, subCol, subText);
                     draw->PopClipRect();
 
                     // Card border (smoothly highlights on hover/selection)
@@ -242,10 +244,15 @@ inline const gimi::RocketPackage* DrawMiRocketCards(
                     const float borderThick = 1.0f + 0.6f * selT;
                     draw->AddRect(pMin, pMax, ImGui::GetColorU32(borderCol), rounding, 0, borderThick);
 
-                    if (ImGui::IsItemFocused())
+                    if (focused)
                         draw->AddRect(pMin, pMax, ImGui::GetColorU32(ImGuiCol_NavCursor), rounding, 0, 1.5f);
 
-                    if (hovered)
+                    if (coverLabel && coverRequested && ImGui::BeginPopupContextItem("##mod-cover"))
+                    {
+                        if (ImGui::MenuItem(coverLabel)) *coverRequested = &package;
+                        ImGui::EndPopup();
+                    }
+                    else if (hovered)
                     {
                         if (!preview.sourceFilename.empty())
                             ImGui::SetTooltip("%s\n%s\n[%s]", package.name.c_str(),
@@ -253,10 +260,18 @@ inline const gimi::RocketPackage* DrawMiRocketCards(
                         else
                             ImGui::SetTooltip("%s\n%s", package.name.c_str(), package.selection.ini.c_str());
                     }
+                    if (hasCoverAction && preview.state == MiPreviewCache::LookupResult::State::None)
+                    {
+                        ImGui::SetCursorScreenPos(ImVec2(pMin.x, pMax.y + style.ItemSpacing.y));
+                        ImGui::BeginDisabled(!coverLabel);
+                        if (ImGui::Button(addCoverLabel, ImVec2(cardW, 0.0f))) *coverRequested = &package;
+                        ImGui::EndDisabled();
+                    }
                     ImGui::PopID();
                 }
-                if (row + 1 < clipper.DisplayEnd)
-                    ImGui::Dummy(ImVec2(0.0f, gap - style.ItemSpacing.y > 0.0f ? gap - style.ItemSpacing.y : 0.0f));
+                const float rowGap = row + 1 < totalRows ? gap : 0.0f;
+                ImGui::SetCursorScreenPos(ImVec2(rowStart.x, rowStart.y + rowH + rowGap - style.ItemSpacing.y));
+                ImGui::Dummy(ImVec2(0.0f, 0.0f));
             }
         }
     }

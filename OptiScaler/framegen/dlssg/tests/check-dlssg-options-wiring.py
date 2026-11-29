@@ -192,7 +192,8 @@ fg_only_invalidation = body(source, "void DLSSG_Dx12::InvalidateDlssgOptions(")
 check("InvalidateDlssgOptions();" in suppress and "_dispatchOptions.InvalidateDlssg();" in fg_only_invalidation and
       "_reflexOptionsAck" not in fg_only_invalidation,
       "FG mode transaction unexpectedly invalidates the sibling Reflex acknowledgement")
-check(suppress.index("if (!_starRailGapOffAccepted)") < suppress.index("_pacingLifetime->CloseAdmission()") <
+off_ack = suppress.index("if (!_starRailGapOffAccepted)")
+check(off_ack < suppress.index("_pacingLifetime->CloseAdmission()", off_ack) <
       suppress.index("_reflexOptionsAck.valid = false;") < suppress.index("_reflexOwnership = ReflexOwnership::ReleasePending;") <
       suppress.index("RetryReflexOff();") < suppress.index("if (!current()) return false;") <
       suppress.index("_starRailGapOffAccepted = true;"),

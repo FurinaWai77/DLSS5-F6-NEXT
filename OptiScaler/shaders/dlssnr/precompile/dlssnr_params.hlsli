@@ -94,7 +94,6 @@ cbuffer Params : register(b0)
     float gLookHalo;
     float gLookHaloBrightSide;
     uint gLayerLookFlags; // mode 14: UI mask at t4 and optional interpass feedback
-#ifdef DLSSNR_SCENE_HISTORY
     uint gDepthBaseX, gDepthBaseY, gDepthWidth, gDepthHeight;
     float gDepthPhaseX, gDepthPhaseY;
     uint gDepthInverted;
@@ -103,6 +102,9 @@ cbuffer Params : register(b0)
     float gMotionPhaseX, gMotionPhaseY;
     float gSceneMotionTolerance;
     float gSceneRasterOffsetUvX, gSceneRasterOffsetUvY;
+#ifndef DLSSNR_SCENE_HISTORY
+    float gSkinTargetR, gSkinTargetG, gSkinTargetB, gSkinTargetRange;
+    uint gSkinTargetRgb2, gSkinTargetRgb3, gSkinTargetRgb4;
 #endif
 };
 

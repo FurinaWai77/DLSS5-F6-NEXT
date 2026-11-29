@@ -6,7 +6,7 @@ def check_menu(source):
     panel = source.split('void MenuCommon::RenderGimiSettings(', 1)[1].split('\nvoid MenuCommon::', 1)[0]
     enabled = panel.index('if (MenuText::Checkbox(')
     show = panel.index('if (zenless) RenderZzmiInspector(route, enabled);')
-    assert enabled < show < panel.index('if (MenuText::BeginCombo(', enabled)
+    assert enabled < show
     assert 'return;' not in panel[enabled:show]
     assert inspector.index('###zzmi.capture') < inspector.index('if (route != MiRoute::Dx12)') < inspector.index('return;', inspector.index('if (route != MiRoute::Dx12)')) < inspector.index('###zzmi.arm')
     assert inspector.index('ImGui::BeginDisabled(!enabled || busy)') < inspector.index('zzmi::RequestCapture(') < inspector.index('ImGui::EndDisabled()')

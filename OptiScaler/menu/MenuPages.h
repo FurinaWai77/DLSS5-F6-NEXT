@@ -77,10 +77,10 @@ inline constexpr PageInfo kPages[] = {
     { "nr.reuse", "多帧重构", "Reconstruction" },
     { "developer", "开发者", "Developer" },
     { "nr.layer3", "第三层", "Layer 3" },
-    { "pro.gimi", "MOD", "MOD" },
-    { "pro.uid", "UID与授权", "UID & authorization" },
+    { "pro.gimi", "模组", "Mods" },
+    { "pro.uid", "UID 与授权", "UID & authorization" },
     { "pro.filters", "滤镜", "Filters" },
-    { "framegen.advanced", "高级与低延迟", "Advanced & latency" },
+    { "framegen.advanced", "低延迟", "Low latency" },
     { "nr.look", "精调", "Fine-tune" },
 };
 
@@ -99,14 +99,11 @@ inline constexpr Page NavigationPage(Page page)
 {
     switch (page)
     {
-    case Page::Image:
-    case Page::NrF5Low: return Page::Upscaler;
     case Page::NrOutput:
     case Page::NrInput:
     case Page::NrOptions: return Page::NrStatus;
     case Page::NrPasses: return Page::NrLayer1;
-    case Page::Framerate: return Page::FrameGeneration;
-    case Page::ProUidAuthorization: return Page::ProGimi;
+    case Page::Framerate: return Page::FrameGenerationAdvanced;
     case Page::Input: return Page::OverlayLook;
     case Page::NrDebug:
     case Page::Misc:
@@ -134,10 +131,10 @@ inline constexpr size_t kGroupCount = 6;
 
 // Display order is independent of stable enum/INI identities.
 inline constexpr Page kNavigationPages[] = {
-    Page::Upscaler,
+    Page::Upscaler, Page::Image, Page::NrF5Low,
     Page::NrStatus, Page::NrLook, Page::NrLayer1, Page::NrLayer2, Page::NrLayer3, Page::NrUnsorted, Page::NrReuse, Page::Hdr,
     Page::FrameGeneration, Page::FrameGenerationAdvanced,
-    Page::ProGimi,
+    Page::ProUidAuthorization, Page::ProGimi,
     Page::ProFilters,
     Page::OverlayLook, Page::Debug,
 };
@@ -145,13 +142,13 @@ inline constexpr Page kNavigationPages[] = {
 inline constexpr Group GroupOf(Page page)
 {
     page = NavigationPage(page);
-    if (page == Page::ProGimi) return Group::Mod;
+    if (page == Page::ProGimi || page == Page::ProUidAuthorization) return Group::Mod;
     if (page == Page::ProFilters) return Group::Filter;
     if (IsNeuralRendering(page))
         return Group::Nr;
     if (page == Page::FrameGeneration || page == Page::FrameGenerationAdvanced)
         return Group::Fg;
-    if (page == Page::Upscaler)
+    if (page == Page::Upscaler || page == Page::Image || page == Page::NrF5Low)
         return Group::Sr;
     return Group::Settings;
 }
@@ -160,7 +157,7 @@ inline constexpr Page DefaultPage(Group group)
 {
     switch (group)
     {
-    case Group::Mod: return Page::ProGimi;
+    case Group::Mod: return Page::ProUidAuthorization;
     case Group::Filter: return Page::ProFilters;
     case Group::Nr: return Page::NrStatus;
     case Group::Fg: return Page::FrameGeneration;
@@ -168,6 +165,25 @@ inline constexpr Page DefaultPage(Group group)
     default: return Page::Upscaler;
     }
 }
+
+struct ModAccess
+{
+    bool available;
+    bool authorized;
+
+    constexpr bool Shows(Group group) const { return group != Group::Mod || available; }
+    constexpr bool Enables(Page page) const
+    {
+        return GroupOf(page) != Group::Mod || (available && (page == Page::ProUidAuthorization || authorized));
+    }
+
+    constexpr Page Resolve(Page page) const
+    {
+        page = NavigationPage(page);
+        if (Enables(page)) return page;
+        return available ? Page::ProUidAuthorization : Page::Upscaler;
+    }
+};
 
 inline constexpr const PageInfo& Info(Page page)
 {

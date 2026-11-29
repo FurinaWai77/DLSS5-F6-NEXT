@@ -1,6 +1,8 @@
 #pragma once
 #include "integration/hoyoshade/sdk/reshade/reshade_events.hpp"
 
+struct ID3D12GraphicsCommandList;
+
 namespace HoYoShade
 {
 // Signatures and version from the pinned public SDK. No header auto-discovery,
@@ -27,6 +29,9 @@ struct CoreApi
     GetBasePath getBasePath = nullptr;
     bool accepted = false;
     SetConfigValue setConfigValue = nullptr; // Optional; only used with the F6-owned editor INI.
+    using ExternalRecordCallback = bool (*)(reshade::api::command_list*, void*);
+    using RecordExternalList = bool (*)(reshade::api::effect_runtime*, ID3D12GraphicsCommandList*, ExternalRecordCallback, void*);
+    RecordExternalList recordExternalList = nullptr;
     bool Handshake(void* self) noexcept
     {
         if (accepted) return true;

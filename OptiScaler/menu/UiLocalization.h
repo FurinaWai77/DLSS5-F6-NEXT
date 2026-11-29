@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // UI-only localization. Do not use this dictionary for Config keys, backend values or logs.
 #if defined(_MSC_VER)
 #pragma execution_character_set("utf-8")
@@ -20,8 +20,20 @@
 namespace MenuText
 {
 inline const std::pair<const char*, const char*> Dictionary[] = {
+    { "ZZMI CPU  %.2f ms / 源帧", "ZZMI CPU  %.2f ms / source frame" },
+    { "源帧 %llu，各线程的 CPU 端经过时间之和", "Source frame %llu, sum of elapsed CPU time across threads" },
+    { "录制 %.2f ms   描述符 %.2f ms", "Recording %.2f ms   descriptors %.2f ms" },
+    { "提交准备 %.2f ms   蒙皮锁等待 %.2f ms", "Submit preparation %.2f ms   skinning lock wait %.2f ms" },
+    { "退休信号 %.2f ms   呈现与衣柜 %.2f ms", "Retirement signal %.2f ms   Present and wardrobe %.2f ms" },
+    { "原生 ExecuteCommandLists 单列 %.2f ms", "Native ExecuteCommandLists (separate): %.2f ms" },
+    { "ZZMI CPU  等待源帧采样", "ZZMI CPU  waiting for a source frame sample" },
+    { "控制局部运动差容差（扣除有证据的共同镜头运动后比较）；调高可减少草叶等局部晃动导致的紫色拒绝。", "Local motion tolerance after subtracting verified camera motion. Raise it to reduce purple rejections from local movement such as swaying grass." },
+    { "原画变化过大时减少历史贡献。独立于持续保留，不是 Look 的颜色强度。", "Reduces the history contribution when the original image changes too much. Independent of detail retention and Look color strength." },
+    { "导出同源帧 NR 与 FG 对照", "Export NR and FG from the same source frames" },
+    { "旧配置：自动分辨率已启用；滑条显示手动设置。", "Legacy automatic resolution is enabled in settings; the slider shows the manual value." },
     { "NR重构(实验性)", "NR reconstruction (experimental)" },
     { "重构强度", "Reconstruction strength" },
+    { "垂直翻转场景增益", "Flip scene gain vertically" },
     { "最终稳定混合", "Final stability blend" },
     { "重构高级参数", "Advanced reconstruction" },
     { "采样历史贡献（GPU 读回）", "Measure history contribution (GPU readback)" },
@@ -80,8 +92,12 @@ inline const std::pair<const char*, const char*> Dictionary[] = {
     { "当前消费者已关闭；未运行，深度／运动尚未观测", "Current consumer disabled; not running, depth / motion not observed yet" },
     { "当前消费者尚未观测到深度／运动", "Depth / motion not observed for the current consumer yet" },
     { "场景超分输出", "Scene SR output" },
+    { "旧版场景重构（B0，超分输出/HUD之前）", "Legacy scene reconstruction (B0, SR output before HUD)" },
+    { "B0 处理 HUD 合成前的超分输出，不是呈现 NR。它需要开启 NR 和重构，且输入为线性 HDR 或使用空间压缩；缺少可信场景引导时保留本帧结果。不会改动 Look。", "B0 uses SR output before HUD composition, not Present NR. It needs NR and reconstruction enabled, with linear HDR input or spatial compression. Missing verified scene guides leave the current result unchanged. Your Look is preserved." },
+    { "此选项需要原生 DirectX 12 或 DX11→DX12 桥接。", "This option requires native DirectX 12 or the DX11-to-DX12 bridge." },
     { "当前入口：成功超分输出 → NR → 细节保留 → 游戏合成 → FG；每个源帧一次。", "Current path: successful SR output -> NR -> detail retention -> game composition -> FG; once per source frame." },
     { "场景超分输出：在成功超分的同一次提交中处理 NR；游戏随后继续绘制后处理和 HUD，呈现与插帧不再重复运行模型。\n超分之前与普通超分之后保留各自的输入契约。\n模型分辨率、层数和效果独立设置。", "Scene SR output: run NR in the same submission as successful SR. The game then continues drawing post-processing and HUD; Present and FG do not run the model again.\nBefore SR and normal After SR retain their own input contracts.\nModel resolution, layer count and effects are configured independently." },
+    { "最终画面：处理游戏后期效果后的真实源帧，在插帧前运行。\n场景超分输出：在成功超分的同一次提交中处理 NR；游戏随后继续绘制后处理和 HUD，呈现与插帧不再重复运行模型。\n超分之前与普通超分之后保留各自的输入契约。\n模型分辨率、层数和效果独立设置。", "Finished Picture: process the actual source frame after the game's post-processing and before frame generation.\nScene SR output: run NR in the same submission as successful SR. The game then continues drawing post-processing and HUD; Present and FG do not run the model again.\nBefore SR and normal After SR retain their own input contracts.\nModel resolution, layer count and effects are configured independently." },
     { "暂时无法分析 DXBC", "DXBC analysis is unavailable" },
     { "未找到受支持的颜色、历史、运动和 jitter 关系", "No supported color/history/motion/jitter relationship was found" },
     { "已分析时序坐标", "Temporal coordinates analyzed" },
@@ -1021,7 +1037,7 @@ inline const std::pair<const char*, const char*> Dictionary[] = {
     { "原始##tune", "Raw##tune" },
     { "原始调度标志：", "Raw DispatchFlags:" },
     { "原始资源坐标与数值", "Raw resource coordinates and values" },
-    { "原生 DLSS-G 输入暂时禁用边缘压缩，以规避已报告的 GPU 挂起。NR 和插帧继续运行。", "Temporarily unavailable with native DLSS-G after a reported GPU hang. NR and frame generation continue without edge compression." },
+    { "当前原生 DLSS-G 或桥接呈现路由暂时禁用边缘压缩，以规避兼容与 GPU 挂起风险。NR 继续运行。", "Temporarily unavailable on this native DLSS-G or bridged presentation route to avoid compatibility and GPU hang risks. NR continues without edge compression." },
     { "原生场景复用暂停：尚未验证对应的真实基帧", "native scene reuse: corresponding base frame is not verified" },
     { "原生场景复用暂停：尚未验证引导纹理的抖动与采样相位", "native scene reuse: guide jitter phase is not verified" },
     { "原生场景复用暂停：尚未验证当前帧深度", "native scene reuse: current depth is not verified" },
@@ -2135,6 +2151,43 @@ inline const std::pair<const char*, const char*> Dictionary[] = {
     { "黄色", "Yellow" },
     { "黄色##2", "Yellow##2" },
     { "默认", "Default" },
+    { "垂直同步", "V-Sync" },
+    { "游戏默认", "Game default" },
+    { "外观与缩放", "Appearance & scale" },
+    { "调试截屏快捷键", "Debug capture shortcut" },
+    { "不支持组合键；按 Esc 取消，Backspace 清除。", "No modifier combos; press Esc to cancel, Backspace to clear." },
+    { "颜色编码与画面合成（高级）", "Colour encoding & composition (advanced)" },
+    { "NR 处理位置", "NR placement" },
+    { "高级选项与方向修正", "Advanced options & orientation" },
+    { "实验性色域/高光合成模式。默认关闭（柔和高光）。", "Experimental tone/highlight composition mode. Default: off (soft knee)." },
+    { "模型皮肤结构", "Model skin structure" },
+    { "自定义选色", "Custom target colour" },
+    { "选色范围", "Colour tolerance" },
+    { "目标颜色", "Target colour" },
+    { "添加目标颜色", "Add target colour" },
+    { "删除", "Remove" },
+    { "预设A", "Preset A" },
+    { "预设B", "Preset B" },
+    { "NVFP4 2层", "NVFP4 2-layer" },
+    { "NVFP4 3层", "NVFP4 3-layer" },
+    { "切换预设时会限制整体、局部结构与局部色调的数值：预设 B 上限 1，其余上限 2。", "Changing presets clamps overall strength, local structure and local tone to 1 for B or 2 for the other presets." },
+    { "-%s  后端:%s", "-%s  Backend:%s" },
+    { "等待 NR GPU 完成样本。", "Waiting for a completed NR GPU sample." },
+    { " > %ux%u(边缘压缩%s/%s)", " > %ux%u(edge compression %s/%s)" },
+    { " > %ux%u(主网络)", " > %ux%u(backbone)" },
+    { "已应用", "Active" },
+    { "轻度", "Light" },
+    { "普通", "Normal" },
+    { "重度", "Strong" },
+    { "压缩画面边缘", "Compress screen edges" },
+    { "在画面中显示布局##edgecompression", "Show layout on screen##edgecompression" },
+    { "导入 LUT", "Import LUT" },
+    { "导入 3D CUBE LUT。选择后点击「保存设置」以便重启时加载。", "Import a 3D CUBE LUT. Select Save settings to load it on restart." },
+    { "无法打开文件选择器。", "Could not open the file picker." },
+    { "等待文件选择…", "Waiting for file selection…" },
+    { "LUT 导入失败：%s", "LUT import failed: %s" },
+    { "菲欧妮 · 饰件开关", "Phoenix · accessory switches" },
+    { "模型输入 %ux%u（主网络 %ux%u）· 缩放 %.2fx", "Model input %ux%u (backbone %ux%u) · Scale %.2fx" },
     { "默认 Transformer 模型。", "Default model, Transformer" },
     { "默认优先使用可用的 FSR Anti-Lag 2.0／XeLL，此选项可强制改用 LatencyFlex。", "By default, FSR Anti-Lag 2.0/XeLL is used when available.\nThis setting lets you force LatencyFlex instead" },
     { "默认方案，画质较好且速度很快。", "Default option.\nGood enough image quality and very fast." },
@@ -2156,11 +2209,12 @@ inline const std::pair<const char*, const char*> Dictionary[] = {
     { "；未跟随", "; not following" },
     { "；跟随中", "; following" },
 };
-inline const std::unordered_map<std::string, std::string>& EnglishDictionary()
-{ static const std::unordered_map<std::string, std::string> value(std::begin(Dictionary), std::end(Dictionary)); return value; }
-inline const std::unordered_map<std::string, std::string>& ChineseDictionary()
+using TranslationMap = std::unordered_map<std::string_view, std::string>;
+inline const TranslationMap& EnglishDictionary()
+{ static const TranslationMap value(std::begin(Dictionary), std::end(Dictionary)); return value; }
+inline const TranslationMap& ChineseDictionary()
 {
-    static const auto value = [] { std::unordered_map<std::string, std::string> result;
+    static const auto value = [] { TranslationMap result;
         for (const auto& entry : Dictionary) result.try_emplace(entry.second, entry.first); return result; }();
     return value;
 }
@@ -2190,17 +2244,17 @@ inline std::string Translate(std::string_view source)
 {
     const bool english = NextgenUi::English();
     const auto& map = english ? EnglishDictionary() : ChineseDictionary();
-    if (auto found = map.find(std::string(source)); found != map.end()) return found->second;
+    if (auto found = map.find(source); found != map.end()) return found->second;
     // Paths and file names are user data. Preserve their spelling and percent signs.
     if (source.find('\\') != std::string_view::npos || source.find(":/") != std::string_view::npos ||
         source.find("://") != std::string_view::npos || source.starts_with('/') ||
-        source.starts_with("./") || source.starts_with("../") || source.ends_with(".cube") ||
+        source.starts_with("./") || source.starts_with("../") || source.ends_with(".cube") || source.ends_with(".lut") ||
         source.ends_with(".dll") || source.ends_with(".ini") || source.ends_with(".log")) return std::string(source);
     const auto marker = source.find("##");
     if (marker != std::string_view::npos)
     {
         auto visible = source.substr(0, marker);
-        if (auto found = map.find(std::string(visible)); found != map.end())
+        if (auto found = map.find(visible); found != map.end())
             return found->second + std::string(source.substr(marker));
     }
     // Dynamic Chinese strings are composed from the same UI-only literal fragments.
@@ -2237,8 +2291,7 @@ inline std::string StableLabel(const char* source)
         return translated.substr(0, translated.find("##")) + original.substr(identity);
     const auto sourceMarker = original.find("##");
     const auto sourceVisible = original.substr(0, sourceMarker);
-    const auto hasEntry = [](const std::unordered_map<std::string, std::string>& map, std::string_view value)
-    { return map.find(std::string(value)) != map.end(); };
+    const auto hasEntry = [](const TranslationMap& map, std::string_view value) { return map.contains(value); };
     const bool knownLabel = hasEntry(EnglishDictionary(), original) || hasEntry(ChineseDictionary(), original) ||
         (!sourceVisible.empty() && (hasEntry(EnglishDictionary(), sourceVisible) || hasEntry(ChineseDictionary(), sourceVisible)));
     if ((!knownLabel && translated == original) || original.starts_with("##")) return original;
@@ -2280,8 +2333,24 @@ template<class... Args> inline std::string Format(const char* format, Args... ar
 
 template<class... Args> inline void Text(const char* format, Args... args)
 { const auto text = Format(format, args...); ImGui::TextUnformatted(text.c_str()); }
+// Inline explanations and status sentences are secondary to the controls around them. Draw them as captions
+// (between primary and disabled text) so labels, values and section headers keep the visual lead; warnings keep
+// their own TextColored hue.
+inline ImVec4 CaptionTextColor()
+{
+    const ImVec4 primary = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    const ImVec4 dim = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+    constexpr float t = 0.45f;
+    return ImVec4(primary.x + (dim.x - primary.x) * t, primary.y + (dim.y - primary.y) * t,
+                  primary.z + (dim.z - primary.z) * t, primary.w);
+}
 template<class... Args> inline void TextWrapped(const char* format, Args... args)
-{ const auto text = Format(format, args...); ImGui::TextWrapped("%s", text.c_str()); }
+{
+    const auto text = Format(format, args...);
+    ImGui::PushStyleColor(ImGuiCol_Text, CaptionTextColor());
+    ImGui::TextWrapped("%s", text.c_str());
+    ImGui::PopStyleColor();
+}
 template<class... Args> inline void TextDisabled(const char* format, Args... args)
 { const auto text = Format(format, args...); ImGui::TextDisabled("%s", text.c_str()); }
 

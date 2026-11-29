@@ -41,6 +41,7 @@ struct LatestStageStatus
     OutputKind output = OutputKind::Original;
     bool naturalSuppressed = false;
     bool depthBound = false; // This attempt reflected the input DEPTH binding.
+    bool filterTimingTracked = false;
     uint64_t observedAt = 0; // GetTickCount64 at the placement decision.
 };
 

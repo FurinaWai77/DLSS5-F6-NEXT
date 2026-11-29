@@ -19,6 +19,7 @@ public:
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
     bool Owns() const noexcept { return owns_; }
+    static bool Active() noexcept { return active_; }
 };
 
 // For a native DX12 FG proxy with no outer source wrapper. Uses the same

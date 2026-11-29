@@ -34,6 +34,7 @@ gap = function("bool DLSSG_Dx12::PresentStarRailInputGap(").replace("DLSSG_Dx12:
 prepare = function("DLSSG_Dx12::StarRailPresent DLSSG_Dx12::PrepareStarRailPresent(")
 prepare = prepare.replace("DLSSG_Dx12::", "")
 complete = function("void DLSSG_Dx12::CompleteStarRailRecoveryPresent(").replace("DLSSG_Dx12::", "")
+capture = function("DLSSG_Dx12::StarRailRecoveryPresent DLSSG_Dx12::CaptureStarRailRecoveryPresent(").replace("DLSSG_Dx12::", "")
 if args.legacy_gap_grace:
     gap = gap.replace("return _inputContinuity.Held() ?", "if (++legacyGapCount < 4) return true;\n    return _inputContinuity.Held() ?")
 
@@ -70,12 +71,19 @@ lease_condition = hooks[condition_at + 1:condition_end - 1]
 fixture = r'''
 #include <framegen/dlssg/DlssgInputContinuity.h>
 #include <framegen/dlssg/DlssgOptionsPolicy.h>
+#include <framegen/dlssg/StarRailRecoveryTrace.h>
 #include <runtime/StarRailResidencyPolicy.h>
+#include <atomic>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 using UINT64 = unsigned long long;
+using UINT = unsigned int;
 constexpr HRESULT S_OK = 0;
+struct IDXGISwapChain {};
+constexpr unsigned DXGI_PRESENT_TEST=1, DXGI_PRESENT_DO_NOT_SEQUENCE=2;
+std::atomic<bool> g_dlssgTeardownQuarantined{false};
 #define LOG_INFO(...) ((void)0)
 constexpr unsigned BUFFER_COUNT = 4;
 unsigned checks = 0;
@@ -112,6 +120,9 @@ struct Provider {
     UINT64 _frameCount=41, _starRailDispatchFrame=41, _starRailDispatchGeneration=1, _lastDispatchedFrame=41;
     bool _starRailUiFailed=false, _starRailRuntimeOwner=true, _starRailDispatchPending=true;
     bool _starRailUiBusy=false, _starRailUiGap=false, _haveRunningOptions=true;
+    std::weak_ptr<const uint64_t> _exposureRebuild;
+    bool _isActive=true, _teardownPending=false, _teardownCompleting=false, _teardownQuarantined=false, _managedRetained=false;
+    struct Device { HRESULT GetDeviceRemovedReason() const { return S_OK; } } * _device=nullptr;
     bool exact=true, fresh=true, offOk=true, tagsOk=true, changeInOff=false, offAccepted=false;
     unsigned offCalls=0, tagCalls=0, deactivations=0;
     [[maybe_unused]] unsigned legacyGapCount=0;
@@ -135,7 +146,12 @@ struct Provider {
         bool active=false, offRetried=false, resumeAttempted=false;
         UINT64 warningFrame=0, warningGeneration=0, lastPresented=0, presentedGeneration=0;
         unsigned sourcePresents=0;
+        dlssg::recovery::Trace trace;
     } _starRailRecovery;
+    unsigned reports=0;
+    void ReportStarRailRecovery(dlssg::recovery::Step step,int=-1,int64_t=-1) {
+        if (_starRailRecovery.active && _starRailRecovery.trace.First(step)) ++reports;
+    }
     struct StarRailRecoveryPresent {
         dlssg::options::ProviderOwner provider;
         dlssg::InputOwner input;
@@ -145,7 +161,10 @@ struct Provider {
     struct Pacing { void CloseAdmission(){} } pacing;
     Pacing* _pacingLifetime=&pacing;
     dlssg::options::ProviderOwner providerOwner{};
+    IDXGISwapChain ownedChain{};
+    IDXGISwapChain* _swapChain=&ownedChain;
     dlssg::options::ProviderOwner CurrentProviderOwner() const { return providerOwner; }
+    // INSERT_CAPTURE
     // INSERT_COMPLETE
     bool& _starRailGapOffAccepted=offAccepted;
     int SelectStarRailF5DsFrame(UINT64& selected) {
@@ -174,6 +193,21 @@ struct Provider {
     // INSERT_PREPARE
 };
 int main() try {
+    using dlssg::recovery::Step;
+    for (unsigned bits=0;bits<16;++bits) {
+        const bool off=(bits&1)!=0, spent=(bits&2)!=0, same=(bits&4)!=0, attempted=(bits&8)!=0;
+        for (unsigned bases=0;bases<=3;++bases) {
+            const auto gate=dlssg::recovery::ResumeGate(off,bases,spent,same,attempted);
+            Check((gate==Step::Count)==(off && bases>=2 && !spent && same && !attempted),
+                  "diagnostic gate preserves recovery admission");
+        }
+    }
+    dlssg::recovery::Trace trace;
+    Check(trace.First(Step::PresentColourMissing) && !trace.First(Step::PresentColourMissing) &&
+          trace.First(Step::CapabilityRejected) && !trace.First(Step::PresentColourMissing) &&
+          !trace.First(Step::Count),"alternating blockers never spam or report admission");
+    trace={};
+    Check(trace.First(Step::PresentColourMissing),"a new episode has independent observations");
     for(unsigned faults=0;faults<16;++faults) {
         const bool markerOk=!(faults&1), mutateStart=(faults&2)!=0;
         const bool endCalled=!(faults&4), mutateSdk=(faults&8)!=0;
@@ -233,12 +267,17 @@ int main() try {
     ++warning._frameCount;
     Check(warning.PrepareStarRailPresent(true,&frame)==P::NativeFallback && warning.offCalls==1 &&
           warning._starRailRecovery.offRetried,"retry Off on new source before allowing visible Present");
-    const auto base=[&] {
-        return Provider::StarRailRecoveryPresent{warning.providerOwner,warning.inputOwner,
-            warning._frameCount,warning._inputContinuity.SourceGeneration(),true};
-    };
+    const auto base=[&] { return warning.CaptureStarRailRecoveryPresent(warning._swapChain,0,true,0); };
+    Check(!base().frame,"unknown provider cannot issue a base receipt");
+    warning.providerOwner={1,3,10,11,reinterpret_cast<uintptr_t>(warning._swapChain),12,13,14,15,0,2560,1600};
+    Check(!warning.CaptureStarRailRecoveryPresent(warning._swapChain,DXGI_PRESENT_TEST,true,0).frame &&
+          !warning.CaptureStarRailRecoveryPresent(warning._swapChain,DXGI_PRESENT_DO_NOT_SEQUENCE,true,0).frame &&
+          !warning.CaptureStarRailRecoveryPresent(nullptr,0,true,0).frame && base().frame==warning._frameCount,
+          "only a real Present of the owner's chain may be counted");
+    const auto priorReports=warning.reports;
     warning.CompleteStarRailRecoveryPresent(base(),S_OK);
     warning.CompleteStarRailRecoveryPresent(base(),S_OK);
+    Check(warning.reports==priorReports+1,"repeat Present produces no second observation");
     Check(warning._starRailRecovery.sourcePresents==1,"duplicate base Present counts once");
     ++warning._frameCount;
     auto wrongOwner=base();
@@ -247,6 +286,8 @@ int main() try {
     Check(warning._starRailRecovery.sourcePresents==1,"foreign owner cannot advance recovery");
     warning.CompleteStarRailRecoveryPresent(base(),S_OK);
     Check(warning._starRailRecovery.sourcePresents==2,"second current source allows one enable attempt");
+    Check(warning.reports==priorReports+3 && !warning._starRailRecovery.trace.First(Step::OwnerChanged) &&
+          !warning._starRailRecovery.trace.First(Step::BasePresentTwo),"foreign owner and second distinct source reported separately");
     ++warning._frameCount;
     const auto old=base();
     warning._inputContinuity.RestartSource(warning._frameCount,warning.inputOwner);
@@ -255,8 +296,8 @@ int main() try {
     warning._starRailRecovery.resumeAttempted=true;
     warning.offAccepted=false;
     warning._inputContinuity.Resume();
-    auto generated=base();
-    generated.base=false;
+    auto generated=warning.CaptureStarRailRecoveryPresent(warning._swapChain,0,false,warning._frameCount);
+    Check(generated.frame==warning._frameCount && !generated.base,"generated receipt requires an actual same-source dispatch");
     warning.CompleteStarRailRecoveryPresent(generated,-1);
     Check(warning._starRailRecovery.resumeAttempted && warning._inputContinuity.Held() && !warning.offAccepted,
           "failed generated Present returns to Off without authorizing a second enable");
@@ -272,7 +313,7 @@ int main() try {
 } catch(const std::exception& e) {
     std::fprintf(stderr,"FAIL: %s\n",e.what()); return 1;
 }
-'''.replace("// INSERT_GAP", gap).replace("// INSERT_PREPARE", prepare).replace("// INSERT_COMPLETE", complete).replace(
+'''.replace("// INSERT_GAP", gap).replace("// INSERT_PREPARE", prepare).replace("// INSERT_CAPTURE", capture).replace("// INSERT_COMPLETE", complete).replace(
     "// INSERT_START_ASSIGNMENT", start_assignment).replace("// INSERT_LEASE_CONDITION", lease_condition)
 with tempfile.TemporaryDirectory(prefix=".starrail-present-", dir=HERE, ignore_cleanup_errors=True) as temporary:
     directory=Path(temporary)

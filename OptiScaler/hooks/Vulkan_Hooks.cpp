@@ -409,8 +409,6 @@ static VkResult hkvkCreateWin32SurfaceKHR(VkInstance instance, const VkWin32Surf
 
     if (result == VK_SUCCESS && !State::Instance().vulkanSkipHooks)
     {
-        MenuOverlayVk::DestroyVulkanObjects(false);
-
         _instance = instance;
         State::Instance().VulkanInstance = instance;
         LOG_DEBUG("_instance captured: {0:X}", (UINT64) _instance);
@@ -959,7 +957,8 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     // its swapchain (probes) leaves _device and _PD on one of those.
     VkDevice presentDevice = _device;
     VkPhysicalDevice presentPhysical = _PD;
-    native::VkFrameSource::DeviceOfQueue(queue, &presentDevice, &presentPhysical);
+    uint32_t presentFamily = UINT32_MAX;
+    native::VkFrameSource::DeviceOfQueue(queue, &presentDevice, &presentPhysical, &presentFamily);
 
     // get upscaler time (no device when the queue is unknown and the last device made is gone)
     if (presentDevice != VK_NULL_HANDLE)
@@ -991,7 +990,8 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     const bool bridged = pPresentInfo->swapchainCount == 1 && VkPresentBridge::Active(pPresentInfo->pSwapchains[0]);
 
     // render menu if needed
-    if (!bridged && !MenuOverlayVk::QueuePresent(queue, &localPresentInfo))
+    std::unique_lock<std::mutex> menuLease;
+    if (!bridged && !MenuOverlayVk::QueuePresent(presentDevice, queue, presentFamily, &localPresentInfo, menuLease))
     {
         LOG_ERROR("QueuePresent: false!");
         NotePresentTiming(hookStartMs);
@@ -1048,6 +1048,7 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
         ScopedVulkanCreatingSC scopedVulkanCreatingSC {};
         result = o_QueuePresentKHR(queue, &localPresentInfo);
     }
+    if (menuLease.owns_lock()) menuLease.unlock();
 
     _presentTiming.Record(Stage::Present, Util::MillisecondsNow() - presentStartMs);
 
@@ -1245,6 +1246,7 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
 VALIDATE_HOOK(hkvkDestroySwapchainKHR, PFN_vkDestroySwapchainKHR)
 static void hkvkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator)
 {
+    if (swapchain) MenuOverlayVk::ReleaseOwner(device, swapchain);
     o_DestroySwapchainKHR(device, swapchain, pAllocator);
 
     if (swapchain != VK_NULL_HANDLE)
@@ -1263,6 +1265,7 @@ static void hkvkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, con
 VALIDATE_HOOK(hkvkDestroyDevice, PFN_vkDestroyDevice)
 static void hkvkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator)
 {
+    MenuOverlayVk::ReleaseOwner(device);
     // Not gated on the NR setting: switched off after running, NR still holds this device's handles. A lock and a
     // compare when NR never ran on it.
     if (device != VK_NULL_HANDLE)

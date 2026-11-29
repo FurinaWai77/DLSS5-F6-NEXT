@@ -861,8 +861,32 @@ static void CreateRenderTargetDx12(ID3D12Device* device, IDXGISwapChain* pSwapCh
     LOG_INFO("done!");
 }
 
+struct PhysicalUiReuseCache
+{
+    static constexpr ULONGLONG IntervalMs = 33; // ~30 Hz UI rebuild ceiling on 120-140 Hz FG physical outputs
+    bool Valid = false;
+    bool HadUi = false;
+    bool MenuVisible = false, FpsOverlay = false, NotificationDemand = false, OtherOverlayDemand = false;
+    uint64_t Generation = 0;
+    UINT Width = 0;
+    UINT Height = 0;
+    ULONGLONG LastBuildTick = 0;
+
+    void Invalidate() noexcept
+    {
+        Valid = false;
+        HadUi = false;
+        Generation = 0;
+        Width = 0;
+        Height = 0;
+        LastBuildTick = 0;
+    }
+};
+static PhysicalUiReuseCache g_physicalUiReuse {};
+
 static void CleanupRenderTargetDx12(bool clearQueue, bool allowDrain = false)
 {
+    g_physicalUiReuse.Invalidate();
     if ((!_dx12Device && g_overlayGpuCompletion.Device == nullptr) || State::Instance().isShuttingDown)
         return;
 
@@ -1253,11 +1277,46 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, bool physicalOutpu
         // it running even when this output eventually exhausts the wait budget.
         // Shared texture updates retain their whole-generation completion gate.
         MenuCpuFrame cpu(MenuHotpaths::Backend::Dx12, device, g_outputMenuGeneration, physicalOutputMenu);
-        ImGui_ImplDX12_NewFrame();
-        bool drawUi;
+        const ULONGLONG uiNowTick = GetTickCount64();
+        auto hasPendingTextureUpdates = [](const ImDrawData* data) noexcept -> bool
         {
-            MenuCpuSpan span(MenuCpuStage::UiBuild);
-            drawUi = MenuOverlayBase::RenderMenu();
+            if (data == nullptr || data->Textures == nullptr)
+                return false;
+            for (const ImTextureData* texture : *data->Textures)
+                if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates ||
+                    (texture->Status == ImTextureStatus_WantDestroy && texture->UnusedFrames >= NUM_BACK_BUFFERS))
+                    return true;
+            return false;
+        };
+        const bool canReusePhysicalUi =
+            physicalOutputMenu && !MenuOverlayBase::IsVisible() && !g_menuTextureDrainPending &&
+            g_physicalUiReuse.Valid && g_physicalUiReuse.Generation == g_outputMenuGeneration &&
+            g_physicalUiReuse.Width == g_outputMenuDesc.BufferDesc.Width &&
+            g_physicalUiReuse.Height == g_outputMenuDesc.BufferDesc.Height &&
+            (uiNowTick - g_physicalUiReuse.LastBuildTick) < PhysicalUiReuseCache::IntervalMs;
+        ImDrawData* cachedDrawData = (canReusePhysicalUi && g_physicalUiReuse.HadUi) ? ImGui::GetDrawData() : nullptr;
+        const bool candidateReuse =
+            canReusePhysicalUi &&
+            (!g_physicalUiReuse.HadUi ||
+             (cachedDrawData != nullptr && cachedDrawData->Valid && !hasPendingTextureUpdates(cachedDrawData)));
+        bool drawUi = false;
+        const bool reusePhysicalUi = candidateReuse && !MenuOverlayBase::SamplePhysicalInput();
+        if (reusePhysicalUi)
+        {
+            MenuOverlayBase::RecordPhysicalFrameTiming();
+            drawUi = g_physicalUiReuse.HadUi;
+            cpu.MenuVisible = g_physicalUiReuse.MenuVisible;
+            cpu.FpsOverlay = g_physicalUiReuse.FpsOverlay;
+            cpu.NotificationDemand = g_physicalUiReuse.NotificationDemand;
+            cpu.OtherOverlayDemand = g_physicalUiReuse.OtherOverlayDemand;
+        }
+        else
+        {
+            ImGui_ImplDX12_NewFrame();
+            {
+                MenuCpuSpan span(MenuCpuStage::UiBuild);
+                drawUi = MenuOverlayBase::RenderMenu(candidateReuse);
+            }
         }
         // Close the replay lifetime of completed preview reads even after Off
         // or a mode change. Without this, a hidden menu could pin all three
@@ -1287,6 +1346,26 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, bool physicalOutpu
         if (hasPreview) g_menuPreviewOutput.NeedsRefresh(previewSnapshot);
         const bool previewDemand = hasPreview || g_menuPreviewOutput.HasImage();
         GuideCapture::ObservePreviewOutput(sealedPreviewOutput,hasPreview,g_menuPreviewOutput.HasImage());
+        if (!reusePhysicalUi)
+        {
+            if (physicalOutputMenu && !MenuOverlayBase::IsVisible())
+            {
+                g_physicalUiReuse.Valid = true;
+                g_physicalUiReuse.HadUi = drawUi;
+                g_physicalUiReuse.MenuVisible = cpu.MenuVisible;
+                g_physicalUiReuse.FpsOverlay = cpu.FpsOverlay;
+                g_physicalUiReuse.NotificationDemand = cpu.NotificationDemand;
+                g_physicalUiReuse.OtherOverlayDemand = cpu.OtherOverlayDemand;
+                g_physicalUiReuse.Generation = g_outputMenuGeneration;
+                g_physicalUiReuse.Width = g_outputMenuDesc.BufferDesc.Width;
+                g_physicalUiReuse.Height = g_outputMenuDesc.BufferDesc.Height;
+                g_physicalUiReuse.LastBuildTick = uiNowTick;
+            }
+            else
+            {
+                g_physicalUiReuse.Invalidate();
+            }
+        }
         if (!drawUi && !previewDemand)
         {
             cpu.NoUi = true;
@@ -1294,18 +1373,13 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, bool physicalOutpu
             pSwapChain->Release();
             return;
         }
-        if (drawUi)
+        if (drawUi && !reusePhysicalUi)
         {
             MenuCpuSpan span(MenuCpuStage::ImGuiRender);
             ImGui::Render();
         }
         ImDrawData* drawData = drawUi ? ImGui::GetDrawData() : nullptr;
-        bool sharedTexturesNeedUpdate = false;
-        if (drawData != nullptr && drawData->Textures != nullptr)
-            for (ImTextureData* texture : *drawData->Textures)
-                if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates ||
-                    (texture->Status == ImTextureStatus_WantDestroy && texture->UnusedFrames >= NUM_BACK_BUFFERS))
-                    sharedTexturesNeedUpdate = true;
+        const bool sharedTexturesNeedUpdate = !reusePhysicalUi && hasPendingTextureUpdates(drawData);
         if (sharedTexturesNeedUpdate)
         {
             if (!g_overlayGpuCompletion.CanRetire())
@@ -1318,8 +1392,10 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, bool physicalOutpu
                 return;
             }
             for (ImTextureData* texture : *drawData->Textures)
-                if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates ||
-                    (texture->Status == ImTextureStatus_WantDestroy && texture->UnusedFrames >= NUM_BACK_BUFFERS))
+                if (texture->Status == ImTextureStatus_WantDestroy && texture->UnusedFrames >= NUM_BACK_BUFFERS)
+                    ImGui_ImplDX12_UpdateTexture(texture);
+            for (ImTextureData* texture : *drawData->Textures)
+                if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates)
                     ImGui_ImplDX12_UpdateTexture(texture);
         }
         if (!previewDemand && !HasBackbufferDraws(drawData))
@@ -1394,8 +1470,9 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, bool physicalOutpu
         if (previewReaderRecorded) g_menuPreviewReaders[frameSlot] = true;
         list->SetDescriptorHeaps(1, &g_pd3dSrvDescHeap);
         bool slotAccepted = true;
-        const bool uiWritten = drawUi && RenderWithBackbufferReceipt(drawData, [&](ImDrawData* data)
-        { slotAccepted = ImGui_ImplDX12_RenderDrawDataForSlot(data, list, frameSlot); });
+        bool uiWritten = false;
+        if (drawUi && drawData)
+            slotAccepted = ImGui_ImplDX12_RenderDrawDataForSlot(drawData, list, frameSlot, &uiWritten);
         const bool written = previewDrawn || uiWritten;
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
@@ -1727,7 +1804,7 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         return;
     }
     const bool backendChanged = incomingDx11 ? _dx12Device : _dx11Device;
-    if (backendChanged && _dx11Device)
+    if ((backendChanged || MenuOverlayBase::Handle() != hWnd) && _dx11Device)
     {
         // Retire the actual outgoing renderer before destroying its ImGui context.
         if (MenuOverlayBase::IsInited() && ImGui::GetIO().BackendRendererUserData)

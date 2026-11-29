@@ -64,8 +64,7 @@ struct Option {
     Option& operator=(float v) { stored=v; return *this; }
     Option& operator=(std::optional<float> v) { stored=v; return *this; }
 };
-static Option skin;
-static std::optional<bool> mask=false;
+static Option scalar;
 static bool show = true, inherit = false;
 static void Frame(const std::function<void()>& after = {})
 {
@@ -73,7 +72,7 @@ static void Frame(const std::function<void()>& after = {})
     ImGui::SetNextWindowPos(ImVec2(0,0));
     ImGui::SetNextWindowSize(ImVec2(800,400));
     ImGui::Begin("Fixture",nullptr,ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoResize);
-    if (show) ModelSkinSlider(&skin,&mask,1.f,inherit);
+    if (show) ModelScalarSlider("Overall strength", &scalar, 0.f, 2.f, 1.f, "%.2f", inherit);
     if (after) after();
     ImGui::End(); ImGui::Render();
 }
@@ -106,40 +105,36 @@ int main()
         auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.DisplaySize=ImVec2(900,600);
         io.DeltaTime=1.f/60;io.ConfigInputTrickleEventQueue=false;
         io.BackendFlags|=ImGuiBackendFlags_RendererHasTextures;
-        skin=21.f;mask=false;
+        scalar=3.f;
         Frame();Frame();
-        Check(skin.value()==21.f&&mask==false,"deferred browsing preserves out-of-range saved value and mask");
+        Check(scalar.value()==3.f,"deferred browsing preserves an out-of-range saved value");
         live=true;Frame();
-        Check(skin.value()==21.f&&mask==false,"live browsing preserves out-of-range saved value and mask");
-        live=false;skin=1.f;Frame();
-        for (const auto* text : {"20","-1"}) {
+        Check(scalar.value()==3.f,"live browsing preserves an out-of-range saved value");
+        live=false;scalar=1.f;Frame();
+        for (const auto* text : {"2","0"}) {
             const float expected=std::stof(text);
-            const auto before=skin.stored;
+            const auto before=scalar.stored;
             Edit(text);
-            Check(skin.stored==before,"deferred numeric typing does not recreate the model");
-            Enter();Check(skin.value()==expected,"Enter submits full numeric value");
-            Check(!pendingSliderEdits.Contains(&skin),"submitted edit leaves no stale preview");
+            Check(scalar.stored==before,"deferred numeric typing does not recreate the model");
+            Enter();Check(scalar.value()==expected,"Enter submits full numeric value");
+            Check(!pendingSliderEdits.Contains(&scalar),"submitted edit leaves no stale preview");
         }
-        Edit("20");
-        mask=false;
+        Edit("2");
         Frame([] { DlssNr::CommitPendingMenuEdits(); });
-        Check(skin.value()==20,"save flushes a still active numeric edit");
-        Check(mask==true,"save commits the required mask with the skin value");
-        CSimpleIniA ini;ini.SetDoubleValue("DlssNr","SkinStructure",skin.value());
+        Check(scalar.value()==2,"save flushes a still active numeric edit");
+        CSimpleIniA ini;ini.SetDoubleValue("DlssNr","Intensity",scalar.value());
         std::string saved;Check(ini.Save(saved)>=0,"scalar INI serialized");
         CSimpleIniA loaded;Check(loaded.LoadData(saved.data(),saved.size())>=0,"scalar INI reloaded");
-        Check(loaded.GetDoubleValue("DlssNr","SkinStructure")==20,"saved skin value round trips as twenty");
+        Check(loaded.GetDoubleValue("DlssNr","Intensity")==2,"saved intensity round trips");
         Enter();
-        Edit("-1");show=false;Frame([] { DlssNr::CommitPendingMenuEdits(); });
-        Check(skin.value()==-1,"hidden page pending edit can flush on save/close");
+        Edit("0");show=false;Frame([] { DlssNr::CommitPendingMenuEdits(); });
+        Check(scalar.value()==0,"hidden page pending edit can flush on save/close");
         show=true;Frame();Enter();
-        Edit("20");inherit=true;Frame();Click(resetRect.GetCenter());
-        Check(!skin.has_value()&&!pendingSliderEdits.Contains(&skin),"reset restores inheritance and discards preview");
-        inherit=false;Frame();Edit("20");live=true;Frame();
-        Check(skin.value()==20&&!pendingSliderEdits.Contains(&skin),"becoming live submits the previous deferred edit");
-        mask=false;
-        Edit("-1");Check(skin.value()==-1,"live evaluator receives numeric edits immediately");Enter();
-        Check(mask==true,"live skin edit enables its own model mask");
+        Edit("2");inherit=true;Frame();Click(resetRect.GetCenter());
+        Check(!scalar.has_value()&&!pendingSliderEdits.Contains(&scalar),"reset restores inheritance and discards preview");
+        inherit=false;Frame();Edit("2");live=true;Frame();
+        Check(scalar.value()==2&&!pendingSliderEdits.Contains(&scalar),"becoming live submits the previous deferred edit");
+        Edit("0");Check(scalar.value()==0,"live evaluator receives numeric edits immediately");Enter();
         DlssNr::CommitPendingMenuEdits();
         ImGui::DestroyContext();
         std::printf("PASS real ImGui model scalar edits: %u checks\n",checks);

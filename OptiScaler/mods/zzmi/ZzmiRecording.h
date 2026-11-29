@@ -120,6 +120,14 @@ struct Recording
         unsigned reflected = 0;
         bool heapsKnown = false, computeKnown = true, skinRoot = false, readOnlyGraphics = false;
         std::weak_ptr<SkinDescriptorHeap> skinHeap;
+
+        void BindComputeRoot(ID3D12RootSignature* signature) noexcept
+        {
+            // A redundant bind preserves tables, including ones we lost track of.
+            if (!signature || (compute && signature != compute)) computeKnown = true;
+            if (signature != compute) computeSet = 0;
+            compute = signature;
+        }
     };
     std::unique_ptr<MaterialState> bindings;
     std::vector<SkinEvent> skinEvents;
@@ -131,11 +139,11 @@ struct Recording
         skin = mesh && mesh->skinning;
         if (mesh && (mesh->hasTextures || skin)) bindings = std::make_unique<MaterialState>();
     }
-    void Invalidate()
+    void Invalidate(bool cleared = false)
     {
         source.reset(); ib = {}; issue = ViewIssue::NoBinding; topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         known = 0; vertexPipeline.reset(); bufferEvents.clear(); producer = false;
-        if (bindings) { *bindings = {}; bindings->computeKnown = false; }
+        if (bindings) { *bindings = {}; bindings->computeKnown = cleared; }
     }
     template<class Event> void NoteSkin(Event&& event) noexcept
     {

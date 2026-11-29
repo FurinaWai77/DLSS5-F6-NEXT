@@ -59,7 +59,7 @@ def check_sources(dictionary):
     for path in paths:
         source = read(path)
         bilingual = {}
-        for pair in re.finditer(r'\b(?:tr|text|Label)\(\s*(' + LITERAL + r')\s*,\s*(' + LITERAL + r')', source):
+        for pair in re.finditer(r'\b(?:tr|text|Label|MiText)\(\s*(' + LITERAL + r')\s*,\s*(' + LITERAL + r')', source):
             bilingual[ast.literal_eval(pair[1])] = ast.literal_eval(pair[2])
         # Navigation metadata and Look parameter tables store adjacent CN/EN
         # columns after their stable machine name. Do not translate that name.
@@ -78,7 +78,12 @@ def check_sources(dictionary):
         if reverse:
             for en, cn in PAIR.findall(reverse[1]):
                 bilingual[ast.literal_eval(cn)] = ast.literal_eval(en)
-        for match in re.finditer(r'(?:NextgenUi::English\(\)|\benglish)\s*\?\s*(' + LITERAL + r')\s*:\s*(' + LITERAL + r')', source):
+        if path.name == "menu_common.cpp":
+            selection = read(ROOT / "OptiScaler/mods/gimi/GimiSelectionPlan.h")
+            messages = dict(re.findall(r'case ComponentError::(\w+): return (' + LITERAL + r');', selection))
+            for kind, chinese in re.findall(r'case ComponentError::(\w+): chinese = (' + LITERAL + r');', source):
+                bilingual[ast.literal_eval(chinese)] = ast.literal_eval(messages[kind])
+        for match in re.finditer(r'(?:NextgenUi::English\(\)|\benglish|\ben)\s*\?\s*(' + LITERAL + r')\s*:\s*(' + LITERAL + r')', source):
             bilingual[ast.literal_eval(match[2])] = ast.literal_eval(match[1])
         for start, end, value in literals(source):
             visible = value.split("##", 1)[0]
@@ -136,7 +141,7 @@ def check_negative_controls(dictionary):
         except AssertionError:
             continue
         raise AssertionError("Dictionary checker accepted a broken translation/format/identity")
-    for missing in ("持续保留：深度容差", "GPU完成", "细节持续反馈", "GPU 开始前区间（同份报告）"):
+    for missing in ("持续保留：深度容差", "GPU完成", "细节持续反馈", "ZZMI CPU  %.2f ms / 源帧"):
         incomplete = dict(dictionary)
         del incomplete[missing]
         try:
@@ -152,7 +157,7 @@ def check_wiring():
                  'MenuText::TableSetupColumn(name)', 'MenuText::TreeNode("消费者详情与拒绝原因")'):
         assert text in guide, f"Localised history/guide draw missing: {text}"
     common = read(MENU / "menu_common.cpp")
-    assert 'cache.english!=NextgenUi::English()' in common, "Monitor cache does not respond to a language change"
+    assert re.search(r'const bool english = NextgenUi::English\(\);[^{}]*cache\.english!=english\)\s*\{[^{}]*cache\.english=english;', common), "Monitor cache does not respond to a language change"
     assert 'notification.setContentProvider([filename]' in common, "Startup toast does not retain its formatting source"
     assert '+[](const char* text) { return MenuText::Translate(text ? text : ""); }' in common, "Toast render bypasses current language"
     notify = read(ROOT / "OptiScaler/include/imgui/ImGuiNotify.hpp")

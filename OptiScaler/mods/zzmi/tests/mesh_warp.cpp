@@ -1,5 +1,4 @@
 #include <mods/zzmi/ZzmiDx12.h>
-#include <mods/zzmi/ZzmiBuiltin.h>
 #include <mods/zzmi/ZzmiMesh.h>
 #include <mods/zzmi/ZzmiCapture.h>
 #include <mods/zzmi/ZzmiSkinBindings.h>
@@ -28,9 +27,11 @@
 #include <cmath>
 #include <cstring>
 #include <optional>
-#if defined(ZZMI_DLL_HOST)
 #include <shlobj.h>
 #include <detours/detours.h>
+#if !defined(ZZMI_DLL_HOST)
+#include <mods/MiAuthorization.h>
+void gimi::runtime::CheckAuthorizationAtPresent() noexcept {}
 #endif
 
 using Microsoft::WRL::ComPtr;
@@ -42,6 +43,29 @@ void Hr(HRESULT hr, const std::source_location& at = std::source_location::curre
 {
     if (FAILED(hr)) { std::fprintf(stderr, "%s:%u HRESULT %08lX\n", at.function_name(), at.line(), hr); throw std::runtime_error("D3D12 call failed"); }
 }
+
+decltype(&SHGetKnownFolderPath) folderPath = SHGetKnownFolderPath;
+std::wstring privateData;
+HRESULT WINAPI KnownFolder(REFKNOWNFOLDERID id, DWORD flags, HANDLE token, PWSTR* out)
+{
+    if (id != FOLDERID_LocalAppData) return folderPath(id, flags, token, out);
+    if (!out) return E_POINTER;
+    const auto bytes = (privateData.size() + 1) * sizeof(wchar_t);
+    *out = static_cast<PWSTR>(CoTaskMemAlloc(bytes));
+    if (!*out) return E_OUTOFMEMORY;
+    memcpy(*out, privateData.c_str(), bytes);
+    return S_OK;
+}
+
+void IsolateLocalData()
+{
+    privateData = fs::absolute("fixture-local-data").native();
+    fs::create_directory(privateData);
+    Check(DetourTransactionBegin() == NO_ERROR && DetourUpdateThread(GetCurrentThread()) == NO_ERROR &&
+        DetourAttach(reinterpret_cast<PVOID*>(&folderPath), reinterpret_cast<PVOID>(KnownFolder)) == NO_ERROR &&
+        DetourTransactionCommit() == NO_ERROR, "Could not isolate F6 package test state");
+}
+
 struct Vertex { float x, y, red, green; };
 const Vertex original[]{{-1,-1,1,0},{-1,3,1,0},{3,-1,1,0}};
 const Vertex mod[]{{-1,-1,0,1},{-1,3,0,1},{3,-1,0,1}};
@@ -456,6 +480,31 @@ void Materials(const fs::path& path)
         throw std::runtime_error("Texture upload never completed");
     };
     prepare();
+    ComPtr<ID3D12CommandAllocator> bundleAllocator;
+    ComPtr<ID3D12GraphicsCommandList> bundle;
+    Hr(fixture.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&bundleAllocator)));
+    Hr(fixture.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, bundleAllocator.Get(), nullptr, IID_PPV_ARGS(&bundle)));
+    Hr(bundle->Close());
+    const auto unknown = zzmi::Observe();
+    fixture.Render([&](ID3D12GraphicsCommandList* list) {
+        list->ExecuteBundle(bundle.Get());
+        ID3D12DescriptorHeap* heaps[]{fixture.gameViews.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(fixture.computeSignature.Get());
+        list->SetPipelineState(fixture.pso.Get());
+        list->SetGraphicsRootSignature(fixture.root.Get());
+        list->SetGraphicsRootDescriptorTable(0, fixture.gameViews->GetGPUDescriptorHandleForHeapStart());
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        D3D12_INDEX_BUFFER_VIEW ib{fixture.ib->GetGPUVirtualAddress(), static_cast<UINT>(fixture.ib->GetDesc().Width), DXGI_FORMAT_R16_UINT};
+        D3D12_VERTEX_BUFFER_VIEW vb{fixture.vb->GetGPUVirtualAddress(), sizeof(original), sizeof(Vertex)};
+        list->IASetIndexBuffer(&ib);
+        list->IASetVertexBuffers(0, 1, &vb);
+        list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+    });
+    Check(zzmi::Observe().materialMisses == unknown.materialMisses + 1,
+          "Material replacement accepted incomplete compute tables after bundle");
+    fixture.Submit(fixture.queue.Get());
+    fixture.ComputePixel();
     const auto before = zzmi::Observe(); fixture.Render();
     Check(zzmi::Observe().recorded == before.recorded + 1, "Textured part did not record");
     zzmi::Configure({}); zzmi::Present(fixture.device.Get(),fixture.queue.Get());
@@ -739,7 +788,7 @@ int PhoenixBodyASkin(const fs::path& first, const fs::path& second, const fs::pa
 
 #if defined(ZZMI_DLL_HOST)
 HMODULE LoadF6(std::string_view package, bool enabled = true, bool fgProxy = false, bool wrapFactory = false,
-              bool logPackageStatus = false);
+              bool logPackageStatus = false, std::string_view scanRoot = {});
 void WaitForDllPackage(Fixture&, IDXGISwapChain1*);
 
 struct OffscreenSwapChain
@@ -846,8 +895,9 @@ struct BodyAHost
 {
 #if defined(ZZMI_DLL_HOST)
     OffscreenSwapChain swap;
-    explicit BodyAHost(const fs::path& ini)
+    explicit BodyAHost(const fs::path& ini, const fs::path& bundled = {})
     {
+        Check(bundled.empty(), "Bundled capture replay requires the source-linked test host");
         const auto encoded = fs::absolute(ini).u8string();
         LoadF6({reinterpret_cast<const char*>(encoded.data()), encoded.size()});
     }
@@ -863,7 +913,10 @@ struct BodyAHost
         for (unsigned frame = 0; frame < 100; ++frame) { Boundary(fixture); Sleep(10); }
     }
 #else
-    explicit BodyAHost(const fs::path&) {}
+    explicit BodyAHost(const fs::path&, const fs::path& bundled = {}) : bundledHost(bundled)
+    {
+        if (!bundledHost.empty()) IsolateLocalData();
+    }
     void Attach(const Fixture&, bool = false) const {}
     void Boundary(const Fixture& fixture) const { zzmi::Present(fixture.device.Get(), fixture.queue.Get()); }
     void Ready(const Fixture& fixture, const fs::path& ini, bool = false) const
@@ -871,6 +924,11 @@ struct BodyAHost
         gimi::runtime::Selection selection;
         selection.enabled = true;
         selection.ini = gimi::PathUtf8(ini);
+        if (!bundledHost.empty())
+        {
+            selection.bundledHost = gimi::PathUtf8(bundledHost);
+            selection.scanRoot = gimi::PathUtf8(ini.parent_path());
+        }
         zzmi::Configure(selection);
         const auto deadline = GetTickCount64() + 10000;
         do
@@ -881,6 +939,7 @@ struct BodyAHost
         } while (GetTickCount64() < deadline);
         Check(false, zzmi::Observe().message.c_str());
     }
+    const fs::path bundledHost;
 #endif
 };
 
@@ -971,14 +1030,33 @@ constexpr D3D12_INPUT_ELEMENT_DESC PhoenixInputLayout[]{
     {"TEXCOORD", 3, DXGI_FORMAT_R16G16_FLOAT, 1, 20},
     {"TEXCOORD", 4, DXGI_FORMAT_R32G32B32_FLOAT, 3, 0}};
 
-int PhoenixBodyAPackage(const fs::path& ini, wchar_t** shaders, bool software)
+gimi::LoadRequest NativePackageRequest(const fs::path& ini, const fs::path& bundledHost)
+{
+    gimi::LoadRequest request;
+    if (bundledHost.empty())
+    {
+        request.root = ini.parent_path();
+        request.files.push_back(ini);
+    }
+    else
+    {
+        gimi::runtime::Selection selection;
+        selection.ini = gimi::PathUtf8(ini);
+        selection.bundledHost = gimi::PathUtf8(bundledHost);
+        selection.scanRoot = gimi::PathUtf8(ini.parent_path());
+        if (const auto* error = gimi::MakeSelectionLoadRequest(selection, gimi::HostGraphicsApi::Dx12, request))
+            throw std::runtime_error(error);
+    }
+    return request;
+}
+
+int PhoenixBodyAPackage(const fs::path& ini, wchar_t** shaders, bool software, const fs::path& bundledHost)
 {
     Fixture fixture(software);
-    gimi::LoadRequest request;
-    request.root = ini.parent_path();
-    request.files.push_back(ini);
+    const auto request = NativePackageRequest(ini, bundledHost);
     std::string diagnostic;
-    auto session = zzmi::MeshSession::Load(fixture.device.Get(), request, diagnostic);
+    const auto state = fs::absolute("phoenix-body-a-fixture-state.ini");
+    auto session = zzmi::MeshSession::Load(fixture.device.Get(), request, diagnostic, state);
     Check(bool(session), diagnostic.c_str());
     const auto mesh = session->Package();
     const auto variant = mesh->variant.load();
@@ -1059,9 +1137,7 @@ int PhoenixBodyAPackage(const fs::path& ini, wchar_t** shaders, bool software)
 int PhoenixBunnyPackage(const fs::path& ini, wchar_t** shaders, bool software, bool menu)
 {
     Fixture fixture(software);
-    gimi::LoadRequest request;
-    request.root = ini.parent_path();
-    request.files.push_back(ini);
+    const auto request = NativePackageRequest(ini, {});
     std::string diagnostic;
     const auto state = fs::absolute("phoenix-bunny-fixture-state.ini");
     fs::remove(state);
@@ -1173,7 +1249,8 @@ int PhoenixBunnyPackage(const fs::path& ini, wchar_t** shaders, bool software, b
 #endif
 
 int PhoenixBodyAHooks(const fs::path& capture, const fs::path& first, const fs::path& second, const fs::path& package,
-                      bool software, bool motion, std::wstring_view replayPart = {}, const RemielleReplayPart* remielle = nullptr)
+                      bool software, bool motion, std::wstring_view replayPart = {}, const RemielleReplayPart* remielle = nullptr,
+                      const fs::path& bundledHost = {})
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const bool replay = remielle || !replayPart.empty();
@@ -1270,7 +1347,7 @@ int PhoenixBodyAHooks(const fs::path& capture, const fs::path& first, const fs::
     const bool wingControls = remielle && remielle->name == L"wings";
     if (wardrobe || wingControls) WardrobeInput::Install();
 #endif
-    BodyAHost host(selectedIni);
+    BodyAHost host(selectedIni, bundledHost);
     Fixture fixture(software, 256, 256, nullptr, motion);
     host.Attach(fixture, wardrobe || remielle);
 #if defined(ZZMI_DLL_HOST)
@@ -2287,68 +2364,6 @@ int PhoenixCollar(const fs::path& ini)
     return 0;
 }
 
-int CapturedCard(const fs::path& path)
-{
-    Fixture fixture;
-    const auto vs = Asset(path / "vs-222.cso"), ps = Asset(path / "ps-223.cso");
-    const auto ib = Asset(path / "original-ib.bin"), pos = Asset(path / "draw-current.bin"), tex = Asset(path / "texcoord.bin"), prev = Asset(path / "draw-other.bin");
-    Check(ib.size() == 146076 && pos.size() == 773320 && prev.size() == pos.size() && tex.size() == 463992, "Wrong capture layout");
-    D3D12_ROOT_PARAMETER params[3]{};
-    for (UINT slot = 0; slot < 3; ++slot) { params[slot].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; params[slot].Descriptor.ShaderRegister = slot; params[slot].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX; }
-    D3D12_ROOT_SIGNATURE_DESC layout{3, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
-    ComPtr<ID3DBlob> binary; Hr(D3D12SerializeRootSignature(&layout, D3D_ROOT_SIGNATURE_VERSION_1, &binary, nullptr));
-    ComPtr<ID3D12RootSignature> root; Hr(fixture.device->CreateRootSignature(0, binary->GetBufferPointer(), binary->GetBufferSize(), IID_PPV_ARGS(&root)));
-    D3D12_INPUT_ELEMENT_DESC elements[]{{"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,0,0}, {"NORMAL",0,DXGI_FORMAT_R32G32B32_FLOAT,0,12},
-        {"TANGENT",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,24}, {"COLOR",0,DXGI_FORMAT_R8G8B8A8_UNORM,1,0}, {"TEXCOORD",0,DXGI_FORMAT_R16G16_FLOAT,1,4},
-        {"TEXCOORD",1,DXGI_FORMAT_R32G32_FLOAT,1,8}, {"TEXCOORD",2,DXGI_FORMAT_R16G16_FLOAT,1,16}, {"TEXCOORD",3,DXGI_FORMAT_R16G16_FLOAT,1,20}, {"TEXCOORD",4,DXGI_FORMAT_R32G32B32_FLOAT,3,0}};
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{}; desc.pRootSignature = root.Get(); desc.VS = {vs.data(), vs.size()}; desc.PS = {ps.data(), ps.size()};
-    desc.InputLayout = {elements, UINT(std::size(elements))}; desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    desc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT); desc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-    desc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT); desc.DepthStencilState.DepthEnable = FALSE;
-    desc.NumRenderTargets = 1; desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; desc.SampleDesc.Count = 1; desc.SampleMask = UINT_MAX;
-    ComPtr<ID3D12PipelineState> pipeline; Hr(fixture.device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
-    auto upload = fixture.ModernBuffer(ib.data(), ib.size());
-    const auto ibDesc = CD3DX12_RESOURCE_DESC::Buffer(ib.size());
-    D3D12_HEAP_DESC heapDesc{}; heapDesc.Properties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-    heapDesc.SizeInBytes = fixture.device->GetResourceAllocationInfo(0, 1, &ibDesc).SizeInBytes; heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
-    ComPtr<ID3D12Heap> heap; Hr(fixture.device->CreateHeap(&heapDesc, IID_PPV_ARGS(&heap)));
-    ComPtr<ID3D12Resource> indicesBuffer; Hr(fixture.device->CreatePlacedResource(heap.Get(),0,&ibDesc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&indicesBuffer)));
-    zzmi::NoteBuffer(indicesBuffer.Get(), D3D12_HEAP_TYPE_DEFAULT, true);
-    fixture.Render([&](auto* list) {
-        list->CopyBufferRegion(indicesBuffer.Get(), 0, upload.Get(), 0, ib.size());
-        auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(indicesBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
-        list->ResourceBarrier(1, &barrier);
-    }); fixture.Submit(fixture.queue.Get());
-    auto position = fixture.ModernBuffer(pos.data(),pos.size()), texture = fixture.ModernBuffer(tex.data(),tex.size()), previous = fixture.ModernBuffer(prev.data(),prev.size());
-    const std::array<char,4096> zeros{}; auto constants = fixture.ModernBuffer(zeros.data(),zeros.size());
-    D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,1,0}; ComPtr<ID3D12QueryHeap> queries;
-    Hr(fixture.device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)));
-    auto stats = fixture.Buffer(D3D12_HEAP_TYPE_READBACK,nullptr,sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
-    const auto frame = [&] {
-        fixture.Render([&](auto* list) {
-            list->SetPipelineState(pipeline.Get()); list->SetGraphicsRootSignature(root.Get());
-            for (UINT slot = 0; slot < 3; ++slot) list->SetGraphicsRootConstantBufferView(slot,constants->GetGPUVirtualAddress());
-            const D3D12_VERTEX_BUFFER_VIEW views[]{{position->GetGPUVirtualAddress(),UINT(pos.size()),40},{texture->GetGPUVirtualAddress(),UINT(tex.size()),24},{}, {previous->GetGPUVirtualAddress(),UINT(prev.size()),40}};
-            list->IASetVertexBuffers(0,4,views); const D3D12_INDEX_BUFFER_VIEW view{indicesBuffer->GetGPUVirtualAddress(),UINT(ib.size()),DXGI_FORMAT_R16_UINT}; list->IASetIndexBuffer(&view);
-            list->BeginQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0); list->DrawIndexedInstanced(16194,1,56844,0,0);
-            list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0); list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0,1,stats.Get(),0);
-        }); fixture.Submit(fixture.queue.Get());
-        D3D12_QUERY_DATA_PIPELINE_STATISTICS* data = nullptr; Hr(stats->Map(0,nullptr,reinterpret_cast<void**>(&data))); const auto triangles = data->IAPrimitives; stats->Unmap(0,nullptr); return triangles;
-    };
-    Keyboard keyboard;
-    zzmi::Configure(zzmi::PhoenixCardSelection()); PumpPackage(fixture,keyboard.window.handle);
-    Check(zzmi::Observe().card == zzmi::Status::Card::Sampling, "Card did not arm");
-    keyboard.Sample(fixture,false); Check(frame() == 5398, "Captured draw not preserved while matching"); keyboard.Sample(fixture,false);
-    Check(zzmi::Observe().card == zzmi::Status::Card::Bound, "Card did not bind the original captured pass");
-    for (const auto expected : {716u, 5398u})
-    {
-        keyboard.Sample(fixture,true,true,nullptr,true,'2',true); keyboard.Sample(fixture,false);
-        Check(frame() == expected, "Ctrl+2 did not change the captured pass primitive count");
-    }
-    Check(zzmi::ObserveCapture().rangeCalls == 2, "Unexpected captured pass recording count"); zzmi::Configure({});
-    std::puts("PASS embedded Phoenix card + capture VS/PS, placed IB and real streams: automatic bind; GPU IA triangles 5398 -> 716 -> 5398");
-    return 0;
-}
 
 int PhoenixBodyD(const fs::path& path)
 {
@@ -2559,38 +2574,6 @@ void CheckVertexVariants()
     std::puts("PASS mixed capture: PSO A/B/A, same PSO with different VBs, bounded overflow, independent second hide group and immutable result");
 }
 
-void CheckCardOwner()
-{
-    auto device = reinterpret_cast<ID3D12Device*>(1);
-    auto makeOwner = [&] { return std::make_shared<zzmi::BufferSource>(device, 64, D3D12_RESOURCE_DESC{}, D3D12_HEAP_TYPE_DEFAULT,
-                                                                       true, std::make_shared<std::atomic<unsigned>>(0)); };
-    const auto owner = makeOwner(), other = makeOwner();
-    const auto pipeline = std::make_shared<zzmi::VertexPipeline>();
-    pipeline->rangePipeline = true; pipeline->shaderHash = 11; pipeline->pixelHash = 12;
-    zzmi::DrawIdentity row; row.first = 6; row.count = 12; row.hash = 13; row.placed = true;
-    row.format = DXGI_FORMAT_R16_UINT; row.viewBytes = 36;
-    zzmi::VertexDraw draw; draw.pipeline = pipeline; draw.topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-    for (unsigned scenario = 0; scenario < 5; ++scenario)
-    {
-        zzmi::CaptureWindow capture;
-        Check(capture.Request(row.count), "Cannot request card sample");
-        const auto token = capture.Boundary(device, nullptr); capture.Begin(token, device);
-        capture.Observe(token, row, owner, 64, draw);
-        auto second = row; second.known = 16;
-        if (scenario == 2) second.issue = zzmi::ViewIssue::Aliased;
-        auto variant = draw;
-        if (scenario == 3) variant.topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
-        if (scenario == 4) variant.pipeline.reset();
-        capture.Observe(token, second, scenario == 1 ? other : owner, 64, variant);
-        capture.Boundary(device, nullptr);
-        Check(!capture.BindCard(token + 1, row.hash, row.first, row.count, {{11, 12}}), "Stale card sample");
-        Check(!capture.BindCard(token, row.hash, row.first, row.count, {{11, 14}}), "Wrong shader admitted");
-        Check(capture.BindCard(token, row.hash, row.first, row.count, {{11, 12}}) == (scenario == 0), "Incorrect card owner decision");
-        if (!scenario) Check(capture.Preview()->view.Matches(owner, 64), "Wrong selected card owner");
-    }
-    std::puts("PASS card binding: same owner across passes; stale samples, multiple owners, aliases, strip and wrong PSO rejected");
-}
-
 void OriginalTriangleSwitches(const fs::path& adapter, const fs::path& path)
 {
     constexpr UINT first = 56844, count = 16194, bytes = (first + count) * 2;
@@ -2690,12 +2673,6 @@ void OriginalTriangleSwitches(const fs::path& adapter, const fs::path& path)
     Check(frame() == unedited, "Original ranges followed reused GPU address");
     auto wrong = text; replace(wrong, "f6_original_passes = ", "00000000:00000000"); write(wrong); load(); press('2'); capture();
     Check(frame() == unedited && !zzmi::ObserveCapture().rangeCalls, "Wrong graphics pass admitted");
-    selection = zzmi::PhoenixCardSelection(); load();
-    Check(zzmi::Observe().ready && zzmi::Observe().card == zzmi::Status::Card::Sampling, "Built-in rules did not load or arm on click");
-    present(); Check(frame() == unedited, "Sampling must preserve original pixels"); present();
-    Check(zzmi::Observe().card == zzmi::Status::Card::NoMatch && !zzmi::ObserveCapture().rangeRow && frame() == unedited,
-          "Built-in must report no match for an unrelated fixture pipeline");
-    CheckCardOwner();
     zzmi::Configure({}); fs::remove(ini);
     std::puts("PASS original ranges: 8 distinct masks, changing game pose, exact PSO, owner selection, alias, same VA, strip and invalid ranges");
 }
@@ -2880,17 +2857,6 @@ bool BorrowedStreamFrame(Fixture& fixture, const PreviousPositionWriter& writer,
     }); fixture.Submit(fixture.queue.Get()); return fixture.Image()[1] == 255;
 }
 
-decltype(&SHGetKnownFolderPath) folderPath = SHGetKnownFolderPath;
-std::wstring privateData;
-HRESULT WINAPI KnownFolder(REFKNOWNFOLDERID id, DWORD flags, HANDLE token, PWSTR* out)
-{
-    if (id != FOLDERID_LocalAppData) return folderPath(id, flags, token, out);
-    if (!out) return E_POINTER;
-    const auto bytes = (privateData.size()+1) * sizeof(wchar_t);
-    *out = static_cast<PWSTR>(CoTaskMemAlloc(bytes));
-    if (!*out) return E_OUTOFMEMORY;
-    memcpy(*out, privateData.c_str(), bytes); return S_OK;
-}
 class PackageProbeLog
 {
 public:
@@ -2932,7 +2898,8 @@ private:
     HANDLE writer_;
 };
 
-HMODULE LoadF6(std::string_view package, bool enabled, bool fgProxy, bool wrapFactory, bool logPackageStatus)
+HMODULE LoadF6(std::string_view package, bool enabled, bool fgProxy, bool wrapFactory, bool logPackageStatus,
+              std::string_view scanRoot)
 {
     std::ofstream("OptiScaler.ini") << "[GIMI]\nEnabled=" << (enabled ? "true" : "false") << "\nIni=" << package <<
         "\n[MI Textures ZZZ]\nEnabled=false\nPacks=" << package << "/part.ini" <<
@@ -2942,10 +2909,15 @@ HMODULE LoadF6(std::string_view package, bool enabled, bool fgProxy, bool wrapFa
         "[Spoofing]\nDxgiFactoryWrapping=" << (wrapFactory ? "true" : "false") <<
         "\n[DlssNr]\nEnabled=false\n[Hotfix]\nCheckForUpdate=false\n[Log]\nLogAsync=false\nLogToFile=true\nLogLevel=1\nLogFileName=./OptiScaler.log\n" <<
         "LogToConsole=" << (logPackageStatus ? "true\n" : "false\n");
-    privateData = fs::absolute("fixture-local-data").native(); fs::create_directory(privateData);
-    Check(DetourTransactionBegin() == NO_ERROR && DetourUpdateThread(GetCurrentThread()) == NO_ERROR &&
-        DetourAttach(reinterpret_cast<PVOID*>(&folderPath), reinterpret_cast<PVOID>(KnownFolder)) == NO_ERROR &&
-        DetourTransactionCommit() == NO_ERROR, "Could not initialize F6 package test host");
+    IsolateLocalData();
+    if (!scanRoot.empty())
+    {
+        std::ofstream("OptiScaler.ini", std::ios::app) << "\n[F6MI]\nBundledCore=true\nSource=XXMI\nModsRoot=" << scanRoot << '\n';
+        const auto sidecar = fs::path(privateData) / "HoYoShadeHub/F6/GIMI/ZZZ/selection-v1.ini";
+        fs::create_directories(sidecar.parent_path());
+        std::ofstream(sidecar) << "[MI]\nVersion=1\nCount=1\n[Selection0]\nEnabled=true\nIni=" << package <<
+            "\nLaunchSource=XXMI\nLaunchScanRoot=" << scanRoot << "\nScanRoot=" << scanRoot << '\n';
+    }
     const auto entry = GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "CreateDXGIFactory1");
     Check(entry != nullptr, "Missing DXGI factory");
     std::array<unsigned char,16> before{}; memcpy(before.data(), reinterpret_cast<const void*>(entry), before.size());
@@ -3077,32 +3049,48 @@ int DllHost(std::wstring_view mode)
     const bool library = mode == L"--pipeline-library";
     const bool borrowed = mode == L"--borrowed-vb";
     const bool noMod = mode == L"--no-mod";
-    const bool builtin = mode == L"--phoenix-card";
-    Check(textured || proxy || modern || library || borrowed || noMod || builtin || mode == L"--mesh", "Unknown DLL host mode");
-    const auto path = fs::absolute("mesh"); fs::create_directory(path);
+    const bool bundled = mode == L"--bundled-mi";
+    Check(textured || proxy || modern || library || borrowed || noMod || bundled || mode == L"--mesh", "Unknown DLL host mode");
+    const auto path = fs::absolute(bundled ? "External/Mods/mesh" : "mesh"); fs::create_directories(path);
     std::ofstream(path / "part.ib", std::ios::binary).write(reinterpret_cast<const char*>(indices), 6);
     std::ofstream(path / "part.buf", std::ios::binary).write(reinterpret_cast<const char*>(mod), sizeof(mod));
     std::ofstream(path / "part.ini") << "[ResourceIndices]\ntype=Buffer\nformat=R16_UINT\nfilename=part.ib\n"
         "[ResourceVertices]\ntype=Buffer\nstride=16\nfilename=part.buf\n[TextureOverridePart]\nhash=0b3d486d\n"
-        "match_first_index=0\nmatch_index_count=3\nif $outfit == 1 && DRAW_TYPE == 4\nhandling=skip\nrun=CommandListDraw\nendif\n"
+        "match_first_index=0\nmatch_index_count=3\nif $outfit == 1 && DRAW_TYPE == 4" <<
+        (bundled ? " && $\\fixturesecond\\visible == 1" : "") << "\nhandling=skip\nrun=CommandListDraw\nendif\n"
         "[CommandListDraw]\nib=ResourceIndices\nvb0=ResourceVertices\ndrawindexed=3,0,0\n"
-        "[Constants]\nglobal $outfit=1\n[KeyOutfit]\nkey=no_modifiers F6\ntype=cycle\n$outfit=0,1\n";
+        "[Constants]\nglobal $outfit=" << (bundled ? "$\\fixturecore\\initial_outfit" : "1") <<
+        "\n[KeyOutfit]\nkey=no_modifiers F6\ntype=cycle\n$outfit=0,1\n";
     if (textured) WriteMaterial(path,true);
     if (borrowed) WriteBorrowedStreamPackage(path);
     const auto encoded = path.u8string();
-    LoadF6(builtin ? zzmi::PhoenixCardId : reinterpret_cast<const char*>(encoded.c_str()), !noMod, proxy, mode == L"--fg-proxy-wrapped");
+    if (bundled)
+    {
+        const auto core = fs::absolute("MiCore/ZZMI");
+        fs::create_directories(core / "Core");
+        std::ofstream(core / "d3dx.ini") << "[Loader]\ntarget=ZenlessZoneZero.exe\nmodule=d3d12.dll\n"
+            "[Include]\ninclude=Core/Runtime.ini\ninclude_recursive=Mods\n";
+        std::ofstream(core / "Core/Runtime.ini") << "namespace=fixturecore\n[Constants]\nglobal $initial_outfit=1\n";
+        std::ofstream(path.parent_path().parent_path() / "d3dx.ini") << "invalid external core\n";
+        const auto second = path.parent_path() / "visibility.ini";
+        std::ofstream(second) << "namespace=fixturesecond\n[Constants]\nglobal $visible=1\n";
+        const auto selected = encoded + u8"|" + second.u8string();
+        const auto root = path.parent_path().u8string();
+        LoadF6(reinterpret_cast<const char*>(selected.c_str()), true, false, false, false,
+               reinterpret_cast<const char*>(root.c_str()));
+    }
+    else LoadF6(reinterpret_cast<const char*>(encoded.c_str()), !noMod, proxy, mode == L"--fg-proxy-wrapped");
     Fixture fixture(false,4,1,nullptr,textured,false,false,library,borrowed);
     if (modern) fixture.ib = fixture.ModernBuffer(indices,sizeof(indices));
     OffscreenSwapChain swap;
     swap.Attach(fixture);
     auto& chain = swap.chain;
-    if (noMod || builtin)
+    if (noMod)
     {
         for (unsigned frame = 0; frame < 4; ++frame)
         {
             Hr(chain->Present(0,0));
             fixture.Render(); fixture.Submit(fixture.queue.Get()); fixture.Pixels(false);
-            if (builtin) Sleep(10);
         }
     }
     else if (borrowed)
@@ -3145,7 +3133,7 @@ int DllHost(std::wstring_view mode)
     if (proxy) std::printf("PASS proxy source TEST kept red; source Present replaced green; original binding restored\n");
     if (textured) std::printf("PASS material two DDS slots, original graphics and compute pixels restored\n");
     std::printf("PASS actual F6 native DX12 source Present + %s pid=%lu\n",
-        builtin ? "embedded Phoenix card preserved unmatched pixels" : noMod ? "disabled MOD and texture packs preserved original pixels" : "early IB + match/restoration", GetCurrentProcessId());
+        noMod ? "disabled MOD and texture packs preserved original pixels" : "early IB + match/restoration", GetCurrentProcessId());
     return 0;
 }
 #endif
@@ -3155,20 +3143,21 @@ int wmain(int argc, wchar_t** argv)
 {
     try
     {
-        if (argc == 8 && std::wstring_view(argv[1]) == L"--remielle-replay")
+        const auto bundledHost = argc == 9 ? fs::path(argv[8]) : fs::path{};
+        if ((argc == 8 || argc == 9) && std::wstring_view(argv[1]) == L"--remielle-replay")
         {
             const std::wstring_view adapter = argv[6];
             Check(adapter == L"warp" || adapter == L"hardware", "Unknown skinning test adapter");
             const auto selected = std::find_if(std::begin(RemielleParts), std::end(RemielleParts),
                 [&](const auto& part) { return part.name == argv[7]; });
             Check(selected != std::end(RemielleParts), "Unknown Remielle part");
-            return PhoenixBodyAHooks(argv[2], argv[3], argv[4], argv[5], adapter == L"warp", false, {}, selected);
+            return PhoenixBodyAHooks(argv[2], argv[3], argv[4], argv[5], adapter == L"warp", false, {}, selected, bundledHost);
         }
-        if (argc == 8 && std::wstring_view(argv[1]) == L"--phoenix-replay")
+        if ((argc == 8 || argc == 9) && std::wstring_view(argv[1]) == L"--phoenix-replay")
         {
             const std::wstring_view adapter = argv[6];
             Check(adapter == L"warp" || adapter == L"hardware", "Unknown skinning test adapter");
-            return PhoenixBodyAHooks(argv[2], argv[3], argv[4], argv[5], adapter == L"warp", false, argv[7]);
+            return PhoenixBodyAHooks(argv[2], argv[3], argv[4], argv[5], adapter == L"warp", false, argv[7], nullptr, bundledHost);
         }
         if (argc == 7)
         {
@@ -3188,11 +3177,11 @@ int wmain(int argc, wchar_t** argv)
         }
         return DllHost(argc == 2 ? std::wstring_view(argv[1]) : L"--mesh");
 #else
-        if ((argc == 9 || argc == 10) && std::wstring_view(argv[1]) == L"--phoenix-body-a-package")
+        if (argc >= 9 && argc <= 11 && std::wstring_view(argv[1]) == L"--phoenix-body-a-package")
         {
-            const std::wstring_view adapter = argc == 10 ? argv[9] : L"warp";
+            const std::wstring_view adapter = argc >= 10 ? argv[9] : L"warp";
             Check(adapter == L"warp" || adapter == L"hardware", "Unknown package test adapter");
-            return PhoenixBodyAPackage(argv[2], argv + 3, adapter == L"warp");
+            return PhoenixBodyAPackage(argv[2], argv + 3, adapter == L"warp", argc == 11 ? fs::path(argv[10]) : fs::path{});
         }
         if (argc == 14 && (std::wstring_view(argv[1]) == L"--phoenix-bunny-package" || std::wstring_view(argv[1]) == L"--phoenix-menu-package"))
         {
@@ -3209,7 +3198,6 @@ int wmain(int argc, wchar_t** argv)
             return PhoenixBodyASkin(argv[2],argv[3],argv[4],adapter==L"warp");
         }
         if (argc == 3 && std::wstring_view(argv[1]) == L"--phoenix-body-d") return PhoenixBodyD(argv[2]);
-        if (argc == 3 && std::wstring_view(argv[1]) == L"--phoenix-card-capture") return CapturedCard(argv[2]);
         if (argc == 3 && std::wstring_view(argv[1]) == L"--phoenix-poses") return PhoenixPoses(argv[2]);
         if (argc == 3 && std::wstring_view(argv[1]) == L"--phoenix-materials") return PhoenixMaterials(argv[2]);
         if (argc == 3 && std::wstring_view(argv[1]) == L"--stripped-dxil")
@@ -3228,6 +3216,22 @@ int wmain(int argc, wchar_t** argv)
         std::ofstream(path / "part.buf", std::ios::binary).write(reinterpret_cast<const char*>(mod), sizeof(mod));
         std::ofstream(path / "part.ib", std::ios::binary).write(reinterpret_cast<const char*>(indices), 6);
         Fixture fixture;
+        {
+            auto mesh = std::make_shared<zzmi::MeshPackage>();
+            mesh->hasTextures = true;
+            zzmi::Recording rec{std::make_shared<zzmi::Epoch>(), mesh, 0, {}};
+            auto& state = *rec.bindings;
+            state.BindComputeRoot(fixture.root.Get());
+            state.computeSet = 3;
+            rec.Invalidate();
+            state.BindComputeRoot(fixture.root.Get());
+            state.computeSet = 1;
+            state.BindComputeRoot(fixture.root.Get());
+            Check(!state.computeKnown && state.computeSet == 1, "Redundant root bind trusted incomplete compute tables");
+            rec.Invalidate(true);
+            state.BindComputeRoot(fixture.root.Get());
+            Check(state.computeKnown && !state.computeSet, "ClearState did not establish empty compute tables");
+        }
         TestRetirement(fixture);
         const auto hash = zzmi::IndexKey(fixture.ib->GetDesc(), D3D12_HEAP_TYPE_UPLOAD, 0, DXGI_FORMAT_R16_UINT);
         char hex[9]; std::snprintf(hex, sizeof(hex), "%08x", hash);
@@ -3278,6 +3282,28 @@ int wmain(int argc, wchar_t** argv)
         Check(!zzmi::Observe().ready && zzmi::Observe().message.find("d3d12.dll") != std::string::npos, "DX11 host was not rejected");
         fixture.Render(); fixture.Submit(fixture.queue.Get()); fixture.Pixels(false);
         std::printf("PASS: native DX12 indexed mesh, identity=%s, range miss, restore, replay, disable, bad package and reload\n", hex);
+
+        const auto configRoot = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path().parent_path() /
+            "configs/zenless-zone-zero";
+        const auto visibility = path.parent_path() / "visibility.ini";
+        auto bundled = selected;
+        bundled.bundledHost = gimi::PathUtf8(configRoot / "MiCore/ZZMI/d3dx.ini");
+        bundled.scanRoot = gimi::PathUtf8(path.parent_path());
+        bundled.ini = gimi::PathUtf8(path / "part.ini") + "|" + gimi::PathUtf8(visibility);
+        std::ofstream(path / "part.ini") << "[ResourceIndices]\ntype=Buffer\nformat=R16_UINT\nfilename=part.ib\n"
+            "[ResourceVertices]\ntype=Buffer\nstride=16\nfilename=part.buf\n[TextureOverridePart]\nhash=" << hex <<
+            "\nmatch_first_index=0\nmatch_index_count=3\nif $\\fixturevisibility\\visible\n"
+            "handling=skip\nib=ResourceIndices\nvb0=ResourceVertices\ndrawindexed=3,0,0\nendif\n";
+        for (const bool visible : {true, false})
+        {
+            std::ofstream(visibility) << "namespace=fixturevisibility\n[Constants]\nglobal $visible=" << visible << '\n';
+            zzmi::Configure(bundled); PumpPackage(fixture);
+            Check(zzmi::Observe().ready, zzmi::Observe().message.c_str());
+            fixture.Render(); fixture.Submit(fixture.queue.Get()); fixture.Pixels(visible);
+        }
+        fs::remove(visibility);
+        std::puts("PASS shipped native ZZMI host: two external MODs drove pixels with an incompatible legacy host present");
+
         selected.hostRoot.clear(); Variants(fixture, path, selected, hex);
         const auto scene = directory / "SceneRestore";
         fs::create_directory(scene);
@@ -3299,8 +3325,7 @@ int wmain(int argc, wchar_t** argv)
         Materials(path);
         FilteredBufferCapture(fixture);
         PreviewPlacedDraw(fixture);
-        OriginalTriangleSwitches(fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path().parent_path() /
-                                 "configs/zenless-zone-zero/PhoenixBodyD/BodyD.ini", path);
+        OriginalTriangleSwitches(configRoot / "PhoenixBodyD/BodyD.ini", path);
         for (const auto file : {"part.ini","part.ib","part.buf"}) fs::remove(path / file);
         fs::remove(path); fs::remove(path.parent_path()); fs::remove(host); fs::remove(directory); return 0;
 #endif

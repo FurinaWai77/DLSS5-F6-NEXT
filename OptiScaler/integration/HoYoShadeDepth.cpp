@@ -180,14 +180,17 @@ public:
 bool BindTexture(reshade::api::effect_runtime* runtime,reshade::api::resource_view view,bool reversed,bool yFlipped)
 {
     if(!runtime || !view.handle)return false;
-    ResetReadiness(runtime);runtime->update_texture_bindings("DEPTH",view,view);
     bool reflected=false;
-    runtime->enumerate_texture_variables(nullptr,[&](auto* r,auto variable) {
-        reshade::api::resource_view a{0},b{0};r->get_texture_binding(variable,&a,&b);
-        reflected|=a.handle==view.handle && b.handle==view.handle;
-    });
-    Access facts;facts.reversed=reversed;facts.yFlipped=yFlipped;
-    Uniforms(runtime,reflected,&facts);return reflected;
+    try {
+        runtime->update_texture_bindings("DEPTH",view,view);
+        runtime->enumerate_texture_variables(nullptr,[&](auto* r,auto variable) {
+            reshade::api::resource_view a{0},b{0};r->get_texture_binding(variable,&a,&b);
+            reflected|=a.handle==view.handle && b.handle==view.handle;
+        });
+        Access facts;facts.reversed=reversed;facts.yFlipped=yFlipped;
+        Uniforms(runtime,reflected,&facts);
+    } catch (...) { ResetReadiness(runtime); throw; }
+    return reflected;
 }
 void ResetReadiness(reshade::api::effect_runtime* runtime)
 {
@@ -293,7 +296,7 @@ bool Prepared::Bind(reshade::api::effect_runtime* runtime)
     return bound;
 }
 bool Prepared::Record(reshade::api::effect_runtime* runtime, reshade::api::command_list* sdkList,
-                      ID3D12GraphicsCommandList* nativeList, ID3D12CommandQueue* recordingQueue)
+                      ID3D12GraphicsCommandList* nativeList, ID3D12CommandQueue* recordingQueue, bool flipDepth)
 {
     if (!runtime || runtime_ != runtime || runtime->get_device() != device_ || cache_->quarantined ||
         !sdkList || sdkList->get_device() != device_ || !recordingQueue ||
@@ -317,7 +320,7 @@ bool Prepared::Record(reshade::api::effect_runtime* runtime, reshade::api::comma
     restored_ = true; lifetime_.Restored();
     Access facts;
     facts.reversed = input_.reversed != ReversesZ(transform_);
-    facts.yFlipped = input_.yFlipped != FlipsY(transform_);
+    facts.yFlipped = (input_.yFlipped != flipDepth) != FlipsY(transform_);
     facts.validityPaired = input_.validityPaired;
     Uniforms(runtime, true, &facts);
     return true;
@@ -358,7 +361,7 @@ std::shared_ptr<Prepared> Prepare(const Access& a, ID3D12Device* nativeDevice,
         desc.texture.height != a.height || desc.texture.depth_or_layers != 1 || desc.texture.levels != 1 ||
         desc.texture.samples != 1 || static_cast<DXGI_FORMAT>(desc.texture.format) != a.resource->GetDesc().Format) return {};
     const auto storage = a.resource->GetDesc().Format;
-    const bool canSampleSource = a.sharedShaderRead && transform != Transform::None &&
+    const bool canSampleSource = a.typedFormat == DXGI_FORMAT_R32_FLOAT && a.sharedShaderRead && transform != Transform::None &&
         a.entryState == D3D12_RESOURCE_STATE_COMMON &&
         (a.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
     if (!PrepareCopy(sdkDevice, runtime, cache, a.width, a.height, storage, a.typedFormat, transform)) return {};
@@ -369,7 +372,7 @@ bool PrepareCopy(reshade::api::device* sdkDevice, reshade::api::effect_runtime* 
     uint32_t width, uint32_t height, DXGI_FORMAT sourceFormat, DXGI_FORMAT typedFormat, Transform transform)
 {
     if (!sdkDevice || cache.quarantined || (cache.device && cache.device != sdkDevice) ||
-        (transform != Transform::None && typedFormat != DXGI_FORMAT_R32_FLOAT)) return false;
+        (transform != Transform::None && !ScalarDepthView(typedFormat))) return false;
     if (!cache.srv.handle || cache.width != width || cache.height != height ||
         cache.sourceFormat != sourceFormat || cache.typedFormat != typedFormat) {
         // The preceding read has retired. Revoke either DEPTH view before freeing it.

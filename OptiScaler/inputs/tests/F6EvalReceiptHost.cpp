@@ -10,6 +10,7 @@
 #include <array>
 #include <utility>
 #include <atomic>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -240,6 +241,9 @@ int wmain(int argc, wchar_t** argv)
     if (preloaded)
         Check(LoadLibraryW(std::filesystem::absolute(L"HoYoShade/ReShade64.dll").c_str()) != nullptr,
             "external loader creates the core before F6 loads");
+#if defined(F6_NEO_BEFORE_SR_HOST)
+    if (mode.starts_with(L"before-sr-neo-")) NeoBeforeSrHost::Configure();
+#endif
     const auto module = LoadLibraryW(argv[1]);
     Check(module != nullptr, "load isolated F6 DLL");
 #if defined(F6_NEO_BEFORE_SR_HOST)
@@ -247,9 +251,14 @@ int wmain(int argc, wchar_t** argv)
         NeoBeforeSrHost::Run(mode);
 #endif
 #if defined(F6_PRESENTATION_HOST)
-    if (mode == L"present-starrail-recovery")
+    if (mode == L"present-finished-bridge")
     {
-        PresentationHost::Run(module, false, false, false, true);
+        PresentationHost::Run(module, false, false, false, false, false, true);
+        ExitProcess(0);
+    }
+    if (mode == L"present-starrail-recovery" || mode == L"present-starrail-resize")
+    {
+        PresentationHost::Run(module, false, false, false, mode == L"present-starrail-recovery", mode == L"present-starrail-resize");
         ExitProcess(0);
     }
     if (mode == L"present" || mode == L"present-sentinel" || mode == L"present-strict" || mode == L"present-sentinel-strict" || mode == L"present-raw" || mode == L"present-raw-strict")

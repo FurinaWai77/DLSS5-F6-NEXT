@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -34,6 +35,24 @@ std::string PathUtf8(const std::filesystem::path& path)
 }
 
 static constexpr std::size_t MaxPackages = 64;
+std::filesystem::path RelativeBelow(const std::filesystem::path& root, const std::filesystem::path& path)
+{
+    if (!root.is_absolute() || !path.is_absolute()) return {};
+    auto component = path.begin();
+    for (const auto& base : root)
+    {
+        if (base.empty()) continue;
+        if (component == path.end() || LowerAscii(PathUtf8(base)) != LowerAscii(PathUtf8(*component))) return {};
+        ++component;
+    }
+    std::filesystem::path relative;
+    for (; component != path.end(); ++component)
+    {
+        if (*component == ".." || component->has_root_path()) return {};
+        relative /= *component;
+    }
+    return relative.empty() ? std::filesystem::path(".") : relative;
+}
 static constexpr std::size_t MaxLibraries = 16;
 
 static std::vector<std::filesystem::path> ParsePathList(std::string_view value, std::size_t maxPaths, std::size_t maxBytes)
@@ -56,6 +75,49 @@ std::vector<std::filesystem::path> ParsePackagePaths(std::string_view value)
     return ParsePathList(value, MaxPackages, 16384);
 }
 
+bool IsPlainModPath(const std::filesystem::path& path)
+{
+    if (!path.is_absolute() || path != path.lexically_normal()) return false;
+    for (auto entry = path; entry != entry.root_path(); entry = entry.parent_path())
+    {
+        std::error_code error;
+        const auto status = std::filesystem::symlink_status(entry, error);
+        if (error || (!std::filesystem::is_regular_file(status) && !std::filesystem::is_directory(status))) return false;
+    }
+    return true;
+}
+
+bool IsExternalModEntry(const std::filesystem::path& path)
+{
+    const auto name = LowerAscii(PathUtf8(path.filename()));
+    const auto stem = LowerAscii(PathUtf8(path.stem()));
+    return !name.empty() && !name.starts_with('.') && !name.starts_with('_') &&
+        !name.starts_with("disabled") && !name.ends_with("disabled") && !stem.ends_with("disabled") &&
+        name != "core" && name != "desktop.ini" && name != "d3dx.ini" && name != "d3dx_user.ini";
+}
+
+bool IsExternalModIni(const std::filesystem::path& path)
+{
+    return IsExternalModEntry(path) && LowerAscii(PathUtf8(path.extension())) == ".ini";
+}
+
+std::filesystem::path NormalizeModDirectory(const std::filesystem::path& directory)
+{
+    auto path = directory.lexically_normal();
+    return path.has_relative_path() && !path.has_filename() ? path.parent_path() : path;
+}
+
+bool IsExternalModRoot(const std::filesystem::path& directory)
+{
+    namespace fs = std::filesystem;
+    const auto path = NormalizeModDirectory(directory);
+    std::error_code error;
+    if (!IsPlainModPath(path) || !fs::is_directory(path, error) || error || LowerAscii(PathUtf8(path.filename())) == "core") return false;
+    if (fs::exists(path / "d3dx.ini", error) || error || fs::exists(path / "d3d11.dll", error) || error) return false;
+    const auto core = path / "Core";
+    return !fs::exists(core, error) ? !error : !fs::is_directory(core, error) && !error;
+}
+
 const char* MakeSelectionLoadRequest(const runtime::Selection& selection, HostGraphicsApi api, LoadRequest& output)
 {
     const bool package = selection.PackageMode();
@@ -66,11 +128,28 @@ const char* MakeSelectionLoadRequest(const runtime::Selection& selection, HostGr
     request.packages = ParsePackagePaths(selection.ini);
     if (request.packages.empty()) return "Select nonempty MOD files or directories separated by |.";
     if (request.packages.size() > 1 && !package) return "Leave Components blank for multiple MOD packages.";
-    if (selection.hostRoot.size() > 32768 || selection.namespaceRoot.size() > 32768 ||
+    if (selection.hostRoot.size() > 32768 || selection.namespaceRoot.size() > 32768 || selection.scanRoot.size() > 32768 ||
         selection.modsRoot.size() > 32768 || selection.importRoot.size() > 32768) return "MI root path is too long.";
     request.hostRoot = std::filesystem::u8path(selection.hostRoot);
     request.namespaceRoot = std::filesystem::u8path(selection.namespaceRoot);
     request.modsRoot = std::filesystem::u8path(selection.modsRoot);
+    if (!selection.bundledHost.empty())
+    {
+        if (selection.scanRoot.empty() || !package || !selection.libraries.empty() || !selection.importRoot.empty())
+            return "Select whole Mods from the configured scan folder.";
+        request.hostRoot = std::filesystem::u8path(selection.bundledHost);
+        request.modsRoot = std::filesystem::u8path(selection.scanRoot);
+        request.namespaceRoot.clear();
+        request.externalScan = request.bundledHost = true;
+    }
+    else if (!selection.scanRoot.empty())
+    {
+        if (!selection.hostRoot.empty() || !selection.modsRoot.empty() || !selection.libraries.empty() ||
+            !selection.importRoot.empty())
+            return "An external scan folder only admits Mod files.";
+        request.namespaceRoot = std::filesystem::u8path(selection.scanRoot);
+        request.externalScan = true;
+    }
     if (!selection.libraries.empty())
     {
         request.libraries = ParsePathList(selection.libraries, MaxLibraries, 32768);
@@ -122,6 +201,7 @@ bool Config::IsSelectedPackage(const std::filesystem::path& origin) const
     });
 }
 
+#ifndef F6_MI_HOST
 namespace
 {
 struct LoadFailure { Diagnostic diagnostic; };
@@ -184,20 +264,26 @@ bool Utf8(std::string_view s)
 bool Contains(const std::filesystem::path& root, const std::filesystem::path& file)
 {
     auto a = root.begin(), b = file.begin();
-    for (; a != root.end(); ++a, ++b)
+    for (; a != root.end(); ++a)
+    {
+        if (a->empty()) continue;
         if (b == file.end() || PathKey(*a) != PathKey(*b)) return false;
+        ++b;
+    }
     return true;
 }
 
 class Loader
 {
     const LoadRequest& request_;
+    std::map<std::string, std::size_t>* owners_;
     std::shared_ptr<Config> config_ = std::make_shared<Config>();
     std::set<std::string> seen_;
     std::map<std::string, std::size_t> sections_;
     struct Exclusion { std::string packageRoot, pattern; };
     std::vector<Exclusion> excludes_;
-    std::filesystem::path activeRoot_, namespaceRoot_, modsRoot_;
+    std::filesystem::path activeRoot_, namespaceRoot_, modsRoot_, externalRoot_;
+    std::optional<std::size_t> selectedPackage_;
     struct Package
     {
         std::filesystem::path root;
@@ -208,7 +294,7 @@ class Loader
     std::vector<std::string> hostExcludes_;
     std::uint64_t bytes_ = 0;
     std::uint32_t entries_ = 0, directoryEntries_ = 0;
-    struct Include { ConfigEntry entry; std::filesystem::path directory, packageRoot; };
+    struct Include { ConfigEntry entry; std::filesystem::path directory, packageRoot; std::optional<std::size_t> selectedPackage; };
     std::map<std::string, std::vector<Include>> pendingIncludes_;
     std::map<std::string, std::vector<std::pair<std::string, SourceLocation>>> edges_;
 
@@ -242,7 +328,17 @@ class Loader
 
     std::filesystem::path Resolve(const std::filesystem::path& p, const SourceLocation& at)
     {
-        const auto resolved = std::filesystem::weakly_canonical(p.is_absolute() ? p : activeRoot_ / p);
+        const auto input = p.is_absolute() ? p : activeRoot_ / p;
+        const auto normalized = input.lexically_normal();
+        if (!externalRoot_.empty() && Contains(externalRoot_, activeRoot_))
+        {
+            const auto relative = RelativeBelow(externalRoot_, normalized);
+            if (!Contains(activeRoot_, normalized) || !IsPlainModPath(normalized) ||
+                relative.empty() || (relative != "." && !std::all_of(relative.begin(), relative.end(), IsExternalModEntry)))
+                Fail(DiagnosticCode::Unsupported, at, "Mod dependency is disabled, crosses a reparse point or escapes its package");
+            return normalized;
+        }
+        const auto resolved = std::filesystem::weakly_canonical(input);
         auto r = activeRoot_.begin(), t = resolved.begin();
         for (; r != activeRoot_.end(); ++r, ++t)
             if (t == resolved.end() || PathKey(*r) != PathKey(*t))
@@ -265,6 +361,8 @@ class Loader
             const auto filename = PathUtf8(e.path().filename());
             if (std::any_of(excludes_.begin(), excludes_.end(), [&](const auto& x) { return x.packageRoot == PathKey(activeRoot_) && Glob(x.pattern, filename); }))
                 continue;
+            if (!externalRoot_.empty() && Contains(externalRoot_, activeRoot_) &&
+                (!IsExternalModEntry(e.path()) || !IsPlainModPath(e.path()))) continue;
             // Do not follow directory aliases; selected files still pass Resolve.
             if (e.is_symlink()) Fail(DiagnosticCode::Unsupported, at, "Recursive include contains a symbolic link");
             if (e.is_directory()) dirs.push_back(e.path());
@@ -281,6 +379,8 @@ class Loader
     {
         if (depth > request_.limits.includeDepth) Fail(DiagnosticCode::Limit, from, "Include depth exceeded");
         const auto file = Resolve(path, from);
+        if (!externalRoot_.empty() && Contains(externalRoot_, file) && !IsExternalModIni(file))
+            Fail(DiagnosticCode::Unsupported, from, "External configuration must be an enabled Mod INI");
         const auto key = PathKey(file);
         if (dependency) edges_[PathKey(from.file)].push_back({key, from});
         if (seen_.count(key))
@@ -313,15 +413,17 @@ class Loader
         const auto& namespaceBase = namespaceRoot_.empty() ? activeRoot_ : namespaceRoot_;
         if (!Contains(namespaceBase, file) && (modsRoot_.empty() || !config_->IsSelectedPackage(activeRoot_)))
             Fail(DiagnosticCode::Unsupported, from, "INI lies outside the explicit namespace root: " + PathUtf8(file));
-        const auto sourceRelative = std::filesystem::relative(file, namespaceBase);
+        const auto sourceRelative = request_.bundledHost && Contains(externalRoot_, file)
+            ? std::filesystem::path("Mods") / RelativeBelow(externalRoot_, file)
+            : std::filesystem::relative(file, namespaceBase);
         if (sourceRelative.empty()) Fail(DiagnosticCode::Unsupported, from, "INI namespace cannot be relative to the host volume");
         auto relative = PathUtf8(sourceRelative);
         std::replace(relative.begin(), relative.end(), '/', '\\');
         const bool hostFile = !config_->host.rootIni.empty() && PathKey(file) == PathKey(config_->host.rootIni);
-        ParseText(file, text, main && (namespaceRoot_.empty() || hostFile) ? "" : relative, main, hostFile, false);
+        ParseText(file, text, main && (namespaceRoot_.empty() || hostFile) ? "" : relative, main, hostFile);
     }
 
-    void ParseText(const std::filesystem::path& file, std::string_view text, std::string ns, bool main, bool hostFile, bool rulesOnly)
+    void ParseText(const std::filesystem::path& file, std::string_view text, std::string ns, bool main, bool hostFile)
     {
         std::size_t current = static_cast<std::size_t>(-1);
         bool preamble = true;
@@ -343,8 +445,6 @@ class Loader
                 const auto name = Trim(std::string_view(line).substr(1, close - 1));
                 if (name.empty()) Fail(DiagnosticCode::InvalidSyntax, at, "Empty section name");
                 const auto canonical = SectionName(name, ns);
-                if (rulesOnly && canonical != "constants" && !canonical.starts_with("key") && !canonical.starts_with("textureoverride"))
-                    Fail(DiagnosticCode::Unsupported, at, "Built-in rules only admit Constants, Key and TextureOverride sections");
                 auto existing = sections_.find(canonical);
                 // Global Constants/Present sections append, with entry-specific namespace.
                 const bool global = canonical == LowerAscii(name);
@@ -399,11 +499,12 @@ class Loader
                     config_->host.userConfig = Resolve(file.parent_path() / IniPath(entry.value), at);
                 }
                 else if (entry.key == "include" || entry.key == "include_recursive")
-                    pendingIncludes_[config_->sections[current].canonicalName].push_back({entry, file.parent_path(), activeRoot_});
+                    pendingIncludes_[config_->sections[current].canonicalName].push_back({entry, file.parent_path(), activeRoot_, selectedPackage_});
                 else Fail(DiagnosticCode::Unsupported, at, "Unsupported include directive: " + entry.key);
             }
         }
         config_->files.push_back({file, ns, activeRoot_});
+        if (owners_ && selectedPackage_) owners_->emplace(PathUtf8(file), *selectedPackage_);
     }
 
     void CheckCycles(const std::string& file, std::map<std::string, unsigned>& colors, unsigned depth)
@@ -435,24 +536,41 @@ class Loader
         else
         {
             if (!request_.root.empty() || request_.recursiveRoot || !request_.files.empty() || request_.packages.size() > MaxPackages ||
-                (request_.packages.size() > 1 && request_.hostRoot.empty()))
-                Fail(DiagnosticCode::InvalidSyntax, {request_.packages.front(), 1}, "Multiple explicit MOD paths require one original host; do not mix selection styles");
+                (request_.packages.size() > 1 && request_.hostRoot.empty() && !request_.externalScan))
+                Fail(DiagnosticCode::InvalidSyntax, {request_.packages.front(), 1}, "Multiple MOD paths require a common scan folder or host");
             for (const auto& path : request_.packages)
             {
                 if (path.empty() || (request_.packages.size() > 1 && !path.is_absolute()))
                     Fail(DiagnosticCode::InvalidSyntax, {path, 1}, "Select explicit absolute MOD paths");
+                if (request_.externalScan)
+                {
+                    const auto relative = RelativeBelow(externalRoot_, path);
+                    if (!Contains(externalRoot_, path) || relative.empty() || relative == "." || !IsPlainModPath(path) ||
+                        !std::all_of(relative.begin(), relative.end(), IsExternalModEntry) ||
+                        (std::filesystem::is_regular_file(path) && !IsExternalModIni(path)))
+                        Fail(DiagnosticCode::Unsupported, {path, 1}, "Select an enabled Mod inside the current scan folder");
+                }
                 const auto full = std::filesystem::absolute(path);
                 if (std::filesystem::is_directory(full)) packages_.push_back({directory(full), {}});
                 else packages_.push_back({directory(full.parent_path()), {full.filename()}});
             }
         }
         if (packages_.size() == 1) config_->root = packages_.front().root;
-        for (const auto& package : packages_)
+        const auto entry = [](const Package& package) {
+            return package.files.empty() ? package.root : package.root / package.files.front();
+        };
+        for (auto package = packages_.begin(); package != packages_.end(); ++package)
         {
-            for (const auto& selected : config_->selectedRoots)
-                if (Contains(selected, package.root) || Contains(package.root, selected))
-                    Fail(DiagnosticCode::InvalidSyntax, {package.root, 1}, "Selected MOD roots overlap");
-            config_->selectedRoots.push_back(package.root);
+            for (auto previous = packages_.begin(); previous != package; ++previous)
+            {
+                const bool overlap = request_.externalScan
+                    ? PathKey(entry(*previous)) == PathKey(entry(*package)) ||
+                      (previous->files.empty() && Contains(previous->root, entry(*package))) ||
+                      (package->files.empty() && Contains(package->root, entry(*previous)))
+                    : Contains(previous->root, package->root) || Contains(package->root, previous->root);
+                if (overlap) Fail(DiagnosticCode::InvalidSyntax, {entry(*package), 1}, "Selected MOD paths overlap");
+            }
+            if (!config_->IsSelectedPackage(package->root)) config_->selectedRoots.push_back(package->root);
         }
     }
 
@@ -491,13 +609,14 @@ class Loader
             if (package->files.empty() && PathKey(container) == PathKey(package->root))
                 Fail(DiagnosticCode::Unsupported, from, "Select MOD directories below the host recursive container, not the whole Mods container");
             activeRoot_ = package->root;
-            checkExcludes(package->root.lexically_relative(container));
+            selectedPackage_ = static_cast<std::size_t>(package - packages_.data());
+            checkExcludes(RelativeBelow(container, package->root));
             const auto before = config_->files.size();
             if (package->files.empty()) Recursive(package->root, from, 0);
             else for (const auto& path : package->files)
             {
                 const auto file = Resolve(path, {path, 1});
-                checkExcludes(file.lexically_relative(package->root));
+                checkExcludes(RelativeBelow(package->root, file));
                 Read(file, false, from, 0);
             }
             if (config_->files.size() == before)
@@ -516,18 +635,8 @@ class Loader
     }
 
 public:
-    explicit Loader(const LoadRequest& request) : request_(request) {}
-
-    std::shared_ptr<const Config> InlineRules(std::string_view name, std::string_view text)
-    {
-        const std::filesystem::path file = std::filesystem::path("F6-Builtin") / name;
-        if (file.filename() != name || name.empty() || text.empty() || text.size() > request_.limits.bytes || !Utf8(text))
-            Fail(DiagnosticCode::InvalidSyntax, {file, 1}, "Invalid built-in rule source");
-        activeRoot_ = config_->root = file.parent_path();
-        config_->selectedRoots.push_back(activeRoot_);
-        ParseText(file, text, {}, true, false, true);
-        return std::move(config_);
-    }
+    explicit Loader(const LoadRequest& request, std::map<std::string, std::size_t>* owners = nullptr)
+        : request_(request), owners_(owners) {}
 
     std::vector<std::filesystem::path> DiscoverHostModDirectories(runtime::Game game)
     {
@@ -566,6 +675,13 @@ public:
 
     std::shared_ptr<const Config> Load()
     {
+        if (request_.externalScan)
+        {
+            externalRoot_ = NormalizeModDirectory(request_.bundledHost ? request_.modsRoot : request_.namespaceRoot);
+            if (!IsExternalModRoot(externalRoot_))
+                Fail(DiagnosticCode::MissingDependency, {externalRoot_, 1}, "Mods scan folder is invalid or crosses a reparse point");
+            config_->externalModsRoot = externalRoot_;
+        }
         SelectPackages();
         if (!request_.modsRoot.empty())
         {
@@ -573,7 +689,7 @@ public:
                 Fail(DiagnosticCode::InvalidSyntax, {request_.modsRoot, 1}, "ModsRoot requires an original host and an absolute container path");
             modsRoot_ = std::filesystem::weakly_canonical(request_.modsRoot);
             for (const auto& package : packages_)
-                if (!Contains(modsRoot_, package.root) || PathKey(modsRoot_) == PathKey(package.root))
+                if (!Contains(modsRoot_, package.root) || (PathKey(modsRoot_) == PathKey(package.root) && package.files.empty()))
                     Fail(DiagnosticCode::Unsupported, {package.root, 1}, "Select packages below ModsRoot");
         }
         if (!request_.namespaceRoot.empty())
@@ -588,6 +704,10 @@ public:
         {
             if (!request_.hostRoot.is_absolute())
                 Fail(DiagnosticCode::InvalidSyntax, {request_.hostRoot, 1}, "HostRoot must be an explicit absolute original root INI");
+            const auto hostRoot = request_.hostRoot.lexically_normal();
+            if (request_.bundledHost && (!IsPlainModPath(hostRoot) ||
+                Contains(externalRoot_, hostRoot) || Contains(hostRoot.parent_path(), externalRoot_)))
+                Fail(DiagnosticCode::Unsupported, {request_.hostRoot, 1}, "Bundled MI core must be installed outside the Mods source");
             config_->host.rootIni = std::filesystem::weakly_canonical(request_.hostRoot);
             const auto hostDirectory = config_->host.rootIni.parent_path();
             if (!namespaceRoot_.empty() && PathKey(namespaceRoot_) != PathKey(hostDirectory))
@@ -604,18 +724,24 @@ public:
         activeRoot_ = config_->root;
         if (request_.hostRoot.empty())
         {
-            const auto& package = packages_.front();
-            if (package.files.empty())
+            for (const auto& package : packages_)
             {
-                Recursive(config_->root, {config_->root, 1}, 0);
-                if (config_->files.empty())
-                    Fail(DiagnosticCode::MissingDependency, {config_->root, 1}, "Selected MOD directory contains no INI files");
+                activeRoot_ = package.root;
+                selectedPackage_ = static_cast<std::size_t>(&package - packages_.data());
+                if (package.files.empty())
+                {
+                    const auto before = config_->files.size();
+                    Recursive(package.root, {package.root, 1}, 0);
+                    if (config_->files.size() == before)
+                        Fail(DiagnosticCode::MissingDependency, {package.root, 1}, "Selected MOD directory contains no INI files");
+                }
+                else for (std::size_t index = 0; index < package.files.size(); ++index)
+                    Read(package.files[index], index == 0, {package.files[index], 1}, 0, false);
             }
-            else for (std::size_t index = 0; index < package.files.size(); ++index)
-                Read(package.files[index], index == 0, {package.files[index], 1}, 0, false);
         }
         if (request_.libraries.size() > MaxLibraries)
             Fail(DiagnosticCode::Limit, {request_.root, 1}, "At most 16 explicit library INIs are supported");
+        selectedPackage_.reset();
         for (const auto& library : request_.libraries)
         {
             if (!library.is_absolute())
@@ -637,11 +763,14 @@ public:
                 for (const auto& include : section.second)
                 {
                     activeRoot_ = include.packageRoot;
+                    selectedPackage_ = include.selectedPackage;
                     const bool hostDirective = !config_->host.rootIni.empty() &&
                         PathKey(include.entry.source.file) == PathKey(config_->host.rootIni);
                     const auto target = include.directory / IniPath(include.entry.value);
-                    const auto path = hostDirective && include.entry.key == "include_recursive" && !modsRoot_.empty()
-                        ? std::filesystem::weakly_canonical(target) : Resolve(target, include.entry.source);
+                    const bool hostRecursive = hostDirective && include.entry.key == "include_recursive" && !modsRoot_.empty();
+                    const auto path = hostRecursive && request_.bundledHost
+                        ? (PathKey(target.lexically_normal()) == PathKey(activeRoot_ / "Mods") ? modsRoot_ : Resolve(target, include.entry.source))
+                        : hostRecursive ? std::filesystem::weakly_canonical(target) : Resolve(target, include.entry.source);
                     if (hostDirective && include.entry.key == "include_recursive")
                     {
                         const bool admitted = AdmitHostPackages(path, include.entry.source);
@@ -679,18 +808,19 @@ public:
 };
 } // namespace
 
-LoadResult LoadConfig(const LoadRequest& request)
+static LoadResult LoadWithOwners(const LoadRequest& request, std::map<std::string, std::size_t>* owners)
 {
-    try { return {Loader(request).Load(), {}}; }
+    try { return {Loader(request, owners).Load(), {}}; }
     catch (const LoadFailure& e) { return {nullptr, {e.diagnostic}}; }
     catch (const std::exception& e) { return {nullptr, {{DiagnosticCode::Io, {request.root, 1}, e.what()}}}; }
 }
 
-LoadResult LoadInlineRules(std::string_view name, std::string_view text)
+LoadResult LoadConfig(const LoadRequest& request) { return LoadWithOwners(request, nullptr); }
+
+LoadResult LoadConfigForAssessment(const LoadRequest& request, std::map<std::string, std::size_t>& owners)
 {
-    try { return {Loader(LoadRequest{}).InlineRules(name, text), {}}; }
-    catch (const LoadFailure& error) { return {nullptr, {error.diagnostic}}; }
-    catch (const std::exception& error) { return {nullptr, {{DiagnosticCode::InvalidSyntax, {}, error.what()}}}; }
+    owners.clear();
+    return LoadWithOwners(request, &owners);
 }
 
 std::vector<std::filesystem::path> DiscoverHostModDirectories(const std::filesystem::path& hostRoot,
@@ -704,4 +834,5 @@ std::vector<std::filesystem::path> DiscoverHostModDirectories(const std::filesys
     catch (const LoadFailure&) { return {}; }
     catch (const std::filesystem::filesystem_error&) { return {}; }
 }
+#endif
 } // namespace gimi

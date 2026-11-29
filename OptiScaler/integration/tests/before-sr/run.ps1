@@ -3,11 +3,12 @@
 param(
     [string]$CorePath = 'D:/APPS/test/TEST/HoYoShadeHub_Portable_1.4.5.0_x64_Full/HoYoShade/ReShade64.dll',
     [string]$OutputDirectory = 'build/genshin-reshade-20261114/real-core-test',
-    [ValidateSet('color','depth','launchpad','single-color','single-depth','single-mxao','single-mxao-unassisted','single-editor','single-selection','single-backlog','selection-cache','nr-color','nr-depth','nr-launchpad','nr-uncertain')][string]$Mode = 'color',
+    [ValidateSet('color','depth','launchpad','single-external-depth','single-external-mxao','single-external-preview','single-color','single-depth','single-mxao','single-mxao-unassisted','single-editor','single-selection','single-backlog','selection-cache','nr-color','nr-depth','nr-launchpad','nr-uncertain')][string]$Mode = 'color',
     [switch]$TypelessInput,
     [switch]$ReversedDepth,
     [string]$EditorConfig,
-    [string]$EditorPreset
+    [string]$EditorPreset,
+    [string]$AssetRoot = (Split-Path $CorePath -Parent)
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -19,8 +20,8 @@ if ([bool]$EditorConfig -ne [bool]$EditorPreset -or ($EditorConfig -and $Mode -n
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../../..'))
 $output = [IO.Path]::GetFullPath($OutputDirectory, $root)
 $null = [IO.Directory]::CreateDirectory((Join-Path $output 'HoYoShade'))
-$expected = '0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7'
-if ((Get-FileHash -LiteralPath $CorePath -Algorithm SHA256).Hash -ne $expected) { throw 'Pinned core identity differs' }
+$expected = '3C981B4E0F85441AC3A3E91F8FBEC9CC0526DFC6E4F6AA83FFAE121E14BDA8D3', '0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7'
+if ((Get-FileHash -LiteralPath $CorePath -Algorithm SHA256).Hash -notin $expected) { throw 'Pinned core identity differs' }
 Copy-Item -LiteralPath $CorePath -Destination (Join-Path $output 'HoYoShade/ReShade64.dll') -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Probe.fx') -Destination (Join-Path $output 'Probe.fx') -Force
 $preset = "Techniques=Probe@Probe.fx`nTechniqueSorting=Probe@Probe.fx`n"
@@ -28,21 +29,25 @@ if ($Mode -in @('selection-cache','single-selection')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'CacheProbe.fx') -Destination (Join-Path $output 'CacheProbe.fx') -Force
     $preset = "Techniques=Add@CacheProbe.fx,Scale@CacheProbe.fx`nTechniqueSorting=Add@CacheProbe.fx,Scale@CacheProbe.fx`n"
 }
-if ($Mode -in @('depth','nr-depth','single-depth')) {
+if ($Mode -in @('depth','nr-depth','single-depth','single-external-depth')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'DepthProbe.fx') -Destination (Join-Path $output 'DepthProbe.fx') -Force
     $preset = "Techniques=DepthProbe@DepthProbe.fx`nTechniqueSorting=DepthProbe@DepthProbe.fx`n"
 }
+if ($Mode -eq 'single-external-preview') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PreviewProbe.fx') -Destination (Join-Path $output 'MartysMods_MXAO.fx') -Force
+    $preset = "Techniques=PreviewProbe@MartysMods_MXAO.fx`nTechniqueSorting=PreviewProbe@MartysMods_MXAO.fx`n[MartysMods_MXAO.fx]`nMXAO_DEBUG_VIEW_ENABLE=1`n"
+}
 $effects = $output
 $textures = $output
-if ($Mode -in @('launchpad','nr-launchpad','single-mxao','single-mxao-unassisted','single-editor')) {
-    $shaderRoot = Join-Path (Split-Path $CorePath -Parent) 'reshade-shaders/Shaders/iMMERSE'
+if ($Mode -in @('launchpad','nr-launchpad','single-mxao','single-mxao-unassisted','single-editor','single-external-mxao')) {
+    $shaderRoot = Join-Path $AssetRoot 'reshade-shaders/Shaders/iMMERSE'
     $effects = Join-Path $output 'shaders'
     $null = [IO.Directory]::CreateDirectory($effects)
     foreach ($file in @('MartysMods_LAUNCHPAD.fx','MartysMods_MXAO.fx')) {
         Copy-Item -LiteralPath (Join-Path $shaderRoot $file) -Destination (Join-Path $effects $file) -Force
     }
     Copy-Item -LiteralPath (Join-Path $shaderRoot 'MartysMods') -Destination $effects -Recurse -Force
-    $textures = Join-Path (Split-Path $CorePath -Parent) 'reshade-shaders/Textures/**'
+    $textures = Join-Path $AssetRoot 'reshade-shaders/Textures/**'
     $preset = "Techniques=MartysMods_Launchpad@MartysMods_LAUNCHPAD.fx,MartysMods_MXAO@MartysMods_MXAO.fx`nTechniqueSorting=MartysMods_Launchpad@MartysMods_LAUNCHPAD.fx,MartysMods_MXAO@MartysMods_MXAO.fx`nPreprocessorDefinitions=MXAO_USE_LAUNCHPAD_NORMALS=1`n[MartysMods_LAUNCHPAD.fx]`nNORMALS_MODE=1`nHOYO_NORMAL_RADIUS=1.19`n[MartysMods_MXAO.fx]`nHOYO_NORMAL_BLEND=1`n"
     if ($Mode -eq 'single-mxao-unassisted') {
         $preset = "Techniques=MartysMods_MXAO@MartysMods_MXAO.fx`nTechniqueSorting=MartysMods_MXAO@MartysMods_MXAO.fx`nPreprocessorDefinitions=MXAO_USE_LAUNCHPAD_NORMALS=0`n"
@@ -91,18 +96,22 @@ if ($Mode.StartsWith('nr-')) {
     if ($start -lt 0 -or $end -le $start) { throw 'Cannot extract actual color-space forwarding method' }
     [IO.File]::WriteAllText((Join-Path $output 'Dx11wDx12ColorSpace.inl'), $wrapper.Substring($start, $end - $start))
 }
-$sources = @($hostSource, '../../HoYoShade.cpp', '../../HoYoShadeOwnedRuntime.cpp', '../../HoYoShadeDepth.cpp', '../../HoYoShadeDepthSemantics.cpp') | ForEach-Object { '"' + [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $_)) + '"' }
+$sources = @($hostSource, '../../HoYoShade.cpp', '../../HoYoShadeExternalState.cpp', '../../HoYoShadeOwnedRuntime.cpp', '../../HoYoShadeDepth.cpp', '../../HoYoShadeDepthSemantics.cpp') | ForEach-Object { '"' + [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $_)) + '"' }
 $include = @($PSScriptRoot, $output, "$root/OptiScaler", "$root/external/nvngx_dlss_sdk", "$root/OptiScaler/include", "$root/external/streamline/include", "$root/external/simpleini") | ForEach-Object { '/I"' + $_ + '"' }
 $batch = @"
 @echo off
 call "D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
 if errorlevel 1 exit /b %errorlevel%
-cl /nologo /std:c++20 /EHsc /MD /Od /MP4 /DNOMINMAX /DHOYOSHADE_STAGE_TEST /DHOYOSHADE_TEST_OWNED_STAGE /DHOYOSHADE_OWNED_RUNTIME_STANDALONE /DHOYOSHADE_OWNED_RUNTIME_TEST $($include -join ' ') $($sources -join ' ') /Fe:"$output/host.exe" /Fo:"$output/" /link d3d11.lib d3d12.lib d3dcompiler.lib dxgi.lib bcrypt.lib user32.lib advapi32.lib
+cl /nologo /utf-8 /std:c++20 /EHsc /MD /Od /MP4 /DNOMINMAX /DHOYOSHADE_STAGE_TEST /DHOYOSHADE_TEST_OWNED_STAGE /DHOYOSHADE_OWNED_RUNTIME_STANDALONE /DHOYOSHADE_OWNED_RUNTIME_TEST $($include -join ' ') $($sources -join ' ') /Fe:"$output/host.exe" /Fo:"$output/" /link "${root}/OptiScaler/library/detours/detours.lib" d3d11.lib d3d12.lib d3dcompiler.lib dxgi.lib bcrypt.lib user32.lib advapi32.lib
 exit /b %errorlevel%
 "@
 [IO.File]::WriteAllText((Join-Path $output 'compile.cmd'), $batch.Replace("`r`n", "`n").Replace("`n", "`r`n"))
+$previousLocalAppData = $env:LOCALAPPDATA
 Push-Location $output
 try {
+    if ($Mode -eq 'single-external-preview') {
+        $env:LOCALAPPDATA = [IO.Directory]::CreateDirectory((Join-Path $output 'local-appdata')).FullName
+    }
     & cmd.exe /d /c (Join-Path $output 'compile.cmd') *> (Join-Path $output 'compile.log')
     if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $output 'compile.log') -Tail 24; throw 'Host compilation failed' }
     $hostArguments = @($output, $Mode)
@@ -112,6 +121,14 @@ try {
     $hostResult = $LASTEXITCODE
     Get-Content (Join-Path $output 'result.log') -Tail 15
     if ($hostResult -ne 0) { throw "Real-core test failed: $hostResult" }
+    if ($Mode -eq 'single-external-preview') {
+        [IO.File]::WriteAllText((Join-Path $output 'preset.ini'), $preset)
+        Copy-Item -LiteralPath (Join-Path $output 'host.exe') -Destination (Join-Path $output 'ZenlessZoneZero.exe') -Force
+        & (Join-Path $output 'ZenlessZoneZero.exe') @hostArguments *> (Join-Path $output 'zzz-result.log')
+        $hostResult = $LASTEXITCODE
+        Get-Content (Join-Path $output 'zzz-result.log') -Tail 15
+        if ($hostResult -ne 0) { throw "Zenless real-core test failed: $hostResult" }
+    }
     if ($Mode -eq 'single-editor') {
         $hostArguments[1] = 'single-editor-reopen'
         & (Join-Path $output 'host.exe') @hostArguments *> (Join-Path $output 'reopen.log')
@@ -129,4 +146,7 @@ try {
         Get-Content (Join-Path $output 'result-partial.log') -Tail 8
         if ($partialResult -ne 0) { throw "Real-core partial-input test failed: $partialResult" }
     }
-} finally { Pop-Location }
+} finally {
+    $env:LOCALAPPDATA = $previousLocalAppData
+    Pop-Location
+}

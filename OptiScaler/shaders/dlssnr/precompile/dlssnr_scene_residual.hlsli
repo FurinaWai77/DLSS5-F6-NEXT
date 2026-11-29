@@ -3,14 +3,18 @@
 #undef gInputEncoding
 #include "dlssnr_scene_signal.hlsli"
 
+static const uint NrGenshinSourceVisibility = 8192u;
+
 struct NrLightCell
 {
     float3 rawGuide;
     float edit;
     float2 motion;
     float depth;
+    float previousDepth;
     float2 depthSpan;
     bool thin;
+    float foliageTag, foliageEdit;
 };
 
 groupshared float4 NrMotionChanges[64];
@@ -23,8 +27,8 @@ float4 NrObserveMotionChange(uint2 pixel, NrLightCell cell)
     const float4 context = t3.Load(int3(address, 0));
     const float4 history = t2.Load(int3(address, 0));
     if (!DhFinite4(context) || !DhFinite4(history) || context.a < 0.0 || abs(history.a) < 1.0 ||
-        NrDepthDistance(cell.depth, context.a) > 0.025 ||
-        NrGuideDistance(cell.rawGuide, context.rgb) > min(NrSceneColourLimit(clipGamma), 0.06)) return 0.0;
+        NrDepthDistance(cell.previousDepth, context.a) > max(0.025, NrSceneDepthLimit(depthTolerance) * 0.25) ||
+        NrGuideDistance(cell.rawGuide, context.rgb) > NrSceneColourLimit(clipGamma)) return 0.0;
     const float2 change = cell.motion * float2(scenePictureWidth, scenePictureHeight) - history.yz;
     return float4(change, 1.0, 0.0);
 }
@@ -72,10 +76,16 @@ bool NrReadLightCell(uint2 pixel, out NrLightCell cell, out uint reason)
     const float depthLimit = NrSceneDepthLimit(depthTolerance);
     const float colourLimit = NrSceneColourLimit(clipGamma);
     const float motionLimit = NrSceneMotionLimit(motionReject);
+    const float strictDepth = min(depthLimit, 0.02);
+    const float cellMotionLimit = max(0.75, motionLimit * 0.5);
+    const bool sourceOwnership = (sceneGuideFlags & NrGenshinSourceVisibility) != 0u;
     const float radius = lerp(0.20, 0.40, saturate(reconstructionSpatial));
     float rawLight = 0.0, freshLight = 0.0, mass = 0.0;
     float nearest = cell.depth, farthest = cell.depth;
     uint consistent = 0u;
+    float4 leafDepth=0;
+    float leafEdit=0;
+    const float foliage=smoothstep(.5,1.0,reconstructionSpatial);
     [unroll] for (uint tap = 0u; tap < 4u; ++tap)
     {
         const float2 offset = float2(tap & 1u, tap >> 1u) * 2.0 - 1.0;
@@ -84,15 +94,24 @@ bool NrReadLightCell(uint2 pixel, out NrLightCell cell, out uint reason)
         if (!DhDepth(t5, tapUv, depth) || !DhMotion(tapUv, motion)) continue;
         const float relative = NrDepthDistance(cell.depth, depth);
         const float motionError = length((motion - cell.motion) * float2(scenePictureWidth, scenePictureHeight));
-        if (relative >= depthLimit || motionError >= motionLimit) continue;
+        if (motionError >= motionLimit || (relative >= depthLimit && foliage<=0)) continue;
         float3 raw = t0.Load(int3(uint2(tapUv * rawSize), 0)).rgb;
         if (decodeRaw) raw = DecodeGameColour(raw);
         const float3 fresh = DecodeGameColour(t1.Load(int3(uint2(tapUv * freshSize), 0)).rgb);
         if (!DhFinite3(raw) || !DhFinite3(fresh)) continue;
         const float3 guide = NrSourceGuide(raw);
         const float colourError = NrGuideDistance(centre, guide);
-        if (relative >= min(depthLimit, 0.02) && (colourError >= min(colourLimit, 0.06) || motionError >= 0.75)) continue;
-        if (colourError < min(colourLimit, 0.06) && motionError < 0.75)
+        if(foliage>0 && colourError<min(.08,colourLimit) && motionError<min(1.5,motionLimit))
+        {
+            leafDepth+=float4(tap==0,tap==1,tap==2,tap==3)*depth;
+            leafEdit+=NrSceneEdit(NrSceneLuma(fresh),NrSceneLuma(raw));
+        }
+        if(relative>=depthLimit) continue;
+        const bool depthAmbiguous = relative < strictDepth;
+        const float localMotionLimit = sourceOwnership && depthAmbiguous ? min(cellMotionLimit, 1.5) : cellMotionLimit;
+        const bool sameSurface = colourError < colourLimit && motionError < localMotionLimit;
+        if ((!depthAmbiguous || sourceOwnership) && !sameSurface) continue;
+        if (sameSurface)
         {
             nearest = max(nearest, depth);
             farthest = min(farthest, depth);
@@ -107,12 +126,25 @@ bool NrReadLightCell(uint2 pixel, out NrLightCell cell, out uint reason)
     cell.rawGuide /= mass;
     cell.edit = NrSceneEdit(freshLight / mass, rawLight / mass);
     cell.depthSpan = float2(NrDepthDistance(cell.depth, farthest), NrDepthDistance(cell.depth, nearest));
-    cell.thin = consistent >= 2u && NrDepthDistance(nearest, farthest) >= min(depthLimit, 0.02);
+    cell.thin = consistent >= 2u && NrDepthDistance(nearest, farthest) >= strictDepth;
+    if(all(leafDepth>1e-5) && NrDepthDistance(leafDepth.x,leafDepth.w)<.025 && NrDepthDistance(leafDepth.y,leafDepth.z)<.025)
+    {
+        const float first=.5*(leafDepth.x+leafDepth.w), second=.5*(leafDepth.y+leafDepth.z);
+        const float other=NrDepthDistance(cell.depth,first)<NrDepthDistance(cell.depth,second) ? second : first;
+        const float separation=NrDepthDistance(cell.depth,other);
+        if(min(NrDepthDistance(cell.depth,first),NrDepthDistance(cell.depth,second))<.025 &&
+            separation>.10 && separation<lerp(.10,.85,foliage))
+        {
+            cell.foliageTag=(other>cell.depth ? 1.0 : -1.0)*(1025.0+round(512.0*separation));
+            cell.foliageEdit=leafEdit*.25;
+        }
+    }
     return DhFinite(cell.edit);
 }
 
-float NrReprojectLight(uint2 pixel, NrLightCell cell, float3 common, out float estimate, out float newCount, out uint reason)
+float NrReprojectLight(uint2 pixel, NrLightCell cell, float3 common, out float estimate, out float newCount, out uint reason, out uint depthGate)
 {
+    depthGate=0u;
     estimate = cell.edit; newCount = 1.0; reason = 1u;
     if (feedbackHistoryValid == 0u) return 0.0;
     const float window = min(4.0 * feedbackStabilitySeconds, 1.0);
@@ -126,6 +158,7 @@ float NrReprojectLight(uint2 pixel, NrLightCell cell, float3 common, out float e
     const float2 currentMotion = cell.motion * float2(scenePictureWidth, scenePictureHeight);
     const float colourLimit = NrSceneColourLimit(clipGamma);
     float mass = 0.0, sum = 0.0, count = 0.0; float3 guide = 0.0;
+    bool checkedPlane = false, continuousPlane = false;
     reason = 9u;
     [unroll] for (uint tap = 0u; tap < 4u; ++tap)
     {
@@ -137,31 +170,40 @@ float NrReprojectLight(uint2 pixel, NrLightCell cell, float3 common, out float e
         const float4 context = t3.Load(int3(address, 0));
         const float4 history = t2.Load(int3(address, 0));
         if (!DhFinite4(context) || !DhFinite4(history) || context.a < 0.0 || context.a > 1.0 || abs(history.a) < 1.0)
-        { if (ownsSample) return 0.0; continue; }
-        const float relative = NrDepthDistance(cell.depth, context.a);
+        { if (ownsSample) { depthGate=2u; return 0.0; } continue; }
+        const float relative = NrDepthDistance(cell.previousDepth, context.a);
         bool explained;
         const float speedError = NrSceneMotionError(currentMotion, history.yz, common, explained);
         const float motionLimit = NrSceneMotionLimit(motionReject);
-        const float fallback = max(1.5, 2.0 + 0.25 * length(currentMotion));
         if (relative >= strict)
         {
             const bool thinPair = cell.thin && history.a < 0.0;
-            const bool movingSlope = length(currentMotion) > 1.5 && relative < 0.045 &&
+            const bool movingSlope = length(currentMotion) > 1.5 && relative < limit &&
                 max(cell.depthSpan.x, cell.depthSpan.y) > 0.003;
-            const bool compatible = relative < limit && (thinPair || movingSlope) &&
-                speedError < min(motionLimit, 1.5) &&
-                NrGuideDistance(cell.rawGuide, context.rgb) < min(colourLimit, 0.06);
+            // A sloped cell proves only its measured depth range. Test the
+            // transported old sample against the appropriate side of that range.
+            const float span = context.a < cell.previousDepth ? cell.depthSpan.x : cell.depthSpan.y;
+            bool compatible = relative < limit && relative <= span + strict && (thinPair || movingSlope) &&
+                speedError < motionLimit &&
+                NrGuideDistance(cell.rawGuide, context.rgb) < colourLimit;
+            if (!compatible && relative < limit && speedError < motionLimit &&
+                NrGuideDistance(cell.rawGuide, context.rgb) < colourLimit && length(currentMotion) > 0.5)
+            {
+                if (!checkedPlane) continuousPlane = NrPriorDepthPlane(t3, base, fraction, int2(workWidth,workHeight), cell.previousDepth, strict);
+                checkedPlane = true;
+                compatible = continuousPlane;
+            }
             if (!compatible)
             {
-                if (ownsSample && context.a > cell.depth) return 0.0;
+                if (ownsSample && context.a > cell.previousDepth) { depthGate=3u; return 0.0; }
                 continue;
             }
         }
-        if (speedError >= (explained ? motionLimit : min(motionLimit, fallback)))
+        if (speedError >= motionLimit)
         { if (ownsSample) { reason = 5u; return 0.0; } continue; }
         mass += weight; sum += weight * history.x; count += weight * abs(history.a); guide += weight * context.rgb;
     }
-    if (mass < 0.25) return 0.0;
+    if (mass < 0.25) { depthGate=4u; return 0.0; }
     const float rawChange = NrGuideDistance(cell.rawGuide, guide / mass);
     const float threshold = colourLimit * lerp(0.80, 0.25, saturate(reconstructionResponse));
     const float sourceTrust = 1.0 - smoothstep(threshold * 0.25, threshold, rawChange);
@@ -184,15 +226,26 @@ void NrCompactScene(uint2 pixel, uint2 thread, bool inspect)
     bool valid = false;
     if (inside) valid = NrReadLightCell(pixel, cell, reason);
     float3 common = 0.0;
+    float scale = 1.0;
     if (feedbackHistoryValid != 0u)
     {
+        if (valid && (sceneGuideFlags & 512u)) scale=NrFittedScale(t6,t6.Load(int3(3,0,0)).x,
+            WorkUv(pixel)+float2(nativeMotionPhaseUvX,nativeMotionPhaseUvY),uint2(motionWidth,motionHeight),
+            uint2(scenePictureWidth,scenePictureHeight),cell.motion,cell.depth);
+        if (valid && scale==1.0) scale = NrSurfaceDepthScale(t4, uint2(motionBaseX, motionBaseY), uint2(motionWidth, motionHeight),
+            WorkUv(pixel) + float2(nativeMotionPhaseUvX, nativeMotionPhaseUvY), float2(mvScaleX, mvScaleY),
+            t5, uint2(depthBaseX, depthBaseY), depthWidth==motionWidth && depthHeight==motionHeight &&
+            nativeDepthPhaseUvX==nativeMotionPhaseUvX && nativeDepthPhaseUvY==nativeMotionPhaseUvY,
+            depthInverted!=0u, cell.depth);
+        cell.previousDepth = cell.depth * scale;
         NrMotionChanges[thread.y * 8u + thread.x] = valid ? NrObserveMotionChange(pixel, cell) : 0.0;
         GroupMemoryBarrierWithGroupSync();
         if (valid) common = NrCommonMotion(thread);
     }
     if (!inside) return;
     float estimate = 0.0, count = 0.0, weight = 0.0;
-    if (valid) weight = NrReprojectLight(pixel, cell, common, estimate, count, reason);
+    uint depthGate=reason==9u ? 1u : 0u;
+    if (valid) weight = NrReprojectLight(pixel, cell, common, estimate, count, reason, depthGate);
     const float delta = valid ? (estimate - cell.edit) * saturate(reconstructionStrength) : 0.0;
     if (inspect)
     {
@@ -204,7 +257,9 @@ void NrCompactScene(uint2 pixel, uint2 thread, bool inspect)
     const bool moving = length(cell.motion * float2(scenePictureWidth, scenePictureHeight)) >= 1.5 || common.z > 0.0;
     u0[pixel] = float4(delta, weight * saturate(reconstructionStrength), cell.edit,
         NrPackLightFootprint(cell.depthSpan, moving));
+    if(valid && reason==9u && depthGate>=3u && weight==0 && cell.foliageTag!=0)
+        u0[pixel]=float4(0,0,cell.foliageEdit,cell.foliageTag);
     u1[pixel] = float4(estimate, cell.motion * float2(scenePictureWidth, scenePictureHeight), cell.thin ? -count : count);
     u2[pixel] = float4(cell.rawGuide, valid ? cell.depth : -1.0);
-    u3[pixel] = float4(common, float(reason));
+    u3[pixel] = float4(common.xy, NrPackMotionSupport(common.z, scale), float(reason)+float(depthGate)/16.0);
 }

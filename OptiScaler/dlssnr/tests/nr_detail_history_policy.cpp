@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pure production policy. No replacement shader, queue proof or game claims.
 #include <shaders/dlssnr/DlssNr_DetailHistoryPolicy.h>
+#include <shaders/dlssnr/DlssNr_Spatial.h>
 #include <cstdio>
 #include <cstdlib>
 
@@ -191,9 +192,41 @@ void IndependentRequestAndCadence()
     Require(!RequiresFullModelEvaluation(false, 1, false), "disabled modes retain ordinary bottleneck cadence");
     Require(RequiresFullModelEvaluation(true, 3, false), "legacy interval reuse still reserves full evaluation");
 }
+void SpatialHistoryTransitions()
+{
+    namespace Spatial = DlssNr::Spatial;
+    Spatial::Tracker tracker;
+    Spatial::Settings settings;
+    settings.enabled = true;
+    const auto begin = [&](bool proxy, bool blocked) {
+        return tracker.Begin(settings, 1920, 1080, 1.f, true, proxy, 17, blocked);
+    };
+    auto frame = begin(false, true);
+    Require(frame.status == Spatial::Status::GameFgInput && !frame.active && !frame.resetHistory,
+        "a blocked first Spatial frame starts in the ordinary domain");
+    frame = begin(false, false);
+    Require(frame.active && frame.resetHistory, "admitted Spatial must not retain ordinary history");
+    frame = begin(false, false);
+    Require(frame.active && !frame.resetHistory, "unchanged admitted Spatial preserves history");
+    frame = begin(false, true);
+    Require(!frame.active && frame.resetHistory, "refused Spatial must not retain packed history");
+    frame = begin(true, false);
+    Require(frame.status == Spatial::Status::Proxy && !frame.active && !frame.resetHistory,
+        "a different refusal still uses the ordinary history domain");
+    Require(begin(false, false).resetHistory, "leaving proxy refusal transitions to packed history");
+    tracker.TurnOff(Spatial::Status::TurnedOffDispatch);
+    frame = begin(false, false);
+    Require(!frame.active && frame.resetHistory, "Spatial fallback invalidates packed history");
+    Require(!begin(false, false).resetHistory, "unchanged fallback preserves ordinary history");
+    tracker.Retry();
+    frame = begin(false, false);
+    Require(frame.active && frame.resetHistory, "Spatial retry invalidates ordinary history");
+    tracker.Reset();
+    Require(!begin(false, false).resetHistory, "new Spatial tracker has no history to invalidate");
+}
 }
 int main()
 {
-    Phases(); KeysAndPublishedPhase(); AgeAndBudget(); IndependentRequestAndCadence();
+    Phases(); KeysAndPublishedPhase(); AgeAndBudget(); IndependentRequestAndCadence(); SpatialHistoryTransitions();
     std::printf("NR independent detail history policy PASS checks=%u\n", checks);
 }

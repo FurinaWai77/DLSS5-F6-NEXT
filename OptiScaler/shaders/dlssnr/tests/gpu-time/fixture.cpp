@@ -126,6 +126,40 @@ void CheckEvidence(const DlssNrGpuTime::Evidence& e, Gpu& gpu, Recording& r, UIN
 }
 void Cases(Gpu& gpu) {
     {
+        DlssNrGpuTime timer(gpu.device.Get(), "overlapping external SR", false, true);
+        Recording first(gpu.device.Get()), second(gpu.device.Get()), cancelled(gpu.device.Get());
+        for (auto* item : {&first, &second, &cancelled}) {
+            item->use = gpu.registry.Recording(gpu.device.Get(), item->list.Get());
+            Check(timer.Start(item->list.Get(), item->use, 1000, 2000), "independent external timing admitted");
+        }
+        Check(!timer.Start(first.list.Get(), first.use), "duplicate generation cannot consume another slot");
+        Check(timer.End(first.list.Get(), second.use->generation) < 0, "foreign generation cannot end the first sample");
+        const int secondSlot = timer.End(second.list.Get(), second.use->generation);
+        const int firstSlot = timer.End(first.list.Get(), first.use->generation);
+        Check(secondSlot >= 0 && firstSlot >= 0 && firstSlot != secondSlot, "interleaved ends preserve both slots");
+        ID3D12CommandList* lists[]{first.list.Get(), second.list.Get(), cancelled.list.Get()};
+        for (auto* item : {&first, &second, &cancelled}) Hr(item->list->Close(), "close external recording");
+        gpu.queue->ExecuteCommandLists(3, lists);
+        gpu.registry.Submitted(gpu.queue.Get(), 3, lists);
+        timer.Submitted(gpu.queue.Get(), 1, lists, second.use->generation);
+        Check(timer.Status().submitted == 0, "stale receipt does not bind a different list");
+        timer.Submitted(gpu.queue.Get(), 1, lists, first.use->generation);
+        timer.Submitted(gpu.queue.Get(), 1, lists+1, second.use->generation);
+        gpu.Wait(); timer.ReadGpuTime(nullptr);
+        Check(timer.TakeFreshEvidence().empty(), "completed queues alone cannot publish executable generations");
+        second.Reset(timer,gpu.registry);
+        auto evidence = timer.TakeFreshEvidence();
+        Check(evidence.size() == 1, "only second recording retired");
+        CheckEvidence(evidence.front(),gpu,second,0,false);
+        first.Reset(timer,gpu.registry);
+        evidence = timer.TakeFreshEvidence();
+        Check(evidence.size() == 1, "first recording independently retired");
+        CheckEvidence(evidence.front(),gpu,first,0,false);
+        cancelled.Reset(timer,gpu.registry);
+        Check(!timer.Status().pending && timer.TakeFreshEvidence().empty(), "unfinished Evaluate retires without reporting time");
+        for (auto* item : {&first, &second, &cancelled}) Hr(item->list->Close(), "close reset external recording");
+    }
+    {
         using Scene = DlssNrGpuTime::SceneHistory;
         using Point = DlssNrGpuTime::Point;
         DlssNrGpuTime timer(gpu.device.Get(), "scene history", true);

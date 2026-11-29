@@ -1,6 +1,9 @@
 #include <mods/gimi/GimiDx11Plan.h>
 #include <mods/gimi/GimiDrawCache.h>
+#include <mods/gimi/GimiPhysicalPackageTail.h>
+#include <mods/gimi/GimiPhysicalTail.h>
 #include <mods/gimi/GimiRasterObservers.h>
+#include <mods/gimi/GimiSelection.h>
 
 #include <chrono>
 #include <fstream>
@@ -15,6 +18,89 @@ void Check(bool condition, const char* message)
 {
     ++checks;
     if (!condition) throw std::runtime_error(message);
+}
+
+void PhysicalPackageTailContract()
+{
+    constexpr UINT stride = 16;
+    constexpr UINT nativeBytes = 4 * stride;
+    constexpr UINT grownBytes = 8 * stride;
+    constexpr UINT bind = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_STREAM_OUTPUT;
+    const D3D11_BUFFER_DESC original{nativeBytes, D3D11_USAGE_DEFAULT, bind, 0, 0, 0};
+    const D3D11_BUFFER_DESC grown{grownBytes, D3D11_USAGE_DEFAULT, bind, 0, 0, 0};
+    const gimi::BufferResizeRule resize{0x12345678, grownBytes, grownBytes / stride, stride, 0};
+    gimi::Dx11StreamOutputContract stream;
+    stream.qualified = stream.vertexPassthrough = true;
+    stream.entryCount = stream.strideCount = stream.slots = stream.maxVertices = stream.instances = 1;
+    stream.strides[0] = stride;
+    stream.elements[0].count = stride / 4;
+    const auto plan = [&](const auto& actual, UINT nativeWritten, UINT packageWritten, const auto& contract) {
+        return gimi::PlanPhysicalPackageTail(original, actual, resize, nativeWritten, packageWritten, contract);
+    };
+
+    const auto whole = plan(grown, nativeBytes, grownBytes, stream);
+    Check(whole && whole.begin == nativeBytes && whole.end == grownBytes && whole.stride == stride,
+          "Physical copy spans exactly the declared extension, never the native allocation");
+    const auto shorter = plan(grown, nativeBytes - stride, grownBytes - stride, stream);
+    Check(shorter && shorter.begin == nativeBytes && shorter.end == grownBytes - stride,
+          "A shorter write cannot extend the copy into unused allocation bytes or back into the native prefix");
+    Check(!plan(original, nativeBytes, grownBytes, stream), "Original-size buffer has no physical extension");
+    Check(!plan(grown, nativeBytes, nativeBytes, stream), "An unwritten extension cannot be published");
+    Check(!plan(grown, nativeBytes, grownBytes - 1, stream), "Partial records cannot be copied");
+    Check(!plan(grown, nativeBytes + stride, grownBytes, stream), "The native write must not overlap the extension");
+    auto writable = grown;
+    writable.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+    Check(!plan(writable, nativeBytes, grownBytes, stream), "Extra writable bind route disqualifies the physical plan");
+    auto incomplete = stream;
+    --incomplete.elements[0].count;
+    Check(!plan(grown, nativeBytes, grownBytes, incomplete), "A stride with unwritten bytes is not a packed stream");
+    incomplete = stream;
+    incomplete.elements[0].gap = true;
+    Check(!plan(grown, nativeBytes, grownBytes, incomplete), "A declaration gap is not written data");
+
+    const gimi::PhysicalPackageTail tail{2, 3, 5, 7, 11, 13, whole.begin, whole.end, whole.stride, 0};
+    const gimi::PhysicalPackageTailUse use{
+        tail.session, tail.revision, tail.object, tail.generation, tail.streamEpoch, tail.resourceEpoch,
+        tail.begin, tail.end, tail.stride, 0, true, true, false, true};
+    const auto allows = [&](const auto& candidate) { return gimi::AllowsPhysicalPackageTail(tail, candidate); };
+    Check(allows(use), "An exact match may read the whole committed interval");
+    auto read = use;
+    read.begin += stride;
+    read.end -= stride;
+    Check(allows(read), "A nonempty subrange may read within the committed interval");
+    read.end = read.begin;
+    Check(!allows(read), "An empty read does not inherit the tail proof");
+    read = use;
+    --read.begin;
+    Check(!allows(read), "A read crossing the native prefix cannot use the tail proof");
+    read = use;
+    ++read.end;
+    Check(!allows(read), "A read partly past the written end cannot use the tail proof");
+    Check(!gimi::AllowsPhysicalPackageTail({}, use), "No committed write means no physical tail read");
+
+    const auto rejectChange = [&](auto field, const char* message) {
+        auto changed = use;
+        ++(changed.*field);
+        Check(!allows(changed), message);
+    };
+    rejectChange(&gimi::PhysicalPackageTailUse::object, "A different native IA object cannot inherit the proof");
+    rejectChange(&gimi::PhysicalPackageTailUse::revision, "A rewrite invalidates the previous content revision");
+    rejectChange(&gimi::PhysicalPackageTailUse::session, "A new session cannot inherit the proof");
+    rejectChange(&gimi::PhysicalPackageTailUse::generation, "A new device generation cannot inherit the proof");
+    rejectChange(&gimi::PhysicalPackageTailUse::streamEpoch, "A gap in stream observation invalidates the proof");
+    rejectChange(&gimi::PhysicalPackageTailUse::resourceEpoch, "A gap in resource observation invalidates the proof");
+    rejectChange(&gimi::PhysicalPackageTailUse::stride, "A different IA stride cannot use this tail proof");
+    rejectChange(&gimi::PhysicalPackageTailUse::offset, "A differently offset IA binding cannot use this tail proof");
+
+    const auto rejectToggle = [&](auto field, const char* message) {
+        auto changed = use;
+        changed.*field = !(changed.*field);
+        Check(!allows(changed), message);
+    };
+    rejectToggle(&gimi::PhysicalPackageTailUse::selectedCustomIndex, "Non-package indices cannot use the special tail path");
+    rejectToggle(&gimi::PhysicalPackageTailUse::actualSavedIa0, "A different saved IA binding cannot use this tail proof");
+    rejectToggle(&gimi::PhysicalPackageTailUse::explicitIa0, "An explicit package slot-zero binding cannot borrow the native proof");
+    rejectToggle(&gimi::PhysicalPackageTailUse::coverageCurrent, "Lost write observation cannot be repaired with saved metadata");
 }
 
 void ShaderOverrideGroups(const std::filesystem::path& executable)
@@ -160,6 +246,22 @@ int main(int argumentCount, char** arguments)
 {
     try
     {
+        using namespace gimi::runtime;
+        Selection selection;
+        selection.enabled = true;
+        selection.hostRoot = "d3dx.ini";
+        Check(!IsLocalMeshSelection(Game::Genshin, selection), "Host without a selected package is not a local model");
+        selection.ini = "model.ini|second.ini";
+        Check(IsLocalMeshSelection(Game::Genshin, selection), "Explicit single or multiple local packages start at creation");
+        Check(!IsLocalMeshSelection(Game::StarRail, selection) && !IsLocalMeshSelection(Game::ZenlessZoneZero, selection), "Other game policy is unchanged");
+        selection.component = "explicit";
+        Check(!IsLocalMeshSelection(Game::Genshin, selection), "An explicit component is not a whole model package");
+        selection.component.clear();
+        selection.entries.push_back({"explicit", "ib"});
+        Check(!IsLocalMeshSelection(Game::Genshin, selection), "An explicit entry is not a whole model package");
+        selection.entries.clear();
+        selection.enabled = false;
+        Check(!IsLocalMeshSelection(Game::Genshin, selection), "A disabled model selection stays disabled");
         gimi::OverrideSpec buffer;
         buffer.matchKind = gimi::OverrideMatchKind::BufferDescriptor;
         buffer.bindFlags = gimi::ResourceBind::IndexBuffer;
@@ -205,7 +307,8 @@ int main(int argumentCount, char** arguments)
         Check(argumentCount >= 1, "Fixture has an executable path");
         ProductionMatches(arguments[0]);
         ShaderOverrideGroups(arguments[0]);
-        std::cout << "GimiDx11Plan: " << checks << " descriptor and shader group checks passed\n";
+        PhysicalPackageTailContract();
+        std::cout << "GimiDx11Plan: " << checks << " descriptor, shader group and physical tail checks passed\n";
         return 0;
     }
     catch (const std::exception& error)

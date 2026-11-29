@@ -30,6 +30,22 @@ void Destroy(NVSDK_NGX_Parameter* parameters)
 int main()
 {
     NrGpuExecutionLifetime owner;
+    auto firstRecording = std::make_shared<DlssNrGpuLifetime::Token>();
+    auto secondRecording = std::make_shared<DlssNrGpuLifetime::Token>();
+    assert(DlssNrGpuLifetime::ExclusiveRecording({firstRecording}, firstRecording));
+    assert(!DlssNrGpuLifetime::ExclusiveRecording({firstRecording}, secondRecording));
+    firstRecording->closed = firstRecording->discarded = true;
+    assert(DlssNrGpuLifetime::ExclusiveRecording({firstRecording}, secondRecording));
+    assert(!DlssNrGpuLifetime::ExclusiveRecording({}, firstRecording));
+    firstRecording->quarantined = true;
+    assert(!DlssNrGpuLifetime::ExclusiveRecording({firstRecording}, secondRecording));
+    unsigned deleted = 0;
+    struct Scaler { unsigned& count; ~Scaler() { ++count; } };
+    auto* scaler = new Scaler{deleted};
+    owner.ParkObject(scaler);
+    assert(!scaler && deleted == 0 && owner.RetiredCount() == 1);
+    owner.CollectCompleted(DefaultRelease,Destroy);
+    assert(deleted == 1 && owner.Empty());
     void* feature=&featureIdentity;
     auto* parameters=reinterpret_cast<NVSDK_NGX_Parameter*>(&parameterIdentity);
     owner.ParkFeature(feature,nullptr,&parameters);

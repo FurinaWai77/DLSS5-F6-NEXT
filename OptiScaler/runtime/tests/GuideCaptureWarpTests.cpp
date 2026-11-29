@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <runtime/GuideCapture.h>
+#include <runtime/GuidePairExport.h>
+#include <runtime/GuideSourceMetadata.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <array>
@@ -19,7 +21,8 @@ namespace HookFixture {
 namespace Util {inline bool CheckForRealObject(const char*,IUnknown*,IUnknown**){return false;}}
 namespace DetailReuse {inline ID3D12CommandList* RealSubmittedCommands(ID3D12CommandList* p){return p;}}
 inline uint64_t finishedPictureSubmitCallbacks=0;
-inline void FinishedPictureSubmittedReal(ID3D12CommandQueue*,UINT,ID3D12CommandList* const*){}
+inline void ExternalSrSubmitting(ID3D12CommandList* const*,UINT,ExternalSrTiming::Batch&){}
+inline void FinishedPictureSubmittedReal(ID3D12CommandQueue*,UINT,ID3D12CommandList* const*,const ExternalSrTiming::Batch&){}
 #include "GuideCaptureHooksProduction.inl"
 }
 
@@ -120,6 +123,9 @@ int main(){try{
     textures[1]=f.Texture(upload,DXGI_FORMAT_R32_FLOAT,4,[](unsigned,unsigned y,void* p){float v=float(y)/42;std::memcpy(p,&v,4);});
     textures[2]=f.Texture(upload,DXGI_FORMAT_R32G32_FLOAT,8,[](unsigned x,unsigned y,void* p){float v[]{float(x)*0.125f,-float(y)*0.25f};std::memcpy(p,v,sizeof(v));});
     auto fresh=f.Texture(upload,DXGI_FORMAT_R16G16B16A16_FLOAT,8,[](unsigned,unsigned,void* p){uint16_t v[]{0x3400,0x3800,0x3a00,0x3c00};std::memcpy(p,v,sizeof(v));});
+    auto sourceColour=f.Texture(upload,DXGI_FORMAT_R8G8B8A8_TYPELESS,4,[](unsigned x,unsigned y,void* p){
+        const uint8_t rgba[]{uint8_t(x),uint8_t(y),127,255};std::memcpy(p,rgba,4);
+    });
     auto zero=f.Texture(upload,DXGI_FORMAT_R32G32B32A32_FLOAT,16,[](unsigned,unsigned,void* p){float v[]{.25f,.5f,.75f,1};std::memcpy(p,v,sizeof(v));});
     auto changed=f.Texture(upload,DXGI_FORMAT_R32G32B32A32_FLOAT,16,[](unsigned x,unsigned y,void* p){
         float v[]{x%2?.375f:.25f,.5f,.75f,1};if(!y)v[0]=std::numeric_limits<float>::quiet_NaN();std::memcpy(p,v,sizeof(v));});
@@ -348,6 +354,78 @@ int main(){try{
     Check(pairs.size()==2&&pairs[0].stamp.source==100&&pairs[1].stamp.source==101&&
           GuideCapture::DrainPairs(Stream::Fg).empty(),"offline pair delivered once in source order");
     GuideCapture::SetPreviewDemand({});Fixture::Close(pairA);Fixture::Close(pairB);
+    auto srInput=in;srInput.colour=sourceColour.Get();srInput.colourView=DXGI_FORMAT_R8G8B8A8_UNORM;
+    auto aligned=f.New();
+    const auto alignedDeadline=GetTickCount64()+15000;
+    while(!GuideCapture::RequestAlignedPairs()){
+        Check(GetTickCount64()<alignedDeadline,"request aligned producer pair");Sleep(1);
+    }
+    uint64_t skippedSecond=0;
+    for(uint64_t evaluate=500;evaluate<1000;++evaluate){
+        auto raw=std::make_shared<GuideSourceMetadata::Descriptor>();
+        raw->feature=11;raw->generation=12;raw->context=13;raw->evaluateFrame=evaluate;
+        for(unsigned i=0;i<4;++i){
+            auto stream=static_cast<Stream>(i);
+            auto obs=Stamp(evaluate+i*1000,33);obs.epoch=33;obs.rawSource=raw;
+            obs.scaleX=obs.scaleY=1.f;
+            if(stream==Stream::History && !GuideCapture::AlignedHistoryDue(f.device.Get(),raw.get()))continue;
+            if(stream==Stream::Source && evaluate==skippedSecond)continue;
+            const bool recorded=GuideCapture::RecordOffline(stream,aligned.list.Get(),stream==Stream::Source?srInput:stream==Stream::History?history:in,obs);
+            if(recorded && stream==Stream::Source && !skippedSecond)skippedSecond=evaluate+1;
+        }
+        f.Execute(aligned);f.Drain();f.Reset(aligned);
+        if(!GuideCapture::OfflineWanted(Stream::Source) && !GuideCapture::OfflineWanted(Stream::NrModel) &&
+           !GuideCapture::OfflineWanted(Stream::Fg) && !GuideCapture::OfflineWanted(Stream::History))break;
+        Check(GetTickCount64()<alignedDeadline,"all four lanes reserved the same pair");Sleep(2);
+    }
+    uint64_t expectedEvaluate=0;
+    for(unsigned i=0;i<4;++i){
+        while(!GuideCapture::ReadPair(static_cast<Stream>(i),completedPair,pairStatus)){
+            if(GetTickCount64()>=alignedDeadline)
+                throw std::runtime_error("four-lane GPU readback completed: lane="+std::to_string(i)+" wanted="+
+                    std::to_string(GuideCapture::OfflineWanted(static_cast<Stream>(i)))+" status="+pairStatus);
+            Sleep(2);
+        }
+        if(i==0){
+            expectedEvaluate=completedPair[0].stamp.rawSource->evaluateFrame;
+            Check(skippedSecond && expectedEvaluate>skippedSecond,"all aligned lanes retry together after one missing second frame");
+            GuidePairExport::ExportIdentity id;id.pid=GetCurrentProcessId();
+            std::ostringstream json;
+            Check(GuidePairExport::Write(json,{completedPair[0],completedPair[1]},id),
+                "real typed source pair serializes with the production exporter");
+            for(const auto& member:completedPair){
+                const auto pixel=member.colour.at(0);
+                Check(std::abs(pixel.r-1.f/255)<1e-6f && std::abs(pixel.g-1.f/255)<1e-6f &&
+                    std::abs(pixel.b-127.f/255)<1e-6f && pixel.a==1 && member.depthPresent && member.motionPresent,
+                    "source pair contains typed RGBA8 values and both same-recording guides");
+            }
+        }
+        for(unsigned j=0;j<2;++j)Check(completedPair[j].stamp.rawSource->evaluateFrame==expectedEvaluate+j,
+            "different lane-local source IDs join the same two real evaluations");
+    }
+    Fixture::Close(aligned);
+    Check(!GuideCapture::SceneGatePairDue(f.device.Get()),"scene gate readback requires an explicit request");
+    const auto gateDeadline=GetTickCount64()+10000;
+    while(!GuideCapture::RequestPair(Stream::SceneGates)){
+        Check(GetTickCount64()<gateDeadline,"scene gate request available");Sleep(2);
+    }
+    while(!GuideCapture::SceneGatePairDue(f.device.Get())){
+        Check(GetTickCount64()<gateDeadline,"scene gate lane prepares both slots independently of FG");Sleep(2);
+    }
+    auto gateFirst=f.New(),gateSecond=f.New();
+    auto gateInput=srInput;gateInput.sceneGateFlipY=true;
+    first=Stamp(700,45);second=Stamp(701,45);second.epoch=first.epoch;
+    Record(Stream::SceneGates,gateFirst,gateInput,first);Record(Stream::SceneGates,gateSecond,gateInput,second);
+    {
+        QueueGate held(f);f.Execute(gateFirst);f.Execute(gateSecond);f.Reset(gateFirst);f.Reset(gateSecond);
+        Check(!GuideCapture::ReadPair(Stream::SceneGates,completedPair,pairStatus),"reset cannot publish blocked gate diagnostics");
+    }
+    f.Drain();
+    while(!GuideCapture::ReadPair(Stream::SceneGates,completedPair,pairStatus)){
+        Check(GetTickCount64()<gateDeadline,"gate pair completed on its own queue");Sleep(2);
+    }
+    Check(completedPair[0].sceneGateFlipY && completedPair[1].stamp.source==701,"gate lane retains orientation and adjacent identity");
+    Fixture::Close(gateFirst);Fixture::Close(gateSecond);
     for(auto* recording:{&r,&guides,&hr,&delayed,&reverse,&noReplacement,&a,&b,&c,&abandoned,&missing})if(!recording->closed)Fixture::Close(*recording);
     std::printf("GuideCapture WARP: %u checks passed\n",checks);return 0;
 }catch(const std::exception& e){GuideCapture::Request(false);std::fprintf(stderr,"GuideCapture WARP failure: %s\n",e.what());return 1;}}

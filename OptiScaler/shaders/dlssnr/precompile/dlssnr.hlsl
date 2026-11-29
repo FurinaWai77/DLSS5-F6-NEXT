@@ -925,15 +925,16 @@ float3 ApplyRegionStrengths(float3 source, float3 edited, float detail, float co
     return ClampAp1(lerp(baseChroma, editedChroma, colour) * lerp(baseY, editedY, detail));
 }
 
-// Inspired by Prism NR's Faithful Look. The hue test uses the projection onto
-// the 50-degree skin axis in Oklab. Fade out near-neutral colours, very saturated
-// materials and near-black, where hue is too weak to classify reliably.
+// Keep the warm skin response and include softly lit rose tones found on
+// cel-shaded skin. Limit the rose extension to muted colours.
 float FaithfulSkinWeight(float3 sourceLight)
 {
     const float3 lab = ToOkLab(max(sourceLight, 0.0));
     const float chroma = length(lab.yz);
     const float alignment = dot(lab.yz, float2(0.642788, 0.766044)) / max(chroma, 1e-6);
-    return smoothstep(0.80, 0.98, alignment) * smoothstep(0.014, 0.040, chroma) *
+    const float roseAlignment = dot(lab.yz, float2(0.923880, 0.382683)) / max(chroma, 1e-6);
+    const float rose = smoothstep(0.90, 0.975, roseAlignment) * (1.0 - smoothstep(0.08, 0.12, chroma));
+    return max(smoothstep(0.80, 0.98, alignment), rose) * smoothstep(0.014, 0.040, chroma) *
            (1.0 - smoothstep(0.12, 0.21, chroma)) * smoothstep(0.22, 0.37, lab.x);
 }
 
@@ -950,6 +951,21 @@ float3 FaithfulSkinEdit(float3 sourceLight, float3 editedLight)
     return ClampAp1(lerp(baseChroma, editedChroma, 0.20 * gSkinColour) * (baseY * exp2(stops)));
 }
 
+float CustomSkinWeight(float3 delta)
+{
+    const float luma = dot(delta, kLuma);
+    const float distance = length(delta - luma) + 0.45 * abs(luma);
+    return 1.0 - smoothstep(gSkinTargetRange * 0.5, gSkinTargetRange, distance);
+}
+
+float ExtraSkinWeight(float3 display, uint swatch)
+{
+    [branch] if (swatch == 0u)
+        return 0.0;
+    const uint rgb = swatch - 1u;
+    return CustomSkinWeight(display - float3(rgb >> 16, (rgb >> 8) & 255u, rgb & 255u) / 255.0);
+}
+
 float3 ApplyRegionalEdit(float3 source, float3 edited, float normScale)
 {
     [branch] if (gSkinProtection == 2u)
@@ -957,7 +973,18 @@ float3 ApplyRegionalEdit(float3 source, float3 edited, float normScale)
         // Passthrough is sRGB; HDR is already linear and normalized to paper
         // white. Keep hue and exposure math in linear light in either case.
         const float3 sourceLight = gPassthrough != 0 ? SrgbDecodeUnclipped(source) : source / normScale;
-        const float mask = FaithfulSkinWeight(sourceLight);
+        float mask;
+        [branch] if (gSkinTargetRange > 0.0)
+        {
+            const float3 display = gPassthrough != 0 ? saturate(source) : LinearToSrgb(saturate(sourceLight));
+            // Allow modest shading changes within the chosen colour family.
+            mask = CustomSkinWeight(display - float3(gSkinTargetR, gSkinTargetG, gSkinTargetB));
+            mask = max(mask, ExtraSkinWeight(display, gSkinTargetRgb2));
+            mask = max(mask, ExtraSkinWeight(display, gSkinTargetRgb3));
+            mask = max(mask, ExtraSkinWeight(display, gSkinTargetRgb4));
+        }
+        else
+            mask = FaithfulSkinWeight(sourceLight);
         if (gShowSkinMask != 0) return mask.xxx * normScale;
         if (all(source == edited)) return edited;
         const float3 environment = ApplyRegionStrengths(source, edited, gEnvironmentDetail, gEnvironmentColour);

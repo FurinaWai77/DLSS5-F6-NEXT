@@ -132,7 +132,7 @@ bool ReserveFrame(ID3D12Device* device, const Config& cfg, const Sp::Layout& l, 
                   DXGI_FORMAT colourFormat, DXGI_FORMAT gameColourFormat, DXGI_FORMAT keepFormat,
                   bool cropColor, bool normalizeGuides,
                   const DlssNr::GuideRegions& guides, ID3D12Resource* depthSource, ID3D12Resource* motionSource,
-                  bool beforeUpscale, bool rayReconstruction)
+                  bool beforeUpscale, bool rayReconstruction, bool canonicalSceneGuides)
 {
     FrameReservation plan(device);
     g_nrGpuWork.VisitRetiredResources([&](ID3D12Resource* resource) { plan.Keep(resource); });
@@ -140,7 +140,7 @@ bool ReserveFrame(ID3D12Device* device, const Config& cfg, const Sp::Layout& l, 
              g_nr.output, g_nr.passScratch, g_nr.passClampScratch, g_nr.passClampScratch2, g_nr.colorCopy,
              g_nr.hdrCopy, g_nr.colorSmall, g_nr.outputNative, g_nr.activeColor, g_nr.lutScratch,
              g_nr.heldColor, g_nr.depthClone, g_nr.motionClone, g_nr.coordinateDepth,
-             g_nr.coordinateMotion, g_nr.depthConstant, g_nr.meter, g_nr.autoExposure, g_nr.autoExposureRaw,
+             g_nr.coordinateMotion, g_nr.sceneGuideDepth, g_nr.sceneGuideMotion, g_nr.depthConstant, g_nr.meter, g_nr.autoExposure, g_nr.autoExposureRaw,
              g_nr.diagGridReadback, g_nr.diagExposureReadback, g_nr.diagProxyReadback })
         plan.Keep(current);
     for (auto* current : g_nr.meterReadback) plan.Keep(current);
@@ -160,6 +160,11 @@ bool ReserveFrame(ID3D12Device* device, const Config& cfg, const Sp::Layout& l, 
     plan.Require(color, kFormat, l.modelW, l.modelH, replaceSpatial);
     plan.Require(depth, DXGI_FORMAT_R32_FLOAT, l.modelW, l.modelH, replaceSpatial);
     plan.Require(motion, DXGI_FORMAT_R32G32_FLOAT, l.modelW, l.modelH, replaceSpatial);
+    if (canonicalSceneGuides)
+    {
+        plan.Require(g_nr.sceneGuideDepth, DXGI_FORMAT_R32_FLOAT, l.ordinaryW, l.ordinaryH);
+        plan.Require(g_nr.sceneGuideMotion, DXGI_FORMAT_R32G32_FLOAT, l.ordinaryW, l.ordinaryH);
+    }
     plan.Require(proxy, kFormat, l.ordinaryW, l.ordinaryH, replaceSpatial);
     plan.Require(answer, kFormat, l.ordinaryW, l.ordinaryH, replaceSpatial);
     if (supersample)
@@ -261,8 +266,7 @@ void Release()
 
 void ReleaseDown()
 {
-    delete proxyDown;
-    proxyDown = nullptr;
+    g_nrGpuWork.ParkObject(proxyDown);
     proxyDownScaler = Scaler::Count;
 }
 

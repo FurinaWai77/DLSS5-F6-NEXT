@@ -6,11 +6,13 @@ param(
     [ValidateSet('Genshin','StarRail','ZZZ')][string]$Game='Genshin',
     [ValidateSet('native','wrapped','interop','interop-wrapped')][string[]]$Routes=@('native','wrapped'),
     [ValidateSet('draw','indexed','instanced','original','reject','binding-refusal','binding-restore','binding-foreign','check-unregistered','check-vertex','check-restored','filter-restore','hash-miss','disabled','skip-only','package-unrelated-draw','partial','parameters','parameters-partial','parameters-present','private-targets-present','private-depth-recopy','draw-time','exact','exact-present','ordered','ordered-map','ordered-failure','keys','taa','healthbar','srmi-backbuffer','srmi-mesh','srmi-dispatch','srmi-dispatch-resize','srmi-coverage','vodyanitsa','vodyanitsa-package','vodyanitsa-package-pair','vodyanitsa-package-outfit','vodyanitsa-package-outfit-churn','vodyanitsa-package-outfit-refusal','vodyanitsa-package-outfit-model','vodyanitsa-package-outfit-so-range','vodyanitsa-package-outfit-so-pressure','vodyanitsa-package-skinning','vodyanitsa-package-skinning-tbuffer','vodyanitsa-package-skinning-gs-marker','vodyanitsa-package-skinning-motion','vodyanitsa-package-skinning-existing-so','vodyanitsa-clear-state','vodyanitsa-creation-rebind','vodyanitsa-runtime-command-list','vodyanitsa-default','vodyanitsa-default-bc7','vodyanitsa-texture-mips','vodyanitsa-texture-budget','vodyanitsa-texture-churn','vodyanitsa-texture-live','vodyanitsa-layout-live','vodyanitsa-shader-live','vodyanitsa-pipeline-recovery','duplicate-group','startup-command-list',
-        'check-view-alias','texture-stream','texture-stream-mi','texture-stream-order','texture-stream-reverse','texture-stream-real','texture-stream-mips','texture-stream-off')][string[]]$Cases=@('draw','indexed','instanced','original','reject','hash-miss','disabled','skip-only','package-unrelated-draw','partial','parameters','parameters-partial','parameters-present','draw-time','exact','exact-present','ordered','ordered-map','ordered-failure','keys','duplicate-group'),
+        'vodyanitsa-package-skinning-default-unwritten','vodyanitsa-package-skinning-default-same','vodyanitsa-package-skinning-default-changed','vodyanitsa-package-skinning-default-partial','vodyanitsa-package-skinning-default-no-initial','vodyanitsa-package-writer-transition','vodyanitsa-package-writer-single-instance','vodyanitsa-package-writer-domain',
+        'check-view-alias','cold-index-window','texture-stream','texture-stream-mi','texture-stream-order','texture-stream-reverse','texture-stream-real','texture-stream-mips','texture-stream-off')][string[]]$Cases=@('draw','indexed','instanced','original','reject','hash-miss','disabled','skip-only','package-unrelated-draw','partial','parameters','parameters-partial','parameters-present','draw-time','exact','exact-present','ordered','ordered-map','ordered-failure','keys','duplicate-group'),
     [string]$DlssRuntime,
     [string]$HealthbarSource,
     [string]$GimiHostRoot,
     [string]$GimiModsRoot,
+    [string]$BundledMiHost,
     [string]$VodyanitsaSource,
     [string]$OdetteSource,
     [string]$SrmiSource,
@@ -18,12 +20,19 @@ param(
     [switch]$ProbeCreationOverlap,
     [switch]$ProbeDispatchPreflight,
     [switch]$ProbeDispatchMotion,
+    [switch]$ProbeDispatchPressure,
+    [switch]$ProbeDispatchMaterialFallback,
+    [switch]$DispatchMaterialContentionSucceeds,
+    [ValidateSet('before','after')][string]$CreationWindow,
     [string]$StreamDds,
     [string]$StreamStorageRuntime,
     [string]$StreamMiniIni,
     [switch]$UseFullSrmiPackage,
     [switch]$UseRememberedSelection,
     [switch]$UseStaleRememberedHost,
+    [switch]$HardLinkImmutableInputs,
+    [string]$ReplayHost,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedReplayHostSha256,
     [ValidateSet('dlss','dlss_12')][string]$Backend='dlss_12',
     [string]$DevCmd='D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat'
 )
@@ -31,19 +40,39 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$false
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+if ($CreationWindow -and ($Game -ne 'Genshin' -or $Cases.Count -ne 1 -or $Cases[0] -ne 'package-unrelated-draw')) { throw 'CreationWindow requires the Genshin package-unrelated-draw case' }
 $dll=(Get-Item -LiteralPath $Artifact).FullName
 $hash=(Get-FileHash -LiteralPath $dll).Hash
 $output=if($OutputRoot){[IO.Path]::GetFullPath($OutputRoot)}else{Join-Path $root 'build/mi-raster-tests'}
+function Set-FixtureInput([string]$Source,[string]$Target) {
+    if ($HardLinkImmutableInputs -and [IO.Path]::GetPathRoot($Source) -eq [IO.Path]::GetPathRoot($Target)) {
+        if (!(Test-Path -LiteralPath $Target)) {$null=New-Item -ItemType HardLink -Path $Target -Target $Source}
+    } else {
+        Copy-Item -LiteralPath $Source -Destination $Target -Force
+    }
+}
 $null=[IO.Directory]::CreateDirectory($output)
 $inputs=Join-Path $output 'inputs';$null=[IO.Directory]::CreateDirectory($inputs)
 $fixtureDll=Join-Path $inputs 'OptiScaler.dll'
-if(!(Test-Path -LiteralPath $fixtureDll)){Copy-Item -LiteralPath $dll -Destination $fixtureDll}
+if(!(Test-Path -LiteralPath $fixtureDll)){Set-FixtureInput $dll $fixtureDll}
 if((Get-FileHash -LiteralPath $fixtureDll).Hash -ne $hash){throw 'OutputRoot contains a different artifact; select a new OutputRoot'}
+$modAsi = Join-Path (Split-Path -Parent $dll) 'F6Mod.asi'
+$modAsiHash = if (Test-Path -LiteralPath $modAsi -PathType Leaf) { (Get-FileHash -LiteralPath $modAsi).Hash }
 $exe=Join-Path $output 'MiRasterHost.exe'
 $command='call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /utf-8 /std:c++20 /EHsc /W4 /WX /Od /I"{1}/OptiScaler" /I"{1}/OptiScaler/include" /Fe:"{2}" /Fo:"{3}/" "{1}/OptiScaler/mods/gimi/tests/raster_host.cpp" /link d3d11.lib dxgi.lib d3dcompiler.lib user32.lib shell32.lib ole32.lib uuid.lib "{1}/OptiScaler/library/detours/detours.lib"' -f $DevCmd,$root,$exe,$output
-& cmd.exe /d /s /c $command *> (Join-Path $output 'compile.log')
-if($LASTEXITCODE -ne 0){Get-Content -LiteralPath (Join-Path $output 'compile.log');throw 'MI raster host compilation failed'}
+if ([bool]$ReplayHost -ne [bool]$ExpectedReplayHostSha256) {throw 'A replay host requires both path and SHA256'}
+if ($ReplayHost) {
+    if ((Get-FileHash -LiteralPath $ReplayHost).Hash -ne $ExpectedReplayHostSha256 -or (Test-Path -LiteralPath $exe)) {throw 'Replay host hash changed or output already exists'}
+    Copy-Item -LiteralPath $ReplayHost -Destination $exe
+    if ((Get-FileHash -LiteralPath $exe).Hash -ne $ExpectedReplayHostSha256) {throw 'Copied replay host changed'}
+} else {
+    & cmd.exe /d /s /c $command *> (Join-Path $output 'compile.log')
+    if($LASTEXITCODE -ne 0){Get-Content -LiteralPath (Join-Path $output 'compile.log');throw 'MI raster host compilation failed'}
+}
 $results=@()
+if ($Cases -contains 'cold-index-window' -and ($Game -ne 'Genshin' -or @($Routes -like 'interop*').Count)) {
+    throw 'cold-index-window requires Genshin and a native DX11 route'
+}
 if ($SrmiCaller -and ($Game -ne 'StarRail' -or $Cases.Count -ne 1 -or $Cases[0] -ne 'srmi-dispatch-resize')) {
     throw 'A captured SRMI caller requires the StarRail srmi-dispatch-resize fixture'
 }
@@ -56,11 +85,21 @@ if ($ProbeDispatchPreflight -and (!$SrmiCaller -or $ProbeCreationOverlap)) {
 if ($ProbeDispatchMotion -and (!$SrmiCaller -or $ProbeCreationOverlap -or $ProbeDispatchPreflight)) {
     throw 'Dispatch motion requires a separate captured four-weight batch run'
 }
+if ($ProbeDispatchMaterialFallback -and (!$SrmiCaller -or $Routes.Count -ne 1 -or $Routes[0] -ne 'native' -or
+        $ProbeCreationOverlap -or $ProbeDispatchPreflight -or $ProbeDispatchMotion -or $ProbeDispatchPressure)) {
+    throw 'Dispatch material fallback requires a separate native WARP run with a captured four-weight batch'
+}
+if ($DispatchMaterialContentionSucceeds -and !$ProbeDispatchMaterialFallback) {
+    throw 'DispatchMaterialContentionSucceeds requires ProbeDispatchMaterialFallback'
+}
 if ($UseFullSrmiPackage -and ($Game -ne 'StarRail' -or $Cases.Count -ne 1 -or $Cases[0] -ne 'srmi-mesh' -or !$GimiHostRoot -or !$GimiModsRoot)) {
     throw 'Full SRMI requires -Game StarRail -Cases srmi-mesh and the original GimiHostRoot and GimiModsRoot'
 }
 if ($UseStaleRememberedHost -and (!$UseRememberedSelection -or @($Cases | Where-Object {$_ -notlike 'vodyanitsa-package*'}).Count)) {
     throw 'UseStaleRememberedHost requires remembered package mode'
+}
+if ($BundledMiHost -and ($Game -eq 'ZZZ' -or $Cases.Count -ne 1 -or $Cases[0] -ne 'package-unrelated-draw')) {
+    throw 'Bundled DX11 MI requires one package-unrelated-draw case for Genshin or StarRail'
 }
 if ($Cases -contains 'healthbar' -and (!$HealthbarSource -or $Game -ne 'ZZZ')) { throw 'healthbar requires -Game ZZZ and the original HealthbarSource directory' }
 $modInputs=@()
@@ -97,14 +136,15 @@ if ($Cases -like 'vodyanitsa*') {
             if ($Cases -contains 'vodyanitsa-package-outfit-so-range') {$outfitFiles}) |
             Sort-Object -Unique | ForEach-Object {Join-Path $VodyanitsaSource $_}
     }
-    if ($Cases -like 'vodyanitsa-package-skinning*') {
+    if (($Cases -like 'vodyanitsa-package-skinning*') -or ($Cases -like 'vodyanitsa-package-writer-*')) {
         $originalInputs+=@($skinFiles | ForEach-Object {Join-Path $VodyanitsaSource $_})
     }
     if ($Cases -contains 'vodyanitsa-package-pair') {
         if (!$OdetteSource -or !$GimiModsRoot) { throw 'vodyanitsa-package-pair requires -OdetteSource and -GimiModsRoot' }
         $OdetteSource=(Get-Item -LiteralPath $OdetteSource).FullName
         $odetteFiles=@('OdetteBodyPosition.buf','OdetteBodyA.ib','OdetteBodyADiffuse.dds',
-            'OdetteHairPosition.buf','OdetteHairA.ib','OdetteHairADiffuse.dds')
+            'OdetteHairPosition.buf','OdetteHairA.ib','OdetteHairADiffuse.dds',
+            'OdetteEyePosition.buf','OdetteEyeA.ib','OdetteEyeADiffuse.dds')
         $originalInputs+=@($outfitFiles | ForEach-Object {Join-Path $VodyanitsaSource $_})
         $originalInputs+=@(($odetteFiles + 'Odette.ini') | ForEach-Object {Join-Path $OdetteSource $_})
     }
@@ -144,6 +184,11 @@ foreach($route in $Routes){foreach($case in $Cases){
     }
     $caseDll=Join-Path $path 'OptiScaler.dll'
     if(!(Test-Path -LiteralPath $caseDll)){$null=New-Item -ItemType HardLink -Path $caseDll -Target $fixtureDll}
+    if ($modAsiHash) {
+        $caseAsi = Join-Path (Split-Path -Parent $caseDll) 'F6Mod.asi'
+        Set-FixtureInput $modAsi $caseAsi
+        if ((Get-FileHash -LiteralPath $caseAsi).Hash -ne $modAsiHash) { throw 'Test ASI hash mismatch' }
+    }
     if((Get-FileHash -LiteralPath $caseDll).Hash -ne $hash){throw "Case artifact differs: $caseDll"}
     $gameExecutable=@{Genshin='YuanShen.exe';StarRail='StarRail.exe';ZZZ='ZenlessZoneZero.exe'}[$Game]
     $caseExe=Join-Path $path $gameExecutable;Copy-Item -LiteralPath $exe -Destination $caseExe
@@ -253,8 +298,12 @@ foreach($route in $Routes){foreach($case in $Cases){
             [IO.File]::WriteAllText($hostRoot,"[Include]`ninclude_recursive=Mods`n[ShaderRegexHost]`nshader_model=vs_5_0`nchecktextureoverride=ps-t0`nchecktextureoverride=ps-t1`nchecktextureoverride=vb1`nchecktextureoverride=ib`n")
         }
     }
+    if ($case -eq 'cold-index-window') {
+        $miIni="$path/Mods/ColdIndex/mi.ini"; $component=''; $hostRoot="$path/fixture-host.ini"
+    }
     if ($case -eq 'package-unrelated-draw') {
         $miIni="$path/Mods/VisibilityFixture/mi.ini"; $component=''; $hostRoot="$path/fixture-host.ini"
+        if ($BundledMiHost) { $miIni += "|$path/Mods/visibility-switch.ini" }
     }
     if ($case -in 'srmi-dispatch','srmi-dispatch-resize') {
         if ($Game -ne 'StarRail' -or !$GimiHostRoot) {throw 'srmi-dispatch requires the original SRMI host INI'}
@@ -286,12 +335,12 @@ foreach($route in $Routes){foreach($case in $Cases){
         $files=if ($case -eq 'vodyanitsa-package-outfit-model') {$modelFiles}
             elseif ($case -eq 'vodyanitsa-package-outfit-so-range') {($streamFiles+$outfitFiles) | Sort-Object -Unique}
             elseif ($case -like 'vodyanitsa-package-outfit-so-*') {$streamFiles}
-            elseif ($case -like 'vodyanitsa-package-skinning*') {$skinFiles}
+            elseif ($case -like 'vodyanitsa-package-skinning*' -or $case -like 'vodyanitsa-package-writer-*') {$skinFiles}
             elseif ($case -like 'vodyanitsa-package-outfit*' -or $case -eq 'vodyanitsa-package-pair') {$outfitFiles} else {'VodyanitsaFaceADiffuse.dds'}
         foreach ($file in $files) {
             $source=Join-Path $VodyanitsaSource $file
             $target=Join-Path $path $(if($file -eq 'VodyanitsaFaceADiffuse.dds'){'expected-vodyanitsa.dds'}else{$file})
-            Copy-Item -LiteralPath $source -Destination $target
+            Set-FixtureInput $source $target
             $expected=($modInputs | Where-Object Path -eq $source).SHA256
             if ((Get-FileHash -LiteralPath $target).Hash -ne $expected) { throw "Original package asset changed during fixture setup: $source" }
         }
@@ -316,8 +365,19 @@ foreach($route in $Routes){foreach($case in $Cases){
         if ((Get-FileHash -LiteralPath $copy).Hash -ne $sourceHash) {throw 'Copied mask rules differ from original'}
         if ($route -eq $Routes[0]) {$modInputs += [pscustomobject]@{Path=$maskSource;SHA256=$sourceHash}}
     }
-    $modsRoot=if ($UseFullSrmiPackage) {$GimiModsRoot} elseif ($case -in 'package-unrelated-draw','srmi-mesh','srmi-dispatch','srmi-dispatch-resize','srmi-coverage') {"$path/Mods"} elseif ($hostRoot) {$GimiModsRoot}
-    if ($UseRememberedSelection) {
+    $modsRoot=if ($UseFullSrmiPackage) {$GimiModsRoot} elseif ($case -in 'cold-index-window','package-unrelated-draw','srmi-mesh','srmi-dispatch','srmi-dispatch-resize','srmi-coverage') {"$path/Mods"} elseif ($hostRoot) {$GimiModsRoot}
+    if ($BundledMiHost) {
+        $inputHost = Get-Item -LiteralPath $BundledMiHost
+        $importer = @{Genshin='GIMI';StarRail='SRMI'}[$Game]
+        $bundled = Join-Path $path "MiCore/$importer"
+        $null = [IO.Directory]::CreateDirectory($bundled)
+        Copy-Item -LiteralPath $inputHost.FullName -Destination "$bundled/d3dx.ini"
+        Copy-Item -LiteralPath (Join-Path $inputHost.DirectoryName 'Core') -Destination $bundled -Recurse
+        $modInputs += @(foreach ($coreFile in Get-ChildItem -LiteralPath $bundled -Recurse -File) {
+            [pscustomobject]@{Path=$coreFile.FullName;SHA256=(Get-FileHash -LiteralPath $coreFile.FullName).Hash}
+        })
+    }
+    if ($UseRememberedSelection -or $BundledMiHost) {
         $stateGame = @{Genshin='Genshin';StarRail='StarRail';ZZZ='ZZZ'}[$Game]
         $sidecarDir = Join-Path $path "fixture-local-data/HoYoShadeHub/F6/GIMI/$stateGame"
         $null = [IO.Directory]::CreateDirectory($sidecarDir)
@@ -338,6 +398,7 @@ Component=$component
 Trigger=$trigger
 HostRoot=$savedHost
 ModsRoot=$modsRoot
+$(if($BundledMiHost){"ScanRoot=$modsRoot`nLaunchSource=XXMI`nLaunchScanRoot=$modsRoot"})
 Libraries=$(if($case -eq 'vodyanitsa-package-skinning-gs-marker'){Join-Path (Split-Path -Parent $markerHost) 'skin-marker.ini'})
 "@
         [IO.File]::WriteAllText((Join-Path $sidecarDir 'selection-v1.ini'), $saved, [Text.UTF8Encoding]::new($false))
@@ -354,6 +415,7 @@ Trigger=$trigger
 HostRoot=$hostRoot
 ModsRoot=$modsRoot
 Libraries=$(if($case -eq 'vodyanitsa-package-skinning-gs-marker'){Join-Path (Split-Path -Parent $markerHost) 'skin-marker.ini'})
+$(if($BundledMiHost){"[F6MI]`nBundledCore=true`nSource=XXMI`nModsRoot=$modsRoot"})
 $(if($case -like 'texture-stream*'){
     $packs=if($StreamMiniIni){$StreamMiniIni}elseif($case -eq 'texture-stream-order'){"$path/top.ini|$path/stream.ini"}elseif($case -eq 'texture-stream-reverse'){"$path/stream.ini|$path/top.ini"}else{"$path/stream.ini"}
     $directStorage=if($case -eq 'texture-stream-real' -and $StreamStorageRuntime){'true'}else{'false'}
@@ -396,11 +458,17 @@ LogFileName=./OptiScaler.log
 "@
     [IO.File]::WriteAllText((Join-Path $path 'OptiScaler.ini'),$ini,[Text.UTF8Encoding]::new($false))
     $caseArgs=@($case,$route)
+    if ($CreationWindow) {$caseArgs+="create-$CreationWindow-capture"}
     if ($SrmiCaller) {$caseArgs+='captured'}
     if ($ProbeCreationOverlap) {$caseArgs+='creation-overlap'}
     if ($ProbeDispatchPreflight) {$caseArgs+='dispatch-preflight'}
     if ($ProbeDispatchMotion) {$caseArgs+='dispatch-motion'}
+    if ($ProbeDispatchPressure) {$caseArgs+='dispatch-pressure'}
+    if ($ProbeDispatchMaterialFallback) {
+        $caseArgs+=if($DispatchMaterialContentionSucceeds){'dispatch-material-tracking'}else{'dispatch-material-fallback'}
+    }
     if ($StreamMiniIni) {$caseArgs+='mini-package'}
+    if ($BundledMiHost) {$caseArgs+='bundled-mi'}
     $process=Start-Process -FilePath $caseExe -ArgumentList $caseArgs -WorkingDirectory $path -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $path 'stdout.log') -RedirectStandardError (Join-Path $path 'stderr.log')
     $null=$process.Handle;$finished=$process.WaitForExit(45000)
@@ -409,12 +477,17 @@ LogFileName=./OptiScaler.log
     $caseHash=(Get-FileHash -LiteralPath $caseDll).Hash
     $logPath=Join-Path $path 'OptiScaler.log'
     $routeAndStartupVerified=$true
+    if ($BundledMiHost) {
+        $routeAndStartupVerified = $stdout.Contains('MI bundled source: source=XXMI core=') -and
+            $stdout.Contains("MiCore/$importer/d3dx.ini")
+    }
     $expectQuarantine=$case -in @('partial','parameters-partial','vodyanitsa-runtime-command-list')
     $quarantineVerified=$true
     $bindingLogVerified=$null
     $meshTraceVerified=$null
     $dispatchPreflightVerified=$null
-    if($interop -or $ProbeDispatchPreflight -or $case -in @('startup-command-list','binding-foreign','vodyanitsa-package-skinning-tbuffer','vodyanitsa-package-skinning-motion','vodyanitsa-package-skinning-existing-so','vodyanitsa-package-outfit-so-range') -or $expectQuarantine) {
+    $dispatchMaterialFallbackVerified=$null
+    if($interop -or $ProbeDispatchPreflight -or $ProbeDispatchMaterialFallback -or $case -in @('startup-command-list','binding-foreign','vodyanitsa-package-skinning-tbuffer','vodyanitsa-package-skinning-motion','vodyanitsa-package-skinning-existing-so','vodyanitsa-package-outfit-so-range') -or $case -like 'vodyanitsa-package-writer-*' -or $expectQuarantine) {
         $runtimeLog=if(Test-Path -LiteralPath $logPath){[IO.File]::ReadAllText($logPath)}else{''}
         if($interop){$routeAndStartupVerified=$runtimeLog.Contains('Created Dx11wDx12SC HWND')}
         $quarantineCount=[regex]::Matches($runtimeLog,'MI session quarantined:').Count
@@ -435,6 +508,28 @@ LogFileName=./OptiScaler.log
         if($case -eq 'vodyanitsa-package-skinning-existing-so') {
             $meshTraceVerified=$stdout.Contains('early SO: native descriptor and pixels unchanged; replacement range consumed; stale frame rejected') -and
                 $runtimeLog -match 'MI mesh read:[^\r\n]*?upperbodyf commandProgram=[^\r\n]*issued=true [^\r\n]*sameFrame=true [^\r\n]*slot=0 stream=replacement result=submitted'
+        }
+        if($case -like 'vodyanitsa-package-writer-*') {
+            $prefix="MI mesh read: pid=$($process.Id) [^\r\n]* frame=(\d+) draw=(\d+) rule=[^\r\n]*?upperbodyf commandProgram=[^\r\n]*? issued=(true|false) object=(\d+) rev=(\d+) bytes=(\d+):(\d+) published=0:(\d+) "
+            $suffix='[^\r\n]* slot=0 stream=(?:replacement|original) result=(\S+) lastWriter=[^\r\n]*?upperbodyposition lastWriterFrame=\1 lastWriterDraw=(\d+) lastWriterRev=(\d+) '
+            $reads=[regex]::Matches($runtimeLog,$prefix+$suffix)
+            $meshTraceVerified=$false
+            foreach ($short in $reads.Where({$_.Groups[9].Value -eq 'outside-write'})) {
+                foreach ($inRange in $reads.Where({$_.Groups[9].Value -eq 'unproven-writer'})) {
+                    $original=$reads.Where({$_.Groups[9].Value -eq 'submitted' -and $_.Groups[1].Value -eq $short.Groups[1].Value -and
+                        $_.Groups[4].Value -eq $short.Groups[4].Value -and $_.Groups[5].Value -eq $short.Groups[11].Value -and
+                        [uint64]$_.Groups[2].Value -lt [uint64]$short.Groups[2].Value})
+                    if ($original.Count -gt 0 -and $short.Groups[1].Value -eq $inRange.Groups[1].Value -and $short.Groups[4].Value -eq $inRange.Groups[4].Value -and
+                        $short.Groups[6].Value -eq $inRange.Groups[6].Value -and $short.Groups[7].Value -eq $inRange.Groups[7].Value -and
+                        [uint64]$short.Groups[8].Value -lt [uint64]$short.Groups[7].Value -and [uint64]$inRange.Groups[8].Value -ge [uint64]$inRange.Groups[7].Value -and
+                        [uint64]$short.Groups[5].Value -gt [uint64]$short.Groups[11].Value -and
+                        [uint64]$inRange.Groups[5].Value -gt [uint64]$inRange.Groups[11].Value -and
+                        [uint64]$inRange.Groups[11].Value -gt [uint64]$short.Groups[5].Value -and
+                        [uint64]$inRange.Groups[10].Value -gt [uint64]$short.Groups[2].Value) {
+                        $meshTraceVerified=$true
+                    }
+                }
+            }
         }
         if($case -eq 'vodyanitsa-package-skinning-tbuffer') {
             $meshTraceVerified=$runtimeLog -match 'MI stream producer:[^\r\n]*stage=submitted [^\r\n]*rule=[^\r\n]*?upperbodyposition' -and
@@ -460,14 +555,27 @@ LogFileName=./OptiScaler.log
                 $stdout.Contains('Dispatch b0: contended 256-byte window matched fresh pose pixels') -and
                 $runtimeLog -match 'MI Dispatch pose refused: capture=[1-9]\d* session=[1-9]\d* frame=[1-9]\d* cs=1C932707D4D8DF41 [^\r\n]*reason=constant-window occurrences=1 callerUav=2 targetObject=[1-9]\d* b0Object=[1-9]\d* b0State=tracked b0First=16 b0Count=16 b0BufferBytes=320 b0ReadableBytes=64 b0TrustedBytes=64 callerBytes=96 requiredBytes=[1-9]\d* vertices=207504 pose=\d+ poseRange=\d+:\d+ callerGroups=1/1/1 groups=3243/1/1 threads=64'
         }
+        if($ProbeDispatchMaterialFallback) {
+            $refusalSlot,$refusalCase=if($DispatchMaterialContentionSucceeds){'ps-t5','ps-t5-bufferex'}else{'ps-t4','ps-t4-contended'}
+            $refusalShape=if($DispatchMaterialContentionSucceeds){'dimension=1 srvDimension=11 srvFormat=39 ownerGeneration=[1-9]\d* object=[1-9]\d* view=0 mapped=false coverageUnknown=false'}
+                else{'dimension=3 srvDimension=4 srvFormat=29 ownerGeneration=[1-9]\d* object=[1-9]\d* view=[1-9]\d* mapped=false coverageUnknown=true'}
+            $dispatchMaterialFallbackVerified=$quarantineCount -eq 0 -and
+                $runtimeLog -match "MI selected binding refused: pid=$($process.Id) [^\r\n]* indexed=true first=1 count=3 consumed=false [^\r\n]* slot=$refusalSlot reason=check-metadata-provider" -and
+                $runtimeLog -match "MI shader resource check refused: pid=$($process.Id) [^\r\n]* slot=$refusalSlot $refusalShape"
+            foreach($capacity in 969240,8300160) {
+                $dispatchMaterialFallbackVerified=$dispatchMaterialFallbackVerified -and
+                    $stdout -match "PASS Dispatch material fallback WARP nativeBytes=$capacity poseBytes=8300160 [^\r\n]* prepare=8/5 refusal=$refusalCase" -and
+                    (!$DispatchMaterialContentionSucceeds -or $stdout.Contains("PASS Dispatch material contention WARP nativeBytes=$capacity slot=ps-t4 mode=private"))
+            }
+        }
     }
-    $checkedFrames=if($case -in @('startup-command-list','vodyanitsa-runtime-command-list')){0}elseif($case -in @('partial','parameters-partial')){1}elseif($case -eq 'check-view-alias'){6}else{4}
-    $passed=$routeAndStartupVerified -and $quarantineVerified -and $bindingLogVerified -ne $false -and $meshTraceVerified -ne $false -and $dispatchPreflightVerified -ne $false -and $finished -and $process.ExitCode -eq 0 -and $caseHash -eq $hash -and
+    $checkedFrames=if($case -in @('startup-command-list','vodyanitsa-runtime-command-list')){0}elseif($case -in @('partial','parameters-partial') -or $case -like 'vodyanitsa-package-skinning-default-*'){1}elseif($case -eq 'cold-index-window' -or $ProbeDispatchMaterialFallback){2}elseif($case -eq 'check-view-alias'){6}else{4}
+    $passed=$routeAndStartupVerified -and $quarantineVerified -and $bindingLogVerified -ne $false -and $meshTraceVerified -ne $false -and $dispatchPreflightVerified -ne $false -and $dispatchMaterialFallbackVerified -ne $false -and $finished -and $process.ExitCode -eq 0 -and $caseHash -eq $hash -and
         $stdout.Contains("PASS MI raster mode=$case route=$route frames=$checkedFrames pid=$($process.Id)") -and $stdout.Contains("loaded=$caseDll")
-    $results+=[pscustomobject]@{Game=$Game;Executable=$gameExecutable;Case=$case;Route=$route;RouteAndStartupVerified=$routeAndStartupVerified;QuarantineLogVerified=$(if($expectQuarantine){$quarantineVerified}else{$null});BindingLogVerified=$bindingLogVerified;MeshTraceVerified=$meshTraceVerified;DispatchPreflightVerified=$dispatchPreflightVerified;Passed=$passed;CheckedFrames=$checkedFrames;Pid=$process.Id;ExitCode=$process.ExitCode;TimedOut=!$finished;Sha256=$caseHash;Directory=$path;HealthbarInputs=$healthbarInputs}
+    $results+=[pscustomobject]@{Game=$Game;Executable=$gameExecutable;Case=$case;Route=$route;RouteAndStartupVerified=$routeAndStartupVerified;QuarantineLogVerified=$(if($expectQuarantine){$quarantineVerified}else{$null});BindingLogVerified=$bindingLogVerified;MeshTraceVerified=$meshTraceVerified;DispatchPreflightVerified=$dispatchPreflightVerified;DispatchMaterialFallbackVerified=$dispatchMaterialFallbackVerified;Passed=$passed;CheckedFrames=$checkedFrames;Pid=$process.Id;ExitCode=$process.ExitCode;TimedOut=!$finished;Sha256=$caseHash;Directory=$path;HealthbarInputs=$healthbarInputs}
     Write-Output "$route/$case passed=$passed pid=$($process.Id) exit=$($process.ExitCode)"
 }}
-[pscustomobject]@{Utc=[DateTime]::UtcNow.ToString('O');Artifact=$dll;Sha256=$hash;HostSha256=(Get-FileHash -LiteralPath $exe).Hash;
-    RealGame=$false;UsesExplicitFactoryBarrier=$true;OwnNonactivatingOffscreenWindow=$true;ExecutesModCommands=$true;ProbeCreationOverlap=[bool]$ProbeCreationOverlap;ProbeDispatchPreflight=[bool]$ProbeDispatchPreflight;UseFullSrmiPackage=[bool]$UseFullSrmiPackage;UseStaleRememberedHost=[bool]$UseStaleRememberedHost;AuthenticModInputs=$modInputs;Cases=$results} |
+[pscustomobject]@{Utc=[DateTime]::UtcNow.ToString('O');Artifact=$dll;Sha256=$hash;ModAsiSha256=$modAsiHash;HostSha256=(Get-FileHash -LiteralPath $exe).Hash;
+    RealGame=$false;UsesExplicitFactoryBarrier=$true;OwnNonactivatingOffscreenWindow=$true;ExecutesModCommands=$true;ProbeCreationOverlap=[bool]$ProbeCreationOverlap;ProbeDispatchPreflight=[bool]$ProbeDispatchPreflight;ProbeDispatchMaterialFallback=[bool]$ProbeDispatchMaterialFallback;DispatchMaterialContentionSucceeds=[bool]$DispatchMaterialContentionSucceeds;UseFullSrmiPackage=[bool]$UseFullSrmiPackage;UseStaleRememberedHost=[bool]$UseStaleRememberedHost;AuthenticModInputs=$modInputs;Cases=$results} |
     ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $output 'results.json') -Encoding utf8NoBOM
 if(@($results|Where-Object{!$_.Passed}).Count){throw "MI raster controls failed; see $output/results.json"}

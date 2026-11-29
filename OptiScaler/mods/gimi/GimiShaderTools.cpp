@@ -288,9 +288,8 @@ bool ExactOutputConsumer(const std::string& original, const std::string& candida
         if (!DirectRegister(destination, 'o', output) || output >= 6 ||
             !DirectRegister(input, 'r', inputRegister) || inputRegister >= baseline.temps) break;
         bool floatTarget = false;
-        for (UINT n = 0; n < source.Signature().outputCount; ++n)
+        for (const auto& parameter : source.Signature().outputs)
         {
-            const auto& parameter = source.Signature().outputs[n];
             if (parameter.registerIndex == output && parameter.systemValue == D3D_NAME_TARGET &&
                 parameter.component == D3D_REGISTER_COMPONENT_FLOAT32 && parameter.mask == 15) floatTarget = true;
         }
@@ -926,12 +925,12 @@ std::shared_ptr<const ShaderRegexLibrary> ShaderRegexLibrary::Compile(std::share
 bool Dx11PixelReplacement::ValidFor(ID3D11Device* device, ID3D11PixelShader* original, ShaderIdentity identity,
                                     std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept
 {
-    if (!source_ || !device || device_.Get() != device || !shader_ || !original || original_.Get() != original ||
+    if (!device || device_.Get() != device || !shader_ || !original || originalAddress_ != reinterpret_cast<std::uintptr_t>(original) ||
         !plan || plan == UINT64_MAX || plan_ != plan || !lease_ || lease_ == UINT64_MAX ||
         (coverageTexture_ == InvalidId && !readCount_) || readCount_ > reads_.size() ||
-        (source_->Model() != ShaderModel::PS50 && (coverageTexture_ == InvalidId || source_->Model() != ShaderModel::PS40)) ||
+        (sourceModel_ != ShaderModel::PS50 && (coverageTexture_ == InvalidId || sourceModel_ != ShaderModel::PS40)) ||
         identity.knowledge != Knowledge::Known || identity.generation != deviceGeneration) return false;
-    const auto& captured = source_->Original();
+    const auto& captured = sourceIdentity_;
     return captured.knowledge == Knowledge::Known && captured.object == identity.object && captured.hash == identity.hash &&
         captured.generation == identity.generation && identity.object && identity.object != UINT64_MAX && identity.generation && identity.generation != UINT64_MAX;
 }
@@ -942,14 +941,14 @@ struct ShaderRegexLibrary::Prepared
     std::shared_ptr<const Dx11VertexReplacement> vertex;
     std::vector<Diagnostic> diagnostics;
 };
-PreparedPixelShader ShaderRegexLibrary::Prepare(std::shared_ptr<const ShaderSource> source, ShaderIdentity original,
+PreparedPixelShader ShaderRegexLibrary::Prepare(ShaderSourceResult source, ShaderIdentity original,
     ShaderModel model, ID3D11Device* device, ID3D11PixelShader* originalShader, std::uint64_t plan,
     std::uint64_t lease, const ShaderSource* vertexProducer) const
 {
     auto prepared = PrepareStage(std::move(source), original, model, device, originalShader, plan, lease, false, vertexProducer);
     return {std::move(prepared.link), std::move(prepared.pixel), std::move(prepared.diagnostics)};
 }
-PreparedVertexShader ShaderRegexLibrary::PrepareVertex(std::shared_ptr<const ShaderSource> source, ShaderIdentity original,
+PreparedVertexShader ShaderRegexLibrary::PrepareVertex(ShaderSourceResult source, ShaderIdentity original,
     ShaderModel model, ID3D11Device* device, ID3D11VertexShader* originalShader, std::uint64_t plan,
     std::uint64_t lease) const
 {
@@ -959,16 +958,16 @@ PreparedVertexShader ShaderRegexLibrary::PrepareVertex(std::shared_ptr<const Sha
 bool Dx11VertexReplacement::ValidFor(ID3D11Device* device, ID3D11VertexShader* original, ShaderIdentity identity,
     std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept
 {
-    if (!source_ || !device || device_.Get() != device || !shader_ || !original || original_.Get() != original ||
+    if (!device || device_.Get() != device || !shader_ || !original || originalAddress_ != reinterpret_cast<std::uintptr_t>(original) ||
         !plan || plan == UINT64_MAX || plan_ != plan || !lease_ || lease_ == UINT64_MAX || readCount_ != 1 ||
-        reads_[0].vector != 169 || reads_[0].components != 15 || source_->Model() != ShaderModel::VS50 ||
+        reads_[0].vector != 169 || reads_[0].components != 15 || sourceModel_ != ShaderModel::VS50 ||
         identity.knowledge != Knowledge::Known || identity.generation != deviceGeneration) return false;
-    const auto& captured = source_->Original();
+    const auto& captured = sourceIdentity_;
     return captured.knowledge == Knowledge::Known && captured.object == identity.object && captured.hash == identity.hash &&
         captured.generation == identity.generation && identity.object && identity.object != UINT64_MAX &&
         identity.generation && identity.generation != UINT64_MAX;
 }
-ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<const ShaderSource> source, ShaderIdentity original,
+ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(ShaderSourceResult receipt, ShaderIdentity original,
     ShaderModel model, ID3D11Device* device, ID3D11DeviceChild* originalShader, std::uint64_t planGeneration,
     std::uint64_t replacementLease, bool vertexStage, const ShaderSource* vertexProducer) const
 {
@@ -982,7 +981,10 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
     };
     const auto& plan = *impl_->plan;
     SourceLocation at;
-    const auto fail = [&](std::string error) { result.diagnostics.push_back({DiagnosticCode::Unsupported, at, std::move(error)}); };
+    const auto stageName = vertexStage ? "VS" : "PS";
+    const auto fail = [&](std::string error) {
+        result.diagnostics.push_back({DiagnosticCode::Unsupported, at, std::string(stageName) + ": " + std::move(error)});
+    };
     try
     {
         std::array<Id, GimiCachedMatches> matched{}; std::uint32_t count = 0;
@@ -995,12 +997,15 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
             auto entry = LinkShaderEntry(plan, original, model, stage);
             result.link = std::move(entry.link); result.diagnostics = std::move(entry.diagnostics); return result;
         }
-        if (!source || !(vertexStage ? model == ShaderModel::VS50 : model == ShaderModel::PS50 || model == ShaderModel::PS40) ||
-            source->Model() != model || !originalShader || !device ||
-            source->Original().object != original.object || source->Original().hash != original.hash ||
-            source->Original().generation != original.generation || !planGeneration || planGeneration == UINT64_MAX ||
-            !replacementLease || replacementLease == UINT64_MAX)
-        { fail("Required authentic stage-specific 5.0 source/lease/generation unavailable; no Pattern inferred"); return result; }
+        const auto& source = receipt.source;
+        const auto failure = CheckShaderReceipt(source.get(), original, model, vertexStage,
+            originalShader && device, planGeneration, replacementLease);
+        if (failure != ShaderReceiptFailure::None)
+        {
+            fail(std::string("Authentic shader receipt rejected: ") + ShaderReceiptFailureName(failure) +
+                "; sourceStatus=" + ShaderSourceStatusName(receipt.status) + "; no Pattern inferred");
+            return result;
+        }
         Microsoft::WRL::ComPtr<ID3D11Device> actualDevice; originalShader->GetDevice(&actualDevice);
         if (actualDevice.Get() != device) { fail("Original shader does not belong to the preparing device"); return result; }
         std::string text, error;
@@ -1136,14 +1141,16 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
             if (!dxbc::Disassemble(bytes, actual, error) || !DescribeCoverage(originalText, actual, coverage, baseline.temps, coverageTemps, actualUses, error) ||
                 !CompareInstructions(Instructions(text), Instructions(actual), "Coverage", error)) { fail(error); return result; }
             Microsoft::WRL::ComPtr<ID3D11ShaderReflection> reflection;
+            Microsoft::WRL::ComPtr<ID3D11PixelShader> originalPixel;
             auto replacement = std::make_shared<Dx11PixelReplacement>();
             if (dxbc::InspectLinkage(bytes.data(), bytes.size(), model == ShaderModel::PS40 ? 0x40u : 0x50u) != dxbc::Linkage::Static ||
                 FAILED(D3DReflect(bytes.data(), bytes.size(), IID_PPV_ARGS(&reflection))) ||
                 !MatchesShaderSignature(model, signature, *reflection.Get()) ||
-                FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&replacement->original_))) ||
+                FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&originalPixel))) ||
                 FAILED(device->CreatePixelShader(bytes.data(), bytes.size(), nullptr, &replacement->shader_)))
             { fail("Coverage predicate has no verified PS executable and stage linkage"); return result; }
-            replacement->source_ = std::move(source); replacement->device_ = device;
+            replacement->originalAddress_ = reinterpret_cast<std::uintptr_t>(originalPixel.Get()); replacement->device_ = device;
+            replacement->sourceIdentity_ = source->Original(); replacement->sourceModel_ = source->Model();
             replacement->plan_ = planGeneration; replacement->lease_ = replacementLease; replacement->coverageTexture_ = coverage;
             result.pixel = std::move(replacement); result.link = std::move(entry.link);
             return result;
@@ -1184,12 +1191,14 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
             if (vertexStage)
             {
                 auto replacement = std::make_shared<Dx11VertexReplacement>();
-                if (FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&replacement->original_))))
+                Microsoft::WRL::ComPtr<ID3D11VertexShader> originalVertex;
+                if (FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&originalVertex))))
                 { fail("Authentic original VS interface unavailable"); return result; }
                 const auto hr = device->CreateVertexShader(bytes.data(), bytes.size(), nullptr, &replacement->shader_);
                 if (FAILED(hr) || !replacement->shader_)
                 { fail("Authentic device CreateVertexShader failed HRESULT=" + std::to_string(static_cast<std::uint32_t>(hr))); return result; }
-                replacement->source_ = std::move(source); replacement->device_ = device;
+                replacement->originalAddress_ = reinterpret_cast<std::uintptr_t>(originalVertex.Get()); replacement->device_ = device;
+                replacement->sourceIdentity_ = source->Original(); replacement->sourceModel_ = source->Model();
                 replacement->plan_ = planGeneration; replacement->lease_ = replacementLease;
                 replacement->reads_ = actual.reads; replacement->readCount_ = actual.readCount;
                 replacement->addedConstantBytes_ = actual.addedConstantBytes;
@@ -1210,9 +1219,11 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
                 const auto hr = device->CreatePixelShader(bytes.data(), bytes.size(), nullptr, &replacement->shader_);
                 if (FAILED(hr) || !replacement->shader_)
                 { fail("Authentic device CreatePixelShader failed HRESULT=" + std::to_string(static_cast<std::uint32_t>(hr))); return result; }
-                replacement->source_ = std::move(source); replacement->device_ = device;
-                if (FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&replacement->original_))))
+                Microsoft::WRL::ComPtr<ID3D11PixelShader> originalPixel;
+                if (FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&originalPixel))))
                 { fail("Authentic original PS interface unavailable"); return result; }
+                replacement->originalAddress_ = reinterpret_cast<std::uintptr_t>(originalPixel.Get()); replacement->device_ = device;
+                replacement->sourceIdentity_ = source->Original(); replacement->sourceModel_ = source->Model();
                 replacement->plan_ = planGeneration; replacement->lease_ = replacementLease;
                 replacement->reads_ = actual.reads; replacement->readCount_ = actual.readCount;
                 replacement->outlineResources_ = exactOutline; replacement->diffuseResources_ = exactDiffuse;

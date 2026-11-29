@@ -3,6 +3,7 @@
 #include "MiGame.h"
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -95,6 +96,7 @@ struct Config
     std::vector<ConfigSection> sections;
     HostImport host;
     std::vector<std::filesystem::path> selectedRoots;
+    std::filesystem::path externalModsRoot;
     const std::filesystem::path* RootFor(const std::filesystem::path& file) const;
     bool IsSelectedPackage(const std::filesystem::path& origin) const;
 };
@@ -145,6 +147,8 @@ struct LoadRequest
     std::filesystem::path modsRoot;
     std::vector<std::filesystem::path> packages;
     HostGraphicsApi hostApi = HostGraphicsApi::Dx11;
+    bool externalScan = false;
+    bool bundledHost = false;
 };
 
 struct LoadResult
@@ -156,10 +160,18 @@ struct LoadResult
 
 // Load-time only. No provider, game, device, or proxy dependency.
 LoadResult LoadConfig(const LoadRequest& request);
+#ifndef F6_MI_HOST
+LoadResult LoadConfigForAssessment(const LoadRequest& request, std::map<std::string, std::size_t>& owners);
+#endif
 // Translate the persisted MI fields before either backend opens the package.
 // Returns a diagnostic on failure. The output is published only on success.
 const char* MakeSelectionLoadRequest(const runtime::Selection&, HostGraphicsApi, LoadRequest&);
-LoadResult LoadInlineRules(std::string_view name, std::string_view text);
+bool IsExternalModEntry(const std::filesystem::path& path);
+bool IsExternalModIni(const std::filesystem::path& path);
+bool IsPlainModPath(const std::filesystem::path& path);
+std::filesystem::path RelativeBelow(const std::filesystem::path& root, const std::filesystem::path& path);
+bool IsExternalModRoot(const std::filesystem::path& path);
+std::filesystem::path NormalizeModDirectory(const std::filesystem::path& directory);
 std::vector<std::filesystem::path> DiscoverHostModDirectories(const std::filesystem::path& hostRoot,
     const std::filesystem::path& modsRoot, runtime::Game game, HostGraphicsApi api);
 std::vector<std::filesystem::path> ParsePackagePaths(std::string_view value);

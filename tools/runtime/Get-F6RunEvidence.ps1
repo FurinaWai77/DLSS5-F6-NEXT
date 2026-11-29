@@ -34,6 +34,7 @@ $counts = [ordered]@{
     GenshinOwnerShownLogLines = 0; GenshinPhysicalRefusalLogLines = 0
     FgCapabilityLogLines = 0; FgConfigurationLogLines = 0
     SdkInputPresentLogLines = 0
+    StarRailRecoveryLogLines = 0
     GenshinVisibilityLogLines = 0; GenshinPresentCpuLogLines = 0
     GenshinProducerProgressLogLines = 0; GenshinProducerComparisonLogLines = 0
 }
@@ -49,6 +50,7 @@ $genshinRefusal = [Collections.Generic.List[object]]::new()
 $fgCapability = [Collections.Generic.List[object]]::new()
 $fgConfiguration = [Collections.Generic.List[object]]::new()
 $sdkInputPresent = [Collections.Generic.List[object]]::new()
+$starRailRecovery = [Collections.Generic.List[object]]::new()
 $genshinVisibility = [Collections.Generic.List[object]]::new()
 $genshinPresentCpu = [Collections.Generic.List[object]]::new()
 $genshinProducerProgress = [Collections.Generic.List[object]]::new()
@@ -235,6 +237,9 @@ try {
         if ($line.Contains('F6 SDK input Present observation:')) {
             ++$counts.SdkInputPresentLogLines; Save-Sample $sdkInputPresent $lineNumber $line
         }
+        if ($line.Contains('StarRail FG recovery:') -or $line.Contains('StarRail FG resumed after retained Off retry:')) {
+            ++$counts.StarRailRecoveryLogLines; Save-Sample $starRailRecovery $lineNumber $line
+        }
         if ($line.Contains('R846 FG visibility-boundary:')) {
             ++$counts.GenshinVisibilityLogLines; Save-Sample $genshinVisibility $lineNumber $line
         }
@@ -328,6 +333,7 @@ $result = [ordered]@{
         ZzzNgxRoute = $zzzNgx.Count; GenshinSdkClosure = $genshinSdk.Count; GenshinStreamOutput = $genshinOutput.Count
         GenshinOwnerOutput = $genshinOwner.Count; GenshinPhysicalRefusal = $genshinRefusal.Count
         FgCapability = $fgCapability.Count; FgConfiguration = $fgConfiguration.Count; SdkInputPresent = $sdkInputPresent.Count
+        StarRailRecovery = $starRailRecovery.Count
         GenshinVisibility = $genshinVisibility.Count; GenshinPresentCpu = $genshinPresentCpu.Count
         GenshinProducerProgress = $genshinProducerProgress.Count; GenshinProducerComparison = $genshinProducerComparison.Count }
     NrCadence = @($nr); FgTaggedDepth = @($fg); ZzzSourceSdk = @($zzz)
@@ -336,6 +342,7 @@ $result = [ordered]@{
     GenshinOwnerOutput = @($genshinOwner); GenshinPhysicalRefusal = @($genshinRefusal)
     FgCapability = @($fgCapability); FgConfiguration = @($fgConfiguration)
     SdkInputPresent = @($sdkInputPresent)
+    StarRailRecovery = @($starRailRecovery)
     GenshinVisibility = @($genshinVisibility); GenshinPresentCpu = @($genshinPresentCpu)
     GenshinProducerProgress = @($genshinProducerProgress); GenshinProducerComparison = @($genshinProducerComparison)
     IndependentlyVerified = @{ SelectedSr = $false; GpuObjectOwnership = $false; GeneratedPixels = $false; TemporalDetail = $false; NetPerformance = $false }

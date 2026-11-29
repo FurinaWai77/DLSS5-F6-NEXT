@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <integration/HoYoShadeIndirectSignature.h>
 #include <mods/textures/MiTextureStream.h>
 #include "D3D12_Hooks.h"
 #include <mods/zzmi/ZzmiDx12.h>
@@ -16,6 +17,7 @@
 #include <resource_tracking/GenericDepth_Dx12.h>
 #include <native/NativeLowLatency.h>
 #include <native/VkDeviceRules.h>
+#include <runtime/PrivateGraphicsScope.h>
 #include <native/VkPresentBridge.h>
 
 #include <proxies/D3D12_Proxy.h>
@@ -216,7 +218,8 @@ static thread_local bool lateInProgressSetGraphicsRootUnorderedAccessView = fals
 static std::shared_mutex rootSigParameterCountMutex;
 static ankerl::unordered_dense::map<ID3D12RootSignature*, UINT> rootSigParameterCount;
 
-static bool isUpscalerActive = false;
+static thread_local bool isUpscalerActive = false;
+static bool TrackGameBindings() noexcept { return !isUpscalerActive && !PrivateGraphics::Active(); }
 
 // Intel Atomic Extension
 struct UE_D3D12_RESOURCE_DESC
@@ -470,7 +473,7 @@ static void ApplySamplerOverrides(D3D12_STATIC_SAMPLER_DESC1& samplerDesc)
 VALIDATE_HOOK(hkSetPipelineState, PFN_SetPipelineState)
 static void hkSetPipelineState(ID3D12GraphicsCommandList* commandList, ID3D12PipelineState* pPipelineState)
 {
-    if (!lateInProgressSetPipelineState && !isUpscalerActive && commandList != nullptr && pPipelineState != nullptr)
+    if (!lateInProgressSetPipelineState && TrackGameBindings() && commandList != nullptr && pPipelineState != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(pipelineStatesMutex);
         pipelineStates.insert_or_assign(commandList, pPipelineState);
@@ -483,7 +486,7 @@ VALIDATE_HOOK(hkSetDescriptorHeaps, PFN_SetDescriptorHeaps)
 static void hkSetDescriptorHeaps(ID3D12GraphicsCommandList* commandList, UINT NumDescriptorHeaps,
                                  ID3D12DescriptorHeap* const* ppDescriptorHeaps)
 {
-    if (!lateInProgressSetDescriptorHeaps && !isUpscalerActive && commandList != nullptr)
+    if (!lateInProgressSetDescriptorHeaps && TrackGameBindings() && commandList != nullptr)
     {
         auto config = Config::Instance();
 
@@ -554,7 +557,7 @@ static void TrackCreatedRootSignature(ID3D12RootSignature* rootSignature,
 VALIDATE_HOOK(hkSetComputeRootSignature, PFN_SetComputeRootSignature)
 static void hkSetComputeRootSignature(ID3D12GraphicsCommandList* commandList, ID3D12RootSignature* pRootSignature)
 {
-    if (!lateInProgressSetComputeRootSignature && !isUpscalerActive && commandList != nullptr)
+    if (!lateInProgressSetComputeRootSignature && TrackGameBindings() && commandList != nullptr)
     {
         auto config = Config::Instance();
 
@@ -583,7 +586,7 @@ VALIDATE_HOOK(hkSetComputeRootDescriptorTable, PFN_SetComputeRootDescriptorTable
 static void hkSetComputeRootDescriptorTable(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
                                             D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
 {
-    if (!lateInProgressSetComputeRootDescriptorTable && !isUpscalerActive && commandList != nullptr &&
+    if (!lateInProgressSetComputeRootDescriptorTable && TrackGameBindings() && commandList != nullptr &&
         BaseDescriptor.ptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
@@ -603,7 +606,7 @@ VALIDATE_HOOK(hkSetComputeRoot32BitConstants, PFN_SetComputeRoot32BitConstants)
 static void hkSetComputeRoot32BitConstants(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
                                            UINT Num32BitValuesToSet, const void* pSrcData, UINT DestOffsetIn32BitValues)
 {
-    if (!lateInProgressSetComputeRoot32BitConstants && !isUpscalerActive && commandList != nullptr && pSrcData)
+    if (!lateInProgressSetComputeRoot32BitConstants && TrackGameBindings() && commandList != nullptr && pSrcData)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -626,7 +629,7 @@ VALIDATE_HOOK(hkSetComputeRoot32BitConstant, PFN_SetComputeRoot32BitConstant)
 static void hkSetComputeRoot32BitConstant(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex, UINT SrcData,
                                           UINT DestOffsetIn32BitValues)
 {
-    if (!lateInProgressSetComputeRoot32BitConstant && !isUpscalerActive && commandList != nullptr)
+    if (!lateInProgressSetComputeRoot32BitConstant && TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -646,7 +649,7 @@ VALIDATE_HOOK(hkSetComputeRootConstantBufferView, PFN_SetComputeRootConstantBuff
 static void hkSetComputeRootConstantBufferView(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
                                                D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
 {
-    if (!lateInProgressSetComputeRootConstantBufferView && !isUpscalerActive && commandList != nullptr)
+    if (!lateInProgressSetComputeRootConstantBufferView && TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -665,7 +668,7 @@ VALIDATE_HOOK(hkSetComputeRootShaderResourceView, PFN_SetComputeRootShaderResour
 static void hkSetComputeRootShaderResourceView(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
                                                D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
 {
-    if (!lateInProgressSetComputeRootShaderResourceView && !isUpscalerActive && commandList != nullptr)
+    if (!lateInProgressSetComputeRootShaderResourceView && TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -678,15 +681,13 @@ static void hkSetComputeRootShaderResourceView(ID3D12GraphicsCommandList* comman
     }
 
     s_SetComputeRootShaderResourceView.o_earlyHook(commandList, RootParameterIndex, BufferLocation);
-
-    lateInProgressSetComputeRootShaderResourceView = false;
 }
 
 VALIDATE_HOOK(hkSetComputeRootUnorderedAccessView, PFN_SetComputeRootUnorderedAccessView)
 static void hkSetComputeRootUnorderedAccessView(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
                                                 D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
 {
-    if (lateInProgressSetComputeRootUnorderedAccessView && !isUpscalerActive && commandList != nullptr)
+    if (!lateInProgressSetComputeRootUnorderedAccessView && TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -704,7 +705,7 @@ static void hkSetComputeRootUnorderedAccessView(ID3D12GraphicsCommandList* comma
 VALIDATE_HOOK(hkSetGraphicsRootSignature, PFN_SetGraphicsRootSignature)
 static void hkSetGraphicsRootSignature(ID3D12GraphicsCommandList* commandList, ID3D12RootSignature* pRootSignature)
 {
-    if (!lateInProgressSetGraphicsRootSignature && !isUpscalerActive && commandList != nullptr)
+    if (!lateInProgressSetGraphicsRootSignature && TrackGameBindings() && commandList != nullptr)
     {
         auto config = Config::Instance();
 
@@ -726,7 +727,7 @@ VALIDATE_HOOK(hkSetGraphicsRootDescriptorTable, PFN_SetGraphicsRootDescriptorTab
 static void hkSetGraphicsRootDescriptorTable(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
                                              D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
 {
-    if (!lateInProgressSetGraphicsRootDescriptorTable && !isUpscalerActive && commandList != nullptr &&
+    if (!lateInProgressSetGraphicsRootDescriptorTable && TrackGameBindings() && commandList != nullptr &&
         BaseDescriptor.ptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
@@ -747,7 +748,7 @@ static void hkSetGraphicsRoot32BitConstants(ID3D12GraphicsCommandList* commandLi
                                             UINT Num32BitValuesToSet, const void* pSrcData,
                                             UINT DestOffsetIn32BitValues)
 {
-    if (!lateInProgressSetGraphicsRoot32BitConstants && !isUpscalerActive && commandList != nullptr && pSrcData)
+    if (!lateInProgressSetGraphicsRoot32BitConstants && TrackGameBindings() && commandList != nullptr && pSrcData)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -770,7 +771,7 @@ VALIDATE_HOOK(hkSetGraphicsRoot32BitConstant, PFN_SetGraphicsRoot32BitConstant)
 static void hkSetGraphicsRoot32BitConstant(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
                                            UINT SrcData, UINT DestOffsetIn32BitValues)
 {
-    if (!lateInProgressSetGraphicsRoot32BitConstant && !isUpscalerActive && commandList != nullptr)
+    if (!lateInProgressSetGraphicsRoot32BitConstant && TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -790,7 +791,7 @@ VALIDATE_HOOK(hkSetGraphicsRootConstantBufferView, PFN_SetGraphicsRootConstantBu
 static void hkSetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
                                                 D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
 {
-    if (!lateInProgressSetGraphicsRootConstantBufferView && !isUpscalerActive && commandList != nullptr)
+    if (!lateInProgressSetGraphicsRootConstantBufferView && TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -809,7 +810,7 @@ VALIDATE_HOOK(hkSetGraphicsRootShaderResourceView, PFN_SetGraphicsRootShaderReso
 static void hkSetGraphicsRootShaderResourceView(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
                                                 D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
 {
-    if (!lateInProgressSetGraphicsRootShaderResourceView && !isUpscalerActive && commandList != nullptr)
+    if (!lateInProgressSetGraphicsRootShaderResourceView && TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -822,15 +823,13 @@ static void hkSetGraphicsRootShaderResourceView(ID3D12GraphicsCommandList* comma
     }
 
     s_SetGraphicsRootShaderResourceView.o_earlyHook(commandList, RootParameterIndex, BufferLocation);
-
-    lateInProgressSetGraphicsRootShaderResourceView = false;
 }
 
 VALIDATE_HOOK(hkSetGraphicsRootUnorderedAccessView, PFN_SetGraphicsRootUnorderedAccessView)
 static void hkSetGraphicsRootUnorderedAccessView(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
                                                  D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
 {
-    if (lateInProgressSetGraphicsRootUnorderedAccessView && !isUpscalerActive && commandList != nullptr)
+    if (!lateInProgressSetGraphicsRootUnorderedAccessView && TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -851,7 +850,7 @@ static void hkSetPipelineStateLate(ID3D12GraphicsCommandList* commandList, ID3D1
 {
     lateInProgressSetPipelineState = true;
 
-    if (!isUpscalerActive && commandList != nullptr && pPipelineState != nullptr)
+    if (TrackGameBindings() && commandList != nullptr && pPipelineState != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(pipelineStatesMutex);
         pipelineStates.insert_or_assign(commandList, pPipelineState);
@@ -868,7 +867,7 @@ static void hkSetDescriptorHeapsLate(ID3D12GraphicsCommandList* commandList, UIN
 {
     lateInProgressSetDescriptorHeaps = true;
 
-    if (!isUpscalerActive && commandList != nullptr)
+    if (TrackGameBindings() && commandList != nullptr)
     {
         auto config = Config::Instance();
 
@@ -899,7 +898,7 @@ static void hkSetComputeRootSignatureLate(ID3D12GraphicsCommandList* commandList
 {
     lateInProgressSetComputeRootSignature = true;
 
-    if (!isUpscalerActive && commandList != nullptr)
+    if (TrackGameBindings() && commandList != nullptr)
     {
         auto config = Config::Instance();
 
@@ -932,7 +931,7 @@ static void hkSetComputeRootDescriptorTableLate(ID3D12GraphicsCommandList* comma
 {
     lateInProgressSetComputeRootDescriptorTable = true;
 
-    if (!isUpscalerActive && commandList != nullptr && BaseDescriptor.ptr)
+    if (TrackGameBindings() && commandList != nullptr && BaseDescriptor.ptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
         auto& table = rootStates[commandList];
@@ -956,7 +955,7 @@ static void hkSetComputeRoot32BitConstantsLate(ID3D12GraphicsCommandList* comman
 {
     lateInProgressSetComputeRoot32BitConstants = true;
 
-    if (!isUpscalerActive && commandList != nullptr && pSrcData)
+    if (TrackGameBindings() && commandList != nullptr && pSrcData)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -983,7 +982,7 @@ static void hkSetComputeRoot32BitConstantLate(ID3D12GraphicsCommandList* command
 {
     lateInProgressSetComputeRoot32BitConstant = true;
 
-    if (!isUpscalerActive && commandList != nullptr)
+    if (TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -1007,7 +1006,7 @@ static void hkSetComputeRootConstantBufferViewLate(ID3D12GraphicsCommandList* co
 {
     lateInProgressSetComputeRootConstantBufferView = true;
 
-    if (!isUpscalerActive && commandList != nullptr)
+    if (TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -1030,7 +1029,7 @@ static void hkSetComputeRootShaderResourceViewLate(ID3D12GraphicsCommandList* co
 {
     lateInProgressSetComputeRootShaderResourceView = true;
 
-    if (!isUpscalerActive && commandList != nullptr)
+    if (TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -1053,7 +1052,7 @@ static void hkSetComputeRootUnorderedAccessViewLate(ID3D12GraphicsCommandList* c
 {
     lateInProgressSetComputeRootUnorderedAccessView = true;
 
-    if (!isUpscalerActive && commandList != nullptr)
+    if (TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -1075,7 +1074,7 @@ static void hkSetGraphicsRootSignatureLate(ID3D12GraphicsCommandList* commandLis
 {
     lateInProgressSetGraphicsRootSignature = true;
 
-    if (!isUpscalerActive && commandList != nullptr)
+    if (TrackGameBindings() && commandList != nullptr)
     {
         auto config = Config::Instance();
 
@@ -1099,7 +1098,7 @@ static void hkSetGraphicsRootDescriptorTableLate(ID3D12GraphicsCommandList* comm
 {
     lateInProgressSetGraphicsRootDescriptorTable = true;
 
-    if (!isUpscalerActive && commandList != nullptr && BaseDescriptor.ptr)
+    if (TrackGameBindings() && commandList != nullptr && BaseDescriptor.ptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -1123,7 +1122,7 @@ static void hkSetGraphicsRoot32BitConstantsLate(ID3D12GraphicsCommandList* comma
 {
     lateInProgressSetGraphicsRoot32BitConstants = true;
 
-    if (!isUpscalerActive && commandList != nullptr && pSrcData)
+    if (TrackGameBindings() && commandList != nullptr && pSrcData)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -1150,7 +1149,7 @@ static void hkSetGraphicsRoot32BitConstantLate(ID3D12GraphicsCommandList* comman
 {
     lateInProgressSetGraphicsRoot32BitConstant = true;
 
-    if (!isUpscalerActive && commandList != nullptr)
+    if (TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -1174,7 +1173,7 @@ static void hkSetGraphicsRootConstantBufferViewLate(ID3D12GraphicsCommandList* c
 {
     lateInProgressSetGraphicsRootConstantBufferView = true;
 
-    if (!isUpscalerActive && commandList != nullptr)
+    if (TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -1197,7 +1196,7 @@ static void hkSetGraphicsRootShaderResourceViewLate(ID3D12GraphicsCommandList* c
 {
     lateInProgressSetGraphicsRootShaderResourceView = true;
 
-    if (!isUpscalerActive && commandList != nullptr)
+    if (TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -1220,7 +1219,7 @@ static void hkSetGraphicsRootUnorderedAccessViewLate(ID3D12GraphicsCommandList* 
 {
     lateInProgressSetGraphicsRootUnorderedAccessView = true;
 
-    if (!isUpscalerActive && commandList != nullptr)
+    if (TrackGameBindings() && commandList != nullptr)
     {
         std::unique_lock<std::shared_mutex> lock(rootStatesMutex);
 
@@ -1651,20 +1650,9 @@ static HRESULT hkD3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Minimum
 
         if (State::Instance().gameQuirks & GameQuirk::CreateSLOnThe2ndDevice)
         {
-            static void* lastDevice = nullptr;
-
-            if (lastDevice && lastDevice != *ppDevice && StreamlineProxy::IsD3D12Inited() &&
-                StreamlineProxy::SetD3DDevice()(*ppDevice) == sl::Result::eOk)
-            {
-                auto reflexConst = sl::ReflexOptions {};
-                reflexConst.mode = sl::ReflexMode::eLowLatency;
-                reflexConst.useMarkersToOptimize = false;
-
-                auto result = StreamlineProxy::ReflexSetOptions()(reflexConst);
-                LOG_TRACE("ReflexSetOptions");
-            }
-
-            lastDevice = *ppDevice;
+            StreamlineProxy::ObserveDevice(createdDevice);
+            if (State::Instance().activeFgOutput == FGOutput::DLSSG)
+                StreamlineProxy::InitWithD3D12(createdDevice);
         }
 
         HookToDevice(createdDevice);
@@ -1806,6 +1794,11 @@ static HRESULT hkCreateDevice(ID3D12DeviceFactory* pFactory, IUnknown* pAdapter,
         }
 
         NoteMiDeviceCreation(createdDevice);
+        if (State::Instance().gameQuirks & GameQuirk::CreateSLOnThe2ndDevice) {
+            StreamlineProxy::ObserveDevice(createdDevice);
+            if (State::Instance().activeFgOutput == FGOutput::DLSSG)
+                StreamlineProxy::InitWithD3D12(createdDevice);
+        }
         HookToDevice(createdDevice);
         _d3d12Captured = true;
 
@@ -2455,6 +2448,10 @@ static void HookToDevice(ID3D12Device* InDevice)
         }
     }
 
+    if (HoYoShade::ExternalIdentity::IsZenlessProcess() &&
+        !HoYoShade::IndirectSignature::Install(realDevice ? realDevice : InDevice))
+        LOG_WARN("Failed to hook CreateCommandSignature; unmarked ExecuteIndirect remains blocked for BeforeSR");
+
     HookToCommandList(InDevice);
 
     // Observes the depth buffers for the native input producer; nothing is hooked unless [DlssNr] NativeDepthFinder is on.
@@ -2476,6 +2473,9 @@ static void HookToDevice(ID3D12Device* InDevice)
 static void UnhookDevice()
 {
     LOG_FUNC();
+
+    if (!HoYoShade::IndirectSignature::Uninstall())
+        LOG_WARN("Failed to unhook CreateCommandSignature");
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
@@ -2563,8 +2563,12 @@ bool D3D12Hooks::HookAgility(HMODULE module)
     return o_D3D12GetInterface != nullptr;
 }
 
+#include <integration/HoYoShadeExternalState.h>
 void D3D12Hooks::Unhook()
 {
+    HoYoShade::ExternalState::Unhook();
+    if (!HoYoShade::IndirectSignature::Uninstall())
+        LOG_WARN("Failed to unhook CreateCommandSignature");
     if (o_D3D12CreateDevice == nullptr)
         return;
 

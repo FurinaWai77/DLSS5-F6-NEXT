@@ -1,7 +1,11 @@
 #include "pch.h"
 #include <runtime/F6InputPolicy.h>
+#ifdef F6_HOSTED_NEO
+#include <integration/neo/HostedFrontend.h>
+#endif
 #include <runtime/ModuleLifetime.h>
 #include <runtime/AsiPluginStartup.h>
+#include <mods/MiAsiApi.h>
 #include "integration/HoYoShade.h"
 #include "dllmain.h"
 
@@ -749,6 +753,10 @@ static void CheckWorkingMode()
     // remains installation only; signed-image preparation stays on the worker.
     const auto installD3D11Factories=[](){
         d3d11Module = GetDllNameWModule(&dx11NamesW);
+#ifdef F6_HOSTED_NEO
+        if (d3d11Module && F6Neo::Requested())
+            D3D11Hooks::Hook(d3d11Module);
+#endif
         if (Config::Instance()->OverlayMenu.value_or_default() && d3d11Module != nullptr)
         {
             LOG_DEBUG("d3d11.dll already in memory");
@@ -1697,6 +1705,8 @@ DWORD WINAPI getGpuInfo(LPVOID hModuleVoid)
     startupav::SetPhase(startupav::Phase::WorkerEntry);
     startupav::Prepare(dllModule);
     AsiPluginStartup::Initialize();
+    if (gimi::runtime::GameFromExecutable(Util::ExePath().filename().wstring()) != gimi::runtime::Game::Unknown)
+        gimi::RestoreMiAuthorization();
     const unsigned hoYoStage = static_cast<unsigned>(Config::Instance()->HoYoShadeStage.value_or_default());
     const bool hoYoEnabled = HoYoShade::ResolveEnabled(Config::Instance()->HoYoShadeEnabled.ReadObserved(), hoYoStage);
     // This existing post-attach worker is outside the loader callout. Prepare

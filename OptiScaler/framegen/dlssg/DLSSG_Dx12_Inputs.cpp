@@ -1257,6 +1257,16 @@ bool DLSSG_Dx12::NativeGuidePresentToken(sl::FrameToken*& token, dlssg::NativeSo
     return true;
 }
 
+dlssg::NativeSource DLSSG_Dx12::DispatchedNativeGuideSource()
+{
+    std::lock_guard continuityLock(_inputContinuityMutex);
+    const auto source = _nativeGuideDispatch;
+    const auto use = FindNativeGuideSource(source);
+    if (!source || !use || !use->dispatched || !NativeGuideSourceCurrent(source) ||
+        !GuideTagsCurrent(static_cast<int>(source.frame % BUFFER_COUNT), source.frame)) return {};
+    return source;
+}
+
 bool DLSSG_Dx12::BeginNativeGuidePresent(const dlssg::NativeSource& source)
 {
     std::lock_guard continuityLock(_inputContinuityMutex);

@@ -116,7 +116,7 @@ foreach($case in $Cases) {
     $beforeSr=$case.StartsWith('before-sr-')
     if($beforeSr) {
         $coreHash=(Get-FileHash -LiteralPath $CorePath -Algorithm SHA256).Hash
-        if($coreHash -ne '0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7') {throw 'Float fixture requires the pinned ReShade core'}
+        if($coreHash -notin '3C981B4E0F85441AC3A3E91F8FBEC9CC0526DFC6E4F6AA83FFAE121E14BDA8D3','0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7') {throw 'Float fixture requires the pinned ReShade core'}
         $null=[IO.Directory]::CreateDirectory((Join-Path $path 'HoYoShade'))
         Add-FixtureLibrary $CorePath (Join-Path $path 'HoYoShade/ReShade64.dll')
         Copy-Item -LiteralPath (Join-Path $root 'OptiScaler/integration/tests/before-sr/ProbeFloat.fx') -Destination $path

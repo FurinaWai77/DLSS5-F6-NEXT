@@ -85,7 +85,7 @@ class MeshSession
 public:
     struct Prepared;
     ~MeshSession();
-    static std::shared_ptr<Prepared> Prepare(const gimi::LoadRequest&, bool builtIn = false);
+    static std::shared_ptr<Prepared> Prepare(const gimi::LoadRequest&);
     static std::unique_ptr<MeshSession> Create(ID3D12Device*, std::shared_ptr<Prepared>, std::string& diagnostic,
                                                const std::filesystem::path& statePath = {});
     static std::unique_ptr<MeshSession> Load(ID3D12Device*, const gimi::LoadRequest&, std::string& diagnostic,

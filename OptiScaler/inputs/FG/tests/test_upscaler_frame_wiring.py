@@ -30,7 +30,7 @@ class FrameInputWiringTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.native = function_body(read(FG_INPUTS / "Upscaler_Inputs_Dx12.cpp"),
-                                   "dlssg::NativeSource UpscalerInputsDx12::UpscaleStart(")
+                                   "UpscalerInputsDx12::UpscaleStart(")
         cls.interop = function_body(read(FG_INPUTS / "Upscaler_Inputs_Dx11wDx12.cpp"),
                                     "void UpscalerInputsDx11wDx12::UpscaleStart(")
         cls.common = read(FG_INPUTS / "UpscalerFrameParameters.h")
@@ -113,6 +113,15 @@ class FrameInputWiringTests(unittest.TestCase):
         self.assertIn("VULKAN_Dispatch()", read(PRODUCT / "inputs/FfxApi_Vk.cpp"))
         self.assertIn("void HookFSR2VkExeInputs()", read(PRODUCT / "inputs/FSR2_Vk.cpp"))
 
+    def test_interop_hudless_read_requires_a_current_colour_source(self):
+        end = function_body(read(FG_INPUTS / "Upscaler_Inputs_Dx11wDx12.cpp"),
+                            "void UpscalerInputsDx11wDx12::UpscaleEnd(")
+        for before, after in (("Reset();", "own->CurrentUpscalerColourSource()"),
+                              ("if (source)", "ReadGameHudless"),
+                              ("ReadGameHudless", "_hudlessSource=source")):
+            self.assertLess(end.index(before), end.index(after))
+        self.assertEqual(end.count("own->CurrentUpscalerColourSource()"), 1)
+
     def test_failed_selected_dx11_sr_cannot_publish_fg_guides(self):
         entry = function_body(read(PRODUCT / "inputs/NVNGX_DLSS_Dx11.cpp"),
                               "static NVSDK_NGX_Result EvaluateDx11(")
@@ -184,8 +193,12 @@ class FrameInputWiringTests(unittest.TestCase):
         menu = read(PRODUCT / "dlssnr/DlssNr_Menu.cpp")
         for retired in ("RenderGenshinManualCapture", "RenderGenshinFgGuidePreview", "GenshinDepthProvider"):
             self.assertNotIn(retired, menu)
-        for control in ("config->DlssNrRunBeforeSr = beforeSr", "config->DlssNrFinishedPicture = false", "config->DlssNrDebugView ="):
+        for control in ("config->DlssNrRunBeforeSr = beforeSr", "GameRouting::SetNrPlacement(*config, game", "config->DlssNrDebugView ="):
             self.assertIn(control, menu)
+        placement = function_body(menu, "static void RenderPlacementControl(")
+        self.assertIn('"最终画面（呈现模式）", "场景超分输出"', placement)
+        self.assertIn("ImGui::BeginDisabled(deferredActive || taaSourceOnly)", placement)
+        self.assertIn("if (placementChanged && !taaSourceOnly)", placement)
         self.assertIn("GuideDiagnosticsMenu::RenderPreviewStrip(config)", menu)
         unified = read(PRODUCT / "menu/GuideDiagnosticsMenu.cpp")
         self.assertIn("config->DlssNrGuidePreview=", unified)

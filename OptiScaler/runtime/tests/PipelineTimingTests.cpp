@@ -1,4 +1,5 @@
 #include <runtime/PipelineTiming.h>
+#include <menu/OverlayStageHistory.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,37 @@ int main()
     auto s2 = PipelineTiming::ReadStage(PipelineTiming::Stage::SrGpu);
     Check(s2.fresh && s2.samples == 2, "second valid stage sample");
     Check(std::fabs(s2.lastMs - 10.0) < 0.01 && std::fabs(s2.emaMs - 3.0) < 0.05, "EMA smooths step");
+
+    const auto outputTick = GetTickCount64();
+    Check(PipelineTiming::BridgeSrSampleDue(10, 0) && !PipelineTiming::BridgeSrSampleDue(109, 10) &&
+          PipelineTiming::BridgeSrSampleDue(110, 10), "bridge SR query issue is rate limited");
+    Check(!PipelineTiming::ReadBridgeSr(1).fresh, "legacy total is not bridge DLSS time");
+    PipelineTiming::PublishBridgeSr(1, 9.0, outputTick - 1001);
+    Check(!PipelineTiming::ReadBridgeSr(1).fresh, "late fence poll does not refresh old output");
+    PipelineTiming::PublishBridgeSr(1, 0.75, outputTick);
+    Check(!PipelineTiming::ReadBridgeSr(2).fresh, "different feature cannot borrow a measurement");
+    Check(PipelineTiming::ReadStage(PipelineTiming::Stage::SrGpu).samples == 2, "bridge timing is independent");
+    auto bridge = PipelineTiming::ReadBridgeSr(1);
+    menu::OverlayStageHistory<2> graph;
+    graph.Observe(1, bridge);
+    graph.Observe(1, bridge);
+    Check(graph.Count() == 1 && graph.At(0) == 0.75f, "two overlay renders do not invent two samples");
+    ++bridge.samples;
+    bridge.lastMs = 1.5;
+    graph.Observe(1, bridge);
+    ++bridge.samples;
+    bridge.lastMs = 2.5;
+    graph.Observe(1, bridge);
+    Check(graph.Count() == 2 && graph.At(0) == 1.5f && graph.At(1) == 2.5f, "graph wraps in sample order");
+    ++bridge.samples;
+    bridge.updatedTickMs += 1001;
+    graph.Observe(1, bridge);
+    Check(graph.Count() == 1, "new sample after a hidden overlay gap starts a fresh curve");
+    graph.Observe(1, {});
+    Check(graph.Count() == 0, "no current GPU sample means no curve");
+    PipelineTiming::PublishBridgeSr(2, 4.0, outputTick);
+    Check(PipelineTiming::ReadBridgeSr(2).emaMs == 4.0 && !PipelineTiming::ReadBridgeSr(1).fresh,
+          "new feature starts its own average");
 
     // Record CPU blocking events and verify peak retention.
     PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::BeforeSrWait, 12.5);

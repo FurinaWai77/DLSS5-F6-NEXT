@@ -689,6 +689,9 @@ private:
                 }
                 if (!call.Current()) return {};
             }
+            std::stable_sort(snapshot->uniforms.begin(), snapshot->uniforms.end(), [](const Uniform& left, const Uniform& right) {
+                return left.category < right.category;
+            });
             snapshot->definitions = Definitions(runtime, preset, call);
         }
         return call.Current() ? snapshot : nullptr;
@@ -863,12 +866,23 @@ private:
                 runtime->set_technique_state(handles[index], edit.enabled);
                 return Result::Loading;
             }
-            if (!i->enabled || (edit.direction != -1 && edit.direction != 1)) return Result::Rejected;
-            auto other = index + edit.direction;
-            while (other >= 0 && other < static_cast<ptrdiff_t>(techniques.size()) && !techniques[other].enabled)
-                other += edit.direction;
-            if (other < 0 || other >= static_cast<ptrdiff_t>(handles.size())) return Result::Rejected;
-            std::swap(handles[index], handles[other]);
+            if (!i->enabled || edit.direction == 0) return Result::Rejected;
+            const ptrdiff_t step = edit.direction > 0 ? 1 : -1;
+            auto remaining = std::abs(static_cast<int64_t>(edit.direction));
+            ptrdiff_t other = index;
+            for (ptrdiff_t cursor = index + step;
+                 cursor >= 0 && cursor < static_cast<ptrdiff_t>(techniques.size()) && remaining > 0;
+                 cursor += step)
+            {
+                if (!techniques[cursor].enabled) continue;
+                other = cursor;
+                --remaining;
+            }
+            if (other == index || remaining > 0) return Result::Rejected;
+            if (index < other)
+                std::rotate(handles.begin() + index, handles.begin() + index + 1, handles.begin() + other + 1);
+            else
+                std::rotate(handles.begin() + other, handles.begin() + index, handles.begin() + index + 1);
             runtime->reorder_techniques(handles.size(), handles.data());
             if (Selection::Watch(runtime).Read().topology != before.topology) return Result::Stale;
             std::vector<api::effect_technique> actualHandles;

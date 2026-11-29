@@ -14,6 +14,7 @@ enum DlssNrDetailReuseMode : uint32_t
     // u1 original residual/age, u2 birth RGB/current canonical far-zero Z.
     // Optional t6/u3 carry an independent filtered NR residual/mean lag.
     DlssNrDetailReuse_FeedbackResolve = 24,
+    DlssNrDetailReuse_CameraFit = 29,
     DlssNrDetailReuse_FeedbackInspect = 25, // demand-only, same inputs, u0 visualization; no u1/u2 writes
     // DX12 t3 retained scene MV, t4 scene depth, t5 optional picture MV,
     // t2 optional picture distrust -> u0 work-pixel scene MV / far-zero Z / support,

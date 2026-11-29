@@ -49,7 +49,7 @@ void Output(bool providerOutput, bool willPresent, Feature* fg, bool vulkanGame)
     // INSERT_OUTPUT_REFLEX
 }
 void Source(bool willPresent, const void* This, Feature* fg, Feature* executionOwner,
-            bool starRailF5DsScheduling = false) {
+            bool starRailF5DsScheduling = false, bool nativeZzzDlssg = false) {
     auto& state = State::Instance();
     const auto fgPacingActive = [&] { return fg && fg->IsActive(); };
     // INSERT_SOURCE_REFLEX
@@ -92,6 +92,8 @@ int main() try {
         Check(updates == 1, "six physical outputs cannot count as six source cap updates");
     }
     updates = 0;
+    Source(true, &fg, &fg, &fg, false, true);
+    Check(updates == 0, "native ZZZ defers cap until the source admission decision");
     state.swapchainInteropApi = SwapchainInteropApi::Dx11wDx12;
     Source(true, &fg, &fg, &fg, true);
     Check(updates == 0, "StarRail defers Reflex cap until final admission");

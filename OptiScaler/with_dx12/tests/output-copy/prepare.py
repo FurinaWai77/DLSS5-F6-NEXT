@@ -36,8 +36,7 @@ observation = condition(r'if \((canDeliver && sourceOutputNr[^\n]*)\)\s*\{')
 observation = observation.replace('F6PresentationProbe::observer', 'observer')
 gates = '''
 namespace BridgeDelivery {
-bool CanDeliver(bool parametersRestored, [[maybe_unused]] bool sourceOutputNr,
-                bool orderedOutput, ID3D12Resource* recordedOutput,
+bool CanDeliver(bool parametersRestored, ID3D12Resource* recordedOutput,
                 const Dx11WithDx12::OutputCopy& outputCopy) {
     return DELIVERY;
 }

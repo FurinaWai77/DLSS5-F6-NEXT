@@ -31,6 +31,7 @@ bool KeyChordDown(const std::vector<KeyButton>& chord, const std::array<bool, 25
     }
     return true;
 }
+#ifndef F6_MI_HOST
 namespace detail
 {
 static bool Starts(std::string_view s, std::string_view prefix) { return s.compare(0, prefix.size(), prefix) == 0; }
@@ -307,6 +308,31 @@ class Compiler
         if (stack.size() != 1 || !std::isfinite(stack.back())) Fail(at, "Invalid/nonfinite global initializer");
         return stack.back();
     }
+    std::filesystem::path AssetPath(const SourceLocation& source, std::string_view value)
+    {
+        namespace fs = std::filesystem;
+        const auto input = source.file.parent_path() / fs::u8path(value);
+        const auto* root = request_.config->RootFor(source.file);
+        if (!request_.config->externalModsRoot.empty() && root && request_.config->IsSelectedPackage(*root))
+        {
+            const auto path = input.lexically_normal();
+            const auto relative = RelativeBelow(*root, path);
+            if (relative.empty() || relative == ".") Fail(source, "Asset escapes its Mod package");
+            for (auto existing = path; !existing.empty(); existing = existing.parent_path())
+            {
+                std::error_code error;
+                const auto status = fs::symlink_status(existing, error);
+                if (status.type() == fs::file_type::not_found && (!error || error == std::errc::no_such_file_or_directory) &&
+                    existing != existing.root_path() && RelativeBelow(*root, existing) != ".") continue;
+                if (error || status.type() == fs::file_type::not_found) Fail(source, "Cannot verify Mod asset path");
+                if (!IsPlainModPath(existing)) Fail(source, "Asset path crosses a reparse point");
+                break;
+            }
+            return path;
+        }
+        return fs::weakly_canonical(input);
+    }
+
     Id Resource(const std::string& name, const SourceLocation& at)
     {
         if (const auto found = resources_.find(name); found != resources_.end()) return found->second;
@@ -326,7 +352,7 @@ class Compiler
                 auto value = e.value;
                 if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
                 std::replace(value.begin(), value.end(), '\\', '/');
-                spec.filename = std::filesystem::weakly_canonical(e.source.file.parent_path() / std::filesystem::u8path(value));
+                spec.filename = AssetPath(e.source, value);
                 origin = request_.config->RootFor(e.source.file);
                 if (!origin || origin->empty()) Fail(e.source, "Resource source has no admitted package root");
                 // Windows root components are case insensitive. Canonical path
@@ -1038,7 +1064,7 @@ class Compiler
                     begin = comma == value.npos ? value.size() : comma + 1;
                 }
             }
-            else if (key == "o0" && value == "set_viewport bb")
+            else if (key == "o0" && (value == "set_viewport bb" || value == "set_viewport no_view_cache bb"))
             {
                 // A real native swapchain operand, not a fabricated resource ID.
                 // The dedicated Present packet proves the owning RTV/viewport.
@@ -1124,7 +1150,7 @@ class Compiler
         auto filename = Trim(entry.value);
         if (filename.size() >= 2 && filename.front() == '"' && filename.back() == '"') filename = filename.substr(1, filename.size() - 2);
         std::replace(filename.begin(), filename.end(), '\\', '/');
-        const auto path = std::filesystem::weakly_canonical(entry.source.file.parent_path() / std::filesystem::u8path(filename));
+        const auto path = AssetPath(entry.source, filename);
         const auto* root = request_.config->RootFor(entry.source.file);
         if (!root || root->empty()) Fail(entry.source, "Shader source has no package authority");
         auto part = path.begin();
@@ -1270,7 +1296,7 @@ class Compiler
         if (path.size() >= 2 && path.front() == '"' && path.back() == '"') path = path.substr(1, path.size() - 2);
         std::replace(path.begin(), path.end(), '\\', '/');
         FormatTextSpec spec; spec.source = cs.source;
-        spec.shader = std::filesystem::weakly_canonical(cs.source.file.parent_path() / std::filesystem::u8path(path));
+        spec.shader = AssetPath(cs.source, path);
         const auto* root = request_.config->RootFor(cs.source.file);
         if (!root || root->empty()) Fail(cs.source, "Compute source has no admitted package root");
         auto a = root->begin(), b = spec.shader.begin();
@@ -1340,7 +1366,7 @@ class Compiler
             std::string path = Trim(e.value);
             if (path.size() >= 2 && path.front() == '"' && path.back() == '"') path = path.substr(1, path.size() - 2);
             std::replace(path.begin(), path.end(), static_cast<char>(92), '/');
-            const auto resolved = std::filesystem::weakly_canonical(e.source.file.parent_path() / std::filesystem::u8path(path));
+            const auto resolved = AssetPath(e.source, path);
             const auto* root = request_.config->RootFor(e.source.file);
             if (!root || root->empty()) Fail(e.source, "RenderText source has no admitted package root");
             auto a = root->begin(), b = resolved.begin();
@@ -1415,7 +1441,7 @@ class Compiler
             auto path = Trim(e.value);
             if (path.size() >= 2 && path.front() == '"' && path.back() == '"') path = path.substr(1, path.size() - 2);
             std::replace(path.begin(), path.end(), static_cast<char>(92), '/');
-            const auto resolved = std::filesystem::weakly_canonical(e.source.file.parent_path() / std::filesystem::u8path(path));
+            const auto resolved = AssetPath(e.source, path);
             const auto* root = request_.config->RootFor(e.source.file);
             if (!root || root->empty()) Fail(e.source, "DebugShaderOutput source has no admitted package root");
             auto a = root->begin(), b = resolved.begin();
@@ -1507,7 +1533,7 @@ class Compiler
         {
             const auto& entry = section.entries[0]; auto path = Trim(entry.value);
             std::replace(path.begin(), path.end(), static_cast<char>(92), '/');
-            const auto resolved = std::filesystem::weakly_canonical(entry.source.file.parent_path() / std::filesystem::u8path(path));
+            const auto resolved = AssetPath(entry.source, path);
             const auto* root = request_.config->RootFor(entry.source.file);
             if (!root || root->empty()) Fail(entry.source, "Mouse source has no admitted package root");
             auto a = root->begin(), b = resolved.begin();
@@ -2003,6 +2029,7 @@ CompileResult CompilePlan(const CompileRequest& request)
     catch (const detail::CompileFailure& e) { return {nullptr, {e.diagnostic}}; }
     catch (const std::exception& e) { return {nullptr, {{DiagnosticCode::Io, {}, e.what()}}}; }
 }
+#endif
 
 std::pair<const OverrideSpec*, std::size_t> Plan::Candidates(std::uint64_t hash, bool shader) const noexcept
 {

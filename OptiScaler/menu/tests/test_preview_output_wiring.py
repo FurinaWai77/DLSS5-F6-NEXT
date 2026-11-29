@@ -18,7 +18,8 @@ assert 'g_menuPreviewOutput.Select(GuideCapture::GetPreviewDemand(), sealedPrevi
 assert 'const bool previewDemand = hasPreview || g_menuPreviewOutput.HasImage()' in render
 assert 'frameSlot = SelectMenuFrameSlot();' in render
 assert 'SelectMenuFrameSlot(!hasPreview)' not in render
-assert render.index('g_menuPreviewOutput.Record(') < render.index('RenderWithBackbufferReceipt(')
+assert render.index('g_menuPreviewOutput.Record(') < render.index('ImGui_ImplDX12_RenderDrawDataForSlot(drawData, list, frameSlot, &uiWritten)')
+assert 'const bool written = previewDrawn || uiWritten;' in render
 assert 'if (previewReaderRecorded) g_menuPreviewReaders[frameSlot] = true' in render
 assert render.index('GuideCapture::Reset(list)') < render.index('g_menuPreviewOutput.Record(')
 assert 'GuideCapture::Executing(Queue, 1, lists)' in overlay

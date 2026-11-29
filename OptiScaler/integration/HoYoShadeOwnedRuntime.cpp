@@ -57,6 +57,7 @@ struct Entry
     ComPtr<IDXGIFactory2> factory;
     ComPtr<IDXGISwapChain1> swapchain;
     ComPtr<ID3D12Fence> fence;
+    ExternalBatch::Use external;
     // Actual factory queue/creator and each typed returned owner stay separate.
     // These receipts authorize only their own swapchain/fence, never a list,
     // resource, query birth or a creator/public-owner alias.
@@ -90,7 +91,7 @@ struct Pool
 {
     std::mutex mutex;
     std::array<Entry, Capacity> entries;
-    std::array<Owner, Capacity> owners{};
+    Owner published{};
     uint64_t nextToken = 0;
     HMODULE core = nullptr;
 };
@@ -399,6 +400,12 @@ Status CompletionStatus(Entry& e, Diagnostics* report = nullptr)
         if (report && FAILED(hr)) report->Code(CodeKind::HResult, static_cast<uint32_t>(hr));
         return Status::CompletionUnknown;
     }
+    if (e.external) {
+        const auto progress = e.external->State();
+        if (progress == ExternalBatch::Progress::Lost) return Status::CompletionUnknown;
+        if (progress == ExternalBatch::Progress::Pending) return Status::GpuPending;
+        e.external.reset();
+    }
     if (!e.fenceValue) return Status::Ready;
     if(e.context11) {
         BOOL done=FALSE;hr=e.context11->GetData(e.event11.Get(),&done,sizeof(done),D3D11_ASYNC_GETDATA_DONOTFLUSH);
@@ -604,6 +611,17 @@ Status Lease::BeginFrame(Detail* detail) noexcept
         Quarantine(*e); return report.Result(Status::CompletionUnknown);
     }
 }
+ExternalBatch::Use Lease::BeginExternal(ID3D12GraphicsCommandList* list) noexcept
+{
+    auto* e = Active(_slot, _token, _thread, _submitted);
+    if (!e || !_updated || !list || !e->headless || e->external) return {};
+    try {
+        auto use = std::make_shared<ExternalBatch::Recording>(list);
+        if (!ExternalBatch::Submissions().Arm(use)) return {};
+        e->external = std::move(use);
+        return e->external;
+    } catch (...) { return {}; }
+}
 Status Lease::Submit(Completion& completion, Detail* detail, const WarmupTrace* trace) noexcept
 {
     Diagnostics report(detail, DiagnosticOperation::Submit);
@@ -656,6 +674,7 @@ Status Lease::Submit(Completion& completion, Detail* detail, const WarmupTrace* 
         if (FAILED(signalHr))
         { report.Code(CodeKind::HResult, static_cast<uint32_t>(signalHr)); Quarantine(*e); return report.Result(Status::SignalFailed); }
         ++e->fenceValue;
+        if (e->external) e->external->Prepared(e->fence.Get(), e->fenceValue);
         ObservePayloads(*e,PayloadEvent::Submitted);
         completion.fence = e->fence;
         completion.context11=e->context11;completion.event11=e->event11;
@@ -699,26 +718,8 @@ Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acc
             std::lock_guard lock(pool.mutex);
             if (pool.core && pool.core != loadedCore) return report.Result(Status::CoreUnavailable);
             pool.core = loadedCore;
-            Owner* owner = nullptr;
-            Owner* emptyOwner = nullptr;
-            for (auto& o : pool.owners)
-            {
-                if (o.id == b.owner) owner = &o;
-                else if (!o.id && !emptyOwner) emptyOwner = &o;
-            }
-            if (!owner)
-            {
-                if (!emptyOwner) return report.Result(Status::Capacity);
-                owner = emptyOwner;
-                *owner = {b.owner, b.generation, false};
-            }
-            else if (b.generation < owner->generation || (b.generation == owner->generation && owner->retired))
+            if (pool.published.id != b.owner || pool.published.generation != b.generation || pool.published.retired)
                 return report.Result(Status::StaleGeneration);
-            else if (b.generation > owner->generation)
-            {
-                *owner = {b.owner, b.generation, false};
-                for (auto& e : pool.entries) if (e.owner == b.owner) e.retiring = true;
-            }
             report.At(DiagnosticOperation::SelectEntry);
             for (uint32_t n = 0; n < Capacity; ++n)
             {
@@ -829,8 +830,7 @@ Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acc
                     FAILED(Signal(e, 1))) { Quarantine(e); return report.Result(Status::CreateFailed); }
                 std::lock_guard lock(pool.mutex);
                 e.fenceValue = 1; e.retiring = true; e.phase = Phase::Live;
-                for (auto& owner : pool.owners)
-                    if (owner.id == e.owner && owner.generation == e.generation) owner.retired = true;
+                if (pool.published.id == e.owner && pool.published.generation == e.generation) pool.published.retired = true;
                 return report.Result(Status::CreateFailed);
             }
             report.At(DiagnosticOperation::RuntimeIdentity);
@@ -954,12 +954,21 @@ bool ObservationOwnersIdle() noexcept
         return true; // Owner generation keys contain no resources or executable pointers.
     } catch (...) { return false; }
 }
+void PublishBinding(uint64_t owner, uint64_t generation) noexcept
+{
+    auto& pool = Get();
+    std::lock_guard lock(pool.mutex);
+    if (!owner || generation <= pool.published.generation) return;
+    pool.published = {owner, generation, false};
+    for (auto& entry : pool.entries)
+        if (entry.phase != Phase::Free) entry.retiring = true;
+}
 void Retire(uint64_t owner, uint64_t generation) noexcept
 {
     auto& pool = Get();
     std::lock_guard lock(pool.mutex);
-    for (auto& o : pool.owners)
-        if ((!owner || o.id == owner) && (!generation || o.generation == generation)) o.retired = true;
+    if ((!owner || pool.published.id == owner) && (!generation || pool.published.generation == generation))
+        pool.published.retired = true;
     for (auto& e : pool.entries)
         if (e.phase != Phase::Free && (!owner || e.owner == owner) && (!generation || e.generation == generation)) e.retiring = true;
 }
@@ -1006,7 +1015,7 @@ Collection TryCollect() noexcept
                     // final release from use_count or discard its SDK device.
                     e.phase = Phase::Live; ++result.pending; result.resourceOwners += remainingOwners; continue;
                 }
-                if (GetCurrentThreadId() != e.windowThread)
+                if ((!e.headless || e.window || e.context11) && GetCurrentThreadId() != e.windowThread)
                 { e.phase = Phase::Live; ++result.wrongThread; continue; }
             }
             PrivateGraphics::Scope privateGraphics;

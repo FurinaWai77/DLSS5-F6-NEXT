@@ -255,6 +255,18 @@ $cleared=ResourceAlias === null
         const auto prepared = Prepare(state, query.Queries());
         Check(static_cast<bool>(prepared) && query.metadataReads == 1 && query.reads == 0 && query.filters == 1,
               "Filter uses authenticated metadata binding when the normal content lease is unavailable");
+        state.Discard();
+        auto checked = query.Queries();
+        checked.readCheckBinding = [](void*, gimi::Target, gimi::Binding&, bool& noCandidates) noexcept {
+            noCandidates = true;
+            return true;
+        };
+        const auto exact = Compile(root / "bound-unmatched-filter",
+            "[Constants]\nglobal $v=0\n[CommandListEntry]\n$v=ps-t0 !== null\n");
+        gimi::CommandState unmatched(exact);
+        Check(static_cast<bool>(Prepare(unmatched, checked)), "prepare bound unmatched predicate");
+        unmatched.Accept();
+        Check(Value(unmatched, "$v") == 1 && query.filters == 1, "bound no-candidate is positive zero, distinct from empty");
     }
 }
 
@@ -1172,6 +1184,13 @@ void BackbufferDeclarations(const std::filesystem::path& root)
     refuse(entry + declarations + "draw=4,0\n" + bind, "command order");
     refuse(entry + declarations + bind + "draw=0,0\n", "draw range");
     refuse(entry + declarations + bind + "draw=4,0\n[TextureOverrideScene]\nhash=12345678\nrun=CustomShaderPanel\n", "scene draw");
+
+    const auto uncached = Compile(directory,
+        "[Present]\nrun=CommandListViewport\n[CommandListViewport]\n"
+        "run=BuiltInCommandListUnbindAllRenderTargets\no0=set_viewport no_view_cache bb\n", "present");
+    const auto& viewport = uncached->Programs()[Program(*uncached, "commandlistviewport")].commands[0].back();
+    Check(viewport.op == gimi::CommandOp::BackbufferViewport && viewport.destination == gimi::Target{gimi::TargetKind::RenderTarget, 0},
+          "No-view-cache swaps bind the same fresh native backbuffer viewport");
 }
 
 void Diagnostics(const std::filesystem::path& root)

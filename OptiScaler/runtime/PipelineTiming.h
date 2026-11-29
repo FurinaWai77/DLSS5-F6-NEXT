@@ -125,6 +125,9 @@ struct Hub
 {
     std::array<AtomicStage, StageCount> stages{};
     std::array<AtomicBlock, BlockSourceCount> blocks{};
+    std::atomic_flag bridgeSrBusy = ATOMIC_FLAG_INIT;
+    uint64_t bridgeSrOwner = 0;
+    StageSample bridgeSr {};
 };
 
 inline Hub& Instance() noexcept
@@ -140,6 +143,41 @@ inline uint64_t MsToMicros(double ms) noexcept
     return static_cast<uint64_t>(clamped * 1000.0 + 0.5);
 }
 } // namespace detail
+
+inline constexpr uint64_t BridgeSrFreshnessMs = 1000;
+
+constexpr bool BridgeSrSampleDue(uint64_t now, uint64_t lastAttempt) noexcept
+{
+    return now && (!lastAttempt || now < lastAttempt || now - lastAttempt >= 100);
+}
+
+inline void PublishBridgeSr(uint64_t owner, double ms, uint64_t outputTick) noexcept
+{
+    const auto now = GetTickCount64();
+    if (!owner || !std::isfinite(ms) || ms <= 0.0 || ms > 5000.0 || !outputTick ||
+        now < outputTick || now - outputTick > BridgeSrFreshnessMs) return;
+    auto& hub = detail::Instance();
+    if (hub.bridgeSrBusy.test_and_set(std::memory_order_acquire)) return;
+    auto& sample = hub.bridgeSr;
+    if (hub.bridgeSrOwner != owner || outputTick >= sample.updatedTickMs)
+    {
+        const bool continuous = hub.bridgeSrOwner == owner && outputTick - sample.updatedTickMs <= BridgeSrFreshnessMs;
+        sample = {ms, continuous ? (sample.emaMs * 7 + ms) / 8 : ms, sample.samples + 1, outputTick, true};
+        hub.bridgeSrOwner = owner;
+    }
+    hub.bridgeSrBusy.clear(std::memory_order_release);
+}
+
+inline StageSample ReadBridgeSr(uint64_t owner) noexcept
+{
+    auto& hub = detail::Instance();
+    if (!owner || hub.bridgeSrBusy.test_and_set(std::memory_order_acquire)) return {};
+    auto sample = owner == hub.bridgeSrOwner ? hub.bridgeSr : StageSample{};
+    hub.bridgeSrBusy.clear(std::memory_order_release);
+    const auto now = GetTickCount64();
+    if (now < sample.updatedTickMs || now - sample.updatedTickMs > BridgeSrFreshnessMs) return {};
+    return sample;
+}
 
 inline void PublishStage(Stage stage, double ms) noexcept
 {
@@ -212,6 +250,8 @@ inline BlockSample ReadBlock(BlockSource source, uint64_t freshnessWindowMs = 50
 inline void ResetForTest() noexcept
 {
     auto& hub = detail::Instance();
+    hub.bridgeSrOwner = 0;
+    hub.bridgeSr = {};
     for (auto& s : hub.stages)
     {
         s.lastUs.store(0, std::memory_order_relaxed);

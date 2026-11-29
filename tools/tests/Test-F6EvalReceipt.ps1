@@ -9,6 +9,8 @@ param(
     [string]$CorePath = 'D:/APPS/test/TEST/HoYoShadeHub_Portable_1.4.5.0_x64_Full/HoYoShade/ReShade64.dll',
     [string]$NeoRoot,
     [string]$NeoArtifact,
+    [switch]$HostedNeo,
+    [switch]$NeoCpuBench,
     [switch]$IsolateManagedConfig,
     [switch]$DllRelativeHoYoShade,
     [switch]$LauncherHoYoShade,
@@ -19,6 +21,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $testPackagedCas = [bool]$ExtractedHoYoShadeBundle
+if ($HostedNeo -or $NeoCpuBench) { $IsolateManagedConfig = $true }
 if ($testPackagedCas) {
     if ($Artifact -or $IsolateManagedConfig -or $PSBoundParameters.ContainsKey('Cases')) {
         throw 'The extracted bundle supplies its own DLL, configuration and CAS case'
@@ -71,6 +74,10 @@ $source = Join-Path $hostSnapshot 'OptiScaler/inputs/tests/F6EvalReceiptHost.cpp
 $sdk = Join-Path $root 'external/nvngx_dlss_sdk'
 $compileLog = Join-Path $runRoot 'compile.log'
 $realNeo = @($Cases | Where-Object { $_.StartsWith('before-sr-neo-') }).Count -ne 0
+if ($HostedNeo -and ($NeoArtifact -or !$realNeo -or $LauncherHoYoShade -or $DllRelativeHoYoShade -or @($Cases | Where-Object { !$_.StartsWith('before-sr-neo-') }).Count)) {
+    throw 'Hosted Neo requires only Neo cases, fixture-local configuration and no external bridge DLL'
+}
+if ($NeoCpuBench -and ($Cases.Count -ne 1 -or $Cases[0] -ne 'before-sr-neo-unknown')) { throw 'CPU bench requires only before-sr-neo-unknown' }
 $needsCaller = @($Cases | Where-Object { $_.StartsWith('before-sr-caller-') }).Count -ne 0
 $callerDll = Join-Path $binaryRoot 'NeoBeforeSrCallerFixture.dll'
 if ($realNeo -or $needsCaller) {
@@ -103,9 +110,13 @@ if ($realNeo -or $needsCaller) {
 }
 $neoCompile = ''
 if ($realNeo) {
-    if (!$NeoArtifact) { throw 'Actual Neo case requires -NeoArtifact' }
-    Copy-Item -LiteralPath $NeoArtifact -Destination (Join-Path $binaryRoot 'Dx11FsrBridge.dll')
+    if (!$HostedNeo) {
+        if (!$NeoArtifact) { throw 'Actual Neo case requires -NeoArtifact' }
+        Copy-Item -LiteralPath $NeoArtifact -Destination (Join-Path $binaryRoot 'Dx11FsrBridge.dll')
+    }
     $neoCompile = '/DF6_NEO_BEFORE_SR_HOST /I"' + $neoSnapshot + '" /external:I"' + (Join-Path $root 'OptiScaler') + '" /external:W0'
+    if ($HostedNeo) { $neoCompile += ' /DF6_HOSTED_NEO_FIXTURE' }
+    if ($NeoCpuBench) { $neoCompile += ' /DF6_NEO_CPU_BENCH' }
 }
 $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /utf-8 /std:c++20 /EHsc /W4 /WX /Od {5} /I"{1}" /Fe:"{2}" /Fo:"{3}/" "{4}" /link d3d11.lib d3dcompiler.lib user32.lib dxgi.lib' -f $DevCmd,$sdk,$exe,$runRoot,$source,$neoCompile
 & cmd.exe /d /s /c $command *> $compileLog
@@ -192,7 +203,7 @@ foreach ($case in $Cases)
         [IO.File]::WriteAllText($defaultPreset, "Techniques=ContrastAdaptiveSharpen@CAS.fx`n")
     } elseif ($expectsAdmission -or $managedFixture) {
         $coreHash = (Get-FileHash -LiteralPath $CorePath -Algorithm SHA256).Hash
-        if ($coreHash -ne '0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7') {
+        if ($coreHash -notin '3C981B4E0F85441AC3A3E91F8FBEC9CC0526DFC6E4F6AA83FFAE121E14BDA8D3','0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7') {
             throw 'Typeless receipt host requires the pinned ReShade core'
         }
         $null = [IO.Directory]::CreateDirectory($bundleDir)
@@ -269,6 +280,7 @@ foreach ($case in $Cases)
         default { 'Enabled=false' }
     }
     $stage = if ($case -eq 'before-sr-other') { 2 } else { 1 }
+    $benchObservation = if ($NeoCpuBench) { 'NativeDepthFinder=true' } else { '' }
     # Only this disposable host's settings. No installed profile is read or
     # changed; all feature DLL lookup paths remain within this fixture.
     $ini = @"
@@ -278,6 +290,7 @@ Dx11Upscaler=$backend
 Enabled=false
 [DlssNr]
 Enabled=false
+$benchObservation
 [HoYoShade]
 $enabledLine
 Stage=$stage
@@ -307,14 +320,15 @@ LogFileName=$path/OptiScaler.log
         $null = New-Item -ItemType HardLink -Path (Join-Path $path 'NeoBeforeSrCallerFixture.dll') -Target $callerDll
         $hostArguments += 'NeoBeforeSrCallerFixture.dll'
     }
-    if ($neoFixture) {
+    if ($neoFixture -and !$HostedNeo) {
         $null = New-Item -ItemType HardLink -Path (Join-Path $path 'Dx11FsrBridge.dll') -Target (Join-Path $binaryRoot 'Dx11FsrBridge.dll')
     }
     if ($IncludeShutdown) { $hostArguments += 'shutdown' }
     $selectionBefore = if ($managedFixture) { Get-FixtureSelection $configRoot $configName $presetName } else { $null }
     $caseExe = $exe
     if ($managedFixture) {
-        $caseExe = if ($DllRelativeHoYoShade -or $LauncherHoYoShade) { Join-Path $path ('F6PortableFixture-' + [Guid]::NewGuid().ToString('N') + '.exe') }
+        $caseExe = if ($HostedNeo -or $NeoCpuBench) { Join-Path $path 'YuanShen.exe' }
+            elseif ($DllRelativeHoYoShade -or $LauncherHoYoShade) { Join-Path $path ('F6PortableFixture-' + [Guid]::NewGuid().ToString('N') + '.exe') }
             else { Join-Path $path 'F6EvalReceiptHost.exe' }
         Copy-Item -LiteralPath $exe -Destination $caseExe
     }
@@ -406,10 +420,25 @@ LogFileName=$path/OptiScaler.log
             }
             $rejection = @(Select-String -LiteralPath $logPath -Pattern ('HoYoShade BeforeSR input .*input_query=' + $reason + ' .*sdr=false ') | ForEach-Object Line)
             $executed = Select-String -LiteralPath $logPath -Pattern 'HoYoShade stage owned render submitted .*effects_executed=true' -Quiet
-            $passed = $passed -and $rejection.Count -eq 6 -and !$executed
+            $expectedReports = if ($NeoCpuBench) { 8 } else { 6 }
+            $passed = $passed -and $rejection.Count -eq $expectedReports -and !$executed
         } else { $passed = $false }
     }
     $transitionEvidence = $null
+    $acceptedBench = @()
+    if ($NeoCpuBench) {
+        $receipts = @(Select-String -LiteralPath (Join-Path $path 'OptiScaler.log') -Pattern 'F6 evaluate receipt v1 request=(\d+) handle=(\S+) .*provider_frame=(\d+) status=2 result=1\s*$' |
+            ForEach-Object { $_.Matches[0] })
+        $passed = $passed -and $receipts.Count -eq 46
+        for ($index = 6; $index -lt $receipts.Count; ++$index) {
+            $groups = $receipts[$index].Groups
+            $passed = $passed -and [int]$groups[1].Value -eq ($index+1) -and $groups[2].Value -eq $receipts[5].Groups[2].Value -and [int]$groups[3].Value -eq ($index-3)
+        }
+        $acceptedBench = @([regex]::Matches($stdout, '(?m)^neo accepted: round=(\d+) cpu_us=([\d.]+) dx11_queue_us=([\d.]+) pixel=\w+ current=1\r?$') | ForEach-Object {
+            [pscustomobject]@{ Round=[int]$_.Groups[1].Value; CpuUs=[double]$_.Groups[2].Value; Dx11QueueUs=[double]$_.Groups[3].Value }
+        })
+        $passed = $passed -and $acceptedBench.Count -eq 32
+    }
     if ($transitionMxao) {
         $log = [IO.File]::ReadAllText((Join-Path $path 'OptiScaler.log'))
         $ownedGenerations = @([regex]::Matches($log, 'HoYoShade runtime observed generation=(\d+)') |
@@ -458,7 +487,10 @@ LogFileName=$path/OptiScaler.log
         VendorShutdownExercised=([bool]$IncludeShutdown -or $case -eq 'legacy-shutdown')
         ArtifactSHA256=(Get-FileHash -LiteralPath $modulePath).Hash
         CallerSHA256=$(if ($callerFixture) { (Get-FileHash -LiteralPath $callerDll).Hash } else { $null })
-        NeoSHA256=$(if ($neoFixture) { (Get-FileHash -LiteralPath (Join-Path $path 'Dx11FsrBridge.dll')).Hash } else { $null })
+        HostedNeo=[bool]$HostedNeo
+        NeoCpuBench=[bool]$NeoCpuBench
+        AcceptedBench=$acceptedBench
+        NeoSHA256=$(if ($neoFixture -and !$HostedNeo) { (Get-FileHash -LiteralPath (Join-Path $path 'Dx11FsrBridge.dll')).Hash } else { $null })
         RejectionEvidence=$rejection
         RuntimeSHA256=(Get-FileHash -LiteralPath (Join-Path $path 'nvngx_dlss.dll')).Hash
         IniSHA256=(Get-FileHash -LiteralPath (Join-Path $moduleDir 'OptiScaler.ini')).Hash

@@ -40,7 +40,8 @@ assert "snapshot.source=sourceFrame" in observe
 assert "snapshot.source=_frameCount" not in source
 assert "nativeSource.sdkFrame : static_cast<uint32_t>(sourceFrame)" in source
 assert "GetLastPreparedUpscalerFrameId(),colour" in dx11
-assert "const auto source=feature->FrameCount()" in dx12
+assert "UpscaleStart(InCmdList, InParameters, feature, feature->FrameCount())" in ngx
+assert re.search(r"ObserveUpscalerGuideSource\([^;]*sourceFrame>0\?static_cast<UINT64>\(sourceFrame\):0\)", dx12)
 assert "snapshot.configuration=_guideObservationConfiguration" in observe
 assert "owner==_guideObservationOwner" in observe
 assert "featureId!=_guideObservationFeature" in observe
@@ -104,8 +105,8 @@ for forbidden in ("GuideCapture::", "std::thread", "std::async", "detach(", "IsN
 # its serialized Detours current-thread update; do not invent a bool/HRESULT.
 tracking_header = (ROOT / "resource_tracking/ResTrack_dx12.h").read_text(encoding="utf-8-sig")
 tracking_source = (ROOT / "resource_tracking/ResTrack_dx12.cpp").read_text(encoding="utf-8-sig")
-assert "static void HookLateNrQueue(ID3D12Device* device);" in tracking_header
-installer = tracking_source[tracking_source.index("void ResTrack_Dx12::HookLateNrQueue("):
+assert "static bool HookLateNrQueue(ID3D12Device* device);" in tracking_header
+installer = tracking_source[tracking_source.index("bool ResTrack_Dx12::HookLateNrQueue("):
                             tracking_source.index("void ResTrack_Dx12::HookDevice(")]
 assert "std::lock_guard<std::mutex> lock(hookMutex);" in installer
 assert "HookToQueue(device);" in installer
@@ -161,13 +162,13 @@ assert execute < ui_submit.index("_uiCommandListResetted[index]=false") < signal
 
 # Real successful Evaluate precedes every explicit HUDless capture. The same
 # immutable source is held across Evaluate, and failure leaves no candidate.
-evaluate = ngx.index("evalSuccess = feature->Evaluate(InCmdList, InParameters)")
-complete = ngx.index("fg->CompleteNativeGuideSource(InCmdList,fgSource,actualOutput,evalSuccess)")
-end = ngx.index("UpscalerInputsDx12::UpscaleEnd(InCmdList, InParameters, feature,evalSuccess,colourSource,actualOutput)")
-assert ngx.index("const auto colourSource=") < evaluate < complete < end
-assert "if (!succeeded) return" in dx12
+evaluate = ngx.index("evalSuccess = feature->Evaluate(InCmdList, InParameters, &recordedOutput)")
+end = ngx.index("UpscalerInputsDx12::UpscaleEnd(InCmdList, InParameters, feature, recordedOutput, fgInputs)")
+assert ngx.index("const auto fgInputs = UpscalerInputsDx12::UpscaleStart") < evaluate < ngx.index("if (!evalSuccess) recordedOutput = nullptr;", evaluate) < end
+complete = dx12.index("own->CompleteNativeGuideSource(InCmdList, inputs.nativeSource, recordedOutput, recordedOutput != nullptr)")
+assert dx12.index("fg != inputs.owner") < complete < dx12.index("if (!recordedOutput", complete)
 assert "Hudfix_Dx12::UpscaleEnd();" in dx12
-assert "own->CaptureUpscalerHudless(colourSource,InCmdList,evaluatedOutput" in dx12
+assert "own->CaptureUpscalerHudless(inputs.colourSource,InCmdList,recordedOutput" in dx12
 assert "uintptr_t evaluatedOutput=0" in dx11
 assert "const dlssg::colour::Source key" in header
 assert "const GuideDiagnostics::Snapshot snapshot" in header

@@ -1,15 +1,14 @@
 #include <pch.h>
 
 #include <functional>
-#include <atomic>
 #include <array>
 #include <vector>
 
 #include "IFeature_Dx12.h"
 #include "State.h"
 #include <resource_tracking/GenericDepth_Dx12.h>
-#include <integration/HoYoShade.h>
-#include <native/VirtualUpscalerDriver.h>
+#include <runtime/GameIdentity.h>
+#include <dlssnr/DlssNrFeature_Dx12.h>
 
 
 
@@ -32,6 +31,8 @@ bool IFeature_Dx12::Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCo
                          NVSDK_NGX_Parameter* InParameters)
 {
     Device = InDevice;
+    static const bool genshin = GameRouting::IsGenshinExecutable(Util::ExePath().native());
+    externalSrTiming = !bridgeOwned && genshin && GetUpscalerType() == Upscaler::DLSS;
 
     auto result = InitInternal(InCommandList, InParameters);
 
@@ -70,6 +71,21 @@ bool IFeature_Dx12::EvaluateForRecordingSlot(ID3D12GraphicsCommandList* InComman
     return EvaluateWithContext(InCommandList, InParameters, context);
 }
 
+bool IFeature_Dx12::EvaluateForBridgeSrTiming(ID3D12GraphicsCommandList* commandList, NVSDK_NGX_Parameter* parameters,
+                                             ID3D12Resource** recordedOutput, OutputPolicy policy,
+                                             BridgeSrRecording& timing)
+{
+    timing.resolved = false;
+    const EvaluateContext context { this, commandList, std::nullopt, false, recordedOutput, policy, &timing };
+    return EvaluateWithContext(commandList, parameters, context);
+}
+
+std::optional<double> IFeature_Dx12::ReadBridgeSrTime(UINT slot, UINT64 completedFence, UINT64 targetFence, UINT64 frequency)
+{
+    return UpscalerTime ? UpscalerTime->ReadCompletedRecordingSlot(slot, completedFence, targetFence, frequency)
+                        : std::nullopt;
+}
+
 bool IFeature_Dx12::CanIsolateRecordingResources() const
 {
     // DLSS records directly into the supplied list; it does not use Bias or
@@ -103,18 +119,6 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
                   RCAS_Dx12::RecordingSlotCount == Magnifier_Dx12::RecordingSlotCount &&
                   RCAS_Dx12::RecordingSlotCount == GpuTime_Dx12::RecordingSlotCount);
     const std::optional<UINT> passSlot = context.isolatePassResources ? context.recordingSlot : std::nullopt;
-
-    // Bare NGX Evaluate supplies a recording list, not permission to submit
-    // it. The bridge's explicit recording slot and NativeProducer's virtual
-    // consumer have their own real owner seams. Leave all other recordings
-    // unsupported for BeforeSR; never insert an immediate input read here.
-    if (HoYoShade::Selected(HoYoShade::Stage::BeforeSr) &&
-        !context.recordingSlot && !native::IsVirtualUpscalerFeature(this))
-    {
-        static std::atomic<bool> reported{false};
-        if (!reported.exchange(true, std::memory_order_relaxed))
-            LOG_WARN("HoYoShade BeforeSR unsupported: external DX12 Evaluate recording has no producer submit authority; selected SR continues");
-    }
 
     // The depth finder only runs while the game is not calling an upscaler.
     GenericDepthDx12::NoteUpscalerCall();
@@ -355,11 +359,30 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
             return false;
     }
 
-    UpscalerTime->Start(InCommandList, context.recordingSlot);
+    uint64_t srGeneration = 0;
+    const auto bridgeSlot = context.bridgeSr ? context.bridgeSr->slot : std::nullopt;
+    bool bridgeTimingStarted = false;
+    if (externalSrTiming)
+        srGeneration = DlssNr::BeginExternalSrTiming(Device, InCommandList);
+    else if (!context.bridgeSr)
+        UpscalerTime->Start(InCommandList, context.recordingSlot);
+    else if (bridgeSlot && UpscalerTime)
+        bridgeTimingStarted = UpscalerTime->StartRecordingSlot(InCommandList, *bridgeSlot);
 
     const auto evaluation = EvaluateInternal(InCommandList, InParameters);
 
-    UpscalerTime->End(InCommandList);
+    if (externalSrTiming)
+    {
+        if (evaluation != FeatureEvaluation::Failed && evaluation != FeatureEvaluation::NoOutput)
+            DlssNr::EndExternalSrTiming(InCommandList, srGeneration);
+    }
+    else if (!context.bridgeSr)
+        UpscalerTime->End(InCommandList);
+    else if (bridgeTimingStarted && evaluation == FeatureEvaluation::OutputRecorded)
+    {
+        UpscalerTime->EndRecordingSlot(InCommandList, *bridgeSlot);
+        context.bridgeSr->resolved = true;
+    }
 
     if (evaluation == FeatureEvaluation::Failed)
         return false;
@@ -425,6 +448,7 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
 
 std::optional<double> IFeature_Dx12::ReadUpscalerTime(void* commandQueueVoid)
 {
+    if (externalSrTiming) return std::nullopt;
     ID3D12CommandQueue* commandQueue = (ID3D12CommandQueue*) commandQueueVoid;
 
     lastUpscalerTime = UpscalerTime->ReadGpuTime(commandQueue);
@@ -439,6 +463,7 @@ void IFeature_Dx12::ReadDetailedGpuTimes(void* commandQueueVoid, std::vector<Det
     ID3D12CommandQueue* commandQueue = (ID3D12CommandQueue*) commandQueueVoid;
 
     detailedGpuTimes.clear();
+    if (externalSrTiming) return;
 
     // Do not call ReadGpuTime twice for shaders
     if (lastUpscalerTime)

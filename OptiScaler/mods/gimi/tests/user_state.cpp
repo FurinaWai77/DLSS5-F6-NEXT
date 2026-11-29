@@ -85,6 +85,11 @@ int main(int argc, char** argv)
         std::vector<gimi::runtime::Selection> recent;
         std::string selectionError;
         Check(gimi::LoadSelections(recentPath, recent, selectionError) && recent.empty(), "Missing history keeps the startup defaults");
+        Write(recentPath, "[MI]\nVersion=1\nCount=2\n[Selection0]\nEnabled=true\nIni=f6-builtin:zzz/phoenix-body-d\n"
+                          "[Selection1]\nEnabled=true\nIni=D:/Mods/Outfit/Outfit.ini\n");
+        Check(gimi::LoadSelections(recentPath, recent, selectionError) && recent.size() == 1 &&
+              recent.front().ini == "D:/Mods/Outfit/Outfit.ini", "Retired embedded package cannot shadow an external selection");
+        std::filesystem::remove(recentPath);
         gimi::runtime::Selection original{true, "D:/Mods/\xe6\xb2\x83\xe9\x9b\x85\xe5\xa6\xae\xe8\x8e\x8e", "", "ib", "D:/Core/library.ini",
             "D:/Core/import.ini", {}, "D:/Core", "D:/Core/d3dx.ini", "D:/Mods"};
         auto probe = original;

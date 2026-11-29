@@ -76,9 +76,10 @@ void GeometryShaderCreated(ID3D11Device*, ID3D11GeometryShader*, const void*, SI
 // Public context hook owner must publish complete actual SO setter, every Draw
 // kind, ClearState and opaque/deferred coverage before SO execution is admitted.
 void StreamOutputCoverage(ID3D11Device*, ID3D11DeviceContext*, bool) noexcept;
+void PhysicalTailWriteCoverage(ID3D11Device*, ID3D11DeviceContext*, bool) noexcept;
 void StreamOutputTargets(ID3D11DeviceContext*, UINT, ID3D11Buffer* const*, const UINT*) noexcept;
-void StreamOutputDrawn(ID3D11DeviceContext*, UINT count, UINT instances = 1) noexcept;
-void StreamOutputUnknownDraw(ID3D11DeviceContext*) noexcept;
+void StreamOutputDrawn(ID3D11DeviceContext*, UINT count, UINT instances, const char* api) noexcept;
+void StreamOutputUnknownDraw(ID3D11DeviceContext*, const char* api) noexcept;
 void StreamOutputCleared(ID3D11DeviceContext*) noexcept;
 void TextureCreated(ID3D11Device*, ID3D11Texture2D*, const D3D11_TEXTURE2D_DESC*,
                     const D3D11_SUBRESOURCE_DATA*) noexcept;
@@ -138,8 +139,7 @@ void OpaqueBoundary(ID3D11DeviceContext*, CaptureLoss boundary) noexcept;
 class RasterReturnScope final
 {
     ID3D11DeviceContext* context_ = nullptr;
-    std::uint64_t ticket_ = 0, generation_ = 0;
-    unsigned routeSlot_ = 0;
+    std::uint64_t ticket_ = 0;
 public:
     explicit RasterReturnScope(ID3D11DeviceContext* c) noexcept : context_(c) {}
     ~RasterReturnScope();
@@ -155,6 +155,8 @@ bool TryDrawIndexed(ID3D11DeviceContext*, UINT, UINT, INT, Dx11OriginalDrawIndex
 bool TryDrawIndexedInstanced(ID3D11DeviceContext*, UINT count, UINT instances, UINT first, INT base,
                             UINT firstInstance, Dx11OriginalDrawIndexedInstanced, RasterReturnScope* = nullptr) noexcept;
 bool TryDraw(ID3D11DeviceContext*, UINT vertexCount, UINT firstVertex, Dx11OriginalDraw original, RasterReturnScope* = nullptr) noexcept;
+bool TryDrawInstancedStream(ID3D11DeviceContext*, UINT count, UINT instances, UINT first, UINT firstInstance,
+                            Dx11SubmitInstancedStream) noexcept;
 using Dx11OriginalDispatch = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT);
 bool TryDispatch(ID3D11DeviceContext*, UINT, UINT, UINT, Dx11OriginalDispatch) noexcept;
 void DispatchWrites(ID3D11DeviceContext*) noexcept;

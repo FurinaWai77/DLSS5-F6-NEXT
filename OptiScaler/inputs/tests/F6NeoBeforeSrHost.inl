@@ -62,6 +62,92 @@ bool ObservedInF6Log(std::string_view marker)
 
 #include "F6NeoMxaoHost.inl"
 
+#ifdef F6_NEO_CPU_BENCH
+template<class Publish, class CheckOwner>
+void BenchmarkAccepted(ID3D11Device& device, ID3D11DeviceContext& context, IDXGISwapChain1& presentation,
+    const CaptureTextures& textures, const Publish& publish, const CheckOwner& checkOwner, LONGLONG qpcFrequency)
+{
+    constexpr UINT size = 512;
+    const auto& source = textures.textures.front();
+    D3D11_TEXTURE2D_DESC desc {};
+    source->GetDesc(&desc);
+    Check(desc.Width == size && desc.Height == size && desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        "benchmark uses last steady SR input generation");
+    std::array<ComPtr<ID3D11ShaderResourceView>, 7> views;
+    std::array<ID3D11ShaderResourceView*, 7> inputs {};
+    D3D11_SHADER_RESOURCE_VIEW_DESC colorView {};
+    colorView.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    colorView.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    colorView.Texture2D.MipLevels = 1;
+    for (size_t slot = 0; slot < inputs.size(); ++slot) {
+        Hr(device.CreateShaderResourceView(textures.textures[slot].Get(), slot ? nullptr : &colorView, &views[slot]),
+            "create benchmark input view");
+        inputs[slot] = views[slot].Get();
+    }
+    std::array<ComPtr<ID3D11RenderTargetView>, 2> targets;
+    for (size_t slot = 0; slot < targets.size(); ++slot)
+        Hr(device.CreateRenderTargetView(textures.textures[slot+7].Get(), nullptr, &targets[slot]), "create benchmark target");
+    ID3D11RenderTargetView* outputs[] {targets[0].Get(), targets[1].Get()};
+    std::array<std::uint8_t, neo::graphics::k_min_fsr_constants> zeros {};
+    D3D11_BUFFER_DESC constantsDesc {};
+    constantsDesc.ByteWidth = static_cast<UINT>(zeros.size()); constantsDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    const D3D11_SUBRESOURCE_DATA initial {zeros.data(), 0, 0};
+    ComPtr<ID3D11Buffer> constants;
+    Hr(device.CreateBuffer(&constantsDesc, &initial, &constants), "create benchmark constants");
+    const auto makeQuery = [&](D3D11_QUERY type) {
+        const D3D11_QUERY_DESC queryDesc {type, 0};
+        ComPtr<ID3D11Query> query;
+        Hr(device.CreateQuery(&queryDesc, &query), "create benchmark timestamp query");
+        return query;
+    };
+    const auto disjoint = makeQuery(D3D11_QUERY_TIMESTAMP_DISJOINT);
+    const auto start = makeQuery(D3D11_QUERY_TIMESTAMP), end = makeQuery(D3D11_QUERY_TIMESTAMP);
+    const auto read = [&](ID3D11Query& query, auto& data) {
+        const auto deadline = GetTickCount64()+1000;
+        HRESULT result;
+        while ((result = context.GetData(&query, &data, sizeof(data), D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE &&
+            GetTickCount64() < deadline) SwitchToThread();
+        Check(result == S_OK, "completed benchmark timestamps available after pixel readback");
+    };
+    constexpr std::array colors {0xff286aa4u, 0xff934236u};
+    const std::array pixels {std::vector<UINT>(size*size, colors[0]), std::vector<UINT>(size*size, colors[1])};
+    const D3D11_VIEWPORT viewport {0, 0, size*2.f, size*2.f, 0, 1};
+    for (unsigned frame = 0; frame < 40; ++frame) {
+        Hr(presentation.Present(0,0), "benchmark Present before source draw");
+        context.UpdateSubresource(source.Get(), 0, nullptr, pixels[frame%2].data(), size*4, 0);
+        context.RSSetViewports(1,&viewport);
+        context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context.VSSetShader(textures.vertex_shader.Get(), nullptr, 0);
+        context.PSSetShader(textures.pixel_shader.Get(), nullptr, 0);
+        context.PSSetConstantBuffers(0, 1, constants.GetAddressOf());
+        context.PSSetShaderResources(0, static_cast<UINT>(inputs.size()), inputs.data());
+        context.OMSetRenderTargets(2, outputs, nullptr);
+        publish(size);
+        checkOwner(13);
+        context.Begin(disjoint.Get());
+        context.End(start.Get());
+        LARGE_INTEGER beginCpu {}, endCpu {};
+        QueryPerformanceCounter(&beginCpu);
+        context.Draw(3,0);
+        QueryPerformanceCounter(&endCpu);
+        context.End(end.Get());
+        context.End(disjoint.Get());
+        context.OMSetRenderTargets(0, nullptr, nullptr);
+        const auto pixel = ReadCenterPixel(device, context, *textures.textures.back().Get());
+        for (unsigned shift : {0u,8u,16u})
+            Check(std::abs(int((pixel >> shift) & 255) - int((colors[frame%2] >> shift) & 255)) <= 5,
+                "scored draw wrote this frame's expected color");
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock {};
+        UINT64 first {}, last {};
+        read(*disjoint.Get(), clock); read(*start.Get(), first); read(*end.Get(), last);
+        Check(!clock.Disjoint && clock.Frequency && last > first, "valid ordered DX11 timestamp interval");
+        if (frame >= 8) std::printf("neo accepted: round=%u cpu_us=%.3f dx11_queue_us=%.3f pixel=%08x current=1\n",
+            frame-7, 1.e6*double(endCpu.QuadPart-beginCpu.QuadPart)/double(qpcFrequency),
+            1.e6*double(last-first)/double(clock.Frequency), pixel);
+    }
+}
+#endif
+
 constexpr std::size_t RenderOffset = 0x70;
 constexpr auto Methods()
 {
@@ -75,16 +161,17 @@ constexpr auto Methods()
 #pragma section(".neort", read, execute)
 __declspec(allocate(".neort")) constinit const auto methods = Methods();
 
-void Run(std::wstring_view mode)
+void Configure()
 {
-    const bool rejectGuides = mode == L"before-sr-neo-guide-reject";
-    const bool mxao = mode.starts_with(L"before-sr-neo-mxao");
-    const bool producerInput = mxao || mode == L"before-sr-neo-srgb" || mode == L"before-sr-neo-gamma-reject";
-    const bool filteredInput = mode == L"before-sr-neo-srgb";
     const auto rva = reinterpret_cast<std::uintptr_t>(methods.data()) -
         reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     // All settings are in this disposable test directory.
+#ifdef F6_HOSTED_NEO_FIXTURE
+    std::filesystem::create_directory("F6Neo");
+    std::ofstream ini("F6Neo/Dx11FsrBridge.ini");
+#else
     std::ofstream ini("Dx11FsrBridge.ini");
+#endif
     ini << "[Dx11FsrBridge]\nEnabled=1\nRenderScaleMenu=0\nTransparentJitter=0\n"
         "Fsr2TranslationMode=2\nFsr2Mode2OnDemandState=1\nFsr2Il2CppHook=1\n"
         "Ffx12=1\nFfx12Hdr=0\nFfx12NonLinear=0\nFfx12GpuInterop=1\nFfx12JitterMode=0\n"
@@ -94,7 +181,26 @@ void Run(std::wstring_view mode)
         "\nFsr2Il2CppUcbRva=0x" << rva << "\n[Log]\nto_file=1\nlevel=debug\n";
     ini.close();
     Check(bool(ini), "write isolated Neo configuration");
+#if defined(F6_NEO_CPU_BENCH) && !defined(F6_HOSTED_NEO_FIXTURE)
+    std::filesystem::create_directory("F6Neo");
+    std::filesystem::copy_file("Dx11FsrBridge.ini", "F6Neo/Dx11FsrBridge.ini");
+    Check(LoadLibraryW(std::filesystem::absolute(L"Dx11FsrBridge.dll").c_str()) != nullptr,
+        "preload external frontend for equal F6 factory coverage and hosted-owner exclusion");
+#endif
+}
+
+void Run(std::wstring_view mode)
+{
+    const bool rejectGuides = mode == L"before-sr-neo-guide-reject";
+    const bool mxao = mode.starts_with(L"before-sr-neo-mxao");
+    const bool producerInput = mxao || mode == L"before-sr-neo-srgb" || mode == L"before-sr-neo-gamma-reject";
+    const bool filteredInput = mode == L"before-sr-neo-srgb";
+#ifdef F6_HOSTED_NEO_FIXTURE
+    Check(!GetModuleHandleW(L"Dx11FsrBridge.dll") && !std::filesystem::exists("Dx11FsrBridge.dll"),
+        "no standalone frontend in hosted run");
+#else
     Check(LoadLibraryW(L"Dx11FsrBridge.dll") != nullptr, "load actual Neo product DLL");
+#endif
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -231,7 +337,11 @@ void Run(std::wstring_view mode)
             rejectedFrames,creates);
         Check(rejectedFrames == 6 && creates == 3,
             "rejected instances never recreate the valid F6 feature");
+#ifdef F6_HOSTED_NEO_FIXTURE
+        std::ifstream bridgeLog("F6Neo/Dx11FsrBridge.log");
+#else
         std::ifstream bridgeLog("Dx11FsrBridge.log");
+#endif
         Check(bridgeLog.is_open(), "read isolated Neo provider lifecycle evidence");
         unsigned providerSwitches = 0;
         for (std::string line; std::getline(bridgeLog,line);)
@@ -242,6 +352,41 @@ void Run(std::wstring_view mode)
     }
     Check(beforeSrQueries == 0, "real Neo never used the EXE declaration substitute");
     Check(acceptedFrames == 6, "six scored current outputs across all dimension generations");
+#ifdef F6_NEO_CPU_BENCH
+    Check(ObservedInF6Log("D3D11 context hooks: covered"), "F6 context observation active in both CPU benchmark arms");
+#ifdef F6_HOSTED_NEO_FIXTURE
+    const auto owner = GetModuleHandleW(L"OptiScaler.dll");
+#else
+    const auto owner = GetModuleHandleW(L"Dx11FsrBridge.dll");
+    Check(!std::filesystem::exists("F6Neo/Dx11FsrBridge.log"), "external frontend excluded the built-in owner");
+#endif
+    const auto checkOwner = [&](unsigned slot) {
+        HMODULE actual = nullptr;
+        const auto method = (*reinterpret_cast<void***>(context.Get()))[slot];
+        Check(owner && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(method), &actual) && actual == owner, "timed method still owned by tested frontend");
+    };
+    LARGE_INTEGER frequency {};
+    Check(QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0, "QPC frequency available");
+    constexpr unsigned iterations = 50000;
+    for (unsigned round = 0; round <= 15; ++round) {
+        for (unsigned step = 0; step < 2; ++step) {
+            const bool indexed = (step + round) % 2 != 0;
+            checkOwner(indexed ? 12 : 13);
+            LARGE_INTEGER start {}, end {};
+            QueryPerformanceCounter(&start);
+            if (indexed) for (unsigned count = 0; count < iterations; ++count) context->DrawIndexed(0,0,0);
+            else for (unsigned count = 0; count < iterations; ++count) context->Draw(0,0);
+            QueryPerformanceCounter(&end);
+            context->Flush();
+            checkOwner(indexed ? 12 : 13);
+            if (round) std::printf("neo bench: method=%s round=%u iterations=%u ns_per_call=%.4f\n",
+                indexed ? "DrawIndexed" : "Draw", round, iterations,
+                1.e9 * double(end.QuadPart-start.QuadPart) / (double(frequency.QuadPart) * iterations));
+        }
+    }
+    BenchmarkAccepted(*device.Get(), *context.Get(), *presentation.Get(), textures, publishRender, checkOwner, frequency.QuadPart);
+#endif
     std::printf("neo product: frames=%u accepted=%u compile_warmup=%u substitute_queries=%u filtered=%u producer_fixture=%u\n",
         frameNumber,acceptedFrames,compiledWarmupFrames,beforeSrQueries,filteredInput,producerInput);
     std::printf("PASS actual F6 V1 ABI and real Neo current-transfer SR pixels: %u checks\n",checks);

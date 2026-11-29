@@ -100,6 +100,8 @@ class DECLSPEC_UUID("23b064bb-482d-416c-93b1-829acedfb3d0") Dx11wDx12SC final : 
     // for its lifetime, including FG Off/resize. Qualification arrives from the
     // successful FG factory while its provider lifetime lock is held.
     const bool _sourceFrameLatencyOwner;
+    std::atomic_flag _sourceOperation = ATOMIC_FLAG_INIT;
+    std::atomic<int> _reportedSourceTransport{-1};
     // Resolve the committed provider for this source device at each CPU entry.
     // Swapchains can be created before any upscaler; a construction-time false
     // must not freeze the later DLSS route. No raw feature pointer is followed.
@@ -166,6 +168,7 @@ class DECLSPEC_UUID("23b064bb-482d-416c-93b1-829acedfb3d0") Dx11wDx12SC final : 
     bool _WaitForCopyAllocator(UINT slot, std::vector<UINT64>& fenceValues);
     void _ReportCopyFenceFault(const char* phase,UINT slot,UINT64 target,UINT64 completed,DWORD waitResult) noexcept;
     std::atomic<bool> _copyFenceFaultReported{false},_copyDeviceFaultReported{false};
+    std::atomic<HRESULT> _copyDeviceFailure{S_OK};
     bool _WaitForCopyAllocator(UINT slot, std::vector<UINT64>& fenceValues, CopySlotAdmission& admission);
     void _ReleaseInteropBackBuffers();
     bool _ReleaseInteropObjects();
