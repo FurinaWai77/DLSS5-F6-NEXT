@@ -2307,15 +2307,6 @@ void DLSSG_Dx12::CreateObjects(ID3D12Device* InDevice)
                 }
             }
 
-            if (_scFenceEvent == nullptr)
-            {
-                _scFenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-                if (_scFenceEvent == nullptr)
-                {
-                    LOG_ERROR("CreateEvent for SC fence failed");
-                    break;
-                }
-            }
         }
 
     } while (false);
@@ -2335,24 +2326,24 @@ bool DLSSG_Dx12::IsZzzSCOwner() const
         state.currentFG == this && dlssg::depth_contract::SameOwner(state.currentFGSwapchain, _swapChain);
 }
 
-bool DLSSG_Dx12::HasZzzSCWork() const
+bool DLSSG_Dx12::HasSCWork() const
 {
-    for (const auto& work : _zzzSCWork)
+    for (const auto& work : _scWork)
         if (work.queue) return true;
     return false;
 }
 
-bool DLSSG_Dx12::FailZzzSCWork(UINT index, const char* stage, HRESULT result)
+bool DLSSG_Dx12::FailSCWork(UINT index, const char* stage, HRESULT result)
 {
-    auto& work = _zzzSCWork[index];
+    auto& work = _scWork[index];
     work.poisoned = true;
-    _zzzSCFailed = true;
+    _scFailed = true;
     // Also covers Reset / partially recorded shader failure. Only the existing
     // completed host drain may discard and reconstruct this list.
     _scCloseFailed[index] = true;
-    if (!_zzzSCFailureReported)
+    if (!_scFailureReported)
     {
-        _zzzSCFailureReported = true;
+        _scFailureReported = true;
         LOG_ERROR("R711 SC failure: pid={} stage={} slot={} list={:X} allocator={:X} queue={:X} fence={:X} target={} submitted={} signalled={} hr={:X}; owners retained",
             GetCurrentProcessId(), stage, index, (size_t)_scCommandList[index], (size_t)_scCommandAllocator[index],
             (size_t)work.queue.Get(), (size_t)work.fence.Get(), _scAllocatorFenceValues[index],
@@ -2361,28 +2352,28 @@ bool DLSSG_Dx12::FailZzzSCWork(UINT index, const char* stage, HRESULT result)
     return false;
 }
 
-bool DLSSG_Dx12::PollZzzSCWork(bool* busy)
+bool DLSSG_Dx12::PollSCWork(bool* busy)
 {
     if (busy) *busy = false; // Missing/failed ownership or Signal is never ordinary busy.
     // Caller holds _inputContinuityMutex. No CPU wait and no frame-number proof.
     for (UINT i = 0; i < BUFFER_COUNT; ++i)
     {
-        auto& work = _zzzSCWork[i];
+        auto& work = _scWork[i];
         if (!work.queue) continue;
         if (work.poisoned) return false;
-        if (work.queue.Get() != _gameCommandQueue || work.fence.Get() != _scFence ||
+        if (work.queue.Get() != _gameCommandQueue || work.fence.Get() != _scFence || work.swapchain != _swapChain ||
             !dlssg::depth_contract::SameOwner(work.device.Get(), _device))
-            return FailZzzSCWork(i, "owner-changed", DXGI_ERROR_INVALID_CALL);
+            return FailSCWork(i, "owner-changed", DXGI_ERROR_INVALID_CALL);
         if (!work.submitted || !work.signalled || !_scAllocatorFenceValues[i]) return false;
         const auto completed = work.fence->GetCompletedValue();
         if (completed == UINT64_MAX || work.device->GetDeviceRemovedReason() != S_OK)
-            return FailZzzSCWork(i, "device-removed", DXGI_ERROR_DEVICE_REMOVED);
+            return FailSCWork(i, "device-removed", DXGI_ERROR_DEVICE_REMOVED);
         if (completed < _scAllocatorFenceValues[i])
         {
             if (busy) *busy = true;
-            if (!_zzzSCReuseReported)
+            if (!_scReuseReported)
             {
-                _zzzSCReuseReported = true;
+                _scReuseReported = true;
                 LOG_INFO("R711 SC reuse refused: pid={} slot={} list={:X} allocator={:X} queue={:X} fence={:X} target={} completed={}; poll only",
                     GetCurrentProcessId(), i, (size_t)_scCommandList[i], (size_t)_scCommandAllocator[i],
                     (size_t)work.queue.Get(), (size_t)work.fence.Get(), _scAllocatorFenceValues[i], completed);
@@ -2400,10 +2391,10 @@ ID3D12GraphicsCommandList* DLSSG_Dx12::GetSCCommandList(int index)
 {
     std::lock_guard continuityLock(_inputContinuityMutex);
     if (!CanSubmitInputs()) return nullptr;
-    if (!_zzzSCCompletion && !IsZzzSCOwner()) return IFGFeature_Dx12::GetSCCommandList(index);
-    _zzzSCBusy = false;
-    _zzzSCCompletion = true;
-    if (!IsZzzSCOwner() || !CanSubmitInputs()) return nullptr;
+    _scBusy = false;
+    const bool zzzOwner = IsZzzSCOwner();
+    if (_requireZzzSCOwner && !zzzOwner) return nullptr;
+    _requireZzzSCOwner = _requireZzzSCOwner || zzzOwner;
     if (index < 0) index = GetIndex();
     if (index < 0 || index >= BUFFER_COUNT) return nullptr;
     if (!_scCommandAllocator[0])
@@ -2413,22 +2404,24 @@ ID3D12GraphicsCommandList* DLSSG_Dx12::GetSCCommandList(int index)
     }
     if (!_scCommandAllocator[index] || !_scCommandList[index] || !_scFence || !_gameCommandQueue || !_swapChain)
         return nullptr;
-    auto& work = _zzzSCWork[index];
+    auto& work = _scWork[index];
     if (work.poisoned || _scCloseFailed[index]) return nullptr;
     if (_scCommandListResetted[index])
     {
-        if (work.queue.Get() == _gameCommandQueue && work.fence.Get() == _scFence && !work.submitted)
+        if (work.queue.Get() == _gameCommandQueue && work.fence.Get() == _scFence && work.swapchain == _swapChain &&
+            !work.submitted && dlssg::depth_contract::SameOwner(work.device.Get(), _device))
             return _scCommandList[index]; // Append the second SC shader to this exact recording.
-        FailZzzSCWork((UINT)index, "recording-owner", DXGI_ERROR_INVALID_CALL);
+        FailSCWork((UINT)index, "recording-owner", DXGI_ERROR_INVALID_CALL);
         return nullptr;
     }
     // RenderUI / HudlessCompare share mutable two-entry shader heaps across the
     // SC slots. Poll the SC pool before opening another recording as well as
     // protecting this allocator. Do not close/discard a different open slot.
-    if (!PollZzzSCWork(&_zzzSCBusy)) return nullptr;
+    if (!PollSCWork(&_scBusy)) return nullptr;
     work.device = _device;
     work.queue = _gameCommandQueue;
     work.fence = _scFence;
+    work.swapchain = _swapChain;
     Microsoft::WRL::ComPtr<ID3D12Device> queueDevice, fenceDevice;
     if (work.device->GetDeviceRemovedReason() != S_OK ||
         work.queue->GetDevice(IID_PPV_ARGS(&queueDevice)) != S_OK ||
@@ -2436,48 +2429,50 @@ ID3D12GraphicsCommandList* DLSSG_Dx12::GetSCCommandList(int index)
         !dlssg::depth_contract::SameOwner(queueDevice.Get(), _device) ||
         !dlssg::depth_contract::SameOwner(fenceDevice.Get(), _device))
     {
-        FailZzzSCWork((UINT)index, "recording-device", DXGI_ERROR_DEVICE_REMOVED);
+        FailSCWork((UINT)index, "recording-device", DXGI_ERROR_DEVICE_REMOVED);
         return nullptr;
     }
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain;
     if (FAILED(_swapChain->QueryInterface(IID_PPV_ARGS(&swapchain))) ||
         FAILED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&work.backbuffer))))
     {
-        FailZzzSCWork((UINT)index, "backbuffer", DXGI_ERROR_INVALID_CALL);
+        FailSCWork((UINT)index, "backbuffer", DXGI_ERROR_INVALID_CALL);
         return nullptr;
     }
     auto result = _scCommandAllocator[index]->Reset();
     if (result == S_OK) result = _scCommandList[index]->Reset(_scCommandAllocator[index], nullptr);
     if (result != S_OK)
     {
-        FailZzzSCWork((UINT)index, "Reset", result);
+        FailSCWork((UINT)index, "Reset", result);
         return nullptr;
     }
     _scCommandListResetted[index] = true;
     return _scCommandList[index];
 }
 
-bool DLSSG_Dx12::SubmitZzzSCWork(UINT index)
+bool DLSSG_Dx12::SubmitSCWork(UINT index)
 {
-    auto& work = _zzzSCWork[index];
+    if (index >= BUFFER_COUNT) return false;
+    auto& work = _scWork[index];
     if (work.poisoned || _scCloseFailed[index]) return false;
     if (!_scCommandListResetted[index]) return true;
-    if (!work.queue || !work.fence || work.submitted || work.queue.Get() != _gameCommandQueue ||
-        work.fence.Get() != _scFence || !dlssg::depth_contract::SameOwner(work.device.Get(), _device) ||
-        work.device->GetDeviceRemovedReason() != S_OK || _zzzSCFenceValue >= UINT64_MAX - 1)
-        return FailZzzSCWork(index, "submit-owner", DXGI_ERROR_INVALID_CALL);
+    if (!_scCommandList[index] || !work.queue || !work.fence || work.submitted || work.queue.Get() != _gameCommandQueue ||
+        work.fence.Get() != _scFence || work.swapchain != _swapChain ||
+        !dlssg::depth_contract::SameOwner(work.device.Get(), _device) ||
+        work.device->GetDeviceRemovedReason() != S_OK || _scFenceValue >= UINT64_MAX - 1)
+        return FailSCWork(index, "submit-owner", DXGI_ERROR_INVALID_CALL);
     const auto closeResult = _scCommandList[index]->Close();
-    if (closeResult != S_OK) return FailZzzSCWork(index, "Close", closeResult);
-    _scAllocatorFenceValues[index] = ++_zzzSCFenceValue;
+    if (closeResult != S_OK) return FailSCWork(index, "Close", closeResult);
+    _scAllocatorFenceValues[index] = ++_scFenceValue;
     work.submitted = true; // Execute is void; subsequent Signal failure cannot cancel it.
     work.queue->ExecuteCommandLists(1, (ID3D12CommandList**)&_scCommandList[index]);
     _scCommandListResetted[index] = false;
     const auto result = work.queue->Signal(work.fence.Get(), _scAllocatorFenceValues[index]);
-    if (result != S_OK) return FailZzzSCWork(index, "Signal", result);
+    if (result != S_OK) return FailSCWork(index, "Signal", result);
     work.signalled = true;
-    if (!_zzzSCSubmitReported)
+    if (!_scSubmitReported)
     {
-        _zzzSCSubmitReported = true;
+        _scSubmitReported = true;
         LOG_INFO("R711 SC submitted: pid={} slot={} list={:X} allocator={:X} queue={:X} fence={:X} target={} completed={}; SC only, FG reader completion UNKNOWN",
             GetCurrentProcessId(), index, (size_t)_scCommandList[index], (size_t)_scCommandAllocator[index],
             (size_t)work.queue.Get(), (size_t)work.fence.Get(), _scAllocatorFenceValues[index], work.fence->GetCompletedValue());
@@ -2513,7 +2508,7 @@ bool DLSSG_Dx12::Present()
     UINT64 selectedStarRailFrame = 0;
     auto fIndex = IsStarRailF5DsOwner() && !inputGap ? SelectStarRailF5DsFrame(selectedStarRailFrame) :
         (inputGap || IsStarRailUiOwner() || OwnsDepthContract()) ? GetIndex() : GetIndexWillBeDispatched();
-    if (fIndex < 0) return false;
+    if (fIndex < 0 || fIndex >= BUFFER_COUNT) return false;
     if (!OrderNativeGuides(static_cast<UINT>(fIndex)))
         return CanSubmitInputs() ? RefuseDepthContract("native-source-not-submitted",false) : false;
     if (!inputGap && OwnsUpscalerDepthContract() &&
@@ -2524,6 +2519,8 @@ bool DLSSG_Dx12::Present()
         // Includes a UI Execute followed by failed Signal: commands are already
         // submitted, so retain every real owner until the existing safe host drain.
         // No drain or reconstruction runs on this Present/recording stack.
+        if (_scCommandListResetted[fIndex] && !_scCloseFailed[fIndex])
+            FailSCWork(static_cast<UINT>(fIndex), "frame-aborted", E_FAIL);
         _managedRetained = true;
         Deactivate();
         UpdateTarget();
@@ -2531,6 +2528,7 @@ bool DLSSG_Dx12::Present()
         _resourceReady[fIndex].clear();
         return false;
     };
+    if (_scFailed) return failSubmission();
 
     bool scRecordingFailed = false;
     bool scDeferred = false;
@@ -2552,11 +2550,11 @@ bool DLSSG_Dx12::Present()
                 if (Config::Instance()->FGUIPremultipliedAlpha.value_or_default() != _renderUI->IsPreMultipliedAlpha())
                 {
                     bool busy = false;
-                    if (_zzzSCCompletion && !PollZzzSCWork(&busy))
+                    if (!PollSCWork(&busy))
                     {
                         // Keep the old shader and its actual SC owners. Only this
                         // optional work is deferred; independent FG inputs still submit.
-                        if (busy && !_zzzSCFailed) scDeferred = true;
+                        if (busy && !_scFailed) scDeferred = true;
                         else scRecordingFailed = true;
                     }
                     else
@@ -2571,18 +2569,17 @@ bool DLSSG_Dx12::Present()
                     auto commandList = GetSCCommandList(fIndex);
                     if (!commandList)
                     {
-                        if (!_zzzSCCompletion) return false; // Preserve non-ZZZ failure handling.
-                        if (_zzzSCBusy && !_zzzSCFailed) scDeferred = true;
+                        if (_scBusy && !_scFailed) scDeferred = true;
                         else scRecordingFailed = true;
                     }
                     else
                     {
-                        if (_zzzSCCompletion) _zzzSCWork[fIndex].ui = ui->GetResource();
+                        _scWork[fIndex].ui = ui->GetResource();
                         const bool recorded = _renderUI->Dispatch(
                             (IDXGISwapChain3*)_swapChain, commandList, ui->GetResource(), ui->state);
-                        if (_zzzSCCompletion && !recorded)
+                        if (!recorded)
                         {
-                            FailZzzSCWork((UINT)fIndex, "RenderUI", E_FAIL);
+                            FailSCWork((UINT)fIndex, "RenderUI", E_FAIL);
                             scRecordingFailed = true;
                         }
                     }
@@ -2620,18 +2617,17 @@ bool DLSSG_Dx12::Present()
                         auto commandList = GetSCCommandList(fIndex);
                         if (!commandList)
                         {
-                            if (!_zzzSCCompletion) return false;
-                            if (_zzzSCBusy && !_zzzSCFailed) scDeferred = true;
+                            if (_scBusy && !_scFailed) scDeferred = true;
                             else scRecordingFailed = true;
                         }
                         else
                         {
-                            if (_zzzSCCompletion) _zzzSCWork[fIndex].hudless = hudless->GetResource();
+                            _scWork[fIndex].hudless = hudless->GetResource();
                             const bool recorded = _hudlessCompare->Dispatch(
                                 (IDXGISwapChain3*)_swapChain, commandList, hudless->GetResource(), hudless->state);
-                            if (_zzzSCCompletion && !recorded)
+                            if (!recorded)
                             {
-                                FailZzzSCWork((UINT)fIndex, "HudlessCompare", E_FAIL);
+                                FailSCWork((UINT)fIndex, "HudlessCompare", E_FAIL);
                                 scRecordingFailed = true;
                             }
                         }
@@ -2665,24 +2661,7 @@ bool DLSSG_Dx12::Present()
             if (!SubmitUICommandList(static_cast<UINT>(fIndex))) return failSubmission();
         }
 
-        if (_zzzSCCompletion)
-        {
-            if (!SubmitZzzSCWork((UINT)fIndex)) return failSubmission();
-        }
-        else if (_scCommandListResetted[fIndex])
-        {
-            LOG_DEBUG("Executing _scCommandList[{}]: {:X}", fIndex, (size_t) _scCommandList[fIndex]);
-            auto closeResult = _scCommandList[fIndex]->Close();
-
-            if (closeResult != S_OK)
-            {
-                LOG_ERROR("_scCommandList[{}]->Close() error: {:X}", fIndex, (UINT) closeResult);
-                _scCloseFailed[fIndex] = true; // UI may already be executing on the real queue.
-                return failSubmission();
-            }
-            _gameCommandQueue->ExecuteCommandLists(1, (ID3D12CommandList**) &_scCommandList[fIndex]);
-            _scCommandListResetted[fIndex] = false;
-        }
+        if (!SubmitSCWork((UINT)fIndex)) return failSubmission();
     }
 
     // StarRail uses the successful fresh Dispatch at final SDK admission, never
@@ -3163,7 +3142,7 @@ void DLSSG_Dx12::SetCommandQueue(FG_ResourceType type, ID3D12CommandQueue* queue
         _starRailGuideQueueCurrent=_starRailGuidePresentQueue &&
             dlssg::depth_contract::SameOwner(_starRailGuidePresentQueue.Get(),queue);
         // Keep the old queue and its owners when SC completion is still unknown.
-        if (_zzzSCCompletion && !PollZzzSCWork()) return;
+        if (!PollSCWork()) return;
         if (_managedRetained || _inputContinuity.Held()) Deactivate();
         if (!CompletePendingTeardown())
         {

@@ -168,7 +168,7 @@ void DLSSG_Dx12::Deactivate()
         _reflexOwnership = ReflexOwnership::ReleasePending;
     // An explicit teardown must drain even SC work recorded before the first
     // successful provider Dispatch; normal SC polling does not deactivate FG.
-    if (_zzzSCCompletion && HasZzzSCWork()) _managedRetained = true;
+    if (HasSCWork()) _managedRetained = true;
     if (_managedRetained)
     {
         // Never free on this arbitrary caller/recording stack. The complete boundary
@@ -260,18 +260,15 @@ bool DLSSG_Dx12::CompletePendingTeardown()
             QuarantineFailedTeardown();
             return false;
         }
-        if (_zzzSCCompletion)
-        {
-            // A host fence covers failed SC Signal only on its retained queue.
-            // A replacement queue/device supplies no completion authority.
-            for (const auto& work : _zzzSCWork)
-                if (work.queue && (work.queue.Get() != drain.queue.Get() || work.fence.Get() != _scFence ||
-                    !dlssg::depth_contract::SameOwner(work.device.Get(), drain.device.Get())))
-                {
-                    QuarantineFailedTeardown();
-                    return false;
-                }
-        }
+        // A host fence covers failed SC Signal only on its retained queue.
+        // A replacement queue/device supplies no completion authority.
+        for (const auto& work : _scWork)
+            if (work.queue && (work.queue.Get() != drain.queue.Get() || work.fence.Get() != _scFence ||
+                work.swapchain != drain.swapchain || !dlssg::depth_contract::SameOwner(work.device.Get(), drain.device.Get())))
+            {
+                QuarantineFailedTeardown();
+                return false;
+            }
         for (UINT i = 0; i < BUFFER_COUNT; ++i)
         {
             std::shared_lock resources(_resourceMutex[i]);
@@ -304,22 +301,11 @@ bool DLSSG_Dx12::CompletePendingTeardown()
                     _uiCommandListResetted[i] = false; // Execute survives a failed Signal.
                 }
             }
-            if (_zzzSCCompletion && _scCommandListResetted[i] && !_scCloseFailed[i])
+            if (_scCommandListResetted[i] && !_scCloseFailed[i])
             {
-                // Poisoned SC owners stay retained until the following single
-                // host Signal completes; this is not an SC retry or Reset.
-                SubmitZzzSCWork(i);
-            }
-            else if (!_zzzSCCompletion && _scCommandListResetted[i] && !_scCloseFailed[i])
-            {
-                if (!_scCommandList[i]) { QuarantineFailedTeardown(); return false; }
-                if (FAILED(_scCommandList[i]->Close()))
-                    _scCloseFailed[i] = true;
-                else
-                {
-                    drain.queue->ExecuteCommandLists(1, (ID3D12CommandList**)&_scCommandList[i]);
-                    _scCommandListResetted[i] = false;
-                }
+                // Never draw an abandoned source frame onto a later backbuffer.
+                // Retain the recording until the real host drain can discard it.
+                FailSCWork(i, "teardown-discard", E_ABORT);
             }
         }
         const auto signalResult = drain.queue->Signal(drain.fence.Get(), drain.value);
@@ -443,7 +429,7 @@ bool DLSSG_Dx12::CompletePendingTeardown()
     }
     // A failed shader may have changed its CPU-side resource states while its
     // poisoned recording was never executed. Recreate only after this real drain.
-    if (_zzzSCCompletion && _zzzSCFailed)
+    if (_scFailed)
     {
         _renderUI.reset();
         _hudlessCompare.reset();
@@ -491,9 +477,9 @@ bool DLSSG_Dx12::CompletePendingTeardown()
     {
         _uiAllocatorFenceValues[i] = 0; // Host queue completion covers every submitted slot.
         _scAllocatorFenceValues[i] = 0;
-        if (_zzzSCCompletion) _zzzSCWork[i] = {};
+        _scWork[i] = {};
     }
-    _zzzSCFailed = false;
+    _scFailed = false;
     _starRailUiFailed = false; // Only after Off, real host completion, free and list recovery.
     _starRailF5DsMarker.store(UINT64_MAX, std::memory_order_release);
     _starRailRuntimeOwner = _starRailGapOffAccepted = _starRailDispatchPending = false;
@@ -572,7 +558,7 @@ bool DLSSG_Dx12::PrepareForSwapchainChange(bool terminal)
     InvalidateProviderCapabilities();
     if (_hookRetiring || _teardownCompleting || g_dlssgTeardownQuarantined.load()) return false;
     if (!_managedRetained && !_teardownPending && !_teardownQuarantined &&
-        (!_zzzSCCompletion || !HasZzzSCWork())) return true;
+        !HasSCWork()) return true;
     Deactivate();
     const bool completed = terminal ? CompletePendingTeardownForTermination() : CompletePendingTeardown();
     if (!completed && terminal) QuarantineFailedTeardown();
@@ -611,7 +597,7 @@ void DLSSG_Dx12::QuarantineFailedTeardown()
         _scCommandAllocator[i] = nullptr; _scCommandList[i] = nullptr;
         // Match the existing terminal quarantine: no ComPtr destructor may
         // release a submitted owner merely because this provider is destroyed.
-        auto& work = _zzzSCWork[i];
+        auto& work = _scWork[i];
         work.device.Detach(); work.queue.Detach(); work.fence.Detach();
         work.backbuffer.Detach(); work.ui.Detach(); work.hudless.Detach();
         dlssgFence[i] = nullptr;
@@ -680,7 +666,9 @@ bool DLSSG_Dx12::ReleaseObjectsChecked()
     if (_teardownCompleting) return false;
     if (_managedRetained || _inputContinuity.Held()) Deactivate();
     if (!CompletePendingTeardown()) return false;
-    if (_zzzSCCompletion && !PollZzzSCWork()) return false;
+    if (!PollSCWork()) return false;
+    SAFE_RELEASE(_scFence);
+    _scFenceValue = 0;
     // Outstanding frame receipts keep their own actual owners, including a
     // failed pre-provider Wait/Signal. Cache release is never retirement proof.
     SAFE_RELEASE(_teardownFence);

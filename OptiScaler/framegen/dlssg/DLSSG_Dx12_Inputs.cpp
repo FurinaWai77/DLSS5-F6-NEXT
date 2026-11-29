@@ -1286,7 +1286,7 @@ bool DLSSG_Dx12::NativeGuideBasePresentSafe()
     // Its successful Off (or completed safe teardown) may permit base Present;
     // unknown Execute/Signal or quarantine never becomes safe just by going Off.
     if (!OwnsNativeZzzSource() || !dlssg::zzz::BasePresentSafe(_teardownPending,_teardownOffAccepted,
-        _nativeGuideFailed || _zzzSCFailed || _hookRetiring || _ownerChanging || _teardownCompleting ||
+        _nativeGuideFailed || _scFailed || _hookRetiring || _ownerChanging || _teardownCompleting ||
         _teardownQuarantined || g_dlssgTeardownQuarantined.load())) return false;
     for (const auto& recording:_nativeGuideRecordings)
     {
@@ -1299,7 +1299,7 @@ bool DLSSG_Dx12::NativeGuideBasePresentSafe()
 
 bool DLSSG_Dx12::NativeGuideGapSafe()
 {
-    if (!OwnsNativeZzzSource() || !CanSubmitInputs() || _nativeGuideFailed || _zzzSCFailed ||
+    if (!OwnsNativeZzzSource() || !CanSubmitInputs() || _nativeGuideFailed || _scFailed ||
         !_device || !_gameCommandQueue || _device->GetDeviceRemovedReason()!=S_OK) return false;
     for (const auto& recording:_nativeGuideRecordings)
     {

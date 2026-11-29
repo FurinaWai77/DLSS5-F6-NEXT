@@ -315,27 +315,28 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     // Close failed before Execute; retain the slot until the existing host drain.
     bool _uiCloseFailed[BUFFER_COUNT] {};
     bool _scCloseFailed[BUFFER_COUNT] {};
-    // ZZZ/F5-owned SC work only. These references belong to the exact recording /
+    // F6-owned SC work only. These references belong to the exact recording /
     // submission, independently of mutable game queue and frame-resource maps.
-    struct ZzzSCWork
+    struct SCWork
     {
         Microsoft::WRL::ComPtr<ID3D12Device> device;
         Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
         Microsoft::WRL::ComPtr<ID3D12Resource> backbuffer, ui, hudless;
+        IDXGISwapChain* swapchain = nullptr;
         bool submitted = false, signalled = false, poisoned = false;
-    } _zzzSCWork[BUFFER_COUNT];
-    bool _zzzSCCompletion = false; // Sticky: a route change cannot bypass old work.
-    bool _zzzSCFailed = false;
+    } _scWork[BUFFER_COUNT];
+    bool _requireZzzSCOwner = false; // Sticky: a route change cannot bypass the ZZZ owner gate.
+    bool _scFailed = false;
     // Only the last GetSCCommandList's verified pending fence may defer optional SC.
-    bool _zzzSCBusy = false;
-    bool _zzzSCSubmitReported = false, _zzzSCReuseReported = false, _zzzSCFailureReported = false;
-    UINT64 _zzzSCFenceValue = 0; // Never rewind while the existing SC fence survives.
+    bool _scBusy = false;
+    bool _scSubmitReported = false, _scReuseReported = false, _scFailureReported = false;
+    UINT64 _scFenceValue = 0; // Never rewind while the existing SC fence survives.
     bool IsZzzSCOwner() const;
-    bool HasZzzSCWork() const;
-    bool PollZzzSCWork(bool* busy = nullptr);
-    bool SubmitZzzSCWork(UINT index);
-    bool FailZzzSCWork(UINT index, const char* stage, HRESULT result);
+    bool HasSCWork() const;
+    bool PollSCWork(bool* busy = nullptr);
+    bool SubmitSCWork(UINT index);
+    bool FailSCWork(UINT index, const char* stage, HRESULT result);
     // Admission is under the existing Inputs guard, before StartNewFrame can
     // clear a slot. UI completion is not SDK/generated-frame reader completion.
     bool _starRailUiBusy = false, _starRailUiGap = false;

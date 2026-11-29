@@ -66,6 +66,7 @@ $suites = @(
     @{ Name = 'TaaConsumerWarp'; Source = 'OptiScaler/inputs/taa/tests/TaaConsumerWarpTests.cpp'; Libraries = 'd3d11.lib d3dcompiler.lib' },
     @{ Name = 'TaaPassWarp'; Source = 'OptiScaler/inputs/taa/tests/TaaPassWarpTests.cpp'; Libraries = 'd3d11.lib d3dcompiler.lib' },
     @{ Name = 'FgHandoffWarp'; Source = 'OptiScaler/with_dx12/tests/fg-handoff/fixture.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d11.lib d3d12.lib dxgi.lib' },
+    @{ Name = 'FgScAllocatorWarp'; Source = 'OptiScaler/framegen/dlssg/tests/ScAllocatorWarpTests.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'BridgeRetirementWarp'; Source = 'OptiScaler/upscalers/tests/bridge-retirement/fixture.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'ReflexQueueTiming'; Source = 'OptiScaler/runtime/tests/ReflexQueueTimingTests.cpp' },
     @{ Name = 'BeforeSrInput'; Source = 'OptiScaler/inputs/tests/BeforeSrInputTests.cpp'; Libraries = 'd3d11.lib' },
@@ -227,6 +228,10 @@ if ('FgHandoffWarp' -in $suites.Name) {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot extract FG queue/guide handoff implementation' }
     & $Python -B (Join-Path $root 'OptiScaler/with_dx12/tests/fg-handoff/check_wiring.py')
     if ($LASTEXITCODE -ne 0) { throw 'FG queue/guide handoff wiring failed' }
+}
+if ('FgScAllocatorWarp' -in $suites.Name) {
+    & $Python -B (Join-Path $root 'OptiScaler/framegen/dlssg/tests/prepare_sc_allocator.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot extract DLSSG swapchain allocator ownership' }
 }
 if ('BridgeRetirementWarp' -in $suites.Name) {
     & $Python -B (Join-Path $root 'OptiScaler/upscalers/tests/bridge-retirement/prepare.py')
