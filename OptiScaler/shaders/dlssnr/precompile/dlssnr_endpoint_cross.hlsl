@@ -209,6 +209,7 @@ void CSEndpointCross(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, u
         }
         payload = float4(sample.x, deliveredEdit, correction, 1.0);
 #ifdef NR_GENSHIN_BUILDING
+        if (all(guide.xy == 0.0)) payload.y = f16tof32(f32tof16(deliveredEdit));
         payload.z = GenshinChromaCode(rawRgb);
         if ((sceneColourContract & 8u) != 0u) payload.w = sample.y;
         if ((sceneColourContract & 8u) != 0u && correction != 0.0)

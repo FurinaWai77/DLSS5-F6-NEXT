@@ -5,13 +5,21 @@
 #include <dxgi1_4.h>
 #include <DirectXPackedVector.h>
 #include <wrl/client.h>
+#include <motion/OpticalFlow_Dx12.h>
+#include <motion/TrustMask_Dx12.h>
+#include <runtime/NrPresentationOutput.h>
+#include <shaders/dlssnr/DlssNr_ColourEncoding.h>
 #include <shaders/dlssnr/DlssNr_PresentFb16.h>
+#include <shaders/dlssnr/DlssNr_ZzzFinishedResidual.h>
 #include <upscalers/GameRoutePolicy.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <random>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -45,7 +53,7 @@ struct Format
     uint32_t colourContract;
     const char* name;
 
-    Packed Encode(const Picture& picture) const
+    Packed Encode(std::span<const Pixel> picture) const
     {
         Packed result(picture.size() * pixelBytes);
         for (size_t index = 0; index < picture.size(); ++index)
@@ -114,6 +122,53 @@ constexpr std::array formats{
     fp16,
 };
 
+struct MeasuredGuide
+{
+    struct Plane
+    {
+        ComPtr<ID3D12Resource> buffer;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        Packed pixels;
+    };
+
+    OpticalFlowDx12 flow;
+    TrustMaskDx12 trust;
+    ComPtr<ID3D12Resource> guideReadback, reasonReadback;
+    Packed guide, reason;
+    std::array<Plane, 2> motion;
+
+    explicit MeasuredGuide(ID3D12Device* device)
+    {
+        Check(flow.InitForFinishedPicture(device, true), "initialize production bidirectional flow");
+        Check(trust.Init(device), "initialize production distrust mask");
+    }
+
+    ID3D12Resource* Record(ID3D12GraphicsCommandList* list, ID3D12Resource* input, const NrRejection::Snapshot& profile)
+    {
+        Check(flow.Dispatch(list, input, input->GetDesc().Format, nullptr, DXGI_FORMAT_UNKNOWN, true,
+                            OpticalFlowDx12::Encoding::Srgb), "dispatch production bidirectional flow");
+        ID3D12Resource* mask = nullptr;
+        if (flow.FlowValid())
+        {
+            TrustMaskDx12::Inputs in{};
+            in.flow = flow.Flow();
+            in.flowWidth = flow.FlowWidth();
+            in.flowHeight = flow.FlowHeight();
+            in.fullPerFlow = 2.f;
+            in.lumaNow = flow.LumaOfLastFrame();
+            in.lumaBefore = flow.LumaOfFrameBefore();
+            in.sceneCut = flow.SceneCutFlag();
+            Check(flow.ReverseFlowValid() && in.sceneCut, "paired source has no reverse flow or cut flag");
+            Check(trust.Dispatch(list, in), "dispatch production distrust mask");
+            mask = trust.Mask();
+            Check(mask != nullptr, "production distrust mask unavailable");
+        }
+        Check(flow.BuildFinishedPictureGuide(list, mask, nullptr, DXGI_FORMAT_R8_UNORM, profile.values.data(), true),
+              "production finished-picture guide declined the measured source pair");
+        return flow.FinishedPictureGuide();
+    }
+};
+
 class Fixture
 {
     struct Upload
@@ -125,16 +180,17 @@ class Fixture
 
     ID3D12Device* device;
     Format format;
+    UINT frameWidth, frameHeight;
     DlssNr::PresentFb16::Pass pass;
     NrRejection::Snapshot* profile;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
-    ComPtr<ID3D12Resource> readback;
+    ComPtr<ID3D12Resource> readback, presentedReadback;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT resultFootprint{};
     Upload raw, fresh, guide;
-    UINT64 submission = 0;
+    UINT64 submission = 0, fenceValue = 0;
 
     ComPtr<ID3D12Resource> Resource(const D3D12_RESOURCE_DESC& desc, D3D12_HEAP_TYPE type,
                                    D3D12_RESOURCE_STATES state) const
@@ -158,7 +214,7 @@ class Fixture
 
     Upload Input(DXGI_FORMAT inputFormat) const
     {
-        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, width, height, 1, 1,
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, frameWidth, frameHeight, 1, 1,
             inputFormat, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
         Upload input;
         input.texture = Resource(desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -189,28 +245,87 @@ class Fixture
         list->CopyTextureRegion(cpuRead ? &cpu : &gpu, 0, 0, 0, cpuRead ? &gpu : &cpu, nullptr);
     }
 
-    void Set(Upload& input, const Packed& bytes) const
+    void Set(Upload& input, const Packed& bytes, D3D12_RESOURCE_STATES initialState) const
     {
-        const size_t rowBytes = bytes.size() / height;
+        Check(bytes.size() == size_t(frameWidth) * frameHeight * (input.footprint.Footprint.Format == fp16.id ? 8u : 4u),
+              "upload does not cover the entire fixture picture");
+        const size_t rowBytes = bytes.size() / frameHeight;
         void* memory = nullptr;
         const D3D12_RANGE noRead{0, 0};
         Hr(input.transfer->Map(0, &noRead, &memory), "map input upload");
-        for (UINT row = 0; row < height; ++row)
+        for (UINT row = 0; row < frameHeight; ++row)
             std::memcpy(static_cast<unsigned char*>(memory) + row * input.footprint.Footprint.RowPitch,
                         bytes.data() + row * rowBytes, rowBytes);
         input.transfer->Unmap(0, nullptr);
         if (input.initialized)
-            Transition(input.texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            Transition(input.texture.Get(), initialState, D3D12_RESOURCE_STATE_COPY_DEST);
         Copy(input.texture.Get(), input.transfer.Get(), input.footprint, false);
         Transition(input.texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         input.initialized = true;
     }
 
+    void Begin() const
+    {
+        Hr(allocator->Reset(), "reset retired allocator");
+        Hr(list->Reset(allocator.Get(), nullptr), "reset command list");
+    }
+
+    void Retire()
+    {
+        Hr(list->Close(), "close fixture frame");
+        ID3D12CommandList* commands[]{list.Get()};
+        queue->ExecuteCommandLists(1, commands);
+        Hr(queue->Signal(fence.Get(), ++fenceValue), "signal fixture queue");
+        const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        Check(event != nullptr, "create fixture event");
+        const HRESULT registration = fence->SetEventOnCompletion(fenceValue, event);
+        const DWORD wait = SUCCEEDED(registration) ? WaitForSingleObject(event, 10000) : WAIT_FAILED;
+        CloseHandle(event);
+        Hr(registration, "register fixture fence event");
+        Check(wait == WAIT_OBJECT_0 && fence->GetCompletedValue() >= fenceValue, "fixture queue did not retire");
+        Hr(device->GetDeviceRemovedReason(), "device removed");
+    }
+
+    void RecordReadback(ID3D12Resource* output, D3D12_RESOURCE_STATES state, ID3D12Resource* buffer) const
+    {
+        RecordReadback(output, state, buffer, resultFootprint);
+    }
+
+    void RecordReadback(ID3D12Resource* output, D3D12_RESOURCE_STATES state, ID3D12Resource* buffer,
+                        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint) const
+    {
+        Transition(output, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Copy(output, buffer, footprint, true);
+        Transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+    }
+
+    Packed Readback(ID3D12Resource* buffer) const
+    {
+        return Readback(buffer, resultFootprint, format.pixelBytes);
+    }
+
+    Packed Readback(ID3D12Resource* buffer, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& placed, UINT pixelBytes) const
+    {
+        const auto& footprint = placed.Footprint;
+        const size_t rowBytes = size_t(footprint.Width) * pixelBytes;
+        Packed result(rowBytes * footprint.Height);
+        void* memory = nullptr;
+        const D3D12_RANGE read{0, (footprint.Height - 1) * footprint.RowPitch + rowBytes};
+        Hr(buffer->Map(0, &read, &memory), "map retired readback");
+        for (UINT row = 0; row < footprint.Height; ++row)
+            std::memcpy(result.data() + row * rowBytes,
+                        static_cast<const unsigned char*>(memory) + row * footprint.RowPitch, rowBytes);
+        const D3D12_RANGE noWrite{0, 0};
+        buffer->Unmap(0, &noWrite);
+        return result;
+    }
+
 public:
     using Variant = DlssNr::PresentFb16::Pass::Variant;
 
-    Fixture(ID3D12Device* gpu, Format pictureFormat, NrRejection::Snapshot* tuning=nullptr, Variant variant=Variant::Tuned)
-        : device(gpu), format(pictureFormat), profile(tuning)
+    Fixture(ID3D12Device* gpu, Format pictureFormat, NrRejection::Snapshot* tuning=nullptr, Variant variant=Variant::Tuned,
+            UINT imageWidth=width, UINT imageHeight=height, bool testWriteback=false)
+        : device(gpu), format(pictureFormat), frameWidth(imageWidth), frameHeight(imageHeight), profile(tuning)
     {
         D3D12_COMMAND_QUEUE_DESC desc{};
         Hr(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)), "fixture direct queue");
@@ -219,67 +334,119 @@ public:
                                      IID_PPV_ARGS(&list)), "fixture command list");
         Hr(list->Close(), "close initial list");
         Hr(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "fixture fence");
-        Check(pass.Prepare(device, width, height, format.id, profile ? variant : Variant::Legacy),
+        Check(pass.Prepare(device, frameWidth, frameHeight, format.id, profile ? variant : Variant::Legacy),
               "production fb16 Prepare rejected the test format");
         raw = Input(format.id);
         fresh = Input(format.id);
         guide = Input(fp16.id);
         const auto output = pass.Corrected()->GetDesc();
-        Check(output.Width == width && output.Height == height && output.Format == format.id, "wrong corrected geometry/format");
+        Check(output.Width == frameWidth && output.Height == frameHeight && output.Format == format.id, "wrong corrected geometry/format");
         UINT64 bytes = 0;
         device->GetCopyableFootprints(&output, 0, 1, 0, &resultFootprint, nullptr, nullptr, &bytes);
         readback = Buffer(bytes, true);
+        if (testWriteback) presentedReadback = Buffer(bytes, true);
     }
 
     Packed Frame(const Picture& rawPicture, const Picture& freshPicture, const Picture& guides, bool historyValid,
                  float elapsed = 1.0f / 60.0f, float reconstructionStrength = 1.0f,bool readReason=false)
     {
-        Hr(allocator->Reset(), "reset retired allocator");
-        Hr(list->Reset(allocator.Get(), nullptr), "reset command list");
-        Set(raw, format.Encode(rawPicture));
-        Set(fresh, format.Encode(freshPicture));
-        Set(guide, fp16.Encode(guides));
-        DlssNrDetailReuseConstants constants{};
-        constants.WorkWidth = width;
-        constants.WorkHeight = height;
+        return Frame(format.Encode(rawPicture), format.Encode(freshPicture), fp16.Encode(guides), historyValid,
+                     elapsed, reconstructionStrength, readReason);
+    }
+
+    Packed Frame(const Packed& rawPicture, const Packed& freshPicture, const Packed& guides, bool historyValid,
+                 float elapsed, float reconstructionStrength = 1.0f, bool readReason = false,
+                 const DlssNrDetailReuseConstants& settings = {}, MeasuredGuide* measured = nullptr)
+    {
+        constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        constexpr auto present = D3D12_RESOURCE_STATE_PRESENT;
+        Begin();
+        Set(raw, rawPicture, srv);
+        Set(fresh, freshPicture, presentedReadback ? present : srv);
+        ID3D12Resource* guideTexture = guide.texture.Get();
+        if (measured)
+        {
+            Check(profile && profile->mode && format.id == fp16.id && guides.empty(), "invalid measured-guide case");
+            guideTexture = measured->Record(list.Get(), raw.texture.Get(), *profile);
+            Check(!historyValid || measured->flow.ReverseFlowValid(), "history requested without measured guide pair");
+        }
+        else Set(guide, guides, srv);
+        auto constants = settings;
+        constants.WorkWidth = frameWidth;
+        constants.WorkHeight = frameHeight;
         constants.SceneColourContract = format.colourContract;
         constants.FeedbackDeltaSeconds = elapsed;
         constants.FeedbackHistoryValid = historyValid ? 1u : 0u;
         constants.ReconstructionStrength = reconstructionStrength;
         const auto slot = static_cast<unsigned>(submission % DlssNr::PresentFb16::Pass::RecordingCount);
         const auto previous = static_cast<unsigned>(submission & 1u);
-        Check(pass.Record(list.Get(), slot, previous, constants, raw.texture.Get(), fresh.texture.Get(), guide.texture.Get(),profile),
+        Check(pass.Record(list.Get(), slot, previous, constants, raw.texture.Get(), fresh.texture.Get(), guideTexture, profile),
               "production fb16 Record refused valid inputs");
         Check(bool(pass.Explanation())==bool(profile && profile->mode),"unexpected reason resource");
         auto* output=readReason ? pass.Explanation() : pass.Corrected();
         Check(output!=nullptr,"missing expected readback");
-        Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Copy(output, readback.Get(), resultFootprint, true);
-        Transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Hr(list->Close(), "close fixture frame");
-        ID3D12CommandList* commands[]{list.Get()};
-        queue->ExecuteCommandLists(1, commands);
-        Hr(queue->Signal(fence.Get(), ++submission), "signal fixture queue");
-        const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        Check(event != nullptr, "create fixture event");
-        const HRESULT registration = fence->SetEventOnCompletion(submission, event);
-        const DWORD wait = SUCCEEDED(registration) ? WaitForSingleObject(event, 5000) : WAIT_FAILED;
-        CloseHandle(event);
-        Hr(registration, "register fixture fence event");
-        Check(wait == WAIT_OBJECT_0 && fence->GetCompletedValue() >= submission, "fixture queue did not retire");
-        Hr(device->GetDeviceRemovedReason(), "device removed");
+        RecordReadback(output, uav, readback.Get());
+        if (measured)
+        {
+            if (!measured->guideReadback)
+            {
+                const auto bytes = readback->GetDesc().Width;
+                measured->guideReadback = Buffer(bytes, true);
+                measured->reasonReadback = Buffer(bytes, true);
+            }
+            RecordReadback(guideTexture, srv, measured->guideReadback.Get());
+            RecordReadback(pass.Explanation(), uav, measured->reasonReadback.Get());
+            if (measured->flow.ReverseFlowValid())
+            {
+                const std::array textures{measured->flow.Flow(), measured->flow.ReverseFlow()};
+                for (size_t direction = 0; direction < textures.size(); ++direction)
+                {
+                    auto& plane = measured->motion[direction];
+                    auto* texture = textures[direction];
+                    if (!plane.buffer)
+                    {
+                        const auto desc = texture->GetDesc();
+                        Check(desc.Format == fp16.id && desc.Width == frameWidth / 2 && desc.Height == frameHeight / 2,
+                              "unexpected bidirectional motion geometry or format");
+                        UINT64 bytes = 0;
+                        device->GetCopyableFootprints(&desc, 0, 1, 0, &plane.footprint, nullptr, nullptr, &bytes);
+                        plane.buffer = Buffer(bytes, true);
+                    }
+                    RecordReadback(texture, srv | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, plane.buffer.Get(), plane.footprint);
+                }
+            }
+        }
+        if (presentedReadback)
+        {
+            Transition(fresh.texture.Get(), srv, present);
+            if (historyValid)
+                Check(NrPresentation::RecordCopy(list.Get(), pass.Corrected(), uav, fresh.texture.Get(), present),
+                      "production FB16 writeback declined the corrected picture");
+            RecordReadback(fresh.texture.Get(), present, presentedReadback.Get());
+        }
+        Retire();
+        ++submission;
+        if (measured)
+        {
+            measured->guide = Readback(measured->guideReadback.Get());
+            measured->reason = Readback(measured->reasonReadback.Get());
+            for (auto& plane : measured->motion)
+                plane.pixels = measured->flow.ReverseFlowValid() ? Readback(plane.buffer.Get(), plane.footprint, fp16.pixelBytes) : Packed{};
+        }
+        return Readback(readback.Get());
+    }
 
-        const size_t rowBytes = width * format.pixelBytes;
-        Packed result(rowBytes * height);
-        void* memory = nullptr;
-        const D3D12_RANGE read{0, (height - 1) * resultFootprint.Footprint.RowPitch + rowBytes};
-        Hr(readback->Map(0, &read, &memory), "map retired readback");
-        for (UINT row = 0; row < height; ++row)
-            std::memcpy(result.data() + row * rowBytes,
-                        static_cast<const unsigned char*>(memory) + row * resultFootprint.Footprint.RowPitch, rowBytes);
-        const D3D12_RANGE noWrite{0, 0};
-        readback->Unmap(0, &noWrite);
-        return result;
+    Packed Presented(bool repeat = false)
+    {
+        Check(presentedReadback && submission, "no source has reached the presentation texture");
+        if (repeat)
+        {
+            Begin();
+            RecordReadback(fresh.texture.Get(), D3D12_RESOURCE_STATE_PRESENT, presentedReadback.Get());
+            Retire();
+        }
+        return Readback(presentedReadback.Get());
     }
 
     void RejectHdr()
@@ -287,8 +454,8 @@ public:
         Hr(allocator->Reset(), "reset allocator for negative control");
         Hr(list->Reset(allocator.Get(), nullptr), "reset list for negative control");
         DlssNrDetailReuseConstants constants{};
-        constants.WorkWidth = width;
-        constants.WorkHeight = height;
+        constants.WorkWidth = frameWidth;
+        constants.WorkHeight = frameHeight;
         constants.SceneColourContract = format.colourContract | 1u;
         constants.FeedbackDeltaSeconds = 1.0f / 60.0f;
         constants.FeedbackHistoryValid = 1u;
@@ -596,6 +763,8 @@ void Verify(ID3D12Device* device, Format format)
     std::printf("%s PASS: strength 0=%.5f 0.5=%.5f 1=%.5f; repooled=%.5f stationary=%.5f; alpha/HUD/lighting/reset bit-exact\n",
                 format.name, freshRed, halfRed, movedRed, repooledRed, stillRed);
 }
+
+#include "NrGenshinStaticFb16WarpCases.inl"
 }
 
 int main(int argc, char** argv)
@@ -641,6 +810,10 @@ int main(int argc, char** argv)
         VerifyThresholds(device.Get());
         VerifyGenshinRouteAndSettings();
         VerifyGenshinReasons(device.Get());
+        VerifyGenshinMeasuredGuide(device.Get());
+        const bool fp16Stable = VerifyGenshinStaticFb16(device.Get(), fp16);
+        const bool rgba8Stable = VerifyGenshinStaticFb16(device.Get(), formats[0]);
+        Check(fp16Stable && rgba8Stable, "Genshin static FB16 regression failed; see per-stage results");
         return 0;
     }
     catch (const std::exception& failure)

@@ -50,5 +50,8 @@ float TunedAdjustment(uint2 pixel,uint2 center,float4 guide,float rawY,float loc
         if(worst>=1.0) return 0.0;
     }
     reason=WhySmall;
+#ifdef NR_GENSHIN_BUILDING
+    if (all(guide.xy == 0.0) && history.y == f16tof32(f32tof16(localEdit))) return 0.0;
+#endif
     return innovation*exp(-feedbackDeltaSeconds/TauSeconds)*guide.z*saturate(1.0-worst)*saturate(reconstructionStrength);
 }
