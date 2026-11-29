@@ -152,6 +152,20 @@ inline bool WantsNvfp4(const Config& cfg, unsigned int passes)
     return false;
 }
 
+inline bool WantsFp8(const Config& cfg, unsigned int passes)
+{
+    for (unsigned pass = 0; pass < passes; ++pass)
+        if (Fp8::WeightSet(PassPreset(cfg, pass))) return true;
+    return false;
+}
+
+inline bool WantsFullModel(const Config& cfg, unsigned passes)
+{
+    for (unsigned pass = 0; pass < passes; ++pass)
+        if (Models::NeedsFullModel(PassPreset(cfg, pass))) return true;
+    return false;
+}
+
 inline unsigned int PassStyle(const Config& cfg, unsigned int pass)
 {
     return EffectivePassProfileFor(cfg, pass).style;

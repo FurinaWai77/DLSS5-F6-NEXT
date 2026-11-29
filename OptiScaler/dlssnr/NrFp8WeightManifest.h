@@ -1,5 +1,7 @@
 #pragma once
 
+#include "NrModelSelection.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
@@ -17,20 +19,8 @@
 
 namespace DlssNr::Fp8
 {
-inline constexpr unsigned ModelTwoDouble4k = 23, ModelTwoTriple4k = 24;
-inline constexpr unsigned ModelACarrierPreset = 1;
 inline constexpr uint16_t HistoryBlendWeight = 0x39eb;
 inline constexpr uint32_t MaxParameterBytes = 512;
-
-constexpr std::optional<unsigned> WeightSet(unsigned preset) noexcept
-{
-    switch (preset)
-    {
-    case ModelTwoDouble4k: return 5;
-    case ModelTwoTriple4k: return 6;
-    default: return std::nullopt;
-    }
-}
 
 struct ParameterLayout
 {

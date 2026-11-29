@@ -36,6 +36,9 @@ int main(){try{
     cfg.DlssNrPass3Preset=15u;Run(3,false);
     g_nr.passFeature[2]=&gpu;Run(3,true,3);
     g_nr.passPendingSubmission[2]=true;Run(3,false);
+    cfg.DlssNrPass2Preset=1u;cfg.DlssNrPass3Preset=DlssNr::Fp8::ModelTwoDouble4k;Run(3,false);
+    g_nr.passPendingSubmission[2]=false;Run(3,true,3);
+    g_nr.passPendingSubmission[2]=true;
     cfg.DlssNrPass2Preset=1u;cfg.DlssNrPass3Preset=1u;Run(3,true,2);
-    std::printf("PASS production NVFP4 admission: 12 cases, %u checks; incomplete requests have no colour/guide/timer work\n",checks);return 0;
+    std::printf("PASS production NVFP4/FP8 admission: %u checks; incomplete requests have no colour/guide/timer work\n",checks);return 0;
 }catch(const std::exception& e){std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;}}

@@ -1081,6 +1081,12 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClInclude Include="dlssnr\NrNvfp4.h" />
+    <ClCompile Include="dlssnr\NrFp8Dx12.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="dlssnr\NrFp8Dx12.h" />
+    <ClInclude Include="dlssnr\NrFp8Sequence.h" />
+    <ClInclude Include="dlssnr\NrFp8WeightManifest.h" />
     <ClCompile Include="dlssnr\nvfp4\NrFfnV2.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

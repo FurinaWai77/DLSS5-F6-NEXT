@@ -12,7 +12,7 @@ end=source.index('    const bool calibrationWanted = CalibrationWanted();', star
 if start>=end:
     raise SystemExit('FAIL: complete NVFP4 admission must precede colour and guide work')
 body=source[start:end]
-if body.count('unsigned int effectivePasses = 1;')!=1 or body.count('WantsNvfp4(cfg, requestedPasses)')!=1:
+if body.count('unsigned int effectivePasses = 1;')!=1 or body.count('WantsFullModel(cfg, requestedPasses)')!=1:
     raise SystemExit('FAIL: cannot extract complete production model admission')
 args.output.parent.mkdir(parents=True,exist_ok=True)
 args.output.write_text(body,encoding='utf-8')

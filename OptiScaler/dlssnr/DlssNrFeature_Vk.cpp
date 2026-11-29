@@ -25,6 +25,7 @@
 #include <shaders/dlssnr/DlssNr_ExposureCalibrate_Run.h>
 #include <dlssnr/DlssNrNative.h>
 #include <dlssnr/NrNvfp4.h>
+#include <dlssnr/NrFp8Dx12.h>
 #include <dlssnr/DlssNr_GameDefaults.h>
 #include <dlssnr/DlssNr_VkExtensions.h>
 #include <dlssnr/DlssNrDetailReuseHost.h>
@@ -1077,6 +1078,12 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     const bool reduced = workWidth != width || workHeight != height;
     const unsigned int passes = std::clamp(cfg.DlssNrPasses.value_or_default(),
                                            1u, DlssNr::MaxPassCount);
+    if (Profiles::WantsFp8(cfg, passes))
+    {
+        for (const auto preset : { Fp8::ModelTwoDouble4k, Fp8::ModelTwoTriple4k })
+            Fp8::RefuseDx12(preset, "FP8 is not available on native Vulkan");
+        return;
+    }
     if (Profiles::WantsNvfp4(cfg, passes))
     {
         Nvfp4::Refuse("NVFP4 requires D3D12 processing; native Vulkan keeps the original picture");

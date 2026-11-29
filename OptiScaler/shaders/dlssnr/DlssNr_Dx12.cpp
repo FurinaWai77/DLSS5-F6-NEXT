@@ -6,6 +6,7 @@
 #include <dlssnr/PassProfiles.h>
 #include <dlssnr/HistoryThresholds.h>
 #include <dlssnr/NrNvfp4.h>
+#include <dlssnr/NrFp8Dx12.h>
 #include <dlssnr/ModelScalarPolicy.h>
 #include <runtime/NrPresentationOutput.h>
 #include <runtime/F6InputPolicy.h>
@@ -3409,6 +3410,14 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                    1u, DlssNr::MaxPassCount);
     const bool proxyBackend = cfg.DlssNrUseProxy.value_or_default();
     const unsigned int requestedPasses = proxyBackend ? 1u : configuredPasses;
+    const bool wantsFp8 = DlssNr::Profiles::WantsFp8(cfg, configuredPasses);
+    if (proxyBackend && wantsFp8)
+    {
+        for (const auto preset : { DlssNr::Fp8::ModelTwoDouble4k, DlssNr::Fp8::ModelTwoTriple4k })
+            DlssNr::Fp8::RefuseDx12(preset, "FP8 requires NGX D3D12; the driver proxy is not supported");
+        device->Release();
+        return;
+    }
     // Independent layer Look is a DX12-only consumer. A Vulkan game may reach this
     // implementation through the bridge, but must retain the existing global Look path.
     // Api() on IFeature_VkwDx12 reports DX12, the execution backend. State.api
@@ -3851,7 +3860,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
         const auto tuning = PassTuning(cfg, 0);
         DlssNr::ModelScalars::Invalidate(DlssNr::ModelScalars::Consumer::Dx12);
-        const auto createPreset = DlssNr::Nvfp4::RuntimePreset(PassPreset(cfg, 0));
+        const auto createPreset = DlssNr::Models::RuntimePreset(PassPreset(cfg, 0));
         if (!beginRecording())
         {
             device->Release();
@@ -4035,7 +4044,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             {
                 SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
                 const auto tuning = PassTuning(cfg, pass);
-                const auto createPreset = DlssNr::Nvfp4::RuntimePreset(PassPreset(cfg, pass));
+                const auto createPreset = DlssNr::Models::RuntimePreset(PassPreset(cfg, pass));
                 g_nr.passFeature[pass] = g_nr.create(
                     snippet->wstring().c_str(), State::Instance().NVNGX_ApplicationDataPath.c_str(),
                     device, cmdList, g_nr.capabilityParams, modelWidth, modelHeight,
@@ -4092,7 +4101,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     // Reject incomplete NVFP4 before colour, guide or timer state changes. The ordinary
     // model's ready-prefix behavior is unchanged; a full-model request cannot use it.
-    if (effectivePasses != requestedPasses && DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses))
+    if (effectivePasses != requestedPasses && DlssNr::Profiles::WantsFullModel(cfg, requestedPasses))
     {
         device->Release();
         return;
@@ -5320,7 +5329,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // shadow and highlight penalties decide (3 passes in NBA 2K27 picked +1 EV over a flat curve). The result then holds
     // for any pass count. The later passes keep their features and sit the run out; they restart their history after it,
     // as after any skipped frame.
-    if (calibrationPinned && effectivePasses > 1)
+    if (calibrationPinned && effectivePasses > 1 && !wantsFp8)
     {
         for (unsigned int skipped = 1; skipped < effectivePasses; ++skipped)
             g_nr.passNeedsReset[skipped] = true;
@@ -5706,7 +5715,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     reuseFrame.edgeCompression = spatial; // the two do not run together; Reuse detail says so in the menu
     // A Tune step pins the white point (calibrationPinned); a Measure detail run copies and measures without pinning,
     // and measures Reuse bottleneck as it runs.
-    reuseFrame.fullModelRequired = frame.FullModelRequired;
+    reuseFrame.fullModelRequired = frame.FullModelRequired || wantsFp8;
     reuseFrame.blocked = calibrationPinned || g_nr.heldActive || frame.FreshColorResetFallback;
     // Temporal identity belongs to a captured native base frame, not the model clock.
     reuseFrame.frameNumber = reuseFrame.nativeTemporalRouteRequested
@@ -5859,7 +5868,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     static_assert(DlssNr::MaxPassCount == DlssNrSceneCut::SubmissionReceipts::kPasses);
     const auto sceneCutAttempt = SceneCut::BeginModelAttempt(reused ? 0u : effectivePasses, false);
     unsigned completedModelPasses = 0;
-    bool nvfp4Rejected = false;
+    bool fullModelRejected = false;
     const float passFeedback = std::clamp(cfg.DlssNrPassFeedback.value_or_default(), 0.0f, 1.0f);
     for (unsigned int pass = 0; !reused && pass < effectivePasses && result == NVSDK_NGX_Result_Success;
          ++pass)
@@ -5923,13 +5932,21 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             if(previewRecorded||offlineRecorded)DlssNrWatchedLists::Add(realCaptureList);
             }
         }
-        const bool nvfp4Pass = DlssNr::Nvfp4::IsNvfp4(profile.preset);
+        const bool fp8Pass = DlssNr::Fp8::WeightSet(profile.preset).has_value();
+        const bool fullModelPass = DlssNr::Models::NeedsFullModel(profile.preset);
+        if (fp8Pass && !DlssNr::Fp8::BeginDx12(profile.preset,
+                         Util::DllPath().parent_path() / L"OptiScaler" / L"nvfp4", cmdList, recording))
+        {
+            fullModelRejected = true;
+            result = NVSDK_NGX_Result_Fail;
+            break;
+        }
         // The full-network model owns these launches. Preserve the old hybrid/reuse settings for other layers.
-        DlssNrNative::SetPrecision(nvfp4Pass ? 0u : cfg.DlssNrPrecision.value_or_default());
+        DlssNrNative::SetPrecision(fullModelPass ? 0u : cfg.DlssNrPrecision.value_or_default());
         DlssNr::Nvfp4::BeginEvaluation(profile.preset);
         DlssNrNative::BeginEvaluate(passFeature, passReset,
-                                    (vitEveryFrame || nvfp4Pass) ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
-                                    (vitEveryFrame || nvfp4Pass) ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),
+                                    (vitEveryFrame || fullModelPass) ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
+                                    (vitEveryFrame || fullModelPass) ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),
                                     (long long) (g_nr.successfulDispatches & 0x3FFFFFFFFFFFFFFFull), cmdList,
                                     cfg.DlssNrKernelProfile.value_or_default());
         {
@@ -5948,9 +5965,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             tuning.autoMask ? 1 : 0, evalMvScaleX,
             evalMvScaleY);
         DlssNr::Nvfp4::EndEvaluation(cmdList);
-        if (result == NVSDK_NGX_Result_Success && !DlssNr::Nvfp4::OursRan(true))
+        if ((fp8Pass && !DlssNr::Fp8::EndDx12(profile.preset, recording, result == NVSDK_NGX_Result_Success)) ||
+            (result == NVSDK_NGX_Result_Success && !DlssNr::Nvfp4::OursRan(true)))
         {
-            nvfp4Rejected = true;
+            fullModelRejected = true;
             result = NVSDK_NGX_Result_Fail;
         }
         // Capture the actual forwarder arguments/result before reuse or post-model work can change state.
@@ -6157,7 +6175,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 }
                 ArmSkippedPassResets(pass + 1);
                 // A shortened answer cannot be saved under the full post-Look chain revision.
-                if (layerLookSlots != 0 || DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses))
+                if (layerLookSlots != 0 || DlssNr::Profiles::WantsFullModel(cfg, requestedPasses))
                     result = NVSDK_NGX_Result_Fail;
                 break;
             }
@@ -6181,7 +6199,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                     }
                     ArmSkippedPassResets(pass + 1);
                     // An enabled layer chain or NVFP4 cannot deliver a shortened answer.
-                    if (layerLookSlots != 0 || DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses))
+                    if (layerLookSlots != 0 || DlssNr::Profiles::WantsFullModel(cfg, requestedPasses))
                         result = NVSDK_NGX_Result_Fail;
                     break;
                 }
@@ -6205,6 +6223,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // A failed interpass clamp may leave a displayable successful prefix. Its
     // detail is not the full chain named by reuseFrame.revision/Contract(f), so
     // neither feedback nor skipped-model history may capture that prefix.
+    if (wantsFp8 && (result != NVSDK_NGX_Result_Success || completedModelPasses != requestedPasses))
+    {
+        fullModelRejected = true;
+        result = NVSDK_NGX_Result_Fail;
+    }
     const bool historyAnswerComplete = DlssNrDetailReuse::HistoryAnswerComplete(
         result == NVSDK_NGX_Result_Success, reused, effectivePasses, completedModelPasses);
     if(historyAnswerComplete&&!reused)CaptureHistoryColour(reuseFrame,finalAnswer,4,modelWidth,modelHeight);
@@ -6713,7 +6736,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 g_captureWriteAtFrame = g_frames + 8;
         }
     }
-    else if (nvfp4Rejected)
+    else if (fullModelRejected)
     {
         // Keep the original picture and all recorded resources. A recognition warm-up may retry;
         // neither an ordinary-model fallback nor a partial layer chain enters display/history.
@@ -8204,7 +8227,10 @@ void Shutdown()
     {
         Microsoft::WRL::ComPtr<ID3D12Device> nvfp4Device;
         if (SUCCEEDED(g_nr.output->GetDevice(IID_PPV_ARGS(&nvfp4Device))))
+        {
             DlssNr::Nvfp4::Release(nvfp4Device.Get());
+            DlssNr::Fp8::ReleaseDx12(nvfp4Device.Get());
+        }
     }
 
     if (g_nr.feature != nullptr && g_nr.release != nullptr)

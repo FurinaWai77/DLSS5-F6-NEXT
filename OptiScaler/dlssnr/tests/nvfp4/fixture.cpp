@@ -85,8 +85,9 @@ int main()
             const auto tuning = Profiles::PassTuning(cfg, pass);
             Check(!tuning.autoMask && tuning.skin == 1.0f, "legacy settings cannot re-enable automatic skin masking");
         }
-        for (unsigned model : Nvfp4::ModelValues)
+        for (unsigned model : Models::ModelValues)
         {
+            if (Fp8::WeightSet(model)) continue;
             cfg.DlssNrPreset = model;
             Check(Profiles::PassPreset(cfg, 0) == model && Profiles::PassPreset(cfg, 1) == model, "requested model and inheritance preserve exact IDs");
             Check(Nvfp4::RuntimePreset(model) == (Nvfp4::IsNvfp4(model) ? 1u : model), "only the NGX preset maps to Model A");

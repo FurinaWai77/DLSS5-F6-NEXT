@@ -16,6 +16,7 @@
 #include "DlssNr_ExposureScan.h"
 #include "DlssNrNative.h"
 #include "NrNvfp4.h"
+#include "NrFp8Dx12.h"
 
 
 #include <Config.h>
@@ -700,13 +701,24 @@ static unsigned int VisiblePassCount(const Config* config)
 // The effective value is captured only at an actual UI commit. No render/GPU
 // owner is queried here; same-value/inheritance-only edits emit no A/B event.
 static const char* const kNrModelNames[] = {
-    "默认", "预设A", "预设B", "NVFP4", "NVFP4 2×Pass-in-One", "NVFP4 3×Pass-in-One"
+    "默认", "预设A", "预设B", "NVFP4", "NVFP4 2×Pass-in-One", "NVFP4 3×Pass-in-One",
+    "FP8 2× Pass-in-One（4K）", "FP8 3× Pass-in-One（4K）"
 };
-static_assert(IM_ARRAYSIZE(kNrModelNames) == std::size(Nvfp4::ModelValues));
+static_assert(IM_ARRAYSIZE(kNrModelNames) == std::size(Models::ModelValues));
 
-static void RenderNvfp4ModelStatus(const Config* config, unsigned pass)
+static void RenderCustomModelStatus(const Config* config, unsigned pass)
 {
-    if (!Nvfp4::IsNvfp4(Profiles::PassPreset(*config, pass))) return;
+    const auto preset = Profiles::PassPreset(*config, pass);
+    if (Fp8::WeightSet(preset))
+    {
+        const auto status = Fp8::StatusDx12(preset);
+        if (status.empty())
+            MenuText::TextDisabled("FP8 等待 NGX D3D12 评估");
+        else
+            MenuText::TextDisabled("%s", status.c_str());
+        return;
+    }
+    if (!Nvfp4::IsNvfp4(preset)) return;
     HelpMarker("NVFP4 需要 RTX 50、D3D12 处理及 DLL 旁的 OptiScaler/nvfp4 权重。"
                "2×／3×Pass-in-One 是融合模型，每个已配置的 F6 层只执行一次，不会增加外部层数。"
                "缺少权重或不支持时保留原画面；切换模型会重置该层历史。");
@@ -720,11 +732,11 @@ static void InheritedPresetCombo(Config* config, unsigned pass,
                                  CustomOptional<uint32_t, NoDefault>* opt,
                                  const char* const* names, int nameCount)
 {
-    if (InheritedProfileCombo("模型预设", opt, names, nameCount, Nvfp4::ModelValues))
+    if (InheritedProfileCombo("模型预设", opt, names, nameCount, Models::ModelValues))
     {
         Profiles::ClampConfiguredModelScalars(*config);
     }
-    RenderNvfp4ModelStatus(config, pass);
+    RenderCustomModelStatus(config, pass);
 }
 
 // Which API's Optical F5Low drivers and depth finder this game uses: a game presents with one of them. A dxvk game
@@ -3563,14 +3575,14 @@ static void RenderFirstLayerParameters(Config* config, float menuResScale)
         HelpMarker("这是画面风格选择，不会切换模型文件。模型预设单独控制模型渲染提示。");
         ImGui::BeginDisabled(profilesLocked);
         uint32_t preset = config->DlssNrPreset.value_or_default();
-        if (ProfileChoiceCombo("模型预设", &preset, nullptr, presets, IM_ARRAYSIZE(presets), Nvfp4::ModelValues))
+        if (ProfileChoiceCombo("模型预设", &preset, nullptr, presets, IM_ARRAYSIZE(presets), Models::ModelValues))
         {
             config->DlssNrPreset = preset;
             Profiles::ClampConfiguredModelScalars(*config);
         }
         ImGui::EndDisabled();
         HelpMarker("切换预设时会限制整体、局部结构与局部色调的数值：预设 B 上限 1，其余上限 2。");
-        RenderNvfp4ModelStatus(config, 0u);
+        RenderCustomModelStatus(config, 0u);
         const auto effective = Profiles::EffectivePassProfileFor(*config, 0u);
         const float scalarMax = Profiles::ScalarMaximum(effective.preset);
         ModelScalarSlider("整体强度", &config->DlssNrIntensity, 0.0f, scalarMax, 1.0f);

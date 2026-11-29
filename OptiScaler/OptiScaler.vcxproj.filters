@@ -2,6 +2,9 @@
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <ClInclude Include="dlssnr\NrNvfp4.h" />
+    <ClInclude Include="dlssnr\NrFp8Dx12.h" />
+    <ClInclude Include="dlssnr\NrFp8Sequence.h" />
+    <ClInclude Include="dlssnr\NrFp8WeightManifest.h" />
     <ClInclude Include="mods\MiWorkLane.h" />
     <ClInclude Include="mods\textures\MiTextureCatalog.h" />
     <ClInclude Include="mods\textures\MiTexturePayload.h" />
@@ -14,6 +17,7 @@
     <ClInclude Include="dlssnr\nvfp4\NrUploadLifetime.h" />
     <ClInclude Include="dlssnr\nvfp4\NrAssetLayout.h" />
     <ClCompile Include="dlssnr\NrNvfp4.cpp" />
+    <ClCompile Include="dlssnr\NrFp8Dx12.cpp" />
     <ClCompile Include="mods\textures\MiTextureCatalog.cpp" />
     <ClCompile Include="mods\textures\MiTexturePayload.cpp" />
     <ClCompile Include="mods\textures\MiTextureStorage.cpp" />

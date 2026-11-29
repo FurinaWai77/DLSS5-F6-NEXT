@@ -43,6 +43,7 @@ $suites = @(
     @{ Name = 'MiModPicker'; Source = 'OptiScaler/menu/tests/MiModPickerTests.cpp'; CompilerFlags = '/DNOMINMAX /DWIN32_LEAN_AND_MEAN' },
     @{ Name = 'Fp8ManifestParse'; Source = 'OptiScaler/dlssnr/tests/NrFp8WeightManifestParseTests.cpp' },
     @{ Name = 'Fp8ManifestNoFallback'; Source = 'OptiScaler/dlssnr/tests/NrFp8WeightManifestNoFallbackTests.cpp' },
+    @{ Name = 'Fp8Dx12'; Source = 'OptiScaler/dlssnr/tests/NrFp8Dx12Tests.cpp'; AdditionalSource = 'OptiScaler/dlssnr/NrFp8Dx12.cpp'; StubInclude = 'external/nvapi'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'Nvfp4Selection'; Source = 'OptiScaler/dlssnr/tests/nvfp4/fixture.cpp'; AdditionalSource = 'OptiScaler/dlssnr/NrNvfp4.cpp'; StubInclude = 'OptiScaler/dlssnr/tests/nvfp4/stubs' },
     @{ Name = 'Nvfp4UploadLifetime'; Source = 'OptiScaler/dlssnr/tests/nvfp4/UploadLifetimeTests.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'Nvfp4DispatchAdmission'; Source = 'OptiScaler/dlssnr/tests/nvfp4/DispatchAdmissionTests.cpp'; StubInclude = 'OptiScaler/dlssnr/tests/nvfp4/stubs' },
@@ -382,7 +383,7 @@ $runSuiteBlock = {
         if ($LASTEXITCODE -ne 0) { throw 'NR history runtime lifetime checks failed' }
     } else {
         $suiteArgs = @(if ($suite.ContainsKey('ShaderArgument')) { Join-Path $root $suite.ShaderArgument })
-        if ($suite.Name -eq 'Fp8ManifestNoFallback') {
+        if ($suite.Name -in 'Fp8ManifestNoFallback','Fp8Dx12') {
             $suiteArgs = @([IO.Directory]::CreateTempSubdirectory('F6-Fp8Manifest-').FullName)
         }
         $exeOut = & $exe @suiteArgs 2>&1
