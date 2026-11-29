@@ -36,6 +36,14 @@
       <AdditionalOptions>/GUARD:CF /PDBALTPATH:%25_PDB%25 %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64' and '$(F6LibRelease)'=='true'">
+    <Link>
+      <OutputFile>$(TargetPath)</OutputFile>
+      <ImportLibrary>$(IntDir)$(TargetName).lib</ImportLibrary>
+      <ProgramDatabaseFile>$(IntDir)$(TargetName).pdb</ProgramDatabaseFile>
+      <AdditionalOptions>/CGTHREADS:$(F6LinkThreads) %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="MiAsi.cpp" />
     <ClCompile Include="MiAuthorization.cpp" />
@@ -47,4 +55,7 @@
     <ClCompile Include="gimi\MiRocketCatalog.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="RequireF6LibRelease" BeforeTargets="PrepareForBuild;Link" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Error Condition="'$(F6LibRelease)'!='true' or '$(F6LinkThreads)'=='' or '$(TargetPath)'==''" Text="Use build.ps1 -Candidate for standard Release x64." />
+  </Target>
 </Project>
