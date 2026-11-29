@@ -20,6 +20,7 @@ namespace Util {
 inline bool CheckForRealObject(const char*, IUnknown*, IUnknown**) { return false; }
 }
 #include "../../DlssNr_GpuTime.h"
+#include "../../DlssNr_MappedConstants.h"
 #include "../../DlssNr_OrderedLifetime.h"
 
 using Microsoft::WRL::ComPtr;
@@ -379,6 +380,45 @@ void SharedReceiptCases() {
     }
 }
 
+void CheckMappedConstants(Gpu& gpu) {
+    Recording recording(gpu.device.Get());
+    const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
+    const auto desc = CD3DX12_RESOURCE_DESC::Buffer(512);
+    ComPtr<ID3D12Resource> readback;
+    Hr(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)), "constant readback");
+    auto use = gpu.registry.Recording(gpu.device.Get(), recording.list.Get());
+    std::array<UINT, 128> expected {};
+    for (UINT index = 0; index < expected.size(); ++index) expected[index] = 31u + index;
+    {
+        DlssNrMappedConstants<256> slots[2];
+        for (UINT index = 0; index < 2; ++index) {
+            auto& slot = slots[index];
+            Hr(slot.Init(gpu.device.Get()), "mapped constant slot");
+            std::array<UINT, 64> values {};
+            std::copy_n(expected.begin() + index * values.size(), values.size(), values.begin());
+            slot.Write(values);
+            Check(DlssNrGpuLifetime::Retain(use, {slot.Get()}), "retain upload through recorded copy");
+            recording.list->CopyBufferRegion(readback.Get(), index * sizeof(values), slot.Get(), 0, sizeof(values));
+        }
+    }
+    Hr(recording.list->Close(), "close mapped copies");
+    ID3D12CommandList* lists[] {recording.list.Get()};
+    gpu.queue->ExecuteCommandLists(1, lists);
+    gpu.registry.Submitted(gpu.queue.Get(), 1, lists);
+    gpu.Wait();
+    void* pixels = nullptr;
+    const D3D12_RANGE range {0, sizeof(expected)}, noWrite {};
+    Hr(readback->Map(0, &range, &pixels), "read retired mapped constants");
+    const bool equal = std::memcmp(pixels, expected.data(), sizeof(expected)) == 0;
+    readback->Unmap(0, &noWrite);
+    Check(equal, "both slots retain distinct bytes after upload owner destruction");
+    Hr(recording.allocator->Reset(), "reset retired copy allocator");
+    Hr(recording.list->Reset(recording.allocator.Get(), nullptr), "reset retired copy list");
+    gpu.registry.ResetRecording(recording.list.Get());
+    Hr(recording.list->Close(), "close reset copy list");
+}
+
 void LifetimeCases() {
     {
         Gpu gpu;
@@ -479,7 +519,7 @@ void LifetimeCases() {
 }
 int main() {
     try {
-        Gpu gpu; Cases(gpu); gpu.CheckMessages(); LifetimeCases(); SharedReceiptCases();
+        Gpu gpu; Cases(gpu); CheckMappedConstants(gpu); gpu.CheckMessages(); LifetimeCases(); SharedReceiptCases();
         std::printf("NR GPU timer: %u WARP checks, no SDK/game performance proof\n", checks);
         return 0;
     } catch (const std::exception& e) { std::fprintf(stderr, "FAIL NR GPU timer: %s (%u checks)\n", e.what(), checks); return 1; }

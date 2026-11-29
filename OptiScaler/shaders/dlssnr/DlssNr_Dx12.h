@@ -21,6 +21,7 @@
 #include "DlssNr_DetailReuseConstants.h"
 #include "DlssNr_DetailStabilitySample.h"
 #include "DlssNr_LutConstants.h"
+#include "DlssNr_MappedConstants.h"
 #include "DlssNr_Spatial.h"
 #include "DlssNr_SubmissionLifetime.h"
 #include "DlssNr_OrderedLifetime.h"
@@ -61,7 +62,7 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // dispatches recorded onto one command list all map and overwrite the same upload buffer before
     // any of them executes, so every pass ends up reading whichever constants were written last --
     // encode and downsample would run with the resolve's parameters.
-    ID3D12Resource* _constantBuffers[DLSSNR_NUM_OF_HEAPS] = {};
+    DlssNrMappedConstants<sizeof(DlssNrConstants)> _constantBuffers[DLSSNR_NUM_OF_HEAPS];
 
     uint32_t _heapIndex = 0;
     DlssNrGpuLifetime::Use _heapUses[DLSSNR_NUM_OF_HEAPS];
@@ -70,7 +71,7 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // lazy slots are enough for the bounded preview; saturation skips inspection.
     static constexpr unsigned kHistoryInspectHeapCount = 3;
     FrameDescriptorHeap _historyInspectHeaps[kHistoryInspectHeapCount];
-    ID3D12Resource* _historyInspectConstants[kHistoryInspectHeapCount] = {};
+    DlssNrMappedConstants<sizeof(DlssNrConstants)> _historyInspectConstants[kHistoryInspectHeapCount];
     DlssNrGpuLifetime::Use _historyInspectUses[kHistoryInspectHeapCount];
     unsigned _historyInspectIndex = 0;
     bool _historyInspectReady = false, _historyInspectFailed = false;

@@ -2185,26 +2185,6 @@ void CaptureSceneHistoryDebug(const DetailReuse::Frame& f, const DlssNrConstants
 #include "DlssNr_SceneCut.inl"
 #include "DlssNr_Spatial.inl"
 
-// The main ring's CBVs address fixed upload resources. Upload current bytes only;
-// AcquireSlot at each caller still owns the recording/fence retirement decision.
-template <typename T>
-bool UploadNrConstants(ID3D12Device* device, ID3D12Resource* constantBuffer, const T& constants)
-{
-    static_assert(sizeof(T) <= sizeof(DlssNrConstants));
-    UINT8* data = nullptr;
-    CD3DX12_RANGE readRange(0, 0);
-    const auto result = constantBuffer->Map(0, &readRange, reinterpret_cast<void**>(&data));
-    if (result != S_OK)
-    {
-        if (result == DXGI_ERROR_DEVICE_REMOVED && device != nullptr)
-            Util::GetDeviceRemovedReason(device);
-        return false;
-    }
-    memcpy(data, &constants, sizeof(constants));
-    constantBuffer->Unmap(0, nullptr);
-    return true;
-}
-
 } // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -2242,18 +2222,13 @@ DlssNr_Dx12::DlssNr_Dx12(std::string InName, ID3D12Device* InDevice)
         return;
     }
 
-    D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(sizeof(DlssNrConstants));
-    auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-
-    for (uint32_t i = 0; i < DLSSNR_NUM_OF_HEAPS; ++i)
+    for (auto& buffer : _constantBuffers)
     {
-        auto result = InDevice->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                        IID_PPV_ARGS(&_constantBuffers[i]));
-
-        if (result != S_OK)
+        const auto result = buffer.Init(InDevice);
+        if (FAILED(result))
         {
-            LOG_ERROR("[{0}] CreateCommittedResource error {1:x}", _name, (unsigned int) result);
+            if (result == DXGI_ERROR_DEVICE_REMOVED) Util::GetDeviceRemovedReason(InDevice);
+            LOG_ERROR("[{0}] NR constant ring initialization failed: {1:x}", _name, (unsigned int) result);
             return;
         }
     }
@@ -2277,7 +2252,7 @@ DlssNr_Dx12::DlssNr_Dx12(std::string InName, ID3D12Device* InDevice)
     for (uint32_t i = 0; i < DLSSNR_NUM_OF_HEAPS; ++i)
     {
         D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc {};
-        cbvDesc.BufferLocation = _constantBuffers[i]->GetGPUVirtualAddress();
+        cbvDesc.BufferLocation = _constantBuffers[i].Get()->GetGPUVirtualAddress();
         cbvDesc.SizeInBytes = sizeof(DlssNrConstants);
         InDevice->CreateConstantBufferView(&cbvDesc, _frameHeaps[i].GetCbvCPU(0));
     }
@@ -2377,13 +2352,9 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
     for (uint32_t i = 0; i < kUavCount; ++i)
         CreateUnorderedAccessView(_device, uavs[i] ? uavs[i] : uavs[0], currentHeap.GetUavCPU(i), 0);
 
-    if (!UploadNrConstants(_device, _constantBuffers[slot], InConstants))
-    {
-        LOG_ERROR("[{0}] Failed to create a constants buffer", _name);
-        return false;
-    }
+    _constantBuffers[slot].Write(InConstants);
 
-    if (!DlssNrGpuLifetime::Retain(_heapUses[slot], { currentHeap.GetHeapCSU(), _constantBuffers[slot],
+    if (!DlssNrGpuLifetime::Retain(_heapUses[slot], { currentHeap.GetHeapCSU(), _constantBuffers[slot].Get(),
             _rootSignature, pipeline, InSource, InModel, InOriginal, InMotion, InPrevEdit, OutTarget, OutKeep,
             previousVisibility, sceneMotion, sceneMotionChange, cameraFit })) return false;
 
@@ -2424,7 +2395,7 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
                      "applyModel={} debugView={} showSkinMask={} compareMode={} "
                      "constantsUploaded=true commandRecorded=true displayed=UNKNOWN",
                      GetCurrentProcessId(), g_frames, revision, slot,
-                     _constantBuffers[slot]->GetGPUVirtualAddress(), (uintptr_t) InCmdList,
+                     _constantBuffers[slot].Get()->GetGPUVirtualAddress(), (uintptr_t) InCmdList,
                      (uintptr_t) InOriginal, (uintptr_t) OutTarget,
                      InConstants.LookMode, InConstants.LookStrength, InConstants.LookBrighten,
                      InConstants.LookDarken, InConstants.LookColour, InConstants.LookHue,
@@ -2463,20 +2434,6 @@ DlssNr_Dx12::~DlssNr_Dx12()
         _spatialPipelineState->Release();
     if (_spatialGuidesPipelineState)
         _spatialGuidesPipelineState->Release();
-    for (auto& buffer : _constantBuffers)
-    {
-        if (buffer != nullptr)
-        {
-            buffer->Release();
-            buffer = nullptr;
-        }
-    }
-
-    // In-flight recordings retain their own COM references through the real
-    // queue/fence and Reset token, just like the production ring above.
-    for (auto*& buffer : _historyInspectConstants)
-        if (buffer) { buffer->Release(); buffer = nullptr; }
-
     if (_lutPipelineState)
         _lutPipelineState->Release();
     if (_lutRootSignature)
@@ -2775,13 +2732,9 @@ bool DlssNr_Dx12::DispatchDetailStats(ID3D12GraphicsCommandList* InCmdList, cons
     for (uint32_t i = 0; i < kUavCount; ++i)
         CreateUnorderedAccessView(_device, uavs[i] ? uavs[i] : uavs[0], currentHeap.GetUavCPU(i), 0);
 
-    if (!UploadNrConstants(_device, _constantBuffers[slot], InConstants))
-    {
-        LOG_ERROR("[{0}] Failed to create a constants buffer", _name);
-        return false;
-    }
+    _constantBuffers[slot].Write(InConstants);
 
-    if (!DlssNrGpuLifetime::Retain(_heapUses[slot], { currentHeap.GetHeapCSU(), _constantBuffers[slot],
+    if (!DlssNrGpuLifetime::Retain(_heapUses[slot], { currentHeap.GetHeapCSU(), _constantBuffers[slot].Get(),
             _rootSignature, _detailStatsPipelineState, InOutput, InPrevOutput, InInput, InPrevInput, InProxy, OutGrid })) return false;
 
     ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
@@ -2833,13 +2786,9 @@ bool DlssNr_Dx12::DispatchExposureAdapt(ID3D12GraphicsCommandList* InCmdList, co
     for (uint32_t i = 0; i < kUavCount; ++i)
         CreateUnorderedAccessView(_device, OutEased, currentHeap.GetUavCPU(i), 0);
 
-    if (!UploadNrConstants(_device, _constantBuffers[slot], InConstants))
-    {
-        LOG_ERROR("[{0}] Failed to create a constants buffer", _name);
-        return false;
-    }
+    _constantBuffers[slot].Write(InConstants);
 
-    if (!DlssNrGpuLifetime::Retain(_heapUses[slot], { currentHeap.GetHeapCSU(), _constantBuffers[slot],
+    if (!DlssNrGpuLifetime::Retain(_heapUses[slot], { currentHeap.GetHeapCSU(), _constantBuffers[slot].Get(),
             _rootSignature, _exposureAdaptPipelineState, InReading, OutEased })) return false;
 
     ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
@@ -2875,14 +2824,11 @@ bool DlssNr_Dx12::HistoryInspectReady()
         return _historyInspectReady;
     _historyInspectFailed = true; // no per-source allocation retry after failure
     if (!InitHeaps(_device, _historyInspectHeaps, kHistoryInspectHeapCount)) return false;
-    const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-    const auto desc = CD3DX12_RESOURCE_DESC::Buffer(sizeof(DlssNrConstants));
     for (unsigned i = 0; i < kHistoryInspectHeapCount; ++i)
     {
-        if (FAILED(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&_historyInspectConstants[i])))) return false;
+        if (FAILED(_historyInspectConstants[i].Init(_device))) return false;
         D3D12_CONSTANT_BUFFER_VIEW_DESC cbv {};
-        cbv.BufferLocation = _historyInspectConstants[i]->GetGPUVirtualAddress();
+        cbv.BufferLocation = _historyInspectConstants[i].Get()->GetGPUVirtualAddress();
         cbv.SizeInBytes = sizeof(DlssNrConstants);
         _device->CreateConstantBufferView(&cbv, _historyInspectHeaps[i].GetCbvCPU(0));
     }
@@ -2986,7 +2932,7 @@ bool DlssNr_Dx12::DispatchDetailReuse(ID3D12GraphicsCommandList* InCmdList,
     if (acquiredSlot < 0) return false;
     const uint32_t slot = static_cast<uint32_t>(acquiredSlot);
     FrameDescriptorHeap& currentHeap = useInspectHeap ? _historyInspectHeaps[slot] : _frameHeaps[slot];
-    auto* constants = useInspectHeap ? _historyInspectConstants[slot] : _constantBuffers[slot];
+    auto& constants = useInspectHeap ? _historyInspectConstants[slot] : _constantBuffers[slot];
     const auto& use = useInspectHeap ? _historyInspectUses[slot] : _heapUses[slot];
 
     ID3D12Resource* const srvs[kSrvCount] = {
@@ -3012,13 +2958,9 @@ bool DlssNr_Dx12::DispatchDetailReuse(ID3D12GraphicsCommandList* InCmdList,
     for (uint32_t i = 0; i < kUavCount; ++i)
         CreateUnorderedAccessView(_device, uavs[i] ? uavs[i] : uavs[0], currentHeap.GetUavCPU(i), 0);
 
-    if (!UploadNrConstants(_device, constants, InConstants))
-    {
-        LOG_ERROR("[{0}] Failed to create a constants buffer", _name);
-        return false;
-    }
+    constants.Write(InConstants);
 
-    if (!DlssNrGpuLifetime::Retain(use, { currentHeap.GetHeapCSU(), constants,
+    if (!DlssNrGpuLifetime::Retain(use, { currentHeap.GetHeapCSU(), constants.Get(),
             _rootSignature, pipeline, In0, In1, In2, In3, In4,
             OutTarget, OutSecond, InHistoryDistrust, OutContext,
             InStability.residual, InStability.raw, OutStability.residual, OutStability.raw,
@@ -3093,13 +3035,9 @@ bool DlssNr_Dx12::DispatchSpatial(ID3D12GraphicsCommandList* InCmdList, const Dl
     for (uint32_t i = 0; i < kUavCount; ++i)
         CreateUnorderedAccessView(_device, uavs[i] ? uavs[i] : uavs[0], currentHeap.GetUavCPU(i), 0);
 
-    if (!UploadNrConstants(_device, _constantBuffers[slot], InConstants))
-    {
-        LOG_ERROR("[{0}] Failed to create a constants buffer", _name);
-        return false;
-    }
+    _constantBuffers[slot].Write(InConstants);
 
-    if (!DlssNrGpuLifetime::Retain(_heapUses[slot], { currentHeap.GetHeapCSU(), _constantBuffers[slot],
+    if (!DlssNrGpuLifetime::Retain(_heapUses[slot], { currentHeap.GetHeapCSU(), _constantBuffers[slot].Get(),
             _rootSignature, guides ? _spatialGuidesPipelineState : _spatialPipelineState, In0, In1, In2, Out0, Out1 })) return false;
 
     ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
@@ -3153,13 +3091,9 @@ bool DlssNr_Dx12::DispatchResidualPass(ID3D12GraphicsCommandList* InCmdList,
 
     const DlssNr::FinishedColourConstants finished { InConstants.Mode, InConstants.WhitePoint,
         InConstants.Width, InConstants.Height, InConstants.TransferStrength, flipGainY ? 1u : 0u, 0u, InConstants.MaxRatio };
-    if (!UploadNrConstants(_device, _constantBuffers[slot], finished))
-    {
-        LOG_ERROR("[{0}] Failed to create a constants buffer", _name);
-        return false;
-    }
+    _constantBuffers[slot].Write(finished);
 
-    if (!DlssNrGpuLifetime::Retain(_heapUses[slot], { currentHeap.GetHeapCSU(), _constantBuffers[slot],
+    if (!DlssNrGpuLifetime::Retain(_heapUses[slot], { currentHeap.GetHeapCSU(), _constantBuffers[slot].Get(),
             _rootSignature, pipeline, InSource, InModel, InOriginal, InMotion, OutTarget })) return false;
 
     ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
