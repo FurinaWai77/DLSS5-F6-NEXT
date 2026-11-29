@@ -700,16 +700,16 @@ static unsigned int VisiblePassCount(const Config* config)
 // The effective value is captured only at an actual UI commit. No render/GPU
 // owner is queried here; same-value/inheritance-only edits emit no A/B event.
 static const char* const kNrModelNames[] = {
-    "默认", "预设A", "预设B", "NVFP4", "NVFP4 2层", "NVFP4 3层"
+    "默认", "预设A", "预设B", "NVFP4", "NVFP4 2×Pass-in-One", "NVFP4 3×Pass-in-One"
 };
 static_assert(IM_ARRAYSIZE(kNrModelNames) == std::size(Nvfp4::ModelValues));
 
 static void RenderNvfp4ModelStatus(const Config* config, unsigned pass)
 {
     if (!Nvfp4::IsNvfp4(Profiles::PassPreset(*config, pass))) return;
-    HelpMarker("NVFP4 requires RTX 50 and D3D12 processing, with OptiScaler/nvfp4 beside the DLL. "
-               "2x/3xPass-in-one each runs once per configured F6 layer. A missing or unsupported model leaves "
-               "the picture unchanged. Changing models resets this layer's history.");
+    HelpMarker("NVFP4 需要 RTX 50、D3D12 处理及 DLL 旁的 OptiScaler/nvfp4 权重。"
+               "2×／3×Pass-in-One 是融合模型，每个已配置的 F6 层只执行一次，不会增加外部层数。"
+               "缺少权重或不支持时保留原画面；切换模型会重置该层历史。");
     if (const auto problem = Nvfp4::Problem(); !problem.empty())
         ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "NVFP4 unavailable: %s", problem.c_str());
     else
