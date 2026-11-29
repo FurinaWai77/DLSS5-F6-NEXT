@@ -4,12 +4,12 @@ The CPU fixture extracts the actual lambda and uses the real pacing policy.
 No game, graphics API or SDK is loaded. --legacy-gap-pacing must fail.
 """
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-HERE = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--legacy-gap-pacing", action="store_true")
 args = parser.parse_args()
@@ -18,9 +18,13 @@ begin = source.index("const auto fgPacingActive = [&]() {")
 end = source.index("\n    };", begin) + len("\n    };")
 admission = source[begin:end]
 if args.legacy_gap_pacing:
+    current_gate = "const bool runtimePacing = !starRailSourceFallback && nativeSourcePacingAdmitted;"
+    if admission.count(current_gate) != 1:
+        parser.error("legacy gap mutation must match exactly one production gate")
     admission = admission.replace(
-        "const bool runtimePacing = !starRailSourceFallback;",
-        "const bool runtimePacing = !starRailSourceFallback || starRailF5DsScheduling;",
+        current_gate,
+        "const bool runtimePacing = (!starRailSourceFallback || starRailF5DsScheduling) && nativeSourcePacingAdmitted;",
+        1,
     )
 fixture = r'''
 #include <framegen/FgSourcePacing.h>
@@ -43,6 +47,7 @@ int main() try {
     Feature feature; auto* fg = &feature;
     struct { Feature* currentFG; } state{fg};
     bool starRailSourceFallback = false, starRailSourceFailed = false;
+    bool nativeSourcePacingAdmitted = true;
     [[maybe_unused]] bool starRailF5DsScheduling = true;
     // INSERT_ADMISSION
     const auto decision = [&] {
@@ -64,6 +69,11 @@ int main() try {
     starRailSourceFallback = false;
     Check(decision().reflexSleep && decision().generatedFrames == 5,
           "a fresh source restores normal pacing immediately");
+    nativeSourcePacingAdmitted = false;
+    const auto rejected = decision();
+    Check(!rejected.fgActive && !rejected.reflexSleep && rejected.generatedFrames == 0 && rejected.frameLimit,
+          "rejected native source keeps only the base-frame cap");
+    nativeSourcePacingAdmitted = true;
     starRailSourceFailed = true;
     Check(!decision().reflexSleep, "a failed source cannot sleep");
     starRailSourceFailed = false;
@@ -88,18 +98,28 @@ int main() try {
     std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1;
 }
 '''.replace("// INSERT_ADMISSION", admission)
-with tempfile.TemporaryDirectory(prefix=".gap-pacing-", dir=HERE, ignore_cleanup_errors=True) as temporary:
+scratch_root = ROOT / "build"
+if ROOT.drive.casefold() != "d:" or scratch_root.resolve() != scratch_root:
+    parser.error("GapPacing requires build scratch inside the D: worktree")
+scratch_root.mkdir(exist_ok=True)
+with tempfile.TemporaryDirectory(prefix="starrail-gap-pacing-", dir=scratch_root) as temporary:
     directory = Path(temporary)
+    child_env = os.environ.copy()
+    for name in ("CL", "_CL_", "LINK", "_LINK_", "VSCMD_DEBUG"):
+        child_env.pop(name, None)
+    child_env.update(TEMP=temporary, TMP=temporary, TMPDIR=temporary, VSCMD_SKIP_SENDTELEMETRY="1")
     cpp = directory / "fixture.cpp"
     cpp.write_text(fixture, encoding="utf-8")
     exe = directory / "fixture.exe"
     batch = directory / "compile.cmd"
     batch.write_text(
-        '@echo off\ncall "D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64\n'
+        '@echo off\ncall "D:\\VS2022BuildTools\\Common7\\Tools\\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64 -startdir=none\n'
         'if errorlevel 1 exit /b %errorlevel%\n'
-        f'cl /nologo /std:c++20 /EHsc /W4 /WX /Od /I"{ROOT / "OptiScaler"}" /Fe:"{exe}" /Fo:"{directory}/" "{cpp}"\n'
-        'if errorlevel 1 exit /b %errorlevel%\n'
-        f'"{exe}"\nexit /b %errorlevel%\n', encoding="utf-8", newline="\r\n",
+        f'cl /nologo /std:c++20 /EHsc /W4 /WX /Od /I"{ROOT / "OptiScaler"}" /Fe:"{exe}" /Fo:"{directory / "fixture.obj"}" "{cpp}"\n'
+        'exit /b %errorlevel%\n', encoding="utf-8", newline="\r\n",
     )
-    completed = subprocess.run(["cmd.exe", "/d", "/c", str(batch)], cwd=directory)
+    compiled = subprocess.run(["cmd.exe", "/d", "/c", batch.name], cwd=directory, env=child_env)
+    if compiled.returncode:
+        parser.exit(2, f"GapPacing compilation failed (exit {compiled.returncode})\n")
+    completed = subprocess.run([str(exe)], cwd=directory, env=child_env)
 raise SystemExit(completed.returncode)
