@@ -41,6 +41,8 @@ $suites = @(
     @{ Name = 'ZzmiDx12MeshWarp'; Source = 'OptiScaler/mods/zzmi/tests/mesh_warp.cpp'; AdditionalSource = @('OptiScaler/mods/zzmi/tests/pipeline_slots.cpp','OptiScaler/mods/zzmi/ZzmiDx12.cpp','OptiScaler/mods/zzmi/ZzmiMesh.cpp','OptiScaler/mods/zzmi/ZzmiOverlay.cpp','OptiScaler/mods/zzmi/ZzmiMaterial.cpp','OptiScaler/mods/zzmi/ZzmiVertexContract.cpp','OptiScaler/mods/gimi/GimiDds.cpp','OptiScaler/mods/gimi/GimiPlan.cpp','OptiScaler/mods/gimi/GimiConfig.cpp','OptiScaler/mods/gimi/GimiHostConfig.cpp','OptiScaler/mods/gimi/GimiIdentity.cpp','OptiScaler/mods/gimi/GimiFormats.cpp','OptiScaler/mods/gimi/GimiCommands.cpp','OptiScaler/mods/gimi/GimiUserState.cpp'); CompilerFlags = '/fp:precise /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING'; Libraries = ('user32.lib d3d12.lib dxgi.lib d3dcompiler.lib "{0}"' -f (Join-Path $root 'OptiScaler/library/detours/detours.lib')) },
     @{ Name = 'MiKeyInput'; Source = 'OptiScaler/mods/gimi/tests/key_input.cpp'; AdditionalSource = @('OptiScaler/mods/gimi/GimiConfig.cpp', 'OptiScaler/mods/gimi/GimiHostConfig.cpp', 'OptiScaler/mods/gimi/GimiPlan.cpp', 'OptiScaler/mods/gimi/GimiCommands.cpp'); Optimization = '/O2'; CompilerFlags = '/fp:precise /D_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING'; CheckNoWindowsHeaders = $true },
     @{ Name = 'MiModPicker'; Source = 'OptiScaler/menu/tests/MiModPickerTests.cpp'; CompilerFlags = '/DNOMINMAX /DWIN32_LEAN_AND_MEAN' },
+    @{ Name = 'Fp8ManifestParse'; Source = 'OptiScaler/dlssnr/tests/NrFp8WeightManifestParseTests.cpp' },
+    @{ Name = 'Fp8ManifestNoFallback'; Source = 'OptiScaler/dlssnr/tests/NrFp8WeightManifestNoFallbackTests.cpp' },
     @{ Name = 'Nvfp4Selection'; Source = 'OptiScaler/dlssnr/tests/nvfp4/fixture.cpp'; AdditionalSource = 'OptiScaler/dlssnr/NrNvfp4.cpp'; StubInclude = 'OptiScaler/dlssnr/tests/nvfp4/stubs' },
     @{ Name = 'Nvfp4UploadLifetime'; Source = 'OptiScaler/dlssnr/tests/nvfp4/UploadLifetimeTests.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'Nvfp4DispatchAdmission'; Source = 'OptiScaler/dlssnr/tests/nvfp4/DispatchAdmissionTests.cpp'; StubInclude = 'OptiScaler/dlssnr/tests/nvfp4/stubs' },
@@ -380,6 +382,9 @@ $runSuiteBlock = {
         if ($LASTEXITCODE -ne 0) { throw 'NR history runtime lifetime checks failed' }
     } else {
         $suiteArgs = @(if ($suite.ContainsKey('ShaderArgument')) { Join-Path $root $suite.ShaderArgument })
+        if ($suite.Name -eq 'Fp8ManifestNoFallback') {
+            $suiteArgs = @([IO.Directory]::CreateTempSubdirectory('F6-Fp8Manifest-').FullName)
+        }
         $exeOut = & $exe @suiteArgs 2>&1
         $exeOut | ForEach-Object { Write-Output "$_" }
         if ($LASTEXITCODE -ne 0) { throw "CPU suite $($suite.Name) failed with exit $LASTEXITCODE" }
