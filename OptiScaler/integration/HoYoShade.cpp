@@ -550,6 +550,25 @@ struct State
     bool naturalStatusIncomplete = false;
     LatestStageStatus latestStage;
     Diagnostics::FilterTiming filterTiming;
+    struct ExternalFilterSample
+    {
+        Diagnostics::FilterProbe probe;
+        ExternalBatch::Use use;
+        std::weak_ptr<OwnedRuntime::Resource> target;
+    };
+    std::optional<ExternalFilterSample> externalFilterSample;
+    ExternalBatch::Use latestExternalFilterUse;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> sampledExternalFilterQueue;
+    uint64_t sampledExternalFilterAt = 0;
+    uint64_t externalSourceSequence = 0;
+    void ResetExternalFilterOwners() noexcept
+    {
+        externalFilterSample.reset();
+        latestExternalFilterUse.reset();
+        sampledExternalFilterQueue.Reset();
+        if (filterTiming.Source().stream && !filterTiming.Source().consumerQueue)
+            filterTiming.BeginSource({}, false);
+    }
     uint64_t filterSettingsAppliedAt = 0;
     AssociationDiagnostics::Callbacks naturalCallbacks;
     Diagnostics::ChangeReports<AssociationDiagnostics::CallbackSnapshot> naturalCallbackReports;
@@ -739,11 +758,39 @@ bool FilterRuntimeCurrent(const State& state) noexcept
     const auto& source = state.filterTiming.Source();
     const auto& runtime = state.filterTiming.Runtime();
     const auto desired = state.desiredSettings.load(std::memory_order_acquire);
+    const bool queueMatches = source.consumerQueue ? Key(state.ownedBinding.queue) == runtime.effectsQueue :
+        !runtime.effectsQueue && state.ownedBinding.queue && Key(state.scratchRuntime) == runtime.identity;
     return runtime.identity && desired == source.settings &&
         state.appliedSettings.load(std::memory_order_acquire) == source.settings &&
         state.ownedBinding.owner == source.stream && state.ownedBinding.generation == runtime.generation &&
-        Key(state.ownedConsumerQueue.Get()) == source.consumerQueue && Key(state.ownedBinding.queue) == runtime.effectsQueue &&
+        Key(state.ownedConsumerQueue.Get()) == source.consumerQueue && queueMatches &&
         Selection::Watch(reinterpret_cast<reshade::api::effect_runtime*>(runtime.identity)).Read().revision == runtime.selectionRevision;
+}
+void CollectExternalFilterTiming(State& state, uint64_t now) noexcept
+{
+    if (state.sampledExternalFilterQueue && (now < state.sampledExternalFilterAt ||
+        now - state.sampledExternalFilterAt > Diagnostics::FilterSampleMaxAgeMs))
+        state.sampledExternalFilterQueue.Reset();
+    auto& pending = state.externalFilterSample;
+    if (!pending) return;
+    if (now < pending->probe.recordedAt || now - pending->probe.recordedAt > Diagnostics::FilterSampleMaxAgeMs ||
+        state.filterTiming.Source().consumerQueue || !FilterRuntimeCurrent(state)) {
+        pending.reset();
+        return;
+    }
+    bool canRetry = false;
+    const auto queue = pending->use->TimingQueue(true, &canRetry);
+    if (canRetry) return;
+    if (const auto target = pending->target.lock(); queue && target) {
+        std::array<double, 3> ms{};
+        const auto& timer = static_cast<const OwnedRtvBundle&>(*target).gpuTiming;
+        if (timer.Read(ms, *queue.Get()) &&
+            state.filterTiming.Complete(pending->probe, ms[0] + ms[1] + ms[2], now, Key(queue.Get()))) {
+            state.sampledExternalFilterQueue = queue;
+            state.sampledExternalFilterAt = pending->probe.recordedAt;
+        }
+    }
+    pending.reset();
 }
 bool FilterDepthFlipY() noexcept
 {
@@ -1003,6 +1050,7 @@ void AdvanceSettingsAtOwnerBoundary()
     state.enabled.store(SettingsEnabled(desired), std::memory_order_release);
     state.appliedSettings.store(desired, std::memory_order_release);
     state.filterSettingsAppliedAt = GetTickCount64();
+    state.ResetExternalFilterOwners();
     state.latestEpochWait = {};
     LOG_INFO("HoYoShade live settings applied generation={} enabled={} stage={} boundary=render-owner epoch_gate=resolved-source gpu_resources=completion-owned pixels=UNKNOWN",
         SettingsGeneration(desired), SettingsEnabled(desired), Text(static_cast<Stage>(SettingsStage(desired))));
@@ -1366,6 +1414,7 @@ bool EnsureNativeBinding(uint64_t owner, ID3D12Device *device, ID3D12CommandQueu
             owner, Key(effects.Get()), Key(queue));
     if (oldOwner) InvalidateDirect();
     Get().externalWarmupUse.reset(); Get().externalWarmup = {};
+    Get().ResetExternalFilterOwners();
     Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
     OwnedRuntime::TryCollect();
     LOG_INFO("HoYoShade runtime binding old_stream={} stream={} device={} queue={} size={}x{} format={} setup_and_retire_ms={:.3f}",
@@ -2506,7 +2555,10 @@ void OnDestroyQueue(reshade::api::command_queue* queue) noexcept
                 Get().ownedBindingOwner = 0;
             }
         }
-        if (owner) OwnedRuntime::Retire(owner, 0);
+        if (owner) {
+            Get().ResetExternalFilterOwners();
+            OwnedRuntime::Retire(owner, 0);
+        }
     } catch (...) {}
 }
 void OnDestroyDevice(reshade::api::device* device) noexcept
@@ -2536,7 +2588,10 @@ void OnDestroyDevice(reshade::api::device* device) noexcept
                 Get().ownedBindingOwner = 0;
             }
         }
-        if (owner) OwnedRuntime::Retire(owner, 0);
+        if (owner) {
+            Get().ResetExternalFilterOwners();
+            OwnedRuntime::Retire(owner, 0);
+        }
     } catch (...) {}
 }
 void OnSwapchainInit(reshade::api::swapchain* swapchain, bool) noexcept
@@ -2986,6 +3041,7 @@ void OnDestroy(reshade::api::effect_runtime* runtime) noexcept
     RevokeObservationDemand();
     try {
         CallbackGuard guard; SelectionEvent(runtime, Selection::CacheEvent::Destroy); if (!guard.entered) return;
+        if (runtime && Get().scratchRuntime == runtime) Get().ResetExternalFilterOwners();
         NaturalCallbackReportScope delivery{runtime, RuntimeEvent::Destroy};
         uint64_t naturalLifetime = 0;
         // Destruction diagnostics reuse cached identity, never query a dying SDK object.
@@ -3686,17 +3742,28 @@ Diagnostics::FilterTimingView Diagnostics::ReadFilterTiming() noexcept
     try {
         auto& state = Get();
         std::unique_lock lock(state.executionMutex, std::try_to_lock);
-        if (!lock.owns_lock() || inCallback || ownedOperation || stageActive || !Selected(Stage::BeforeSr)) return {};
+        if (!lock.owns_lock() || inCallback || ownedOperation || stageActive) return {};
+        if (!Selected(Stage::BeforeSr)) {
+            state.ResetExternalFilterOwners();
+            return {};
+        }
+        const auto now = GetTickCount64();
+        CollectExternalFilterTiming(state, now);
         const auto& latest = state.latestStage;
+        if (now < latest.observedAt || now - latest.observedAt > FilterSampleMaxAgeMs)
+            state.latestExternalFilterUse.reset();
         if (!latest.known || latest.stage != Stage::BeforeSr || latest.output != OutputKind::Original ||
             latest.reason == Reason::DuplicateFrame || latest.reason == Reason::StaleFrame) return {};
         if (latest.filterTimingTracked ?
             state.filterTiming.Source().settings != state.appliedSettings.load(std::memory_order_acquire) :
             latest.observedAt <= state.filterSettingsAppliedAt) return {};
-        const auto attempt = ClassifyFilterAttempt(latest.submission == SubmissionState::Submitted,
+        const auto callerQueue = latest.filterTimingTracked && !state.filterTiming.Source().consumerQueue &&
+            latest.reason == Reason::ExecutionUnverified && state.latestExternalFilterUse ?
+            state.latestExternalFilterUse->TimingQueue(false) : nullptr;
+        const auto attempt = ClassifyFilterAttempt(latest.submission == SubmissionState::Submitted || bool(callerQueue),
             latest.submission == SubmissionState::Untouched, latest.techniques);
-        return state.filterTiming.Read(attempt, latest.observedAt, GetTickCount64(),
-            latest.filterTimingTracked && attempt == FilterAttempt::EffectsSubmitted && FilterRuntimeCurrent(state));
+        return state.filterTiming.Read(attempt, latest.observedAt, now,
+            latest.filterTimingTracked && attempt == FilterAttempt::EffectsSubmitted && FilterRuntimeCurrent(state), Key(callerQueue.Get()));
     } catch (...) { return {}; }
 }
 
@@ -4487,6 +4554,7 @@ bool EnsureDx11Binding(uint64_t owner,ID3D11Device* device,ID3D11DeviceContext* 
     Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
     if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))return false;
     const auto oldOwner=Get().ownedBindingOwner;
+    Get().ResetExternalFilterOwners();
     Get().scratch.reset();Get().scratchRuntime=nullptr;Get().scratchGeneration=0;
     Get().effectPreparation = {};
     Get().ownedFactory=factory;Get().ownedDevice.Reset();
@@ -5048,6 +5116,7 @@ void RetirePhysicalOutput(uint64_t stream) noexcept
         if (slot.occupied && slot.key.stream == stream) { slot.revoked = true; slot.owner.reset(); }
     RetireCompletedTransactions();
     if (Get().ownedBindingOwner == stream) {
+        Get().ResetExternalFilterOwners();
         Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
         Get().ownedBinding = {}; Get().ownedBindingOwner = 0; Get().ownedNatural = nullptr;
     }

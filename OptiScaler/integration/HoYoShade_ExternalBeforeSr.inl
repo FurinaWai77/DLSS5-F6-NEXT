@@ -48,6 +48,7 @@ struct ExternalEffects
     bool depth, warmup;
     uint64_t techniques = 0;
     bool previewProbe = false;
+    bool sampleTiming = false;
     static bool Record(api::command_list *list, void *data)
     {
         auto &e = *static_cast<ExternalEffects *>(data);
@@ -60,6 +61,8 @@ struct ExternalEffects
         auto *work = reinterpret_cast<ID3D12Resource *>(e.target.color.handle);
         constexpr auto src = D3D12_RESOURCE_STATE_COPY_SOURCE, dst = D3D12_RESOURCE_STATE_COPY_DEST;
         constexpr auto rtv = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        auto &timing = e.target.gpuTiming;
+        if (e.sampleTiming) timing.Stamp(*e.native, Diagnostics::GpuTiming::Input);
         if (e.depth)
         {
             auto &cache = e.target.depth;
@@ -76,6 +79,7 @@ struct ExternalEffects
         ExternalCopy(e.native, f.color, f.colorX, f.colorY, work, 0, 0, f.width, f.height);
         if (!(e.colorState & src)) ExternalTransition(e.native, f.color, src, e.colorState);
         ExternalTransition(e.native, work, dst, rtv);
+        if (e.sampleTiming) timing.Stamp(*e.native, Diagnostics::GpuTiming::Effects);
         try
         {
             e.runtime->render_effects(list, e.target.linear, e.target.srgb);
@@ -91,11 +95,16 @@ struct ExternalEffects
             ExternalTransition(e.native, work, rtv, dst);
             return e.techniques && !e.warmup;
         }
+        if (e.sampleTiming) timing.Stamp(*e.native, Diagnostics::GpuTiming::Output);
         ExternalTransition(e.native, work, rtv, src);
         ExternalTransition(e.native, f.color, e.colorState, dst);
         ExternalCopy(e.native, work, 0, 0, f.color, f.colorX, f.colorY, f.width, f.height);
         ExternalTransition(e.native, f.color, dst, e.colorState);
         ExternalTransition(e.native, work, src, dst);
+        if (e.sampleTiming) {
+            timing.Stamp(*e.native, Diagnostics::GpuTiming::End);
+            timing.Resolve(*e.native);
+        }
         return true;
     }
 };
@@ -135,11 +144,15 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             }
         } stage;
         auto &status = state.latestStage;
+        const bool continuous = status.filterTimingTracked;
+        const auto now = GetTickCount64();
+        CollectExternalFilterTiming(state, now);
+        state.latestExternalFilterUse.reset();
         status = {};
         status.known = true;
         status.stage = Stage::BeforeSr;
         status.stream = f.stream;
-        status.observedAt = GetTickCount64();
+        status.observedAt = now;
         struct Report
         {
             const LatestStageStatus &status;
@@ -185,6 +198,9 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         status.reason = Reason::NoRuntime;
         if (!EnsureNativeBinding(f.stream, device.Get(), nullptr, d, {}, extent, {}, nullptr, true, &formats))
             return false;
+        status.generation = state.ownedBinding.generation;
+        state.filterTiming.BeginSource({f.stream, status.generation, 0, state.appliedSettings.load(std::memory_order_acquire)}, continuous);
+        status.filterTimingTracked = true;
         unsigned blockingBindingSlot = 0;
         const auto blocked = ExternalState::Blocked(list, &blockingBindingSlot);
         if (blocked)
@@ -204,6 +220,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             noteBackpressure(acquired);
             return false;
         }
+        CollectExternalFilterTiming(state, GetTickCount64());
         struct Submit
         {
             OwnedRuntime::Lease &lease;
@@ -366,6 +383,14 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             effects.previewProbe = state.externalPreviewCadence.ProbeOnly(previewKey);
         else
             state.externalPreviewCadence.Reset();
+        std::optional<Diagnostics::FilterProbe> probe;
+        if (!warmup && !effects.previewProbe) {
+            state.filterTiming.BindRuntime({Key(runtime), gen, 0, Selection::Watch(runtime).Read().revision});
+            if (!state.externalFilterSample)
+                probe = state.filterTiming.Probe(GetTickCount64(), state.externalSourceSequence + 1,
+                    Diagnostics::FilterTiming::QueueBinding::CallerAtSubmit);
+            effects.sampleTiming = probe && target.gpuTiming.Init(*device.Get());
+        }
         struct Call
         {
             CoreApi &api;
@@ -410,6 +435,10 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             status.submission = SubmissionState::RecordedOrUncertain;
         if (applied)
         {
+            status.frame = ++state.externalSourceSequence;
+            state.latestExternalFilterUse = call.use;
+            if (effects.sampleTiming)
+                state.externalFilterSample = State::ExternalFilterSample{*probe, call.use, state.scratch};
             static std::atomic<uint64_t> count{};
             const auto n = ++count;
             if (OwnedRuntime::ShouldReportDiagnosticCount(n))

@@ -20,9 +20,13 @@ public:
     enum Point : unsigned { Input, Effects, Output, End };
     bool Init(ID3D12Device& device, ID3D12CommandQueue& queue) noexcept
     {
+        if (!frequency && (FAILED(queue.GetTimestampFrequency(&frequency)) || !frequency)) return false;
+        return Init(device);
+    }
+    bool Init(ID3D12Device& device) noexcept
+    {
         if (attempted) return queries && readback;
         attempted = true;
-        if (FAILED(queue.GetTimestampFrequency(&frequency)) || !frequency) return false;
         D3D12_QUERY_HEAP_DESC q{};
         q.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
         q.Count = Count;
@@ -44,7 +48,16 @@ public:
     void Resolve(ID3D12GraphicsCommandList& list) const noexcept
     { list.ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, Count, readback.Get(), 0); }
     bool Read(std::array<double, Count - 1>& ms) const noexcept
+    { return Read(ms, frequency); }
+    bool Read(std::array<double, Count - 1>& ms, ID3D12CommandQueue& queue) const noexcept
     {
+        uint64_t queueFrequency = 0;
+        return SUCCEEDED(queue.GetTimestampFrequency(&queueFrequency)) && Read(ms, queueFrequency);
+    }
+private:
+    bool Read(std::array<double, Count - 1>& ms, uint64_t queueFrequency) const noexcept
+    {
+        if (!queueFrequency || !readback) return false;
         constexpr D3D12_RANGE range{0, Count * sizeof(uint64_t)}, none{0, 0};
         void* data = nullptr;
         if (FAILED(readback->Map(0, &range, &data)) || !data) return false;
@@ -52,7 +65,7 @@ public:
         bool valid = ticks[0] != 0;
         for (unsigned i = 0; i < ms.size(); ++i) {
             if (ticks[i + 1] < ticks[i]) { valid = false; break; }
-            ms[i] = double(ticks[i + 1] - ticks[i]) * 1000.0 / double(frequency);
+            ms[i] = double(ticks[i + 1] - ticks[i]) * 1000.0 / double(queueFrequency);
         }
         readback->Unmap(0, &none);
         return valid;

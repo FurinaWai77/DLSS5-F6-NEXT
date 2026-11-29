@@ -52,6 +52,8 @@ struct FilterTimingView
 class FilterTiming
 {
 public:
+    enum class QueueBinding { Known, CallerAtSubmit };
+
     void BeginSource(FilterSource source, bool continuous) noexcept
     {
         if (continuous && source == source_) return;
@@ -70,33 +72,40 @@ public:
     const FilterSource& Source() const noexcept { return source_; }
     const FilterRuntime& Runtime() const noexcept { return runtime_; }
 
-    std::optional<FilterProbe> Probe(uint64_t now, uint64_t frame) noexcept
+    std::optional<FilterProbe> Probe(uint64_t now, uint64_t frame, QueueBinding queues = QueueBinding::Known) noexcept
     {
+        const bool bound = queues == QueueBinding::Known;
         if (epoch_ == std::numeric_limits<uint64_t>::max() ||
-            !source_.stream || !source_.generation || !source_.consumerQueue || !source_.settings ||
-            !runtime_.identity || !runtime_.generation || !runtime_.effectsQueue || !runtime_.selectionRevision ||
+            !source_.stream || !source_.generation || !source_.settings ||
+            !runtime_.identity || !runtime_.generation || !runtime_.selectionRevision ||
+            bool(source_.consumerQueue) != bound || bool(runtime_.effectsQueue) != bound ||
             (requestedAt_ && (now < *requestedAt_ || now - *requestedAt_ < FilterSampleIntervalMs)))
             return std::nullopt;
         requestedAt_ = now;
         return FilterProbe{epoch_, frame, now};
     }
 
-    bool Complete(FilterProbe probe, double ms, uint64_t now) noexcept
+    bool Complete(FilterProbe probe, double ms, uint64_t now, uint64_t callerQueue = 0) noexcept
     {
         if (probe.epoch != epoch_ || !requestedAt_ || probe.recordedAt > *requestedAt_ || !Recent(probe.recordedAt, now) ||
+            bool(callerQueue) == bool(source_.consumerQueue) ||
             !std::isfinite(ms) || ms < 0.0 || ms > 5000.0 ||
             (last_ && probe.recordedAt <= last_->probe.recordedAt))
             return false;
-        last_ = Completed{probe, ms};
+        last_ = Completed{probe, ms, callerQueue};
         return true;
     }
 
-    FilterTimingView Read(FilterAttempt attempt, uint64_t observedAt, uint64_t now, bool runtimeCurrent) const noexcept
+    FilterTimingView Read(FilterAttempt attempt, uint64_t observedAt, uint64_t now, bool runtimeCurrent,
+                          uint64_t callerQueue = 0) const noexcept
     {
         if (!Recent(observedAt, now)) return {};
         FilterTimingView view{attempt, std::nullopt};
-        if (attempt == FilterAttempt::EffectsSubmitted && runtimeCurrent && last_ && Recent(last_->probe.recordedAt, now))
+        if (attempt == FilterAttempt::EffectsSubmitted && runtimeCurrent && last_ && last_->callerQueue == callerQueue &&
+            Recent(last_->probe.recordedAt, now)) {
             view.sample = FilterMeasurement{last_->ms, last_->probe.frame, now - last_->probe.recordedAt, source_, runtime_};
+            if (callerQueue) view.sample->source.consumerQueue = view.sample->runtime.effectsQueue = callerQueue;
+        }
         return view;
     }
 
@@ -111,7 +120,7 @@ private:
         last_.reset();
     }
 
-    struct Completed { FilterProbe probe; double ms; };
+    struct Completed { FilterProbe probe; double ms; uint64_t callerQueue; };
     FilterSource source_;
     FilterRuntime runtime_;
     uint64_t epoch_ = 0;

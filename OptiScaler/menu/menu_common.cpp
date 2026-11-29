@@ -2667,7 +2667,7 @@ static void RenderOverlayTimingBars(
         {
             MenuText::Text("%s", tr("已完成的 D3D12 GPU 时间：输入、滤镜、回写；不是当前帧或 CPU 等待。",
                 "Completed D3D12 GPU timing: input, effects and copyback; not the current frame or a CPU wait."));
-            MenuText::Text(tr("源帧 %llu，采样于 %llu 毫秒前", "Source frame %llu, sampled %llu ms ago"),
+            MenuText::Text(tr("输入记录 %llu，%llu 毫秒前开始采样", "Input record %llu, sampling started %llu ms ago"),
                 filterSample->frame, filterSample->ageMs);
             ImGui::EndTooltip();
         }

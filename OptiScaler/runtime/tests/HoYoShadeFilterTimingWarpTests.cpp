@@ -1,5 +1,6 @@
 #include <integration/HoYoShadeFilterTiming.h>
 #include <integration/HoYoShadeGpuTiming.h>
+#include <integration/HoYoShadeExternalBatch.h>
 #include <dxgi1_4.h>
 #include <cstdio>
 #include <cstdlib>
@@ -115,7 +116,9 @@ void TestRetention()
         "a different effect queue cannot inherit the sample");
 }
 
-void TestQueries()
+enum class Replay { None, SameQueue, OtherQueue, DuplicateBatch };
+
+void TestQueries(bool external, bool sealBeforeCompletion = false, Replay replay = Replay::None)
 {
     ComPtr<IDXGIFactory4> factory;
     Check(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))), "DXGI factory");
@@ -133,26 +136,98 @@ void TestQueries()
     Check(SUCCEEDED(device->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(&allocator))), "allocator");
     ComPtr<ID3D12GraphicsCommandList> list;
     Check(SUCCEEDED(device->CreateCommandList(0, queueDesc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))), "list");
+    auto sourceKey = source;
+    auto runtimeKey = runtime;
+    HoYoShade::ExternalBatch::Recording recording(list.Get());
+    ComPtr<ID3D12Fence> gate;
+    if (external) {
+        sourceKey.consumerQueue = runtimeKey.effectsQueue = 0;
+        Check(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))), "caller test gate");
+        recording.Prepared(gate.Get(), 0);
+        Check(!recording.TimingQueue(false), "recording has no caller queue before Execute");
+    }
+    FilterTiming timing;
+    timing.BeginSource(sourceKey, true);
+    timing.BindRuntime(runtimeKey);
+    if (external) Check(!timing.Probe(50, 7), "owned queue mode cannot use an unbound caller list");
+    const auto probe = timing.Probe(50, 7, external ? FilterTiming::QueueBinding::CallerAtSubmit : FilterTiming::QueueBinding::Known);
+    Check(probe.has_value(), "probe before the list is submitted");
     GpuTiming queries;
-    Check(queries.Init(*device.Get(), *queue.Get()), "production query heap and queue frequency");
+    Check(external ? queries.Init(*device.Get()) : queries.Init(*device.Get(), *queue.Get()), "production query heap");
     queries.Stamp(*list.Get(), GpuTiming::Input);
     queries.Stamp(*list.Get(), GpuTiming::Effects);
     queries.Stamp(*list.Get(), GpuTiming::Output);
     queries.Stamp(*list.Get(), GpuTiming::End);
     queries.Resolve(*list.Get());
     Check(SUCCEEDED(list->Close()), "record exact four timestamps");
-    ID3D12CommandList* batch[] = {list.Get()};
+    ID3D12CommandList* batch[] = {list.Get(), list.Get()};
+    if (external) {
+        Check(SUCCEEDED(queue->Wait(gate.Get(), 1)), "hold caller GPU execution");
+        Check(recording.Begin(queue.Get(), replay == Replay::DuplicateBatch ? 2 : 1, batch), "recognize exact caller list");
+        Check(!recording.TimingQueue(false), "in-flight Execute is not a submission receipt");
+    }
     queue->ExecuteCommandLists(1, batch);
     Check(fence->GetCompletedValue() == 0, "Execute CPU return is not a fence witness");
+    if (external) {
+        recording.Submitted(queue.Get());
+        Check((recording.TimingQueue(false).Get() == queue.Get()) == (replay != Replay::DuplicateBatch) && !recording.TimingQueue(true),
+              "submission identifies caller queue but cannot expose readback");
+        if (sealBeforeCompletion) {
+            recording.Reset(list.Get());
+            bool pending = false;
+            Check(!recording.TimingQueue(true, &pending) && pending, "closing replay cannot replace the caller GPU fence");
+        }
+        Check(SUCCEEDED(gate->Signal(1)), "release caller GPU execution");
+    }
     Check(SUCCEEDED(queue->Signal(fence.Get(), 1)), "signal the same effect queue");
     const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     Check(event && SUCCEEDED(fence->SetEventOnCompletion(1, event)), "test-only fence wait setup");
     Check(WaitForSingleObject(event, 10000) == WAIT_OBJECT_0 && fence->GetCompletedValue() == 1, "GPU completes exact timestamp batch");
     CloseHandle(event);
+    if (replay != Replay::None) {
+        if (replay != Replay::DuplicateBatch) {
+            auto replayQueue = queue;
+            if (replay == Replay::OtherQueue)
+                Check(SUCCEEDED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(replayQueue.ReleaseAndGetAddressOf()))), "alternate replay queue");
+            Check(recording.Begin(replayQueue.Get(), 1, batch), "the lifetime monitor admits replay");
+            replayQueue->ExecuteCommandLists(1, batch);
+            recording.Submitted(replayQueue.Get());
+            Check(SUCCEEDED(replayQueue->Signal(fence.Get(), 2)), "replay has its own actual tail");
+            const auto replayEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            Check(replayEvent && SUCCEEDED(fence->SetEventOnCompletion(2, replayEvent)) &&
+                WaitForSingleObject(replayEvent, 10000) == WAIT_OBJECT_0, "replay GPU execution completes");
+            CloseHandle(replayEvent);
+        }
+        recording.Reset(list.Get());
+        Check(recording.Complete() && !recording.TimingQueue(false) && !recording.TimingQueue(true),
+              "an ambiguous list retires safely but supplies no single-frame timing");
+        return;
+    }
+    if (external && !sealBeforeCompletion) {
+        bool pending = false;
+        Check(!recording.TimingQueue(true, &pending) && pending, "a completed batch remains executable until Reset");
+        recording.Reset(list.Get());
+    }
     std::array<double, 3> intervals{};
-    Check(queries.Read(intervals), "production timestamp readback after actual WARP fence");
+    const auto actualQueue = recording.TimingQueue(true);
+    Check(!external || actualQueue.Get() == queue.Get(), "retired timestamps belong to the caller queue");
+    Check(external ? queries.Read(intervals, *actualQueue.Get()) : queries.Read(intervals),
+          "production timestamp readback after actual WARP fence");
     for (const double interval : intervals)
         Check(std::isfinite(interval) && interval >= 0.0, "hardware API intervals are finite and monotone");
+    if (external) {
+        const auto queueKey = reinterpret_cast<uintptr_t>(actualQueue.Get());
+        Check(!timing.Complete(*probe, 1.0, 51), "external timing cannot publish without a caller queue");
+        const auto total = intervals[0] + intervals[1] + intervals[2];
+        Check(timing.Complete(*probe, total, 51, queueKey), "publish externally witnessed hardware duration");
+        const auto view = timing.Read(FilterAttempt::EffectsSubmitted, 52, 52, true, queueKey);
+        Check(view.sample && view.sample->frame == 7 && view.sample->milliseconds == total &&
+              view.sample->source.consumerQueue == queueKey && view.sample->runtime.effectsQueue == queueKey,
+              "HUD receives original source sequence and actual timing queue");
+        Check(!timing.Read(FilterAttempt::EffectsSubmitted, 52, 52, true, queueKey + 1).sample &&
+              !timing.Read(FilterAttempt::NotExecuted, 52, 52, true, queueKey).sample,
+              "different caller queue and skipped effects hide the prior measurement");
+    }
 }
 }
 
@@ -161,6 +236,11 @@ int main()
     TestCadence(7);
     TestCadence(67);
     TestRetention();
-    TestQueries();
+    TestQueries(false);
+    TestQueries(true);
+    TestQueries(true, true);
+    TestQueries(true, false, Replay::SameQueue);
+    TestQueries(true, false, Replay::OtherQueue);
+    TestQueries(true, false, Replay::DuplicateBatch);
     std::printf("HoYoShadeFilterTimingWarp: %u checks (policy and fenced D3D12 WARP; not game timings)\n", checks);
 }

@@ -31,6 +31,7 @@ class Recording final
     unsigned submitting_ = 0;
     std::atomic<bool> closed_{};
     bool lost_ = false;
+    bool timingAmbiguous_ = false;
     ID3D12CommandList *const list_; // The list-owned state observer closes this generation on destruction.
   public:
     explicit Recording(ID3D12CommandList *list) : list_(list)
@@ -51,21 +52,12 @@ class Recording final
     {
         if (!lists || closed_.load(std::memory_order_acquire))
             return false;
-        bool matched = false;
+        unsigned matches = 0;
         for (UINT i = 0; i < count; ++i)
-            if (lists[i] == list_)
-            {
-                matched = true;
+            if ((lists[i] == list_ || ExternalIdentity::Resolve<ID3D12GraphicsCommandList>(lists[i]).Get() == list_) &&
+                ++matches == 2)
                 break;
-            }
-        if (!matched)
-            for (UINT i = 0; i < count; ++i)
-                if (ExternalIdentity::Resolve<ID3D12GraphicsCommandList>(lists[i]).Get() == list_)
-                {
-                    matched = true;
-                    break;
-                }
-        if (!matched) return false;
+        if (!matches) return false;
         submitOrder_.lock();
         std::lock_guard lock(mutex_);
         if (closed_.load(std::memory_order_relaxed))
@@ -73,6 +65,7 @@ class Recording final
             submitOrder_.unlock();
             return false;
         }
+        timingAmbiguous_ |= matches > 1 || bool(tails_.front().queue);
         for (const auto &tail : tails_)
             if (tail.queue && tail.fence)
             {
@@ -144,6 +137,29 @@ class Recording final
     {
         std::lock_guard lock(mutex_);
         return !lost_ && bool(tails_[0].queue);
+    }
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> TimingQueue(bool requireRetired, bool *pending = nullptr) const noexcept
+    {
+        if (pending) *pending = false;
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || submitting_) {
+            if (pending) *pending = true;
+            return {};
+        }
+        const auto &tail = tails_.front();
+        if (lost_ || timingAmbiguous_) return {};
+        if (requireRetired && !closed_.load(std::memory_order_relaxed)) {
+            if (pending) *pending = true;
+            return {};
+        }
+        if (!tail.queue) return {};
+        const auto completed = tail.fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return {};
+        if (requireRetired && completed < tail.value) {
+            if (pending) *pending = true;
+            return {};
+        }
+        return tail.queue;
     }
     Progress State(bool *noMoreSubmissions = nullptr) const noexcept
     {

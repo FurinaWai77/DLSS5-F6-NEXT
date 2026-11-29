@@ -3,6 +3,7 @@
 #include "pch.h"
 #include <integration/HoYoShade.h>
 #include <integration/HoYoShadeExternalState.h>
+#include <integration/HoYoShadeFilterTiming.h>
 #include <integration/HoYoShadeIndirectSignature.h>
 #include <runtime/NativeObjectContracts.h>
 #include <d3dcompiler.h>
