@@ -130,7 +130,7 @@ def run():
     parser.add_argument('output', type=Path)
     parser.add_argument('--devcmd', default='D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat')
     parser.add_argument('--audit-frozen-scene', type=Path, help='score test-only interventions on archived B0 scene source')
-    parser.add_argument('--dxc', type=Path, default=ROOT / 'OptiScaler/shaders/shader_tools/dxc.exe')
+    parser.add_argument('--dxc', type=Path, help='absolute path to dxc.exe for --audit-frozen-scene; defaults to F6_DXC_HOME or the Lib toolchain')
     for name in ('capture', 'scene', 'labels'):
         parser.add_argument(f'--{name}', type=Path)
     args = parser.parse_args()
@@ -139,6 +139,9 @@ def run():
         parser.error('--capture, --scene and --labels must be supplied together')
     if args.audit_frozen_scene and not args.capture:
         parser.error('--audit-frozen-scene requires paired capture, scene and labels')
+    if args.audit_frozen_scene:
+        resolve_dxc = runpy.run_path(str(ROOT / 'tools/shaders/dxc_toolchain.py'))['resolve_dxc']
+        args.dxc = resolve_dxc(args.dxc)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     minimum_free_mib = 900 if args.audit_frozen_scene else 500 if args.capture else 50

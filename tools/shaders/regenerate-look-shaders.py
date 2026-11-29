@@ -14,6 +14,8 @@ import struct
 import subprocess
 import tempfile
 
+from dxc_toolchain import resolve_dxc
+
 
 # Project root is derived from this file's location: <root>/tools/shaders/<this file>.
 PROJECT = Path(__file__).resolve().parents[2]
@@ -306,27 +308,9 @@ def parse_args():
         "--dxc",
         type=Path,
         metavar="ABSOLUTE_PATH",
-        help="absolute path to dxc.exe; defaults to the source-local compiler",
+        help="absolute path to dxc.exe; defaults to F6_DXC_HOME or the configured Lib toolchain",
     )
     return parser.parse_args()
-
-
-def resolve_dxc(requested, opti):
-    if requested is None:
-        dxc = opti / "shaders/shader_tools/dxc.exe"
-    else:
-        if not requested.is_absolute():
-            raise RuntimeError("--dxc must be an absolute path to dxc.exe")
-        dxc = requested
-    dxc = dxc.resolve()
-    require(dxc.name.lower() == "dxc.exe", "Compiler must be the verified dxc.exe")
-    if not dxc.is_file():
-        raise RuntimeError(f"Missing compiler: {dxc}")
-    for companion in ("dxcompiler.dll", "dxil.dll"):
-        path = dxc.parent / companion
-        if not path.is_file():
-            raise RuntimeError(f"Missing DXC companion DLL: {path}")
-    return dxc
 
 
 def extract_header(path, symbol):
@@ -462,7 +446,7 @@ def main():
     input_names = LOOK_INPUT_NAMES if args.look_only else LOOK_INPUT_NAMES + SCENE_INPUT_NAMES
     verify_inputs(shader.parent, input_names)
     source_inputs = {name: (shader.parent / name).read_bytes() for name in input_names}
-    dxc = resolve_dxc(args.dxc, opti)
+    dxc = resolve_dxc(args.dxc)
     header_names = ("DlssNr_Shader.h", "DlssNr_Shader_Vk.h")
     if not args.look_only:
         header_names += ("dlssnr_scene_history_Shader.h", "dlssnr_scene_history_in_place_Shader.h")

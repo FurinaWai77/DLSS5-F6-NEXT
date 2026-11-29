@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [string]$Dxc = (Join-Path $PSScriptRoot '../../shader_tools/dxc.exe'),
+    [string]$Dxc,
     [string]$DevCmd = 'D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat',
     [switch]$NoGenerate
 )

@@ -47,6 +47,9 @@ grass*.bin
 *.rgba16f
 fxx*.lib
 dxcompiler.dll
+/OptiScaler/shaders/shader_tools/dxc.exe
+/OptiScaler/shaders/shader_tools/dxil.dll
+/OptiScaler/shaders/shader_tools/dxv.exe
 F6Mod.asi
 
 # Stale locked test temp dirs

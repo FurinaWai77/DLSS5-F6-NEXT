@@ -13,7 +13,7 @@
 
 | 项 | 规则 |
 |---|---|
-| `PROJECT` | `Path(__file__).resolve().parents[2]` —— 由脚本自身位置推导，本根下即 `D:\CODE\DLSS5_NEXT`，不再硬编码旧根 |
+| `PROJECT` | `Path(__file__).resolve().parents[2]` —— 由脚本自身位置推导，不硬编码 checkout 路径 |
 | `--source` | 必须**等于** `PROJECT/OptiScaler`（解析后），传旧根或任何其它树都被拒 |
 | `--evidence` | 必须位于 `PROJECT/build/shaders/evidence` 之下，且是**新目录**；拒绝根本身、已存在目录 |
 | `--cleanup` | 必须位于 `PROJECT/build/shaders/backups` 之下，且是**新目录**；拒绝根本身、已存在目录 |
@@ -22,13 +22,18 @@
 ## 当前示例命令（绝对路径）
 
 ```powershell
-python "D:\CODE\DLSS5_NEXT\tools\shaders\regenerate-look-shaders.py" `
-  --source   "D:\CODE\DLSS5_NEXT\OptiScaler" `
-  --evidence "D:\CODE\DLSS5_NEXT\build\shaders\evidence\look-20261104-01" `
-  --cleanup  "D:\CODE\DLSS5_NEXT\build\shaders\backups\look-20261104-01"
+$root = (Get-Location).Path
+python "$root\tools\shaders\regenerate-look-shaders.py" `
+  --source   "$root\OptiScaler" `
+  --evidence "$root\build\shaders\evidence\look-20261104-01" `
+  --cleanup  "$root\build\shaders\backups\look-20261104-01"
 ```
 
-`--dxc` 可省略，默认用 `D:\CODE\DLSS5_NEXT\OptiScaler\shaders\shader_tools\dxc.exe`（同目录 `dxcompiler.dll`、`dxil.dll` 已就位）。输出目录落在 `build/` 下，已被 `.gitignore` 覆盖。
+## DXC 工具链
+
+着色器再生成默认使用 `OptiScaler/shaders/shader_tools/dxc-home.txt` 指定的 `F6-ASI\Lib\Shader-Tools`。在同一目录保留同套 x64 便携版 DXC `1.9.2602.17` 的 `dxc.exe`、`dxcompiler.dll`、`dxil.dll` 和 `dxv.exe`。这四个文件不随 checkout 落盘，不要复制或链接回源码树、`build` 或临时目录。普通构建用已有着色器字节码，纯 FXC 脚本仍用原工具。
+
+其它安装路径可在当前进程设置 `F6_DXC_HOME` 为完整套件的绝对目录。支持显式 `--dxc` / `-Dxc` 的脚本优先使用指定的绝对 `dxc.exe` 路径；需要 DXV 的脚本从同目录取 `dxv.exe`。缺件时停止，不搜索 `PATH` 或 SDK。已有显式 SDK 调用不受影响；只有验证过 DXIL、SPIR-V 及所需 DXV 的套件才可作为这些脚本的替代。
 
 ## 本次验证到哪一步（重要）
 

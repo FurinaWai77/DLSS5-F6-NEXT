@@ -1,6 +1,6 @@
-param([switch]$ReconstructionOnly)
+param([switch]$ReconstructionOnly, [string]$Dxc)
 $ErrorActionPreference = 'Stop'
-$dxc = Join-Path $PSScriptRoot '../../shader_tools/dxc.exe'
+$dxc = (& (Join-Path $PSScriptRoot '../../shader_tools/Resolve-Dxc.ps1') -Dxc $Dxc).Dxc
 $generator = Join-Path $PSScriptRoot '../../shader_tools/create_header.py'
 $python = 'D:/APPS/conda/python.exe'
 $shader = Join-Path $PSScriptRoot 'dlssnr_detail_reuse.hlsl'
