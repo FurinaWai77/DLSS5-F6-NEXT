@@ -92,9 +92,10 @@ function Get-LibInventory([switch]$IgnoreReservedSlot) {
         }
     }
     foreach ($name in $outputNames) {
-        if ($inventory[$name].Count -gt 1) {
+        $limit = if ($name -ieq 'F6Mod.asi') { 1 } else { 2 }
+        if ($inventory[$name].Count -ge $limit) {
             $copies = ($inventory[$name] | ForEach-Object { "$($_.Path) [$($_.SHA256)]" }) -join [Environment]::NewLine
-            throw "No quota for a new $name (at most two files including the candidate):`n$copies"
+            throw "No quota for a new $name (limit $limit including the candidate):`n$copies"
         }
     }
     $inventory

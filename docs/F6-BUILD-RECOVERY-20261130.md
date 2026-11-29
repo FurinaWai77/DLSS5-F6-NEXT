@@ -18,5 +18,7 @@
 
 ## 最小回归数据
 
+部署更新（2026-11-30）：经用户授权，已移除 `Frozen-10359` 中的旧 DLL 和 ASI 保留件；该目录只保留原 ReShade。新配对位于 `Lib/Candidate-c7e5e8c7`，`OptiScaler.dll` SHA256 `50D370B5669E9B7D3D8CEABDC0C3E57815343B9B959799ACD18717C2F29A5318`，`F6Mod.asi` SHA256 `5D7F3535BA57F69986032A0943E434A59EF119B3D62166C1D833C69156DF1A0D`（ABI 5）。结果 `DEPLOYED_PAIR_IN_PLACE`；安装槽及三个缓存目录共八条路径独立读回匹配，四个 DLL 硬链接保留，无 `.next`。`Lib/NR-AB` 保持不变。此记录不证明游戏已加载或性能改善。
+
 - **原神 NR**：Recording B 的 24 帧同源 A/B 输入、FB16 对照与最终端点沿用 `Lib/Replay-Inputs` 中的各一份文件；掩码、逐帧表和历史参照值在私有目录 `D:/DATA/F6-Recovery/nr-recording-b-46092-20261130`。独立复算比对 1,927 项，最大差为零；这不是实机验收。旧 90 帧和 48 帧实验缺少完整同源输入，不视为已保存。
 - **绝区零 MI**：`D:/DATA/F6-Recovery/mi-remielle-wings-20261130` 保存了 Remielle 翅膀双姿态输入及其身份回执。它不是完整可安装 MOD，也不证明当前宿主能重放。
