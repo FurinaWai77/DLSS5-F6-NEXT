@@ -3165,13 +3165,13 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                         if (srGpu.fresh) appendStage("SR", srGpu);
                         else line += " SR --";
                         appendStage("NR", nrGpu);
-                        appendStage("FG CPU", fgCpu);
+                        appendStage("Present CPU", fgCpu);
                         MenuText::Text("%s", line.c_str());
                         if (MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
                         {
                             MenuText::Text("%s", en
-                                ? "Hardware GPU timestamps (fence/DONOTFLUSH gated) + QPC FG Present. Zero added CPU blocking."
-                                : "硬件 GPU 时间戳（围栏/DONOTFLUSH 门控，零新增 CPU 阻断）+ FG Present QPC。");
+                                ? "SR uses GPU timestamps. Present CPU is time inside the forwarded Present call, including waits, even with frame generation off. Do not add the two."
+                                : "SR 是 GPU 时间戳；Present CPU 是转发 Present 调用的耗时，包含等待，关闭帧生成后也可有值。两者不能相加。");
                             ImGui::EndTooltip();
                         }
                     }
