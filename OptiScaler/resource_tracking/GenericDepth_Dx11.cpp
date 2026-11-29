@@ -364,6 +364,9 @@ void TakeSnapshot(ID3D11DeviceContext* context, ID3D11Resource* resource, const 
     std::lock_guard lock(g_mutex);r448StateWait.Finish();
     HookCpuTiming::Scope r448StateHeld(HookCpuTiming::Stage::StateLocked);
 
+    if (!g_core.Active())
+        return;
+
     static int calls = 0;
 
     // The first few at info; the rest at debug level: this runs under g_mutex in the game's bind hooks, and a log line
@@ -1041,8 +1044,6 @@ void Install(ID3D11Device* device)
     // owner follows a replacement context; auxiliary devices cannot steal it.
     if(!g_context)UseContext(context.Get());
     g_installed=true;g_installFailed=false;
-    if(Config::Instance()->DlssNrNativeDepthFinder.value_or_default())
-        g_core.Start([](const std::string& line){LOG_INFO("{}",line);});
 }
 
 namespace {
@@ -1151,6 +1152,30 @@ void OnPresent(IDXGISwapChain* swapChain)
     sourceEpoch.published=true;
     DrawUiMask::Present(swapChain,g_context);
 
+    const bool depthWanted = Config::Instance()->DlssNrNativeDepthFinder.value_or_default();
+    if (!depthWanted && !g_core.Started())
+        return;
+
+    static std::mutex depthPresentMutex;
+    std::lock_guard depthPresentLock(depthPresentMutex);
+    static uint64_t noCopyStreak = 0;
+    if (!depthWanted)
+    {
+        if (g_core.Started())
+        {
+            g_core.Stop();
+            HookCpuTiming::Scope r448StateWait(HookCpuTiming::Stage::StateLock);
+            std::lock_guard lock(g_mutex);r448StateWait.Finish();
+            g_copy.Release();
+            noCopyStreak = 0;
+        }
+        return;
+    }
+
+    const bool starting = !g_core.Started();
+    if (starting)
+        g_core.Start([](const std::string& line){LOG_INFO("{}",line);});
+
     // The copy taken is NOT forgotten here: the mid-frame "unbind" events that call TakeSnapshot happen while the game renders
     // the frame that is only now finishing (well before this Present call), so forgetting it at the top of this same function
     // would wipe out the copy they just took, before anything downstream (BestSnapshot, the diagnostic below) ever reads it. It
@@ -1177,10 +1202,11 @@ void OnPresent(IDXGISwapChain* swapChain)
     const bool stoodDown =
         g_core.EndPresent(desc.BufferDesc.Width, desc.BufferDesc.Height,
                           Config::Instance()->DlssNrNativeDepthWarmupFrames.value_or_default());
+    if (starting && g_context)
+        SyncRasterBindings(g_context);
 
     // Self-diagnosis: a pick that never gets a copy despite wanting one is otherwise invisible until someone asks why the trust
     // mask never runs.
-    static uint64_t noCopyStreak = 0;
     bool copyTakenNow = false;
     {
     HookCpuTiming::Scope r448StateWait(HookCpuTiming::Stage::StateLock);
@@ -1249,7 +1275,7 @@ void NoteUpscalerCall()
     // Noted with no finder installed too: the menu and the frame source must know the game has an upscaler either way.
     native::NoteGameUpscalerCall();
 
-    if (g_installed && !native::OpticalFgNrEnabled())
+    if (g_core.Started() && !native::OpticalFgNrEnabled())
         g_core.NoteUpscalerCall();
 }
 
@@ -1301,7 +1327,7 @@ void DrawAdvancedUi()
     auto* config = Config::Instance();
     bool finder = config->DlssNrNativeDepthFinder.value_or_default();
 
-    if (SettingsUi::SwitchRow(MenuText::StableLabel("使用游戏深度（改善质量，需重启）##depthfinder11").c_str(), &finder))
+    if (SettingsUi::SwitchRow(MenuText::StableLabel("使用游戏深度（改善质量）##depthfinder11").c_str(), &finder))
         config->DlssNrNativeDepthFinder = finder;
 
     if (ImGui::IsItemHovered())
@@ -1310,7 +1336,8 @@ void DrawAdvancedUi()
                   "NR and the stabiliser get depth as well as motion. Optional: without it they run on motion\n"
                   "only. It is also what notices the game calling its own upscaler: without it, nothing here\n"
                   "stands aside for that. Deferred contexts are not watched yet. Choosing a mode above turns\n"
-                  "it on, Off turns it off. Applies at the next start: save the settings and restart the game.");
+                  "it on, Off turns it off. Applies on the next valid Present if DX11 hooks are installed;\n"
+                  "otherwise save the setting and restart the game.");
 }
 } // namespace GenericDepthDx11
 
