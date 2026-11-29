@@ -7,6 +7,7 @@
 #include <dlssnr/HistoryThresholds.h>
 #include <dlssnr/NrNvfp4.h>
 #include <dlssnr/NrFp8Dx12.h>
+#include <misc/IdentifyGpu.h>
 #include <dlssnr/ModelScalarPolicy.h>
 #include <runtime/NrPresentationOutput.h>
 #include <runtime/F6InputPolicy.h>
@@ -3411,6 +3412,22 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     const bool proxyBackend = cfg.DlssNrUseProxy.value_or_default();
     const unsigned int requestedPasses = proxyBackend ? 1u : configuredPasses;
     const bool wantsFp8 = DlssNr::Profiles::WantsFp8(cfg, configuredPasses);
+    const bool wantsNvfp4 = DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses);
+    if (wantsNvfp4 && !proxyBackend)
+    {
+        const auto luid = device->GetAdapterLuid();
+        const auto* adapters = IdentifyGpu::getLoaderRoutingSnapshot();
+        const bool supported = adapters && std::any_of(adapters->begin(), adapters->end(), [&](const auto& gpu) {
+            return IsEqualLUID(gpu.luid, luid) && gpu.vendorId == VendorId::Nvidia &&
+                   gpu.nvidiaArchInfo.architecture_id >= NV_GPU_ARCHITECTURE_GB200;
+        });
+        if (!supported)
+        {
+            DlssNr::Nvfp4::Refuse("NVFP4 requires a verified Blackwell or newer NVIDIA rendering device");
+            device->Release();
+            return;
+        }
+    }
     if (proxyBackend && wantsFp8)
     {
         for (const auto preset : { DlssNr::Fp8::ModelTwoDouble4k, DlssNr::Fp8::ModelTwoTriple4k })
@@ -3834,7 +3851,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             LOG_WARN("DLSS-NR: could not allocate the eye adaptation texture; Automatic follows every frame at once");
     }
 
-    DlssNr::Nvfp4::Configure(DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses),
+    DlssNr::Nvfp4::Configure(wantsNvfp4,
                              Util::DllPath().parent_path() / L"OptiScaler" / L"nvfp4");
     if (proxyBackend && DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses))
     {

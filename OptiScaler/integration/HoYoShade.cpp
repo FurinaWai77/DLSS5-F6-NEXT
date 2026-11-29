@@ -2263,10 +2263,12 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
         if (recordingRevoked()) return retainRevokedRecording("after-color");
         ++Get().renderCalls;
         uint64_t techniquesBefore = 0, callbackGeneration = 0;
-        { std::lock_guard lock(Get().mutex);
-          if (auto* entry = Get().registry.Find(Key(runtime))) {
-              techniquesBefore = entry->techniques; callbackGeneration = entry->generation;
-          } }
+        if (endpoint.stage != Stage::BeforeSr) {
+            std::lock_guard lock(Get().mutex);
+            if (auto* entry = Get().registry.Find(Key(runtime))) {
+                techniquesBefore = entry->techniques; callbackGeneration = entry->generation;
+            }
+        }
         // Record the current depth into the already bound private texture.
         if (depthBound && !depthRead->Record(runtime, sdkList, transaction->lease.NativeList(), effectsQueue, flipDepth))
             return retainRevokedRecording("depth-record");
