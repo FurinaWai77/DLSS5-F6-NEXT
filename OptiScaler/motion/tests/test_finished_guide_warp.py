@@ -83,15 +83,7 @@ def compare(output):
         print(f'frame {frame}: {expected.sum()} eligible, {np.count_nonzero(~usable)} FB-dilated vetoes')
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--devcmd', type=Path, default=Path('D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat'))
-    args = parser.parse_args()
-    parent = ROOT / 'build/finished-flow-guide'
-    parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix='warp-', dir=parent))
-    print(f'WARP artifacts: {work}', flush=True)
-    executable = compile_host(work, args.devcmd)
+def verify(executable, work):
     source, output = work / 'raw.rgba16f', work / 'guide.rgba16f'
     input_pictures().tofile(source)
     bootstrap = SOURCE / 'shaders/dlssnr/precompile/dlssnr_finished_residual_Shader.cso'
@@ -112,6 +104,17 @@ def main():
             assert not np.any(allowed & (legacy[...,3]==0))
             assert np.any(actual[...,2]!=legacy[...,2]) and np.any(actual[allowed]!=legacy[allowed]) if name=='speed' else np.any(~allowed & (legacy[...,3]==1))
         print('guide thresholds:',name,int(allowed.sum()),flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--devcmd', type=Path, default=Path('D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat'))
+    args = parser.parse_args()
+    parent = ROOT / 'build/finished-flow-guide'
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='warp-', dir=parent) as build_dir, \
+            tempfile.TemporaryDirectory(prefix='f6-finished-guide-') as pixel_dir:
+        verify(compile_host(Path(build_dir), args.devcmd), Path(pixel_dir))
 
 
 if __name__ == '__main__':

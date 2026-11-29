@@ -23,9 +23,9 @@
 - **Git 是源码版本库**：将源码、复现脚本、构建配方和必要的验收结论放在受 Git 管理的位置，按工作单元提交。不要用 `build`、临时目录、复制的源码树、DLL 或 ZIP 做版本管理；不得把新 Git 工作树放进 `build`。本地提交不等于发布、部署或验收。不要提交凭证、机器私有配置、二进制备份或原始实机日志。
 - **MI / ReShade 产物**：ZZMI、SRMI、GIMI 与 ReShade 的必要构建产物每项在下述 `F6-ASI\Lib` 中仅保留一份。共享同一文件的模块不按游戏复制。现用入口与硬链接不作为归档位置，不触碰启动器和安装槽。
 
-- **C 盘 Temp 随时清空**：不得在 C 盘存放项目源码、工作树、候选、测试夹具或下列受限文件，不依赖剪贴板/Temp 文件作为唯一证据。不受限的编译临时文件应使用当前 D 盘工作树 `build` 下有界的任务目录；仅对该工具进程设置 `TEMP` / `TMP`（需要时 `TMPDIR`），不要修改用户或系统环境。不能控制临时输出位置的工具先不运行。此规则不授权删除系统或其他程序的临时文件。
+- **C 盘 Temp 随时清空**：一次性像素读回（如 `*.rgba16f`）、合成测试输入及其临时输出放入 `%TEMP%` 下独立的任务目录，不能作为唯一的源码、验收记录或可复用输入。需要复用的像素夹具在项目中按内容只保留一份，优先保留 Git 中可重建它的配方，不再复制一份输出。项目源码、工作树与候选不放 Temp；构建工具的中间件仍按构建入口约定。仅设置工具进程的临时目录，不修改系统环境，也不清理其他程序的文件。
 
-- **受限大文件优先于下列旧产物路径**：`ffn*.bin`、`ffn*.cubin`、`OptiScaler.dll`、`nvngx_dlssnr.dll`、`MFGUnlocker.asi`、`nvngx_dlssg.dll`、`nvngx_dlss.dll`、`nvngx_dlssd.dll`、`grass*.bin`、`*.rgba16f`、`fxx*.lib`、`dxcompiler.dll` 的开发用文件只能放在 `D:\APPS\test\TEST\HoYoShadeHub_Portable_1.4.5.0_x64_Full\OptiScaler\local\F6-ASI\Lib` 下。按实际用途和 SHA256 去重，同一文件最多保留两个必要版本；不能改名、打包或在测试/Temp 目录建硬链接绕过限制。运行前核实实际链接、复制、回放输出位置；尚未适配的脚本不得执行。不要移动已部署的运行入口、游戏硬链接或用户预设。旧回放只保留所需指标、哈希与源码，不为每次运行保留原始像素或 DLL。
+- **受限大文件优先于下列旧产物路径**：`ffn*.bin`、`ffn*.cubin`、`OptiScaler.dll`、`nvngx_dlssnr.dll`、`MFGUnlocker.asi`、`nvngx_dlssg.dll`、`nvngx_dlss.dll`、`nvngx_dlssd.dll`、`grass*.bin`、`fxx*.lib`、`dxcompiler.dll` 的开发用文件只能放在 `D:\APPS\test\TEST\HoYoShadeHub_Portable_1.4.5.0_x64_Full\OptiScaler\local\F6-ASI\Lib` 下。按实际用途和 SHA256 去重，同一文件最多保留两个必要版本；不能改名、打包或在测试/Temp 目录建硬链接绕过限制。运行前核实实际链接、复制、回放输出位置；尚未适配的脚本不得执行。不要移动已部署的运行入口、游戏硬链接或用户预设。旧回放只保留所需指标、哈希与源码，不为每次运行保留原始像素或 DLL。
 
 - **构建预检**：仅标准 Release x64 使用 `build.ps1 -Candidate Candidate-<当前洁净 HEAD 的前八位> -WhatIf` 检查保留位；确认通过后用相同参数去掉 `-WhatIf` 构建。DLL 和 ASI 直接链接到 `Lib` 中新的候选目录；编译中间件、版本头、日志与工具临时文件留在 D 盘。默认输出、Hosted Neo、Clean 和任意路径覆盖不准入。详见 `Get-Help .\build.ps1 -Full`。
 - **C++ 语法快测**：在 PowerShell 中运行 `.\build.ps1 -CheckSources OptiScaler/Config.cpp,OptiScaler/menu/menu_common.cpp`，最多 8 个 `OptiScaler` 下的 `.cpp`（路径相对仓库或绝对）。从项目 XML 读取标准 Release x64 宏和 include，用 `D:\VS2022BuildTools` 的 `cl.exe /Zs /Y-`，不运行 MSBuild、不产目标文件、不链接、不部署；仅子进程使用 `build\syntax-*` 临时目录，结束后移除空目录。不与构建选项或 `-WhatIf` 混用。
