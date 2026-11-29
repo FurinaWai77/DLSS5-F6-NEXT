@@ -4,6 +4,7 @@
 #include <dlssnr/PassLimits.h>
 #include "State.h"
 #include "native/NativeLowLatencyRule.h"
+#include "native/FramerateLatencyInput.h"
 
 #include <functional>
 #include <atomic>
@@ -56,6 +57,16 @@ template <class T, HasDefaultValue defaultState = WithDefault> class CustomOptio
         }
         _volatile = true;
         std::optional<T>::operator=(value);
+    }
+
+    constexpr void stage_for_config(const T& value)
+        requires(defaultState != NoDefault)
+    {
+        if (!this->has_value())
+            std::optional<T>::operator=(_defaultValue);
+
+        _configIni = value;
+        _volatile = true;
     }
 
     // Use this when first setting a CustomOptional
@@ -798,7 +809,9 @@ class Config
     // answers elsewhere (Anti-Lag 2, XeLL or LatencyFlex, chosen by the fakenvapi settings). auto: on while an Optical
     // F5Low mode or XeFG runs; true: also without either, in any game that makes no Reflex call of its own; false: off.
     // Stands aside the moment the game calls Reflex itself.
-    CustomOptional<native::lowlatency::Setting> DlssNrNativeLowLatency { native::lowlatency::Setting::Auto };
+    CustomOptional<native::lowlatency::FrameInput> FramerateLowLatencyInput { native::lowlatency::FrameInput::Auto };
+    auto NativeLatencySetting() const { return native::lowlatency::OwnerSetting(FramerateLowLatencyInput.value_or_default()); }
+    bool BlocksGameLowLatency() const { return FramerateLowLatencyInput.value_or_default() == native::lowlatency::FrameInput::Off; }
     // NativeLowLatencyBoost: Reflex's Boost with it (the GPU keeps its clocks up between frames), also for DLSS frame
     // generation's Streamline Reflex on an Optical F5Low game. NVIDIA Reflex only: XeLL, Anti-Lag 2 and LatencyFlex
     // ignore it (XeLL: "Boost is not supported as of now").

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <Windows.h>
 #include <nvapi.h>
+#include <native/FramerateLatencyInput.h>
 #include <runtime/ReflexReportPolicy.h>
 #include <runtime/ReflexQueueTiming.h>
 #include <cstdio>
@@ -8,6 +9,19 @@
 
 namespace
 {
+using native::lowlatency::FrameInput;
+using native::lowlatency::FrameInputText;
+using native::lowlatency::ReadFrameInput;
+static_assert(ReadFrameInput(true, "auto", "true") == FrameInput::Auto);
+static_assert(ReadFrameInput(true, "off", "true") == FrameInput::Off);
+static_assert(ReadFrameInput(true, "game", "true") == FrameInput::Game);
+static_assert(ReadFrameInput(true, "optiscaler", "false") == FrameInput::OptiScaler);
+static_assert(ReadFrameInput(false, "off", "true") == FrameInput::OptiScaler);
+static_assert(ReadFrameInput(false, {}, "false") == FrameInput::Game);
+static_assert(ReadFrameInput(false, {}, {}) == FrameInput::Auto);
+static_assert(std::string_view(FrameInputText(FrameInput::Off)) == "off");
+static_assert(std::string_view(FrameInputText(FrameInput::Game)) == "game");
+
 unsigned checks = 0;
 void Check(bool condition, const char* message)
 {

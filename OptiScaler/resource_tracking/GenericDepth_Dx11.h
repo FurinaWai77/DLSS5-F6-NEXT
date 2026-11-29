@@ -22,6 +22,7 @@
 namespace GenericDepthDx11
 {
 void Install(ID3D11Device* device);
+void ObserveSourceDraws(ID3D11Device* device);
 // Certify the current immediate implementation before publishing newly created
 // geometry contents. Unknown implementations revoke older device mirrors first.
 // This does not change the selected game context or Present owner.

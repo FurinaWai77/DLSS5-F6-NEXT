@@ -205,6 +205,13 @@ void DLSSG_Dx12::RetryUnretainedProviderOff()
     if (outcome.confirmed) _unretainedOffPending = false;
 }
 
+bool DLSSG_Dx12::ReflexReleasedForNativePacing()
+{
+    std::lock_guard lock(_inputContinuityMutex);
+    return !IsActive() && _reflexOwnership == ReflexOwnership::None && _pacingLifetime->Idle() &&
+           !_unretainedOffPending && !_teardownPending && !_teardownQuarantined && !_ownerChanging && !_hookRetiring;
+}
+
 bool DLSSG_Dx12::CompletePendingTeardown()
 {
     if (!ModuleLifetime::CleanupAllowed()) return false;

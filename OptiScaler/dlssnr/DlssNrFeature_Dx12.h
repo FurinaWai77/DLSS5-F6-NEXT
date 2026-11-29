@@ -126,6 +126,7 @@ void EvaluateBeforeUpscale(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Paramet
 void RenderMenu(::Config* config, float menuResScale, MenuPages::Page page);
 // Optical F5Low fallback upscaler-input section, embedded inside the SR page.
 void RenderF5LowInUpscaler(::Config* config, bool defaultOpen);
+void RenderLowLatencySection(::Config* config);
 // Flush release-to-commit controls before the menu saves or closes.
 void CommitPendingMenuEdits();
 

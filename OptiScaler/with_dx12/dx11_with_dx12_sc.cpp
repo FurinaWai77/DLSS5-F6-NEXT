@@ -1,5 +1,5 @@
-﻿#include <runtime/ComIdentity.h>
-#include "pch.h"
+﻿#include "pch.h"
+#include <runtime/ComIdentity.h>
 #ifdef F6_HOSTED_NEO
 #include <integration/neo/HostedFrontend.h>
 #endif
@@ -821,7 +821,11 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
     }
 #endif
     framegen::star_rail_menu::SourceScope menuEvidence(starRailF5DsTransport ? _fgSwapChain : nullptr);
+    native::lowlatency::SourceReflexPresent sourceReflex;
+    GenericDepthDx11::ObserveSourceDraws(_dx11Device);
+    sourceReflex.Begin(_dx11Device, true, this);
     auto result = _fgSwapChain->Present(SyncInterval, Flags);
+    sourceReflex.Complete(result == S_OK);
 
     fgPresentCpu.Finish();
 
@@ -834,6 +838,7 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
         LOG_ERROR("fg Present failed: {:X}", (UINT) result);
 
     callerCpuScope.Result(static_cast<uint32_t>(result));
+    sourceReflex.Pace();
     return result;
 }
 

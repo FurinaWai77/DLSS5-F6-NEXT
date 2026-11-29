@@ -8,6 +8,7 @@
 #include "menu_common.h"
 #include "F6Motion.h"
 #include "MenuHotpathContext.h"
+#include "ReflexMonitorSample.h"
 #include "MenuPages.h"
 #include "DlssPresetMenuPolicy.h"
 #include "NextgenUi.h"
@@ -2592,6 +2593,7 @@ static void RenderOverlayTimingBars(
     const std::optional<TimingEntry>& present,
     const std::optional<TimingEntry>& driver,
     const std::optional<TimingEntry>& beforeGpu,
+    const std::optional<TimingEntry>& osQueue,
     const std::optional<TimingEntry>& gpuRender,
     const OverlayGpuTimings& gpuTimings,
     const OverlayGpuDuration& nrDuration,
@@ -2605,6 +2607,7 @@ static void RenderOverlayTimingBars(
     const bool hasPresent = hasTimeline && OverlayTimingPlot::Valid(present);
     const bool hasDriver = hasTimeline && !markerOnly && OverlayTimingPlot::Valid(driver);
     const bool hasBeforeGpu = hasTimeline && !markerOnly && OverlayTimingPlot::Valid(beforeGpu);
+    const bool hasQueue = hasTimeline && !markerOnly && OverlayTimingPlot::Valid(osQueue);
     const bool hasGpuRender = hasTimeline && !markerOnly && OverlayTimingPlot::Valid(gpuRender);
 
     const std::optional<double> modMs = (pipe.modGpu.fresh && std::isfinite(pipe.modGpu.emaMs) && pipe.modGpu.emaMs >= 0.0)
@@ -2620,6 +2623,7 @@ static void RenderOverlayTimingBars(
     const double presentLenMs = hasPresent ? (present->length * reportMs) : 0.0;
 
     const char* beforeGpuLabel = tr("GPU 前时间", "Before GPU");
+    const char* queueLabel = tr("渲染队列", "RenderQueue");
     const char* presentLabel = tr("呈现", "Present");
     const char* reshadeLabel = tr("ReShade 超分前（近期）", "ReShade BeforeSR (recent)");
 
@@ -2630,6 +2634,7 @@ static void RenderOverlayTimingBars(
         if (hasSubmit) plot.Include(renderSubmit, reportMs, tr("渲染提交", "Submit"));
         if (hasDriver) plot.Include(driver, reportMs, tr("驱动", "Driver"));
         if (hasBeforeGpu) plot.Include(beforeGpu, reportMs, beforeGpuLabel);
+        if (hasQueue) plot.Include(osQueue, reportMs, queueLabel);
         if (hasGpuRender) plot.Include(gpuRender, reportMs, tr("GPU 渲染", "GPU Render"));
         if (hasPresent) plot.IncludeSpan(presentLabel, presentStartMs, presentLenMs);
     }
@@ -2642,6 +2647,12 @@ static void RenderOverlayTimingBars(
     if (hasSubmit) plot.DrawTiming(renderSubmit, tr("渲染提交", "Submit"), ImVec4(0.235f, 0.705f, 0.294f, 1.0f), reportMs);
 
     if (hasDriver) plot.DrawTiming(driver, tr("驱动", "Driver"), ImVec4(0.263f, 0.388f, 0.847f, 1.0f), reportMs);
+    if (hasQueue)
+    {
+        plot.DrawTiming(osQueue, queueLabel, ImVec4(0.76f, 0.50f, 0.18f, 1.0f), reportMs);
+        MenuText::ItemHelp(MenuText::ItemHelpHovered(), tr("驱动报告的操作系统渲染队列区间；与 GPU 渲染可重叠，不能相加。",
+            "OS render queue interval in the driver report; may overlap GPU Render. Do not add the durations."));
+    }
     if (hasTimeline && !markerOnly)
     {
         if (hasBeforeGpu)
@@ -3106,13 +3117,13 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 RenderOverlayTimingBars(
                     maxWidth, hasTimeline, reportMs, false,
                     timingData.simulation, timingData.renderSubmit, timingData.present,
-                    timingData.driver, timingData.osRenderQueue, timingData.gpuRender,
+                    timingData.driver, std::nullopt, timingData.osRenderQueue, timingData.gpuRender,
                     gpuTimings, nrDuration, pipeBreakdown);
 #else
-                static ReflexHooks::TimingReportSnapshot timingReport {};
+                const auto& timingReport = ReflexMonitor::Read();
+                gotData = timingReport.frameId != 0;
                 if (pollTimings)
                 {
-                    gotData = ReflexHooks::updateTimingData(timingReport);
                     gpuTimings.Capture(config->DlssNrEnabled.value_or_default(),
                         ctx.fgObservation.sourceFrame, state.reflexFrameId);
                     previousPoll = now;
@@ -3133,11 +3144,22 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 const float maxWidth = config->FpsOverlayHorizontal.value_or_default()
                     ? fpsScale * 300.0f : plotSize.x;
 
+                if (hasTimeline)
+                {
+                    const bool english = NextgenUi::English();
+                    MenuText::Text(english ? "Marker ID: %llu   Simulation: %s" : "标记 ID：%llu   模拟来源：%s",
+                                   static_cast<unsigned long long>(timingReport.frameId),
+                                   ReflexMarkerTiming::Name(timingReport.simulation));
+                    if (timingReport.simulationLatencyMs)
+                        MenuText::Text("%s: %.1f ms", ReflexMonitor::LatencyLabel(timingReport, english),
+                                       *timingReport.simulationLatencyMs);
+                }
+
                 RenderOverlayTimingBars(
                     maxWidth, hasTimeline, reportMs, timingReport.markerOnly,
                     timingData[TimingType::Simulation], timingData[TimingType::RenderSubmit],
                     timingData[TimingType::Present], timingData[TimingType::Driver],
-                    timingData[TimingType::BeforeGpu], timingData[TimingType::GpuRender],
+                    timingData[TimingType::BeforeGpu], timingData[TimingType::OsRenderQueue], timingData[TimingType::GpuRender],
                     gpuTimings, nrDuration, pipeBreakdown);
 
                 if (hasTimeline && timingReport.gpuActiveRenderTimeUs.has_value())
@@ -6829,6 +6851,8 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
     auto& state = ctx.state;
     auto config = ctx.config;
     auto& menuResScale = ctx.menuResScale;
+
+    DlssNr::RenderLowLatencySection(config);
 
     bool useGamesMarkers = config->FGDLSSGUseGamesReflexMarkers.value_or_default();
     ImGui::BeginDisabled(state.activeFgOutput != FGOutput::DLSSG || !ReflexHooks::gameIsSendingMarkers());

@@ -670,15 +670,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrNativeInput.set_from_config(readBool("DlssNr", "NativeInput"));
             DlssNrNativeUpscaler.set_from_config(readBool("DlssNr", "NativeUpscaler"));
             DlssNrNativeFrameGenerationOnly.set_from_config(readBool("DlssNr", "NativeFrameGenerationOnly"));
-            if (auto lowLatency = readString("DlssNr", "NativeLowLatency", true); lowLatency.has_value())
-            {
-                if (lowLatency.value() == "auto")
-                    DlssNrNativeLowLatency.set_from_config(native::lowlatency::Setting::Auto);
-                else if (lowLatency.value() == "true")
-                    DlssNrNativeLowLatency.set_from_config(native::lowlatency::Setting::On);
-                else if (lowLatency.value() == "false")
-                    DlssNrNativeLowLatency.set_from_config(native::lowlatency::Setting::Off);
-            }
+            const bool hasLatencyInput = ini.GetValue("Framerate", "LowLatencyInput", nullptr) != nullptr;
+            const auto legacyLatency = readString("DlssNr", "NativeLowLatency", true);
+            if (hasLatencyInput || legacyLatency)
+                FramerateLowLatencyInput.set_from_config(native::lowlatency::ReadFrameInput(hasLatencyInput,
+                    readString("Framerate", "LowLatencyInput", true).value_or("auto"), legacyLatency.value_or("auto")));
             DlssNrNativeLowLatencyBoost.set_from_config(readBool("DlssNr", "NativeLowLatencyBoost"));
             DlssNrAutoExposureAdaptBrighterSeconds.set_from_config(readFloat("DlssNr", "AutoExposureAdaptBrighterSeconds"));
             DlssNrAutoExposureAdaptDarkerSeconds.set_from_config(readFloat("DlssNr", "AutoExposureAdaptDarkerSeconds"));
@@ -1967,10 +1963,10 @@ void Config::WriteSettings(Sink& target)
     {
         const char* lowLatency = "auto";
 
-        if (auto held = this->DlssNrNativeLowLatency.value_for_config(); held.has_value())
-            lowLatency = held.value() == native::lowlatency::Setting::On    ? "true"
-                         : held.value() == native::lowlatency::Setting::Off ? "false"
-                                                                            : "auto";
+        const auto input = FramerateLowLatencyInput.value_for_config().value_or(native::lowlatency::FrameInput::Auto);
+        const auto setting = native::lowlatency::OwnerSetting(input);
+        lowLatency = setting == native::lowlatency::Setting::On ? "true" : setting == native::lowlatency::Setting::Off ? "false" : "auto";
+        target.SetValue("Framerate", "LowLatencyInput", native::lowlatency::FrameInputText(input));
 
         target.SetValue("DlssNr", "NativeLowLatency", lowLatency);
     }

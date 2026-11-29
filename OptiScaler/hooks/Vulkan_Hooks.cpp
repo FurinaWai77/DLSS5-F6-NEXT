@@ -99,6 +99,21 @@ static std::mutex g_ll2Mutex;
 static bool g_ll2HaveMode = false;
 static VkLatencySleepModeInfoNV g_ll2Mode {};
 static bool g_ll2Forwarding = false;
+static VkDevice g_ll2ModeDevice = VK_NULL_HANDLE;
+static VkSwapchainKHR g_ll2ModeSwapchain = VK_NULL_HANDLE;
+static bool g_ll2CanReplayMode = false;
+static bool g_ll2ModeBlocked = false;
+static ULONGLONG g_ll2RetryModeAt = 0;
+
+static VkResult Ll2DriverSleepMode(VkDevice device, VkSwapchainKHR swapchain,
+                                  const VkLatencySleepModeInfoNV* info, bool blocked)
+{
+    if (!info || !blocked) return o_vkSetLatencySleepModeNV(device, swapchain, info);
+    auto off = *info;
+    off.lowLatencyMode = VK_FALSE;
+    off.lowLatencyBoost = VK_FALSE;
+    return o_vkSetLatencySleepModeNV(device, swapchain, &off);
+}
 
 static native::xefgreflex::SleepMode Ll2SleepMode(const VkLatencySleepModeInfoNV* info)
 {
@@ -152,8 +167,12 @@ static ID3D12Device* Ll2XellDevice(VkDevice device, VkSwapchainKHR swapchain)
         {
             if (xellDevice != nullptr)
                 Ll2ForwardSleepMode(xellDevice, device, swapchain, &g_ll2Mode);
-            else
-                o_vkSetLatencySleepModeNV(device, swapchain, &g_ll2Mode);
+            else if (g_ll2CanReplayMode && device == g_ll2ModeDevice && swapchain == g_ll2ModeSwapchain)
+            {
+                const bool blocked = native::lowlatency::BlocksGameReflex();
+                if (Ll2DriverSleepMode(device, swapchain, &g_ll2Mode, blocked) == VK_SUCCESS)
+                    g_ll2ModeBlocked = blocked;
+            }
         }
     }
 
@@ -168,21 +187,28 @@ static VkResult VKAPI_CALL hkvkSetLatencySleepModeNV(VkDevice device, VkSwapchai
     // Asked before the new mode is stored: a change of owner hands the previous mode over first
     auto* xellDevice = Ll2XellDevice(device, swapchain);
 
+    std::lock_guard lock(g_ll2Mutex);
+    g_ll2HaveMode = pSleepModeInfo != nullptr;
+    g_ll2CanReplayMode = false;
+    if (pSleepModeInfo)
     {
-        std::lock_guard lock(g_ll2Mutex);
-        g_ll2HaveMode = pSleepModeInfo != nullptr;
-
-        if (pSleepModeInfo != nullptr)
-        {
-            g_ll2Mode = *pSleepModeInfo;
-            g_ll2Mode.pNext = nullptr;
-        }
+        g_ll2Mode = *pSleepModeInfo;
+        g_ll2Mode.pNext = nullptr;
     }
-
     if (xellDevice != nullptr)
         return Ll2ForwardSleepMode(xellDevice, device, swapchain, pSleepModeInfo);
 
-    return o_vkSetLatencySleepModeNV(device, swapchain, pSleepModeInfo);
+    const bool blocked = native::lowlatency::BlocksGameReflex();
+    const auto result = Ll2DriverSleepMode(device, swapchain, pSleepModeInfo, blocked);
+    if (result == VK_SUCCESS && pSleepModeInfo && !pSleepModeInfo->pNext)
+    {
+        g_ll2ModeDevice = device;
+        g_ll2ModeSwapchain = swapchain;
+        g_ll2ModeBlocked = blocked;
+        g_ll2CanReplayMode = true;
+        g_ll2RetryModeAt = 0;
+    }
+    return result;
 }
 
 static VkResult VKAPI_CALL hkvkLatencySleepNV(VkDevice device, VkSwapchainKHR swapchain,
@@ -190,7 +216,8 @@ static VkResult VKAPI_CALL hkvkLatencySleepNV(VkDevice device, VkSwapchainKHR sw
 {
     ReflexHooks::noteGameVulkanLowLatency2(false);
 
-    if (auto* xellDevice = Ll2XellDevice(device, swapchain); xellDevice != nullptr && pSleepInfo != nullptr)
+    auto* xellDevice = Ll2XellDevice(device, swapchain);
+    if (xellDevice != nullptr && pSleepInfo != nullptr)
     {
         ReflexHooks::xellSleep(xellDevice);
 
@@ -198,6 +225,19 @@ static VkResult VKAPI_CALL hkvkLatencySleepNV(VkDevice device, VkSwapchainKHR sw
         // driver's own sleep (its mode is off) does it, the game must never wait for a value that does not come.
         if (VulkanHooks::SignalTimelineSemaphore(device, pSleepInfo->signalSemaphore, pSleepInfo->value))
             return VK_SUCCESS;
+    }
+    else if (pSleepInfo && State::Instance().activeFgOutput == FGOutput::NoFG &&
+             !State::Instance().gameCalledSlInit && !State::Instance().externalFrameGeneration)
+    {
+        std::lock_guard lock(g_ll2Mutex);
+        const bool blocked = native::lowlatency::BlocksGameReflex();
+        if (g_ll2CanReplayMode && device == g_ll2ModeDevice && swapchain == g_ll2ModeSwapchain &&
+            blocked != g_ll2ModeBlocked && GetTickCount64() >= g_ll2RetryModeAt)
+        {
+            if (Ll2DriverSleepMode(device, swapchain, &g_ll2Mode, blocked) == VK_SUCCESS)
+                g_ll2ModeBlocked = blocked;
+            else g_ll2RetryModeAt = GetTickCount64() + static_cast<ULONGLONG>(native::lowlatency::kSleepModeRetryMs);
+        }
     }
 
     return o_vkLatencySleepNV(device, swapchain, pSleepInfo);
@@ -958,7 +998,7 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     VkDevice presentDevice = _device;
     VkPhysicalDevice presentPhysical = _PD;
     uint32_t presentFamily = UINT32_MAX;
-    native::VkFrameSource::DeviceOfQueue(queue, &presentDevice, &presentPhysical, &presentFamily);
+    const bool knownPresentQueue = native::VkFrameSource::DeviceOfQueue(queue, &presentDevice, &presentPhysical, &presentFamily);
 
     // get upscaler time (no device when the queue is unknown and the last device made is gone)
     if (presentDevice != VK_NULL_HANDLE)
@@ -1042,6 +1082,16 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
 
     // original call
     VkResult result;
+    native::lowlatency::SourceReflexPresent sourceReflex;
+    const bool nativeSource = lowLatency && knownPresentQueue && pPresentInfo->swapchainCount == 1;
+    if (nativeSource)
+    {
+        if (lowLatencyTarget.api == native::lowlatency::Api::Vulkan)
+            sourceReflex.BeginVulkan(presentDevice, true, pPresentInfo->pSwapchains[0]);
+        else
+            sourceReflex.Begin(const_cast<IUnknown*>(static_cast<const IUnknown*>(lowLatencyTarget.device)), true,
+                               pPresentInfo->pSwapchains[0]);
+    }
     const auto presentStartMs = Util::MillisecondsNow();
 
     {
@@ -1051,6 +1101,7 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     if (menuLease.owns_lock()) menuLease.unlock();
 
     _presentTiming.Record(Stage::Present, Util::MillisecondsNow() - presentStartMs);
+    sourceReflex.Complete(result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
 
     if (lowLatency)
     {
@@ -1058,8 +1109,6 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
         lowLatencyEnd();
         lowLatencyMs += Util::MillisecondsNow() - begin;
     }
-
-    _presentTiming.Record(Stage::LowLatency, lowLatencyMs);
 
     if (bridged)
     {
@@ -1088,6 +1137,14 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
         if (!State::Instance().reflexLimitsFps && !native::lowlatency::OwnsFrameCap())
             FrameLimit::sleep(false);
     }
+
+    if (sourceReflex.ReadyForPace())
+    {
+        const auto begin = Util::MillisecondsNow();
+        sourceReflex.Pace();
+        lowLatencyMs += Util::MillisecondsNow() - begin;
+    }
+    _presentTiming.Record(Stage::LowLatency, lowLatencyMs);
 
     NotePresentTiming(hookStartMs);
 
@@ -1246,6 +1303,10 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
 VALIDATE_HOOK(hkvkDestroySwapchainKHR, PFN_vkDestroySwapchainKHR)
 static void hkvkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator)
 {
+    {
+        std::lock_guard lock(g_ll2Mutex);
+        if (g_ll2ModeDevice == device && g_ll2ModeSwapchain == swapchain) g_ll2CanReplayMode = false;
+    }
     if (swapchain) MenuOverlayVk::ReleaseOwner(device, swapchain);
     o_DestroySwapchainKHR(device, swapchain, pAllocator);
 
@@ -1265,6 +1326,10 @@ static void hkvkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, con
 VALIDATE_HOOK(hkvkDestroyDevice, PFN_vkDestroyDevice)
 static void hkvkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator)
 {
+    {
+        std::lock_guard lock(g_ll2Mutex);
+        if (g_ll2ModeDevice == device) g_ll2CanReplayMode = false;
+    }
     MenuOverlayVk::ReleaseOwner(device);
     // Not gated on the NR setting: switched off after running, NR still holds this device's handles. A lock and a
     // compare when NR never ran on it.

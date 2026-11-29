@@ -2429,6 +2429,9 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     bool sdkPresentReturned = false;
     double fgPresentWallMs = 0.0;
     const bool collectSdkPresent=collectStarRailPacing || GenshinFgTimingRequested(Flags);
+    native::lowlatency::SourceReflexPresent sourceReflex;
+    const bool directReflexSource = willPresent && state.swapchainInteropApi == SwapchainInteropApi::None &&
+        This == state.currentFGSwapchain && (proxySourceOwner.Owns() || !SourcePresent::Scope::Active());
     if (starRailSourceFailed)
         result = DXGI_ERROR_INVALID_CALL; // Unknown input cannot consume stale guides.
     else
@@ -2441,12 +2444,20 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                 const auto recoveryPresent = starRailDlssg && state.currentFG == starRailDlssg ?
                     starRailDlssg->CaptureStarRailRecoveryPresent(This, Flags, starRailSourceFallback,
                         starRailDispatchedFrame) : DLSSG_Dx12::StarRailRecoveryPresent{};
+                if (directReflexSource)
+                {
+                    const auto* sourceFg12 = native::lowlatency::WantsSourceFirstSubmit() ? dynamic_cast<IFGFeature_Dx12*>(fg) : nullptr;
+                    const auto sourceQueue = MenuPresent::ResolveQueue(sourceFg12 ? sourceFg12->GameCommandQueue() : nullptr);
+                    const bool haveSubmit = native::lowlatency::ObserveSourceQueue(sourceQueue.Get());
+                    sourceReflex.Begin(lowLatencyDevice, true, haveSubmit ? This : nullptr, sourceQueue.Get());
+                }
                 const auto fgPresentBegin = PipelineTiming::QpcNow();
                 const auto apiResult = pPresentParameters == nullptr
                     ? o_FGSCPresent(This, SyncInterval, Flags)
                     : o_FGSCPresent1((IDXGISwapChain1*) This, SyncInterval, Flags, effectivePresentParameters);
                 const auto apiLastError = GetLastError();
                 fgPresentWallMs = PipelineTiming::QpcDeltaMs(fgPresentBegin, PipelineTiming::QpcNow());
+                sourceReflex.Complete(apiResult == S_OK);
                 PipelineTiming::PublishStage(PipelineTiming::Stage::FgPresentCpu, fgPresentWallMs);
                 sourceSdkEnd=sourcePacingTick();
                 sdkPresentReturned = true;
@@ -2836,6 +2847,11 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     // After frame generation's lock is released: Sleep holds this thread until the next frame should start
     if (lowLatencyDevice != nullptr)
         native::lowlatency::OnPresentEnd(lowLatencyDevice, native::lowlatency::PresentSource::FrameGeneration);
+    if (sourceReflex.ReadyForPace())
+    {
+        presentExecution.Finish();
+        sourceReflex.Pace();
+    }
 
     if(sampleSourcePacing)
     {

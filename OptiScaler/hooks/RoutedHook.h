@@ -1,5 +1,6 @@
 #pragma once
 #include "MethodHooks.h"
+#include <intrin.h>
 #include <mutex>
 #include <tuple>
 #include <type_traits>
@@ -21,6 +22,7 @@ class RoutedHook<Callback, MethodIndex, Domain, Result(*)(Args...)> final {
         Frame* previous;
         Function original;
         const void* object;
+        void* callerAddress;
     };
     inline static thread_local Frame* active = nullptr;
     static bool ValidArguments(Args... args) {
@@ -57,7 +59,9 @@ class RoutedHook<Callback, MethodIndex, Domain, Result(*)(Args...)> final {
         auto call = hooks.Acquire(Index);
         const auto original = call.Get();
         if (!original) return static_cast<Result>(E_UNEXPECTED);
-        Frame frame{active, original, Object(args...)};
+        void* callerAddress = nullptr;
+        if constexpr (requires { Domain::CaptureCallerAddress; }) callerAddress = _ReturnAddress();
+        Frame frame{active, original, Object(args...), callerAddress};
         active = &frame;
         struct Exit {
             Frame* previous;
@@ -70,6 +74,7 @@ class RoutedHook<Callback, MethodIndex, Domain, Result(*)(Args...)> final {
     }
 public:
     static constexpr size_t method_index = MethodIndex;
+    static void* OriginalCallerAddress() noexcept { return active ? active->callerAddress : nullptr; }
     bool Covers(PVOID entry) const noexcept { return hooks.Covers(entry); }
     // Stable function pointer for callers outside a thunk. Resolve this
     // object's actual implementation, including after a context state swap.

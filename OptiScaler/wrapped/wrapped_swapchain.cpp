@@ -1,5 +1,5 @@
-﻿#include <runtime/ComIdentity.h>
-#include "pch.h"
+﻿#include "pch.h"
+#include <runtime/ComIdentity.h>
 #ifdef F6_HOSTED_NEO
 #include <integration/neo/HostedFrontend.h>
 #endif
@@ -596,6 +596,7 @@ void ObserveProxySource(IDXGISwapChain* chain, unsigned syncInterval, unsigned f
 
 static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
                             const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP,
+                            native::lowlatency::SourceReflexPresent& sourceReflex, const void* sourceSwapchain,
                             framegen::final_output::Endpoint* finalOutput = nullptr,
                             bool providerOutput = false,
                             bool starRailProviderOutput = false,
@@ -1066,11 +1067,17 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         // Measure only the original API, after overlay, ticket and latency setup.
         // Keep the exact argument selection and all existing callbacks/returns.
 
-        // swapchain present
+        if (sourceOwner.Owns())
+        {
+            if (isD3D11) GenericDepthDx11::ObserveSourceDraws(device);
+            const bool haveSubmit = lowLatencyDevice && native::lowlatency::ObserveSourceQueue(cq);
+            sourceReflex.Begin(lowLatencyDevice, true, isD3D11 || haveSubmit ? sourceSwapchain : nullptr, cq);
+        }
         if (pPresentParameters == nullptr)
             presentResult = r448Hook.Original([&]{return rawPresent(nullptr);});
         else
             presentResult = r448Hook.Original([&]{return rawPresent(effectivePresentParameters);});
+        sourceReflex.Complete(presentResult == S_OK);
 
         gimiPresent.Returned(pSwapChain, SyncInterval, Flags, effectivePresentParameters != nullptr, presentResult);
 
@@ -1428,7 +1435,8 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UIN
 
     if ((Flags & DXGI_PRESENT_TEST) == 0)
     {
-        result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp, _finalOutput.get(), _providerOutput, _starRailProviderOutput,
+        native::lowlatency::SourceReflexPresent sourceReflex;
+        result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp, sourceReflex, this, _finalOutput.get(), _providerOutput, _starRailProviderOutput,
                               _starRailProviderOutput ? this : nullptr, _finalRawCreationQueueInput);
 
         // When Reflex can't be used to limit (and Optical F5Low's low latency does not keep the cap), sleep in present
@@ -1436,6 +1444,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UIN
             State::Instance().activeFgOutput == FGOutput::NoFG &&
             !IdentifyGpu::getPrimaryGpu().usesDxvk && !XellHooks::canLimit())
             FrameLimit::sleep(false);
+        sourceReflex.Pace();
     }
     else
     {
@@ -1873,7 +1882,8 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present1(UINT SyncInterval, UI
 
     if ((Flags & DXGI_PRESENT_TEST) == 0)
     {
-        result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp, _finalOutput.get(), _providerOutput, _starRailProviderOutput,
+        native::lowlatency::SourceReflexPresent sourceReflex;
+        result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp, sourceReflex, this, _finalOutput.get(), _providerOutput, _starRailProviderOutput,
                               _starRailProviderOutput ? this : nullptr, _finalRawCreationQueueInput);
 
         // When Reflex can't be used to limit (and Optical F5Low's low latency does not keep the cap), sleep in present
@@ -1881,6 +1891,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present1(UINT SyncInterval, UI
             State::Instance().activeFgOutput == FGOutput::NoFG &&
             !IdentifyGpu::getPrimaryGpu().usesDxvk && !XellHooks::canLimit())
             FrameLimit::sleep(false);
+        sourceReflex.Pace();
     }
     else
     {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile CPU policy tests and extracted production report/marker code with mock APIs."""
+"""Run CPU tests of production Reflex report parsing and source Sleep ownership with mock APIs."""
 import argparse
 import os
 from pathlib import Path
@@ -12,13 +12,17 @@ PRELUDE = r'''
 #include <nvapi.h>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <utility>
+#include <wrl/client.h>
+#define FMT_HEADER_ONLY
 #include <spdlog/spdlog.h>
+#include <runtime/PipelineTiming.h>
 #include <runtime/ReflexReportPolicy.h>
 #include <runtime/ReflexQueueTiming.h>
 static ULONGLONG tick = 1000;
@@ -41,6 +45,10 @@ namespace Timing = ReflexMarkerTiming;
 static Timing::Ledger markerTiming;
 static std::mutex markerTimingMutex;
 static uintptr_t vkBridgeReportDevice;
+static Timing::Device ReportDevice(Timing::Api api, const void* device, bool) {
+    std::lock_guard lock(markerTimingMutex);
+    return markerTiming.Get(api, reinterpret_cast<uintptr_t>(device));
+}
 namespace GpuTimeline {
     enum class Stream : unsigned { Bridge, Nr };
     struct Reading { uint64_t frame = 0, device = 0; double beginUs = 0, endUs = 0; };
@@ -60,19 +68,41 @@ namespace GpuTimeline {
 static NV_LATENCY_RESULT_PARAMS d3d {};
 static NV_VULKAN_LATENCY_RESULT_PARAMS vk {};
 static NvAPI_Status fixtureApiStatus = NVAPI_OK;
+static bool gameOwnsDuringReport = false, gameOwnsAfterQuery = false;
+struct DeviceStub : IUnknown {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+    ULONG refs = 1;
+};
+static DeviceStub d3dDevice;
+static const auto d3dAddress = reinterpret_cast<uintptr_t>(&d3dDevice);
 static std::atomic<uint64_t> _lastFrameId[20] {};
 static std::atomic<IUnknown*> _lastDev[20] {};
 '''
 
 CLASS_BODY = r'''
     inline static bool _inited = true;
-    inline static IUnknown* _lastSleepDev = reinterpret_cast<IUnknown*>(7);
+    inline static IUnknown* _lastSleepDev = &d3dDevice;
     inline static IUnknown* _ownSleepDev = nullptr;
+    inline static IUnknown* _observedSleepDev = nullptr;
     inline static HANDLE _lastVkSleepDev = nullptr;
     inline static std::atomic<HANDLE> _vkTimingMarkerDevice = nullptr;
-    inline static bool o_NvAPI_D3D_GetLatency = true, o_NvAPI_Vulkan_GetLatency = true;
+    inline static IUnknown* _sourceReportD3D = nullptr;
+    inline static HANDLE _sourceReportVulkan = nullptr;
+    inline static uint64_t _sourceReportD3DFirstFrame = 0, _sourceReportVulkanFirstFrame = 0;
+    inline static bool sourceApiAvailable = true;
+    inline static auto o_NvAPI_D3D_GetLatency = +[](IUnknown*, NV_LATENCY_RESULT_PARAMS* out) {
+        *out = d3d; gameOwnsDuringReport |= gameOwnsAfterQuery; return fixtureApiStatus;
+    };
+    inline static auto o_NvAPI_Vulkan_GetLatency = +[](HANDLE, NV_VULKAN_LATENCY_RESULT_PARAMS* out) {
+        *out = vk; gameOwnsDuringReport |= gameOwnsAfterQuery; return fixtureApiStatus;
+    };
+    static bool gameCalledReflex() { return gameOwnsDuringReport; }
+    static bool hasSourceReflex(Timing::Api) { return sourceApiAvailable; }
     inline static std::recursive_mutex _sleepModeMutex;
-    struct ReportRoute { Timing::Device device; bool markerOnly = false; };
+    inline static std::mutex _sleepObservationMutex;
+    struct ReportRoute { Timing::Device device; bool markerOnly = false; bool sourcePresentOnly = false; };
     static NvAPI_Status readD3DLatency(IUnknown* dev, NV_LATENCY_RESULT_PARAMS* out, ReportRoute* route) {
         *out = d3d; *route = {markerTiming.Get(Timing::Api::D3D, reinterpret_cast<uintptr_t>(dev)), estimated};
         return fixtureApiStatus;
@@ -106,7 +136,7 @@ int main() {
     ReflexHooks::TimingReportSnapshot snapshot;
     Fill(d3d.frameReport[62], 10, 10000); Fill(d3d.frameReport[63], 11, 12000);
     d3d.frameReport[63].gpuActiveRenderTimeUs = 325;
-    const auto device = markerTiming.Begin(Timing::Api::D3D, 7);
+    const auto device = markerTiming.Begin(Timing::Api::D3D, d3dAddress);
     markerTiming.Accept(device, 11, SimStart, NativeBoundary);
     markerTiming.Accept(device, 11, SimEnd, PresentFallback);
     markerTiming.Accept(device, 11, SubmitStart, PresentFallback);
@@ -115,7 +145,7 @@ int main() {
     markerTiming.Accept(device, 12, SimEnd, FirstSubmit);
     State::Instance().reflexFrameId = 12; // live, later than the report
     _lastFrameId[SIMULATION_START] = 12;
-    _lastDev[SIMULATION_START] = reinterpret_cast<IUnknown*>(7);
+    _lastDev[SIMULATION_START] = &d3dDevice;
     GpuTimeline::anchor = {10, 7, 5000, 5002};
     GpuTimeline::spans = {{{10, 7, 5101, 5301}, {10, 7, 5301, 5401}}};
     Check(ReflexHooks::updateTimingData(snapshot), "latest report accepted");
@@ -123,6 +153,11 @@ int main() {
           "monitor uses the completed report without writing the live marker ID");
     Check(snapshot.simulation == PresentFallback && snapshot.renderSubmit == PresentFallback,
           "delayed report keeps its fallback instead of using the current frame's first submit");
+    Check(snapshot.timingData[Simulation] && snapshot.timingData[Simulation]->length == .1,
+          "completed source frame has its own positive simulation span while the live frame is ahead");
+    Check(snapshot.simulationLatencyMs && *snapshot.simulationLatencyMs == 1.0,
+          "valid input latency uses the same completed report's simulation start and GPU end");
+    Check(d3dDevice.refs == 1, "D3D query pins and releases only its own reference");
     Check(!snapshot.markerOnly && snapshot.gpuActiveRenderTimeUs == 325u &&
           snapshot.timingData[GpuRender] && snapshot.timingData[BeforeGpu],
           "native CPU estimates never hide measured GPU data");
@@ -167,7 +202,8 @@ int main() {
 
     tick = 4201;
     Check(!ReflexHooks::updateTimingData(snapshot), "unchanged report expires in actual hook");
-    Check(snapshot.frameId == 0 && !snapshot.timingData[TimeRange] && !snapshot.nrGpuMs,
+    Check(snapshot.frameId == 0 && !snapshot.timingData[TimeRange] && !snapshot.timingData[Simulation] &&
+          snapshot.simulation == Unknown && !snapshot.nrGpuMs,
           "stale result clears entire published snapshot without retrying older report");
     d3d.frameReport[63] = {}; tick = 4300;
     Check(ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == 11,
@@ -190,13 +226,35 @@ int main() {
     Check(ReflexHooks::updateTimingData(snapshot), "valid marker pairs survive invalid GPU endpoints");
     Check(!snapshot.beforeGpuQueueMs && !snapshot.timingData[OsRenderQueue] && !snapshot.timingData[GpuRender],
           "sentinel endpoints cannot leak into queue split or timing bars");
+
+    Fill(d3d.frameReport[62], 15, 25000);
+    Fill(d3d.frameReport[63], 16, 26000);
+    markerTiming.Accept(device, 15, SimStart, Application);
+    markerTiming.Accept(device, 16, SimEnd, FirstSubmit);
+    d3d.frameReport[62].simEndTime = 0;
+    d3d.frameReport[63].simStartTime = 0;
+    for (const auto invalid : {uint64_t{0}, UINT64_MAX, uint64_t{26101}}) {
+        d3d.frameReport[63].simStartTime = invalid;
+        Check(ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == 16 &&
+              !snapshot.timingData[Simulation] && snapshot.timingData[RenderSubmit],
+              "invalid simulation endpoints stay absent; no borrowing from another frame or hiding valid submit");
+        Check(snapshot.simulationLatencyMs.has_value() == (invalid == 26101),
+              "zero and sentinel starts cannot become input latency; a valid independent same-row interval can");
+    }
+    d3d.frameReport[63] = {};
+    d3d.frameReport[63].frameID = 17;
+    d3d.frameReport[63].presentStartTime = 30000;
+    d3d.frameReport[63].presentEndTime = 30100;
+    Check(ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == 17 && snapshot.timingData[Present] &&
+          !snapshot.timingData[Simulation] && !snapshot.timingData[RenderSubmit],
+          "present-only source has a Present span, never a fabricated simulation or submit span");
     fixtureApiStatus = NVAPI_ERROR;
     Check(!ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == 0, "API failure clears prior snapshot");
     fixtureApiStatus = NVAPI_OK; d3d = {};
     Check(!ReflexHooks::updateTimingData(snapshot) && !snapshot.timingData[TimeRange], "empty API response stays unknown");
 
-    markerTiming.Forget(Timing::Api::D3D, 7);
-    const auto replacement = markerTiming.Begin(Timing::Api::D3D, 7);
+    markerTiming.Forget(Timing::Api::D3D, d3dAddress);
+    const auto replacement = markerTiming.Begin(Timing::Api::D3D, d3dAddress);
     Check(device != replacement, "destroyed and reused pointer has a new generation");
     markerTiming.Accept(device, 11, SimStart, NativeBoundary); // old async acceptance
     markerTiming.Accept(device, 11, SimEnd, PresentFallback);
@@ -206,21 +264,84 @@ int main() {
     markerTiming.Accept(replacement, 2, SimStart, NativeBoundary);
     markerTiming.Accept(replacement, 2, SimEnd, PresentFallback);
     ReflexHooks::_lastSleepDev = nullptr; _lastDev[SIMULATION_START] = nullptr;
-    ReflexHooks::_vkTimingMarkerDevice = reinterpret_cast<HANDLE>(7);
+    ReflexHooks::_vkTimingMarkerDevice = reinterpret_cast<HANDLE>(d3dAddress);
     Fill(vk.frameReport[62], 1, 30000); Fill(vk.frameReport[63], 2, 32000);
     Check(ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == 2 && snapshot.simulation == Unknown,
           "native Vulkan cannot take D3D provenance from an equal address and frame ID");
-    const auto vkDevice = markerTiming.Begin(Timing::Api::Vulkan, 7);
+    const auto vkDevice = markerTiming.Begin(Timing::Api::Vulkan, d3dAddress);
     markerTiming.Accept(vkDevice, 2, SimStart, Application);
     markerTiming.Accept(vkDevice, 2, SimEnd, Application);
     Check(ReflexHooks::updateTimingData(snapshot) && snapshot.simulation == Application,
           "native Vulkan receives only its own marker provenance");
-    vkBridgeReportDevice = 7;
+    vkBridgeReportDevice = d3dAddress;
     Check(ReflexHooks::updateTimingData(snapshot) && snapshot.markerOnly && snapshot.simulation == Unknown &&
           !snapshot.beforeGpuQueueMs && !snapshot.timingData[GpuRender] && !snapshot.timingData[OsRenderQueue] &&
           !snapshot.nrGpuMs && !snapshot.gpuActiveRenderTimeUs && snapshot.timingData[TimeRange]->length == 200,
           "Vulkan bridge can return shared emulated rows: never borrow query-device markers or fake GPU");
+
+    for (const auto reportDevice : {replacement, vkDevice}) {
+        const bool vulkan = reportDevice.api == Timing::Api::Vulkan;
+        ReflexHooks::_sourceReportD3D = vulkan ? nullptr : &d3dDevice;
+        ReflexHooks::_sourceReportVulkan = vulkan ? reinterpret_cast<HANDLE>(d3dAddress) : nullptr;
+        auto& sourceFirstFrame = vulkan ? ReflexHooks::_sourceReportVulkanFirstFrame : ReflexHooks::_sourceReportD3DFirstFrame;
+        sourceFirstFrame = 41;
+        const auto checkSourceReports = [&](auto& reports) {
+            reports = {};
+            auto& rows = reports.frameReport;
+            Fill(rows[62], 41, 40000); Fill(rows[63], 42, 42000);
+            rows[62].presentStartTime = 40201; rows[62].presentEndTime = 40250;
+            rows[63].presentStartTime = 42201; rows[63].presentEndTime = 42250;
+            markerTiming.Accept(reportDevice, 41, PresentStart, NativeBoundary);
+            markerTiming.Accept(reportDevice, 42, PresentEnd, NativeBoundary);
+            tick += 100;
+            Check(!ReflexHooks::updateTimingData(snapshot) && !snapshot.timingData[Present],
+                  "source report cannot join Present markers from two different frames");
+            markerTiming.Accept(reportDevice, 42, PresentStart, NativeBoundary);
+            rows[63].presentEndTime = UINT64_MAX;
+            Check(!ReflexHooks::updateTimingData(snapshot), "source report rejects an invalid Present endpoint");
+            rows[63].presentEndTime = 42250;
+            Check(ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == 42 &&
+                  snapshot.timingData[Present] && !snapshot.timingData[Simulation] &&
+                  !snapshot.timingData[RenderSubmit] && !snapshot.simulationLatencyMs,
+                  "a bare Present pair cannot certify simulated or submit spans even if driver fields look valid");
+            const auto otherOwner = markerTiming.Begin(reportDevice.api, reportDevice.address + 1);
+            markerTiming.Accept(otherOwner, 42, SimStart, NativeBoundary);
+            markerTiming.Accept(reportDevice, 41, SimStart, NativeBoundary);
+            markerTiming.Accept(reportDevice, 42, SimEnd, FirstSubmit);
+            Check(ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == 42 &&
+                  !snapshot.timingData[Simulation] && !snapshot.simulationLatencyMs,
+                  "an estimated Sim end cannot borrow its start from another owner or frame");
+            markerTiming.Accept(reportDevice, 42, SimStart, NativeBoundary);
+            rows[63].simEndTime = UINT64_MAX;
+            Check(ReflexHooks::updateTimingData(snapshot) && snapshot.timingData[Present] &&
+                  !snapshot.timingData[Simulation] && !snapshot.simulationLatencyMs,
+                  "invalid estimated Sim timestamps suppress Sim without removing valid Present");
+            rows[63].simEndTime = 42100;
+            Check(ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == 42 &&
+                  snapshot.timingData[Simulation] && snapshot.simulation == FirstSubmit &&
+                  std::abs(snapshot.timingData[Simulation]->length * snapshot.timingData[TimeRange]->length - 100.0) < 1e-9,
+                  "same owner and same report ID with a trusted first-submit pair expose a 100 us estimated Sim");
+            sourceFirstFrame = 43;
+            Check(!ReflexHooks::updateTimingData(snapshot) && !snapshot.timingData[Simulation],
+                  "owner restart prevents a still-fresh pre-restart estimate from resurfacing");
+            sourceFirstFrame = 41;
+            tick += 2001;
+            Check(!ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == 0 &&
+                  !snapshot.timingData[Simulation] && !snapshot.simulationLatencyMs,
+                  "expired source report drops estimated simulation instead of caching it");
+            sourceFirstFrame = 43;
+            Fill(rows[63], 43, 44000);
+            rows[63].presentStartTime = 44201; rows[63].presentEndTime = 44250;
+            markerTiming.Accept(reportDevice, 43, PresentStart, NativeBoundary);
+            markerTiming.Accept(reportDevice, 43, PresentEnd, NativeBoundary);
+            gameOwnsAfterQuery = true;
+            Check(!ReflexHooks::updateTimingData(snapshot), "a game takeover during query revokes the source report");
+            gameOwnsAfterQuery = gameOwnsDuringReport = false;
+        };
+        if (vulkan) checkSourceReports(vk); else checkSourceReports(d3d);
+    }
     ReflexHooks::_inited = false;
+    ReflexHooks::sourceApiAvailable = false;
     Check(!ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == 0, "uninitialized hook clears snapshot");
     std::printf("Reflex production monitor: %u checks passed; extracted method, mocked APIs/clock/GPU metadata, CPU only\n", checks);
 }
@@ -228,46 +349,425 @@ int main() {
 
 
 NATIVE_PRELUDE = r'''
+#include <Windows.h>
+#include <nvapi.h>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <mutex>
+#include <optional>
+#include <utility>
 #include <vector>
+#include <native/NativeLowLatencyRule.h>
+#include <runtime/ReflexReportPolicy.h>
 #include <runtime/ReflexMarkerTiming.h>
-enum class Api { D3D, Vulkan };
-enum class PresentSource { FrameGeneration, SwapChain };
+using namespace native::lowlatency;
 using MarkerSource = ReflexMarkerTiming::Source;
-struct IUnknown {};
-enum MarkerType { SIMULATION_END, RENDERSUBMIT_START, RENDERSUBMIT_END, PRESENT_START };
-struct ReflexHooks { static bool gameCalledReflex() { return false; } };
-static bool Ignored(PresentSource s) { return s == PresentSource::FrameGeneration; }
-static std::atomic<bool> g_running{true}, g_submitSent{false};
-static std::atomic<IUnknown*> g_device{};
-static std::atomic<Api> g_deviceApi{Api::D3D};
-static std::atomic<const void*> g_gameQueue{};
-static bool g_presentStarted=false;
-struct Note { MarkerType type; MarkerSource source; };
-static std::vector<Note> notes;
-static void Marker(Api, IUnknown*, MarkerType type, MarkerSource source=MarkerSource::NativeBoundary) {
-    notes.push_back({type,source});
+enum class FGOutput { NoFG, DLSSG, XeFG };
+enum class FGInput { Upscaler, ForceXeLL };
+enum class LowLatencyMode { Auto, Reflex, Other };
+enum class VendorId { Nvidia };
+struct IdentifyGpu {
+    struct Adapter { VendorId vendorId; };
+    static const std::vector<Adapter>* getLoaderRoutingSnapshot() { return nullptr; }
+};
+struct Feature {
+    virtual ~Feature() = default;
+    bool active = true, paused = false;
+    bool IsActive() const { return active; }
+    bool IsPaused() const { return paused; }
+    const void* SwapchainContext() const { return this; }
+};
+struct DLSSG_Dx12 : Feature {
+    bool released = false;
+    bool ReflexReleasedForNativePacing() const { return released; }
+};
+struct State {
+    FGOutput activeFgOutput = FGOutput::NoFG;
+    FGInput activeFgInput = FGInput::Upscaler;
+    Feature* currentFG = nullptr;
+    bool externalFrameGeneration = false, isShuttingDown = false;
+    static State& Instance() { static State state; return state; }
+};
+template<class Value> struct Option {
+    Value value {};
+    Value value_or_default() const { return value; }
+};
+struct Config {
+    Option<Setting> DlssNrNativeLowLatency {Setting::On};
+    Option<LowLatencyMode> LowLatencyOutput {LowLatencyMode::Other};
+    Option<bool> FGEnabled, ForceXeLL, DlssNrNativeLowLatencyBoost, FN_ForceLatencyFlex;
+    Option<bool> DlssNrNativeDepthFinder, DlssNrNativeMotion, DlssNrNativeInput, DlssNrNativeUpscaler;
+    Option<bool> DlssNrNativeFrameGenerationOnly;
+    Setting NativeLatencySetting() const { return DlssNrNativeLowLatency.value_or_default(); }
+    static Config* Instance() { static Config config; return &config; }
+};
+namespace DlssNrNativeMode {
+    enum class Shown { Off };
+    static Shown FromKeys(const std::array<bool, 5>&) { return Shown::Off; }
 }
+static bool GameUpscalerCalledRecently() { return false; }
+struct XellHooks { static bool canLimit() { return false; } };
+static bool ForceReflexDisabled() { return false; }
+static double tick = 1000.0;
+static int gameCallerStorage, wrongCallerStorage;
+namespace Util {
+    static double MillisecondsNow() { return tick; }
+    static HMODULE GetCallerModule(void* caller) { return caller == &gameCallerStorage ? GetModuleHandleW(nullptr) : nullptr; }
+    static bool IsSubpath(const std::filesystem::path&, const std::filesystem::path&) { return false; }
+    static std::filesystem::path ExePath() { return L"YuanShen.exe"; }
+}
+namespace PrivateGraphics { static bool active = false; static bool Active() { return active; } }
+struct FakeVkDevice;
+using VkDevice = FakeVkDevice*;
+enum class Table { Unknown, Found, Missing };
+static Table g_table = Table::Found;
+static bool FindTable() { return true; }
+static bool VulkanDeviceReady(VkDevice) { return true; }
+template<class... Values> static void Log(const Values&...) {}
+#define LOG_INFO(...) Log(__VA_ARGS__)
+#define LOG_WARN(...) Log(__VA_ARGS__)
+namespace magic_enum { template<class Value> const char* enum_name(Value) { return "mock_status"; } }
+static const char* LogName() { return "Native latency"; }
+static const char* CapText(float) { return "Controlled cap"; }
+static std::atomic<bool> g_running{false}, g_submitSent{false}, g_forXefgOnly{false}, g_xellIdle{false};
+static std::atomic<Decision> g_decision{Decision::NoF5Low};
+static std::atomic<CapOwner> g_capOwner{CapOwner::NotOurs};
+static std::atomic<uint32_t> g_xellFrameIdForFrameGeneration{};
+static std::atomic<IUnknown*> g_device{};
+static std::atomic<IUnknown*> g_sleepModeDevice{};
+static std::atomic<Api> g_deviceApi{Api::D3D}, g_sleepModeApi{Api::D3D};
+static std::atomic<const void*> g_gameQueue{};
+static std::atomic<double> g_frameGenerationPresentAt{};
+static bool g_presentStarted = false, g_sleepModeSent = false, g_sentRefused = false;
+static double g_sentAt = 0.0;
+static std::optional<SleepModeCall> g_sent;
+static CapSettle g_capSettle;
+static uint64_t g_frameId = 0;
+// INSERT_SOURCE_STATE
+static int gameQueueStorage;
+static const void* GameQueue() { return &gameQueueStorage; }
+static CapInputs FrameCapInputs(Api) { return {}; }
+static unsigned sourceModeWrites = 0;
+static uint32_t sourceModeInterval = UINT32_MAX;
+static bool sleepSucceeds = true, gameTakesOverDuringSleep = false;
+static NvAPI_Status SetSleepMode(Api, IUnknown*, bool on, uint32_t interval = 0, bool = false,
+                                 bool sourceOnly = false) {
+    if (sourceOnly && on) { ++sourceModeWrites; sourceModeInterval = interval; }
+    return NVAPI_OK;
+}
+namespace fakenvapi { static uint32_t forcedModeGeneration() { return 0; } }
+struct Note { Api api; const void* device; uint64_t frame; int type; MarkerSource source; };
+static std::vector<Note> notes;
+static void Marker(Api api, IUnknown* device, NV_LATENCY_MARKER_TYPE type,
+                   MarkerSource source = MarkerSource::NativeBoundary) {
+    notes.push_back({api, device, g_frameId, type, source});
+}
+static constexpr int NativeSleepCall = -1, GameSleepCall = -2;
+static bool VulkanSleep(VkDevice device, bool sourceOnly = false) {
+    notes.push_back({Api::Vulkan, device, sourceOnly ? g_sourceFrame : g_frameId, NativeSleepCall, {}});
+    return true;
+}
+struct ReflexHooks {
+    inline static bool game = false;
+    static bool gameCalledReflex() { return game; }
+    static bool gameCalledSetSleepMode() { return game; }
+    static bool gameReflexFeedsXell() { return false; }
+    static bool hasSourceReflex(ReflexMarkerTiming::Api) { return true; }
+    static void forgetSourceReport(ReflexMarkerTiming::Api, const void*) {}
+    static NvAPI_Status sourceMarker(ReflexMarkerTiming::Api api, const void* device, uint64_t frame,
+                                     ReflexMarkerTiming::Point point) {
+        using enum ReflexMarkerTiming::Point;
+        const int type = point == SimStart ? SIMULATION_START : point == SimEnd ? SIMULATION_END :
+                         point == PresentStart ? PRESENT_START : PRESENT_END;
+        notes.push_back({api == ReflexMarkerTiming::Api::Vulkan ? Api::Vulkan : Api::D3D, device, frame, type,
+                         point == SimEnd ? MarkerSource::FirstSubmit : MarkerSource::NativeBoundary});
+        return NVAPI_OK;
+    }
+    static NvAPI_Status sourceSleep(IUnknown* device) {
+        notes.push_back({Api::D3D, device, g_sourceFrame, NativeSleepCall, {}});
+        game |= gameTakesOverDuringSleep;
+        return sleepSucceeds ? NVAPI_OK : NVAPI_ERROR;
+    }
+    static void ownSleep(IUnknown* device) { notes.push_back({Api::D3D, device, g_frameId, NativeSleepCall, {}}); }
+};
+static const char* PathText(Api) { return "Controlled latency provider"; }
 '''
 
 NATIVE_CASES = r'''
-int main() {
-    IUnknown device;
-    PresentBegin(Api::D3D, &device, PresentSource::FrameGeneration);
-    if (!notes.empty()) return 2;
-    PresentBegin(Api::D3D, &device, PresentSource::SwapChain);
-    if (notes.size()!=4 || notes[0].type!=SIMULATION_END || notes[1].type!=RENDERSUBMIT_START) return 3;
-    if (notes[0].source!=MarkerSource::PresentFallback || notes[1].source!=MarkerSource::PresentFallback) {
-        std::puts("FAIL: missing submit reaches Present but SimEnd and SubmitStart have no fallback provenance");
-        return 1;
+static unsigned checks = 0, failures = 0;
+static void Check(bool ok, const char* message) {
+    ++checks;
+    if (!ok) { ++failures; std::fprintf(stderr, "FAIL: %s\n", message); }
+}
+static int gameDeviceStorage, bridgeDeviceStorage;
+static int sourceStorage, wrongSourceStorage;
+static auto* const gameDevice = reinterpret_cast<IUnknown*>(&gameDeviceStorage);
+static auto* const bridgeDevice = reinterpret_cast<IUnknown*>(&bridgeDeviceStorage);
+static void Reset() {
+    notes.clear();
+    g_running = false; g_submitSent = false; g_presentStarted = false;
+    g_frameId = 0; g_frameGenerationPresentAt = 0.0;
+    g_sent.reset(); g_sleepModeSent = false; g_capSettle = {};
+    ResetSourceMode();
+    g_sourceFrame = 0; sourceModeWrites = 0; sourceModeInterval = UINT32_MAX;
+    sleepSucceeds = true; gameTakesOverDuringSleep = false;
+    g_sourceDecision = Decision::NoF5Low;
+    PrivateGraphics::active = false;
+    ReflexHooks::game = false;
+    State::Instance() = {};
+}
+static void Present(Target target, PresentSource source = PresentSource::SwapChain) {
+    auto* device = static_cast<IUnknown*>(const_cast<void*>(target.device));
+    PresentBegin(target.api, device, source);
+    PresentEnd(target.api, device, source);
+}
+static size_t Count(int type) {
+    return static_cast<size_t>(std::count_if(notes.begin(), notes.end(), [type](const Note& note) {
+        return note.type == type;
+    }));
+}
+static void LegacyMarkerCases() {
+    for (const bool vulkan : {false, true}) {
+        for (const bool bridged : {false, true}) {
+            Reset();
+            const auto target = PresentTarget(vulkan, bridged, gameDevice, bridgeDevice);
+            Present(target);
+            Check(notes.size() == 2 && notes.front().type == NativeSleepCall && notes.back().type == SIMULATION_START,
+                  "the source goes through one Sleep before its first simulation marker");
+            Check(!notes.empty() && notes.front().api == target.api && notes.front().device == target.device,
+                  "Sleep uses the source route's exact API and device");
+            int unrelatedQueue;
+            OnFirstSubmit(&unrelatedQueue);
+            Check(Count(SIMULATION_END) == 0, "an unrelated submit never claims the source simulation end");
+            OnFirstSubmit(&gameQueueStorage);
+            OnFirstSubmit(&gameQueueStorage);
+            Present(target);
+            Check(Count(NativeSleepCall) == 2 && Count(SIMULATION_END) == 1 && Count(PRESENT_END) == 1,
+                  "a second source present sleeps once and closes the previous token exactly once");
+            const auto end = std::find_if(notes.begin(), notes.end(), [](const Note& note) {
+                return note.type == SIMULATION_END;
+            });
+            Check(end != notes.end() && end->frame == 1 &&
+                  end->source == (target.api == Api::D3D ? MarkerSource::FirstSubmit : MarkerSource::PresentFallback),
+                  "simulation end belongs to the previous source frame, with first-submit or fallback provenance");
+
+            ReflexHooks::game = true;
+            notes.clear();
+            notes.push_back({target.api, target.device, g_frameId, GameSleepCall, {}});
+            Present(target);
+            Check(Count(NativeSleepCall) == 0 && Count(GameSleepCall) == 1 && Count(SIMULATION_START) == 0,
+                  "an arriving game owner does not get a second injected Sleep or simulation start");
+        }
     }
-    notes.clear(); g_submitSent=false;
-    OnFirstSubmit(nullptr);
-    PresentBegin(Api::D3D, &device, PresentSource::SwapChain);
-    if (notes.size()!=4 || notes[0].source!=MarkerSource::FirstSubmit || notes[1].source!=MarkerSource::FirstSubmit) return 4;
-    std::puts("PASS actual native fallback, first submit and ignored FG Present routes (CPU mock)");
+
+}
+
+static void Begin(SourceReflexPresent& present, Target target, bool released = true) {
+    auto* device = const_cast<void*>(target.device);
+    if (target.api == Api::Vulkan) present.BeginVulkan(static_cast<VkDevice>(device), released);
+    else present.Begin(static_cast<IUnknown*>(device), released);
+}
+
+static void SourceSleepCases() {
+    Config::Instance()->LowLatencyOutput.value = LowLatencyMode::Reflex;
+    for (const auto target : {Target{Api::D3D, gameDevice}, Target{Api::D3D, bridgeDevice},
+                              Target{Api::Vulkan, gameDevice}}) {
+        Reset();
+        auto& state = State::Instance();
+        DLSSG_Dx12 dlssg;
+        state.currentFG = &dlssg;
+        state.activeFgOutput = FGOutput::DLSSG;
+        Config::Instance()->FGEnabled.value = true;
+        {
+            SourceReflexPresent active;
+            Begin(active, target);
+            active.Complete(true);
+            active.Pace();
+        }
+        Check(notes.empty(), "active DLSSG remains the owner; native latency adds no marker or Sleep");
+        Config::Instance()->FGEnabled.value = false;
+        dlssg.paused = true;
+        Check(!SourceProviderReleased(), "paused DLSSG is not proof its Reflex owner detached");
+        {
+            SourceReflexPresent retainedProvider;
+            Begin(retainedProvider, target, SourceProviderReleased());
+            retainedProvider.Complete(true);
+            retainedProvider.Pace();
+        }
+        Check(notes.empty(), "FG off cannot overtake an unreleased provider");
+        dlssg.released = true;
+        {
+            SourceReflexPresent source, reentrant;
+            Begin(source, target, SourceProviderReleased());
+            Begin(reentrant, target, SourceProviderReleased());
+            reentrant.Complete(true);
+            reentrant.Pace();
+            source.Pace();
+            Check(notes.size() == 1 && notes.front().type == PRESENT_START,
+                  "only the admitted source starts a marker; no Sleep before completion");
+            source.Complete(true);
+            source.Complete(true);
+            source.Pace();
+            source.Pace();
+        }
+        Check(notes.size() >= 3 && notes[1].type == PRESENT_END && notes[2].type == NativeSleepCall &&
+              Count(PRESENT_END) == 1 && Count(NativeSleepCall) == 1,
+              "one successful source pairs Present and calls Sleep exactly once");
+        Check(notes.size() >= 3 && std::all_of(notes.begin(), notes.begin() + 3, [&](const Note& note) {
+            return note.api == target.api && note.device == target.device && note.frame == notes.front().frame &&
+                   note.frame != 0;
+        }), "source markers and Sleep stay on the admitted API, device and frame");
+        Check(sourceModeWrites == 1 && sourceModeInterval == 0, "the new Reflex mode does not take the cap");
+        const auto status = GetStatus();
+        Check(status.sourcePresentOnly && status.decision == Decision::Run && !status.hasLatency,
+              "present-only source ownership does not claim measured simulation or input latency");
+        notes.clear();
+        {
+            SourceReflexPresent failed;
+            Begin(failed, target);
+            failed.Complete(false);
+            failed.Pace();
+        }
+        Check(Count(PRESENT_END) == 0 && Count(NativeSleepCall) == 0, "failed Present does not complete or Sleep");
+        notes.clear();
+        {
+            SourceReflexPresent takeover;
+            Begin(takeover, target);
+            takeover.Complete(true);
+            ReflexHooks::game = true;
+            takeover.Pace();
+        }
+        Check(Count(NativeSleepCall) == 0, "a game owner arriving after completion wins before Sleep");
+        ReflexHooks::game = false;
+        notes.clear();
+        {
+            SourceReflexPresent duplicateCompletion;
+            Begin(duplicateCompletion, target);
+            duplicateCompletion.Complete(true);
+            duplicateCompletion.Pace();
+            duplicateCompletion.Complete(true);
+            duplicateCompletion.Pace();
+        }
+        Check(Count(PRESENT_END) == 1 && Count(NativeSleepCall) == 1,
+              "a consumed source token cannot be completed or paced again");
+        notes.clear();
+        {
+            SourceReflexPresent changingOwner;
+            Begin(changingOwner, target);
+            changingOwner.Complete(true);
+            state.externalFrameGeneration = true;
+            changingOwner.Pace();
+        }
+        Check(Count(NativeSleepCall) == 0, "external FG arriving after completion still suppresses native Sleep");
+        notes.clear();
+        {
+            SourceReflexPresent external;
+            Begin(external, target);
+            external.Complete(true);
+            external.Pace();
+        }
+        Check(notes.empty(), "external FG ownership prevents the native wait");
+        ForgetSourceDevice(target.api, const_cast<void*>(target.device));
+    }
+}
+
+static void SourceSimulationCases() {
+    Config::Instance()->LowLatencyOutput.value = LowLatencyMode::Reflex;
+    for (const bool nativeDx12 : {false, true}) {
+        Reset();
+        const void* queue = nativeDx12 ? &gameQueueStorage : nullptr;
+        const auto runPresent = [&](const void* source) {
+            SourceReflexPresent present;
+            present.Begin(gameDevice, true, source, queue);
+            present.Complete(true);
+            present.Pace();
+        };
+        const auto submit = [&](void* caller) {
+            OnFirstSubmit(queue, caller, nativeDx12 ? nullptr : gameDevice, nullptr);
+        };
+        runPresent(&sourceStorage);
+        const auto start = std::find_if(notes.begin(), notes.end(), [](const Note& note) {
+            return note.type == SIMULATION_START;
+        });
+        const auto sourceFrame = start != notes.end() ? start->frame : 0;
+        Check(sourceFrame && start != notes.begin() && (start - 1)->type == NativeSleepCall &&
+              start->api == Api::D3D && start->device == gameDevice && start->source == MarkerSource::NativeBoundary,
+              "successful FG-off Sleep opens a new nonzero simulation ID after the wait");
+        submit(&wrongCallerStorage);
+        if (nativeDx12) OnFirstSubmit(&wrongSourceStorage, &gameCallerStorage, nullptr, nullptr);
+        else OnFirstSubmit(nullptr, &gameCallerStorage, bridgeDevice, nullptr);
+        PrivateGraphics::active = true;
+        submit(&gameCallerStorage);
+        PrivateGraphics::active = false;
+        Check(Count(SIMULATION_END) == 0,
+              "untrusted caller, wrong queue/device and private graphics cannot close a source estimate");
+        submit(&gameCallerStorage);
+        submit(&gameCallerStorage);
+        Check(Count(SIMULATION_END) == 1 && notes.end() != std::find_if(notes.begin(), notes.end(),
+              [&](const Note& note) { return note.type == SIMULATION_END && note.frame == sourceFrame &&
+                                         note.source == MarkerSource::FirstSubmit && note.device == gameDevice; }),
+              "trusted first draw/submit closes the Sleep token once with estimated provenance");
+        notes.clear();
+        runPresent(&sourceStorage);
+        Check(notes.size() >= 2 && notes[0].type == PRESENT_START && notes[0].frame == sourceFrame &&
+              notes[1].type == PRESENT_END && notes[1].frame == sourceFrame,
+              "the next trusted source publishes Present under the exact completed simulation ID");
+        const auto pending = g_sourceFrame;
+        notes.clear();
+        runPresent(&wrongSourceStorage);
+        Check(std::none_of(notes.begin(), notes.end(), [&](const Note& note) {
+            return note.type == PRESENT_END && note.frame == pending;
+        }), "a different source identity cannot publish the previous source's simulation frame");
+
+        Reset();
+        sleepSucceeds = false;
+        runPresent(&sourceStorage);
+        submit(&gameCallerStorage);
+        Check(Count(NativeSleepCall) == 1 && Count(SIMULATION_START) == 0 && Count(SIMULATION_END) == 0,
+              "failed driver Sleep creates no simulation estimate");
+
+        Reset();
+        runPresent(&sourceStorage);
+        runPresent(&sourceStorage);
+        Check(Count(PRESENT_END) == 2 && Count(SIMULATION_END) == 0,
+              "without a trusted boundary, successive Present calls do not fabricate SimEnd");
+
+        Reset();
+        gameTakesOverDuringSleep = true;
+        runPresent(&sourceStorage);
+        Check(Count(NativeSleepCall) == 1 && Count(SIMULATION_START) == 0,
+              "game takeover inside Sleep prevents publication of a new synthetic start");
+
+        Reset();
+        runPresent(&sourceStorage);
+        State::Instance().externalFrameGeneration = true;
+        submit(&gameCallerStorage);
+        State::Instance().externalFrameGeneration = false;
+        submit(&gameCallerStorage);
+        Check(Count(SIMULATION_START) == 1 && Count(SIMULATION_END) == 0,
+              "a transient competing FG owner invalidates the pending estimate");
+
+        Reset();
+        runPresent(&sourceStorage);
+        ForgetSourceDevice(Api::D3D, gameDevice);
+        submit(&gameCallerStorage);
+        Check(Count(SIMULATION_START) == 1 && Count(SIMULATION_END) == 0,
+              "device retirement prevents completion of the old estimate independently of FG");
+    }
+}
+
+int main() {
+    LegacyMarkerCases();
+    SourceSleepCases();
+    SourceSimulationCases();
+    std::printf("Native FG-off Reflex: %u/%u checks passed (production control flow, mocked providers)\n",
+                checks - failures, checks);
+    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 '''
 
@@ -287,7 +787,7 @@ def main():
     snapshot_start = header.index('    struct TimingReportSnapshot')
     snapshot_end = header.index('\n    };', snapshot_start) + len('\n    };')
     method_start = source.index('#define UPDATE_TIMING_ENTRY')
-    method_end = source.index('// For updating information about Reflex hooks', method_start)
+    method_end = source.index('\n}\n', source.index('bool ReflexHooks::updateTimingData(', method_start)) + len('\n}\n')
     fixture = out / 'ReflexReportHookExtracted.cpp'
     fixture.write_text(PRELUDE + header[enum_start:enum_end] + '\nclass ReflexHooks { public:\n' +
                        header[snapshot_start:snapshot_end] + CLASS_BODY +
@@ -297,11 +797,28 @@ def main():
         offset = native_source.index(start)
         return native_source[offset:native_source.index(end, offset)]
     native_fixture = out / 'ReflexNativeMarkerExtracted.cpp'
-    native_fixture.write_text(NATIVE_PRELUDE + between('void PresentBegin(Api api,', 'void PresentEnd(Api api,') +
-                              between('void OnFirstSubmit(const void* queue)', 'void OnDeviceReleased(IUnknown* device)') +
+    native_header = (root / 'OptiScaler/native/NativeLowLatency.h').read_text(encoding='utf-8-sig')
+    source_class_start = native_header.index('class SourceReflexPresent final')
+    source_class_end = native_header.index('\n};', source_class_start) + len('\n};')
+    status_start = native_header.index('struct Status\n')
+    status_end = native_header.index('\n};', status_start) + len('\n};')
+    submit_start = native_header.index('void OnFirstSubmit(')
+    submit_end = native_header.index(';', submit_start) + 1
+    native_fixture.write_text(NATIVE_PRELUDE.replace('// INSERT_SOURCE_STATE',
+                                 between('std::atomic_flag g_sourceInFlight', '// NV_LATENCY_MARKER_TYPE')) +
+                              native_header[status_start:status_end] + '\n' +
+                              native_header[submit_start:submit_end] + '\n' +
+                              native_header[source_class_start:source_class_end] + '\n' +
+                              between('Inputs GatherInputs(', 'const void* GameQueue()') +
+                              between('bool SourceReflexRequested()', 'void PresentBegin(Api api,') +
+                              between('void PresentBegin(Api api,', '} // namespace\n\nvoid SourceReflexPresent::Begin') +
+                              between('void SourceReflexPresent::Begin(Api api,', 'void OnPresentBegin(IUnknown*') +
+                              between('void OnFirstSubmit(const void* queue,', 'void OnDeviceReleased(IUnknown* device)') +
+                              between('Status GetStatus()', '} // namespace native::lowlatency') +
                               NATIVE_CASES, encoding='utf-8')
     suites = [root / 'OptiScaler/runtime/tests/ReflexReportPolicyTests.cpp',
               root / 'OptiScaler/runtime/tests/ReflexQueueTimingTests.cpp', fixture, native_fixture]
+    failed = False
     for test in suites:
         exe = out / (test.stem + '.exe')
         includes = [root / 'OptiScaler', root / 'external/nvapi', root / 'external/spdlog/include']
@@ -311,14 +828,18 @@ def main():
         # cmd.exe consumes its own quote grammar; list2cmdline would insert
         # backslash-escaped quotes into the batch invocation on Windows.
         for name, invocation in [('compile', f'cmd.exe /d /s /c "{command}"'), ('result', [str(exe)])]:
-            completed = subprocess.run(invocation, cwd=out, capture_output=True, text=True, encoding='oem',
-                                       errors='replace', env={**os.environ, 'VSLANG': '1033'})
+            completed = subprocess.run(invocation, cwd=out, capture_output=True, text=True,
+                                       encoding='utf-8', errors='backslashreplace',
+                                       env={**os.environ, 'VSLANG': '1033'}, timeout=60)
             log = completed.stdout + completed.stderr
             (out / f'{test.stem}-{name}.log').write_text(log, encoding='utf-8')
             print(log, end='', flush=True)
             if completed.returncode:
-                raise SystemExit(completed.returncode)
+                failed = True
+                break
     print(f'Isolated CPU evidence: {out}')
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == '__main__':

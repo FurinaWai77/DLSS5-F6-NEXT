@@ -62,6 +62,8 @@
 #include "PassProfiles.h"
 #include <menu/NextgenLookControls.h>
 #include <menu/NextgenNrLayers.h>
+#include <menu/FramerateLatencyOutput.h>
+#include <menu/ReflexMonitorSample.h>
 
 #include <string>
 #include <array>
@@ -1566,44 +1568,25 @@ static void RenderSceneCutToggle(Config* config)
     HelpMarker("检测游戏未报告的镜头切换并重置 NR 历史，避免旧场景残留。\n关闭此开关时仍统计切换次数；仅支持 D3D12。");
 }
 
-// Optical F5Low's own Reflex calls (native/NativeLowLatency.h): the switch, the method in use and, where the driver
-// reports it, the measured latency. Never touches the fakenvapi settings; it only points to them.
-static void RenderLowLatencySection(Config* config)
+void RenderLowLatencySection(Config* config)
 {
     if (!MenuText::TreeNodeEx("低延迟##nativelowlatency", ImGuiTreeNodeFlags_DefaultOpen))
         return;
 
     using native::lowlatency::CapOwner;
     using native::lowlatency::Decision;
-    using native::lowlatency::Setting;
-
-    // Off / On / On + Boost. On is the ini's auto or true (any game without Reflex, not only Optical F5Low): the last
-    // one seen comes back after Off. Off keeps the Boost choice for the next On.
-    static const char* modeNames[] = { "关闭", "开启", "开启＋Boost" };
-    static Setting lastOn = Setting::Auto;
-    const auto setting = config->DlssNrNativeLowLatency.value_or_default();
-
-    if (setting != Setting::Off)
-        lastOn = setting;
-
-    int mode = setting == Setting::Off ? 0 : (config->DlssNrNativeLowLatencyBoost.value_or_default() ? 2 : 1);
-
-    if (MenuText::Segmented("降低游戏延迟##nativelowlatency", &mode, modeNames, IM_ARRAYSIZE(modeNames)))
-    {
-        if (mode == 0)
-        {
-            config->DlssNrNativeLowLatency = Setting::Off;
-        }
-        else
-        {
-            if (setting == Setting::Off)
-                config->DlssNrNativeLowLatency = lastOn;
-
-            config->DlssNrNativeLowLatencyBoost = mode == 2;
-        }
-    }
-
-    HelpMarker("补充游戏缺失的低延迟调用：NVIDIA 使用 Reflex，其他显卡使用 Anti-Lag 2、XeLL 或 LatencyFlex；游戏已有 Reflex 时让出控制。\nXeFG 始终使用 XeLL，因此无需 Optical F5Low 模式也会运行。此时游戏的 Reflex 调用转交 XeLL；可在 fakenvapi 中强制关闭。\n开启＋Boost 让 NVIDIA GPU 保持较高频率，略降低延迟并增加功耗；其他方案忽略 Boost。");
+    using native::lowlatency::FrameInput;
+    static const char* inputs[] = { "自动", "游戏", "OptiScaler", "关闭" };
+    int input = static_cast<int>(config->FramerateLowLatencyInput.value_or_default());
+    if (MenuText::Segmented("输入来源##nativeLatency", &input, inputs, IM_ARRAYSIZE(inputs)))
+        config->FramerateLowLatencyInput = static_cast<FrameInput>(input);
+    HelpMarker("仅 SR 时也可选 OptiScaler：没有游戏标记时，在源帧边界提供标记并请求休眠。游戏已有 Reflex 或其他所有者时让出，不重复等待。");
+    FramerateLatencyMenu::RenderOutput(config, static_cast<FrameInput>(input) == FrameInput::Off);
+    bool boost = config->DlssNrNativeLowLatencyBoost.value_or_default();
+    ImGui::BeginDisabled(static_cast<FrameInput>(input) == FrameInput::Off);
+    if (MenuText::Checkbox("NVIDIA Reflex Boost##nativeLatency", &boost))
+        config->DlssNrNativeLowLatencyBoost = boost;
+    ImGui::EndDisabled();
 
     const auto status = native::lowlatency::GetStatus();
 
@@ -1614,14 +1597,17 @@ static void RenderLowLatencySection(Config* config)
                                                                 status.forceReflexDisabled);
 
     MenuText::TextWrapped("状态：[%s]：%s", NrOptionsStatusChinese(native::lowlatency::StatusLabel(status.decision)).c_str(), NrOptionsStatusChinese(reason).c_str());
+    if (status.decision == Decision::Run && status.path[0])
+        MenuText::Text("当前：OptiScaler → %s", status.path);
 
-    if (status.decision == Decision::Run && status.hasLatency)
+    if (status.decision == Decision::Run || status.decision == Decision::GameRunsReflex)
     {
-        // Through fakenvapi there are no GPU times: the frame's simulation start to its present's end
-        if (status.latencyEstimated)
-            MenuText::Text("模拟至呈现延迟（按帧标记估算）：%.1f ms", status.latencyMs);
+        const auto& sample = ReflexMonitor::Read();
+        if (sample.simulationLatencyMs)
+            MenuText::Text("%s：%.1f ms", ReflexMonitor::LatencyLabel(sample, NextgenUi::English()),
+                           *sample.simulationLatencyMs);
         else
-            MenuText::Text("实测延迟：%.1f ms", status.latencyMs);
+            MenuText::TextDisabled("延迟：等待同一帧的有效标记");
     }
 
     // On NVIDIA and AMD XeLL does nothing while XeFG generates no frames (paused, off, exclusive full screen, or

@@ -20,6 +20,7 @@
 #include <future>
 
 #include <d3dcommon.h>
+#include <intrin.h>
 #include <detours/detours.h>
 #include <magic_enum_utility.hpp>
 #include <include/d3dx/d3dx12.h>
@@ -146,6 +147,8 @@ static void DetachLateReset()
 }
 
 static PFN_ExecuteCommandLists o_ExecuteCommandLists = nullptr;
+static std::atomic<PVOID> executeEntry = nullptr;
+static std::atomic<bool> executeTracking = false;
 
 static PFN_OMSetRenderTargets o_OMSetRenderTargets = nullptr;
 static PFN_SetGraphicsRootDescriptorTable o_SetGraphicsRootDescriptorTable = nullptr;
@@ -661,7 +664,12 @@ void ResTrack_Dx12::hkExecuteCommandLists(ID3D12CommandQueue* This, UINT NumComm
                                           ID3D12CommandList* const* ppCommandLists)
 {
     // Before the submit: the frame's first one is where the game's simulation ends and its render submit starts
-    native::lowlatency::OnFirstSubmit(This);
+    native::lowlatency::OnFirstSubmit(This, NumCommandLists && ppCommandLists && ppCommandLists[0] ? _ReturnAddress() : nullptr);
+    if (!executeTracking.load(std::memory_order_relaxed))
+    {
+        o_ExecuteCommandLists(This, NumCommandLists, ppCommandLists);
+        return;
+    }
     auto* fg=dynamic_cast<DLSSG_Dx12*>(State::Instance().currentFG);
     const auto fgExecution=fg && fg->TracksNativeGuides() ?
         fg->NativeGuidesSubmitting(This, NumCommandLists, ppCommandLists) : 0;
@@ -2587,46 +2595,57 @@ bool ResTrack_Dx12::HookLateNrQueue(ID3D12Device* device)
 
 void ResTrack_Dx12::HookToQueue(ID3D12Device* InDevice)
 {
-    if (o_ExecuteCommandLists != nullptr)
+    if (executeEntry.load(std::memory_order_acquire))
+    {
+        executeTracking.store(true, std::memory_order_relaxed);
         return;
-
-    ID3D12CommandQueue* queue = nullptr;
+    }
+    if (!InDevice) return;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     D3D12_COMMAND_QUEUE_DESC queueDesc = {};
     queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
     queueDesc.NodeMask = 0;
     queueDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
 
-    auto hr = InDevice->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue));
-
-    if (hr == S_OK)
+    if (SUCCEEDED(InDevice->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))))
     {
-        auto realQueue = HoYoShade::ExternalIdentity::Resolve<ID3D12CommandQueue>(queue);
-        if (!realQueue)
-        {
-            queue->Release();
-            return;
-        }
-
-        // Get the vtable pointer
-        PVOID* pVTable = *(PVOID**) realQueue.Get();
-
-        o_ExecuteCommandLists = (PFN_ExecuteCommandLists) pVTable[10];
-
-        LONG detourResult = DetourTransactionBegin();
-        if(detourResult==NO_ERROR) {
-            detourResult=DetourUpdateThread(GetCurrentThread());
-            if(detourResult==NO_ERROR) detourResult=DetourAttach(&(PVOID&) o_ExecuteCommandLists,hkExecuteCommandLists);
-            if(detourResult==NO_ERROR) detourResult=DetourTransactionCommit(); else DetourTransactionAbort();
-        }
-        if (detourResult != NO_ERROR)
-        {
-            LOG_ERROR("Failed to hook CommandList methods: {:X}", detourResult);
-            o_ExecuteCommandLists = nullptr;
-        }
-
-        queue->Release();
+        const auto realQueue = HoYoShade::ExternalIdentity::Resolve<ID3D12CommandQueue>(queue.Get());
+        if (HookSourceQueue(realQueue.Get())) executeTracking.store(true, std::memory_order_relaxed);
     }
+}
+
+bool native::lowlatency::ObserveSourceQueue(ID3D12CommandQueue* queue)
+{
+    return queue && WantsSourceFirstSubmit() && ResTrack_Dx12::HookSourceQueue(queue);
+}
+
+bool ResTrack_Dx12::HookSourceQueue(ID3D12CommandQueue* queue)
+{
+    if (!queue) return false;
+    auto entry = (*reinterpret_cast<PVOID**>(queue))[10];
+    if (auto installed = executeEntry.load(std::memory_order_acquire)) return installed == entry;
+    static std::mutex installMutex;
+    std::scoped_lock lock(installMutex);
+    if (auto installed = executeEntry.load(std::memory_order_relaxed)) return installed == entry;
+
+    o_ExecuteCommandLists = reinterpret_cast<PFN_ExecuteCommandLists>(entry);
+    LONG detourResult = DetourTransactionBegin();
+    if (detourResult == NO_ERROR)
+    {
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR) detourResult = DetourAttach(reinterpret_cast<PVOID*>(&o_ExecuteCommandLists), hkExecuteCommandLists);
+        if (detourResult == NO_ERROR) detourResult = DetourTransactionCommit();
+        else DetourTransactionAbort();
+    }
+    if (detourResult == NO_ERROR)
+    {
+        executeEntry.store(entry, std::memory_order_release);
+        return true;
+    }
+    LOG_ERROR("Failed to hook CommandList methods: {:X}", detourResult);
+    o_ExecuteCommandLists = nullptr;
+    return false;
 }
 
 void ResTrack_Dx12::HookDevice(ID3D12Device* device)

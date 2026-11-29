@@ -682,6 +682,7 @@ class ResTrack_Dx12
 
     static void HookDevice(ID3D12Device* device);
     static bool HookLateNrQueue(ID3D12Device* device);
+    static bool HookSourceQueue(ID3D12CommandQueue* queue);
     static void ReleaseHooks();
     static void ReleaseDeviceHooks();
     static void ClearPossibleHudless();

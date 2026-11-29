@@ -506,6 +506,7 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     // Caller holds the existing Present execution guard.
     bool UsesStarRailF5DsScheduling() const { return IsStarRailF5DsOwner(); }
     bool CompletePendingTeardown() override final;
+    bool ReflexReleasedForNativePacing();
     // Hook retries may finish an EXISTING drain before advisory COM ref probes.
     // Does not request teardown of an otherwise active provider.
     FGHookRetirementResult CompletePendingTeardownForHook(bool terminal);
