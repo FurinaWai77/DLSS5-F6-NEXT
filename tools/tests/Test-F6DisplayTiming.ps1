@@ -50,6 +50,12 @@ try {
     Check ($r.status -eq 'unknown') 'different PID refuses attribution'
     $r=Parse 'all-dropped' @('ProcessID,DisplayedTime,Dropped','42,8,1','42,8,True')
     Check ($r.status -eq 'unknown') 'dropped presents do not prove display'
+    $r=Parse 'dropped-but-submitted' @('ProcessID,SwapChainAddress,DisplayedTime,MsBetweenPresents,Dropped',
+        '42,a,8,9,0','42,a,90,40,1','42,a,32,8,0')
+    Check ($r.display.samples -eq 2 -and $r.display.droppedRowsExcluded -eq 1) 'dropped frame is not displayed'
+    Check ($r.display.p95Ms -eq 32 -and $r.display.percentileMethod -eq 'nearest-rank') 'slow display interval survives short-sample P95'
+    Check ($r.analysis.presentCadence.samples -eq 3 -and $r.analysis.presentCadence.droppedRowsExcluded -eq 0) 'CPU submitted the dropped frame'
+    Check ($r.analysis.presentCadence.p95Ms -eq 40 -and $r.analysis.presentCadence.p50Ms -eq 9) 'present and display tails remain separate'
     $r=Parse 'multiple-chains' @('ProcessID,SwapChainAddress,DisplayedTime','42,a,10','42,a,10','42,b,20','42,b,20')
     Check ($r.status -eq 'unknown' -and $r.analysis.swapchains.Count -eq 2) 'swapchain timing cannot be combined'
     $r=Parse 'one-sample' @('ProcessID,DisplayedTime','42,8')

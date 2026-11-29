@@ -15,7 +15,6 @@ $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 if (!$OutputJson) { $OutputJson=Join-Path $root 'build/current-display-timing.json' }
 if (!$OutputCsv) { $OutputCsv=Join-Path $root 'build/current-display-timing.csv' }
-if (!$CandidateDllPath) { $CandidateDllPath=Join-Path $root 'build/out/OptiScaler.dll' }
 $OutputJson=[IO.Path]::GetFullPath($OutputJson); $OutputCsv=[IO.Path]::GetFullPath($OutputCsv)
 if ($OutputJson -eq $OutputCsv) { throw 'JSON and CSV paths must differ.' }
 if ($AnalyzeCsv) {
@@ -61,8 +60,9 @@ function Read-Timing([string]$Path) {
         $dm=@(); $pm=@()
         foreach ($column in @($dc+$pc)) {
             $values=[Collections.Generic.List[double]]::new(); $invalid=0; $zeros=0; $dropped=0
+            $isDisplay=$column -cin $dc
             foreach ($row in $group.Group) {
-                if ('Dropped' -in $columns -and [string]$row.Dropped -in @('1','true','True')) { ++$dropped;continue }
+                if ($isDisplay -and 'Dropped' -in $columns -and [string]$row.Dropped -in @('1','true','True')) { ++$dropped;continue }
                 $raw=[string]$row.$column
                 if ($raw -in @('','NA','N/A')) { continue }
                 $v=Number $raw
@@ -77,10 +77,11 @@ function Read-Timing([string]$Path) {
                 $sorted=@($values | Sort-Object); $sum=($values | Measure-Object -Sum).Sum
                 $m.status='observed'; $m.meanMs=$sum/$values.Count; $m.hz=1000.0/$m.meanMs
                 $m.reason='inverse mean interval/duration for this PID and swapchain; no generated-frame attribution'
-                $m.p50Ms=$sorted[[int][Math]::Floor(($sorted.Count-1)*.50)]
-                $m.p95Ms=$sorted[[int][Math]::Floor(($sorted.Count-1)*.95)]
+                $m.percentileMethod='nearest-rank'
+                $m.p50Ms=$sorted[([int][Math]::Ceiling($sorted.Count*.50)-1)]
+                $m.p95Ms=$sorted[([int][Math]::Ceiling($sorted.Count*.95)-1)]
             }
-            if ($column -cin $dc) { $dm+=$m; $displays+=$m } else { $pm+=$m; $presents+=$m }
+            if ($isDisplay) { $dm+=$m; $displays+=$m } else { $pm+=$m; $presents+=$m }
         }
         $chains+=[ordered]@{identity=$group.Name;rows=@($group.Group).Count;display=$dm;presentCadence=$pm}
     }
@@ -130,7 +131,7 @@ $report=[ordered]@{schema='f6.display-timing.v1';requestedUtc=[DateTime]::UtcNow
     warmupSeconds=$WarmupSeconds;durationSeconds=$DurationSeconds;captureStartedUtc=$null;captureEndedUtc=$null;analysis=$null;
     authority='observations only; no GPU retirement or configuration authority'}
 try {
-    $report.candidateDisk=FileIdentity $CandidateDllPath
+    if ($CandidateDllPath) { $report.candidateDisk=FileIdentity $CandidateDllPath }
     if ($AnalyzeCsv) { $csv=$AnalyzeCsv }
     else {
         $exe=Find-PresentMon
