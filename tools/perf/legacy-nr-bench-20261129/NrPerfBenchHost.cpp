@@ -10,16 +10,19 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+namespace fs = std::filesystem;
 
 static void Check(bool ok, const char* label) { if (!ok) throw std::runtime_error(label); }
 static void Hr(HRESULT result) {
@@ -27,6 +30,109 @@ static void Hr(HRESULT result) {
         std::fprintf(stderr, "HRESULT 0x%08lx\n", result);
         throw std::runtime_error("D3D call failed");
     }
+}
+
+static fs::path AssetPath(const fs::path& requested, const wchar_t* filename) {
+    const fs::path lib = LR"(D:\APPS\test\TEST\HoYoShadeHub_Portable_1.4.5.0_x64_Full\OptiScaler\local\F6-ASI\Lib)";
+    Check(requested.is_absolute(), "asset path must be absolute");
+    const auto approved = fs::canonical(lib);
+    Check(_wcsicmp(approved.c_str(), lib.c_str()) == 0, "F6-ASI Lib must resolve to its designated location");
+    const auto resolved = fs::canonical(requested);
+    const auto relative = resolved.lexically_relative(approved);
+    Check(!relative.empty() && *relative.begin() != L".." && _wcsicmp(resolved.filename().c_str(), filename) == 0 &&
+          fs::is_regular_file(resolved), "asset must resolve to its named file under F6-ASI Lib");
+    return resolved;
+}
+
+static void WriteProfile(uint64_t shaderHash) {
+    const auto scratch = fs::canonical(fs::current_path());
+    Check(scratch.root_name() == L"D:" && scratch.parent_path().filename() == L"build",
+          "working directory must be a dedicated D: build subdirectory");
+    std::ostringstream profile;
+    profile << "[TAA.Profile]\nSchema=1\nStage=pixel\nShaderHash=" << std::hex << shaderHash
+            << "\nColorSlot=2\nDepthSlot=0\nMotionSlot=1\nOutputSlot=0\nMotionEncoding=linear\n"
+               "MotionUnits=pixels\nMotionScaleX=1\nMotionScaleY=1\nMotionJittered=false\n"
+               "JitterSlot=0\nJitterOffsetX=0\nJitterOffsetY=4\nJitterUnits=pixels\n"
+               "JitterScaleX=1\nJitterScaleY=1\nDepthInverted=true\nHDR=false\n"
+               "History=preserve-original\nThreadsX=8\nThreadsY=8\n";
+    const auto text = profile.str();
+    const auto path = scratch / L"taa-profile.ini";
+    const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(file != INVALID_HANDLE_VALUE, "create new scratch taa-profile.ini (must not already exist)");
+    DWORD written = 0;
+    const auto size = static_cast<DWORD>(text.size());
+    const bool saved = WriteFile(file, text.data(), size, &written, nullptr) && written == size;
+    const bool closed = CloseHandle(file) != FALSE;
+    Check(saved && closed, "profile write");
+}
+
+using QueryClock = std::chrono::steady_clock;
+static constexpr auto QueryTimeout = std::chrono::seconds(10);
+
+static bool QueryReady(ID3D11DeviceContext* context, ID3D11Query* query) {
+    BOOL done = FALSE;
+    const auto result = context->GetData(query, &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (result == S_FALSE) return false;
+    if (result != S_OK || !done) {
+        std::fprintf(stderr, "D3D11 event GetData: HRESULT 0x%08lx, done=%d\n", result, done);
+        throw std::runtime_error("D3D11 event query failed");
+    }
+    return true;
+}
+
+static void WaitQuery(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Query* query,
+                      QueryClock::time_point deadline) {
+    if (QueryReady(context, query)) return;
+    context->Flush();
+    while (QueryClock::now() < deadline) {
+        if (QueryReady(context, query)) return;
+        Hr(device->GetDeviceRemovedReason());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    throw std::runtime_error("D3D11 event query timed out");
+}
+
+struct FrameEvent {
+    ComPtr<ID3D11Query> query;
+    bool pending = false;
+};
+
+struct OutputVerification {
+    uint64_t hash = 14695981039346656037ull;
+    unsigned frames = 0;
+};
+
+static void VerifyOutput(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* target,
+                         ID3D11Texture2D* staging, ID3D11Query* copyDone, unsigned width, unsigned height,
+                         OutputVerification& verification) {
+    context->CopyResource(staging, target);
+    context->End(copyDone);
+    WaitQuery(device, context, copyDone, QueryClock::now() + QueryTimeout);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Hr(context->Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped));
+    bool allFinite = true;
+    bool centerFallback = false;
+    const auto* bytes = static_cast<const unsigned char*>(mapped.pData);
+    for (unsigned row = 0; row < height; ++row) {
+        const auto* rowBytes = bytes + static_cast<size_t>(row) * mapped.RowPitch;
+        for (unsigned column = 0; column < width; ++column) {
+            std::array<uint16_t, 4> pixel;
+            const auto* pixelBytes = rowBytes + column * sizeof(pixel);
+            std::memcpy(pixel.data(), pixelBytes, sizeof(pixel));
+            if (row == height / 2 && column == width / 2) {
+                centerFallback = pixel[0] == 0x3c00 && pixel[1] == 0 && pixel[2] == 0x3c00;
+            }
+            for (auto channel : pixel) allFinite = allFinite && (channel & 0x7c00u) != 0x7c00u;
+            for (size_t offset = 0; offset < sizeof(pixel); ++offset) {
+                verification.hash ^= pixelBytes[offset];
+                verification.hash *= 1099511628211ull;
+            }
+        }
+    }
+    context->Unmap(staging, 0);
+    Check(allFinite, "non-finite RGBA16F output");
+    Check(!centerFallback, "output center matches the original magenta shader result");
+    ++verification.frames;
 }
 static ComPtr<ID3DBlob> Compile(const char* text, const char* profile) {
     ComPtr<ID3DBlob> result, errors;
@@ -116,6 +222,8 @@ static Stats Summarize(std::vector<double> values) {
 }
 
 struct BenchConfig {
+    fs::path dllPath;
+    fs::path inputPath;
     unsigned width = 640;
     unsigned height = 360;
     unsigned srcWidth = 640;
@@ -134,8 +242,8 @@ static std::vector<std::vector<unsigned char>> LoadFrames(const BenchConfig& cfg
     const size_t srcPlane = static_cast<size_t>(cfg.srcWidth) * cfg.srcHeight;
     const size_t dstPlane = static_cast<size_t>(cfg.width) * cfg.height;
     const size_t expectedBytes = static_cast<size_t>(cfg.sourceFrames) * srcPlane * 16;
-    Check(std::filesystem::file_size("grass-input.bin") == expectedBytes, "input size mismatch");
-    std::ifstream input("grass-input.bin", std::ios::binary);
+    Check(fs::file_size(cfg.inputPath) == expectedBytes, "input size mismatch");
+    std::ifstream input(cfg.inputPath, std::ios::binary);
     Check(bool(input), "open grass-input.bin");
     std::vector<unsigned char> raw(srcPlane * 16);
     std::vector<std::vector<unsigned char>> frames(cfg.sourceFrames);
@@ -177,7 +285,7 @@ static std::vector<std::vector<unsigned char>> LoadFrames(const BenchConfig& cfg
 
 static void RunBench(const BenchConfig& cfg) {
     LARGE_INTEGER freqLi{};
-    QueryPerformanceFrequency(&freqLi);
+    Check(QueryPerformanceFrequency(&freqLi) && freqLi.QuadPart > 0, "QPC frequency unavailable");
     const int64_t qpcFreq = freqLi.QuadPart;
 
     const size_t plane = static_cast<size_t>(cfg.width) * cfg.height;
@@ -199,20 +307,19 @@ static void RunBench(const BenchConfig& cfg) {
         Compile("float4 main(float4 p:SV_Position):SV_Target{return float4(0.31,0.42,0.63,1);}", "ps_5_0"),
     };
 
-    {
-        std::ofstream profile("taa-profile.ini");
-        profile << "[TAA.Profile]\nSchema=1\nStage=pixel\nShaderHash=" << std::hex
-                << DrawObservationDx11::ShaderByteHash(pixel->GetBufferPointer(), pixel->GetBufferSize())
-                << "\nColorSlot=2\nDepthSlot=0\nMotionSlot=1\nOutputSlot=0\nMotionEncoding=linear\n"
-                   "MotionUnits=pixels\nMotionScaleX=1\nMotionScaleY=1\nMotionJittered=false\n"
-                   "JitterSlot=0\nJitterOffsetX=0\nJitterOffsetY=4\nJitterUnits=pixels\n"
-                   "JitterScaleX=1\nJitterScaleY=1\nDepthInverted=true\nHDR=false\n"
-                   "History=preserve-original\nThreadsX=8\nThreadsY=8\n";
-        Check(bool(profile), "profile write");
-    }
+    WriteProfile(DrawObservationDx11::ShaderByteHash(pixel->GetBufferPointer(), pixel->GetBufferSize()));
 
-    const auto module = LoadLibraryW(L".\\OptiScaler.dll");
-    Check(module != nullptr, "load local F6");
+    const auto module = LoadLibraryExW(cfg.dllPath.c_str(), nullptr,
+                                       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) {
+        std::fprintf(stderr, "LoadLibraryExW: error %lu\n", GetLastError());
+        throw std::runtime_error("load explicitly selected F6 DLL");
+    }
+    std::wstring loadedPath(32768, L'\0');
+    const auto loadedLength = GetModuleFileNameW(module, loadedPath.data(), static_cast<DWORD>(loadedPath.size()));
+    Check(loadedLength != 0 && loadedLength < loadedPath.size(), "get loaded F6 DLL path");
+    loadedPath.resize(loadedLength);
+    Check(fs::canonical(loadedPath) == cfg.dllPath, "loaded F6 DLL path differs from selected asset");
     std::this_thread::sleep_for(std::chrono::seconds(1));
 
     HWND window = CreateWindowExW(0, L"STATIC", L"F6 perf bench fixture", WS_OVERLAPPEDWINDOW,
@@ -295,54 +402,66 @@ static void RunBench(const BenchConfig& cfg) {
 
     D3D11_QUERY_DESC qDesc{};
     qDesc.Query = D3D11_QUERY_EVENT;
-    const unsigned ringDepth = std::max(1u, cfg.maxInFlight);
-    std::vector<ComPtr<ID3D11Query>> eventQueries(ringDepth);
-    for (unsigned i = 0; i < ringDepth; ++i)
-        Hr(device->CreateQuery(&qDesc, &eventQueries[i]));
-
-    auto waitQuery = [&](ID3D11Query* q) {
-        BOOL done = FALSE;
-        while (context->GetData(q, &done, sizeof(done), 0) == S_FALSE) {
-            SwitchToThread();
+    const unsigned ringDepth = cfg.perFrameSync || cfg.verifyOut ? 1 : cfg.maxInFlight;
+    std::vector<FrameEvent> frameEvents(ringDepth);
+    for (auto& slot : frameEvents) Hr(device->CreateQuery(&qDesc, &slot.query));
+    ComPtr<ID3D11Query> copyDone;
+    Hr(device->CreateQuery(&qDesc, &copyDone));
+    unsigned nextSlot = 0;
+    FrameEvent* latest = nullptr;
+    auto clearRetiredFrames = [&] {
+        for (auto& slot : frameEvents) slot.pending = false;
+        latest = nullptr;
+    };
+    auto drainFrames = [&] {
+        if (latest) {
+            WaitQuery(device.Get(), context.Get(), latest->query.Get(), QueryClock::now() + QueryTimeout);
+            clearRetiredFrames();
         }
     };
+    OutputVerification verification;
+    auto verifyTarget = [&] {
+        VerifyOutput(device.Get(), context.Get(), target.Get(), readback.Get(), copyDone.Get(),
+                     cfg.width, cfg.height, verification);
+        clearRetiredFrames();
+    };
 
-    std::ofstream output("grass-output.rgba16f", std::ios::binary);
-    Check(bool(output), "open output");
-
-    std::vector<double> tUpload, tExtra, tTaa, tPresent, tSync, tFrameCpu, tInterval;
+    std::vector<double> tRingWait, tUpload, tExtra, tTaa, tPresent, tEventEnd, tPostSubmitWait, tFrameCpu, tInterval;
+    tRingWait.reserve(cfg.runFrames);
     tUpload.reserve(cfg.runFrames);
     tExtra.reserve(cfg.runFrames);
     tTaa.reserve(cfg.runFrames);
     tPresent.reserve(cfg.runFrames);
-    tSync.reserve(cfg.runFrames);
+    tEventEnd.reserve(cfg.runFrames);
+    tPostSubmitWait.reserve(cfg.runFrames);
     tFrameCpu.reserve(cfg.runFrames);
     tInterval.reserve(cfg.runFrames);
 
     int64_t benchStartQpc = 0;
     int64_t benchSubmitEndQpc = 0;
+    int64_t benchCompleteEndQpc = 0;
     int64_t prevFrameStartQpc = 0;
 
     const unsigned totalFrames = cfg.warmup + cfg.runFrames;
     for (unsigned index = 0; index < totalFrames; ++index) {
+        if (index == cfg.warmup) drainFrames();
         const auto deadline = cfg.paceUs > 0
-            ? std::chrono::steady_clock::now() + std::chrono::microseconds(cfg.paceUs)
-            : std::chrono::steady_clock::time_point{};
+            ? QueryClock::now() + std::chrono::microseconds(cfg.paceUs)
+            : QueryClock::time_point{};
 
         const unsigned srcIdx = (index <= cfg.warmup) ? 0u : ((index - cfg.warmup) % cfg.sourceFrames);
         const auto& frame = preloaded[srcIdx];
-        const bool measured = (index >= cfg.warmup);
+        const bool measured = index >= cfg.warmup;
+        const bool lastFrame = index + 1 == totalFrames;
+        const int64_t frameStart = QpcNow();
+        if (index == cfg.warmup) benchStartQpc = frameStart;
 
-        const int64_t t0 = QpcNow();
-        if (measured && index == cfg.warmup) {
-            // Drain warmup GPU work cleanly before starting measured wall clock.
-            context->End(eventQueries[0].Get());
-            context->Flush();
-            waitQuery(eventQueries[0].Get());
-            benchStartQpc = QpcNow();
-            prevFrameStartQpc = benchStartQpc;
+        auto& slot = frameEvents[nextSlot];
+        if (slot.pending) {
+            WaitQuery(device.Get(), context.Get(), slot.query.Get(), QueryClock::now() + QueryTimeout);
+            slot.pending = false;
         }
-        const int64_t frameStart = (measured && index == cfg.warmup) ? benchStartQpc : t0;
+        const int64_t t0 = QpcNow();
 
         // Phase 1: Upload inputs
         context->ClearState();
@@ -394,102 +513,97 @@ static void RunBench(const BenchConfig& cfg) {
         Hr(chain->Present(0, 0));
         const int64_t t4 = QpcNow();
 
-        // Phase 5: Sync / Readback
-        const bool needReadbackNow = cfg.perFrameSync || cfg.verifyOut || (index + 1 == totalFrames);
-        if (needReadbackNow) {
-            context->CopyResource(readback.Get(), target.Get());
-            Hr(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped));
-            if (measured) {
-                const auto* bytes = static_cast<const char*>(mapped.pData);
-                const auto* probe = reinterpret_cast<const uint16_t*>(bytes + (cfg.height / 2) * mapped.RowPitch + (cfg.width / 2) * 8);
-                Check(!(probe[0] == 0x3c00 && !probe[1] && probe[2] == 0x3c00), "TAA replacement missing");
-                if (cfg.verifyOut || index + 1 == totalFrames) {
-                    for (unsigned row = 0; row < cfg.height; ++row)
-                        output.write(bytes + row * mapped.RowPitch, cfg.width * 8);
-                    Check(bool(output), "write actual target");
-                }
-            }
-            context->Unmap(readback.Get(), 0);
-        } else {
-            // Fixed in-flight cap via D3D11_QUERY_EVENT ring
-            const unsigned qSlot = index % ringDepth;
-            context->End(eventQueries[qSlot].Get());
-            if (measured && (index - cfg.warmup) >= ringDepth) {
-                waitQuery(eventQueries[(index + 1) % ringDepth].Get());
-            }
-        }
+        context->End(slot.query.Get());
+        const int64_t submitted = QpcNow();
+        slot.pending = true;
+        latest = &slot;
+        nextSlot = (nextSlot + 1) % ringDepth;
+        if (cfg.verifyOut && measured) verifyTarget();
+        else if (cfg.perFrameSync) drainFrames();
         const int64_t t5 = QpcNow();
+        if (lastFrame) {
+            benchSubmitEndQpc = submitted;
+            drainFrames();
+            benchCompleteEndQpc = QpcNow();
+        }
 
-        if (measured) {
-            tUpload.push_back(QpcToMs(t1 - frameStart, qpcFreq));
+        if (measured && !cfg.verifyOut) {
+            tRingWait.push_back(QpcToMs(t0 - frameStart, qpcFreq));
+            tUpload.push_back(QpcToMs(t1 - t0, qpcFreq));
             tExtra.push_back(QpcToMs(t2 - t1, qpcFreq));
             tTaa.push_back(QpcToMs(t3 - t2, qpcFreq));
             tPresent.push_back(QpcToMs(t4 - t3, qpcFreq));
-            tSync.push_back(QpcToMs(t5 - t4, qpcFreq));
+            tEventEnd.push_back(QpcToMs(submitted - t4, qpcFreq));
+            tPostSubmitWait.push_back(QpcToMs(t5 - submitted, qpcFreq));
             tFrameCpu.push_back(QpcToMs(t5 - frameStart, qpcFreq));
             if (index > cfg.warmup) {
                 tInterval.push_back(QpcToMs(frameStart - prevFrameStartQpc, qpcFreq));
             }
             prevFrameStartQpc = frameStart;
-            if (index + 1 == totalFrames) {
-                benchSubmitEndQpc = t4;
-            }
         }
 
-        if (cfg.paceUs > 0) {
+        if (cfg.paceUs > 0 && !lastFrame && index + 1 != cfg.warmup) {
             std::this_thread::sleep_until(deadline);
         }
     }
 
-    // Ensure full GPU completion at end
-    context->End(eventQueries[0].Get());
-    context->Flush();
-    waitQuery(eventQueries[0].Get());
-    const int64_t benchCompleteEndQpc = QpcNow();
-
-    output.close();
-    const size_t expectedOut = static_cast<size_t>(cfg.verifyOut ? cfg.runFrames : 1u) * plane * 8;
-    Check(std::filesystem::file_size("grass-output.rgba16f") == expectedOut, "output size mismatch");
+    if (!cfg.verifyOut) verifyTarget();
+    Check(verification.frames == (cfg.verifyOut ? cfg.runFrames : 1u), "unexpected number of verified frames");
+    std::printf("BENCH_VERIFY {\"verified_frames\":%u,\"rgba16f_fnv1a64\":\"%016llx\"}\n",
+                verification.frames, static_cast<unsigned long long>(verification.hash));
+    if (cfg.verifyOut) {
+        std::fflush(stdout);
+        ExitProcess(0);
+    }
 
     const double totalSubmitMs = QpcToMs(benchSubmitEndQpc - benchStartQpc, qpcFreq);
     const double totalCompleteMs = QpcToMs(benchCompleteEndQpc - benchStartQpc, qpcFreq);
+    Check(totalCompleteMs > 0.0 && totalSubmitMs <= totalCompleteMs, "invalid timing window");
+    auto sRing = Summarize(tRingWait);
     auto sUp = Summarize(tUpload);
     auto sEx = Summarize(tExtra);
     auto sTa = Summarize(tTaa);
     auto sPr = Summarize(tPresent);
-    auto sSy = Summarize(tSync);
+    auto sEvent = Summarize(tEventEnd);
+    auto sPost = Summarize(tPostSubmitWait);
     auto sFr = Summarize(tFrameCpu);
     auto sIn = Summarize(tInterval);
 
     std::printf(
         "BENCH_JSON {\"width\":%u,\"height\":%u,\"run_frames\":%u,\"warmup\":%u,\"extra_draws\":%u,"
-        "\"pace_us\":%u,\"sync_mode\":\"%s\",\"verify_out\":%s,"
-        "\"total_submit_ms\":%.4f,\"total_complete_ms\":%.4f,\"completed_fps\":%.3f,"
+        "\"pace_us\":%u,\"sync_mode\":\"%s\",\"ring_depth\":%u,"
+        "\"total_submit_ms\":%.4f,\"d3d11_event_complete_ms\":%.4f,\"d3d11_event_completed_fps\":%.3f,"
+        "\"ring_wait_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f},"
         "\"upload_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f},"
         "\"extra_draws_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f},"
         "\"taa_draw_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f},"
         "\"present_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f},"
-        "\"sync_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f},"
+        "\"event_end_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f},"
+        "\"post_submit_wait_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f},"
         "\"frame_cpu_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f},"
+        "\"frame_interval_samples\":%zu,"
         "\"frame_interval_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f}}\n",
         cfg.width, cfg.height, cfg.runFrames, cfg.warmup, cfg.extraDraws,
-        cfg.paceUs, cfg.perFrameSync ? "per-frame" : "end-drain", cfg.verifyOut ? "true" : "false",
+        cfg.paceUs, cfg.perFrameSync ? "per-frame" : "end-drain", ringDepth,
         totalSubmitMs, totalCompleteMs, (static_cast<double>(cfg.runFrames) * 1000.0) / totalCompleteMs,
+        sRing.mean, sRing.p50, sRing.p95,
         sUp.mean, sUp.p50, sUp.p95,
         sEx.mean, sEx.p50, sEx.p95,
         sTa.mean, sTa.p50, sTa.p95,
         sPr.mean, sPr.p50, sPr.p95,
-        sSy.mean, sSy.p50, sSy.p95,
+        sEvent.mean, sEvent.p50, sEvent.p95,
+        sPost.mean, sPost.p50, sPost.p95,
         sFr.mean, sFr.p50, sFr.p95,
+        tInterval.size(),
         sIn.mean, sIn.p50, sIn.p95);
-    std::printf("PASS %u source frames %ux%u\n", cfg.runFrames, cfg.width, cfg.height);
+    std::printf("PASS %u measured frames %ux%u\n", cfg.runFrames, cfg.width, cfg.height);
     std::fflush(stdout);
     ExitProcess(0);
 }
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
     try {
-        Check(argc >= 5, "usage: NrPerfBenchHost width height sourceFrames runFrames [options]");
+        Check(argc >= 9, "usage: NrPerfBenchHost width height sourceFrames runFrames --dll path --input path [options]");
         BenchConfig cfg{};
         cfg.width = std::stoul(argv[1]);
         cfg.height = std::stoul(argv[2]);
@@ -498,26 +612,28 @@ int main(int argc, char** argv) {
         cfg.sourceFrames = std::stoul(argv[3]);
         cfg.runFrames = std::stoul(argv[4]);
         for (int i = 5; i < argc; ++i) {
-            std::string arg = argv[i];
-            auto next = [&]() -> std::string {
+            std::wstring arg = argv[i];
+            auto next = [&]() -> std::wstring {
                 Check(i + 1 < argc, "missing option argument");
                 return argv[++i];
             };
-            if (arg == "--extra-draws") cfg.extraDraws = std::stoul(next());
-            else if (arg == "--pace-us") cfg.paceUs = std::stoul(next());
-            else if (arg == "--warmup") cfg.warmup = std::stoul(next());
-            else if (arg == "--max-in-flight") cfg.maxInFlight = std::stoul(next());
-            else if (arg == "--sync-mode") {
+            if (arg == L"--dll") cfg.dllPath = next();
+            else if (arg == L"--input") cfg.inputPath = next();
+            else if (arg == L"--extra-draws") cfg.extraDraws = std::stoul(next());
+            else if (arg == L"--pace-us") cfg.paceUs = std::stoul(next());
+            else if (arg == L"--warmup") cfg.warmup = std::stoul(next());
+            else if (arg == L"--max-in-flight") cfg.maxInFlight = std::stoul(next());
+            else if (arg == L"--sync-mode") {
                 const auto m = next();
-                if (m == "per-frame") cfg.perFrameSync = true;
-                else if (m == "end-drain") cfg.perFrameSync = false;
+                if (m == L"per-frame") cfg.perFrameSync = true;
+                else if (m == L"end-drain") cfg.perFrameSync = false;
                 else Check(false, "invalid sync-mode");
-            } else if (arg == "--verify-out") {
+            } else if (arg == L"--verify-out") {
                 cfg.verifyOut = true;
-            } else if (arg == "--scale-from") {
+            } else if (arg == L"--scale-from") {
                 const auto s = next();
-                const auto x = s.find('x');
-                Check(x != std::string::npos, "invalid --scale-from WxH");
+                const auto x = s.find(L'x');
+                Check(x != std::wstring::npos, "invalid --scale-from WxH");
                 cfg.srcWidth = std::stoul(s.substr(0, x));
                 cfg.srcHeight = std::stoul(s.substr(x + 1));
             } else {
@@ -525,7 +641,12 @@ int main(int argc, char** argv) {
             }
         }
         Check(cfg.width && cfg.width <= 4096 && cfg.height && cfg.height <= 4096, "invalid dimensions");
-        Check(cfg.sourceFrames > 0 && cfg.runFrames > 0 && cfg.runFrames <= 10000, "invalid frame counts");
+        Check(cfg.srcWidth && cfg.srcWidth <= 4096 && cfg.srcHeight && cfg.srcHeight <= 4096, "invalid source dimensions");
+        Check(cfg.sourceFrames > 0 && cfg.sourceFrames <= 10000 && cfg.runFrames > 0 && cfg.runFrames <= 10000 &&
+              cfg.warmup <= 10000, "invalid frame counts");
+        Check(cfg.maxInFlight > 0 && cfg.maxInFlight <= 256, "max-in-flight must be in [1, 256]");
+        cfg.dllPath = AssetPath(cfg.dllPath, L"OptiScaler.dll");
+        cfg.inputPath = AssetPath(cfg.inputPath, L"grass-input.bin");
         RunBench(cfg);
         return 0;
     } catch (const std::exception& error) {
