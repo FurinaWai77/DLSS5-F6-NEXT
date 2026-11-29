@@ -402,8 +402,9 @@ bool DLSSG_Dx12::CanRetainForInputGap() const
 dlssg::InputOwner DLSSG_Dx12::CurrentInputOwner() const
 {
     const auto orientation = framegen::ResolveGuideOrientation(*Config::Instance(), PreparedRasterGuides());
+    const bool liveStarRailMultiplier = _starRailRuntimeOwner || IsStarRailF5DsOwner();
     return {(uintptr_t) _device, (uintptr_t) _gameCommandQueue, _inputOwnerEpoch, _width, _height,
-            (uint32_t) Config::Instance()->FGDLSSGInterpolationCount.value_or_default(),
+            liveStarRailMultiplier ? 0u : (uint32_t) Config::Instance()->FGDLSSGInterpolationCount.value_or_default(),
             (uint32_t) Config::Instance()->FGDLSSGForceDMFG.value_or_default(),
             (uint32_t) Config::Instance()->FGDLSSGFramerateTargetDMFG.value_or_default(),
             _constants.displayWidth, _constants.displayHeight,
@@ -1121,6 +1122,7 @@ dlssg::options::Scope DLSSG_Dx12::CurrentDispatchScope(int index) const
     dlssg::options::Scope scope {};
     scope.provider = CurrentProviderOwner();
     scope.input = CurrentInputOwner();
+    scope.input.frames = static_cast<uint32_t>(Config::Instance()->FGDLSSGInterpolationCount.value_or_default());
     scope.sourceGeneration = _inputContinuity.SourceGeneration();
     scope.reflexPlugin = reinterpret_cast<uintptr_t>(state.optiSlReflex.load());
     scope.reflexSetOptions = reinterpret_cast<uintptr_t>(StreamlineProxy::ReflexSetOptions());
@@ -1696,6 +1698,7 @@ bool DLSSG_Dx12::Dispatch()
         options.flags |= sl::DLSSGFlags::eRetainResourcesWhenOff;
     StreamlineHooks::applyMenuDlssgInterlock(options, true);
     const auto optionsScope = CurrentDispatchScope(fIndex);
+    if (optionsScope.input.frames != static_cast<uint32_t>(requestedInterpolationCount)) return false;
     const auto optionsFrame = _frameCount;
     const auto setAndObserveOptions = [&]() {
         // Any enable attempt can supersede an old Off, even if it reenters a

@@ -289,6 +289,57 @@ void KeepaliveUsesSourceAgeAndRetriesWarnings()
     CHECK(f.Apply(On(), true).submitted); // Explicit resume cannot inherit an On hit.
 }
 
+void StarRailMultiplierKeepsFreshGuidesButRequiresNewSdkAcknowledgement()
+{
+    Fixture fixture;
+    const auto source = fixture.context.input;
+    dlssg::InputContinuity<4> continuity;
+    const auto generation = continuity.SourceGeneration();
+    fixture.context.input.frames = 1;
+    CHECK(fixture.Apply(On(1)).confirmed);
+
+    ++fixture.frame;
+    fixture.context.input.frames = 2;
+    const auto changed = fixture.Apply(On(2));
+    CHECK(changed.submitted && changed.confirmed);
+    CHECK(fixture.Apply(On(2)).reason == Reason::AckHit);
+
+    const auto heldFrame = fixture.frame;
+    continuity.Hold(fixture.frame, source);
+    const auto oldScope = fixture.context;
+    const auto paused = StarRailRetainedPauseOptions(On(2));
+    CHECK(fixture.state.Release(paused, [] { return true; }, [] { return sl::Result::eOk; }).confirmed);
+    ++fixture.frame;
+    const auto slot = fixture.frame % 4;
+    continuity.Observe(slot, fixture.frame, source, true, generation);
+    fixture.context.input.frames = 5;
+    CHECK(continuity.OwnerMatches(source) && fixture.context != oldScope);
+    CHECK(!continuity.Fresh(slot, fixture.frame, heldFrame, source));
+    continuity.Observe(slot, fixture.frame, source, false, generation);
+    CHECK(continuity.Fresh(slot, fixture.frame, heldFrame, source));
+    auto otherSource = source;
+    ++otherSource.epoch;
+    CHECK(!continuity.Fresh(slot, fixture.frame, heldFrame, otherSource));
+
+    fixture.callback = [&] { fixture.context.input.frames = 3; };
+    const auto superseded = fixture.Apply(On(5));
+    CHECK(superseded.submitted && !superseded.confirmed);
+    fixture.callback = {};
+    const auto resumed = fixture.Apply(On(3));
+    CHECK(resumed.submitted && resumed.confirmed);
+    continuity.Resume();
+
+    const auto released = StarRailReleasePauseOptions(On(3));
+    CHECK(fixture.state.Release(released, [] { return true; }, [] { return sl::Result::eOk; }).confirmed);
+    continuity.Clear();
+    ++fixture.context.input.epoch;
+    ++fixture.context.provider.lifecycle;
+    CHECK(!continuity.Current(slot, fixture.frame, source));
+    ++fixture.frame;
+    const auto reenabled = fixture.Apply(On(3));
+    CHECK(reenabled.submitted && reenabled.confirmed);
+}
+
 void StarRailPauseClearsSixfoldOptions()
 {
     auto running = On(5);
@@ -939,6 +990,7 @@ int main()
     SixfoldSourcesReuseOptionsButFreshGapRecoveryReallyReenables();
     KeepaliveUsesSourceAgeAndRetriesWarnings();
     FgOnlyInvalidationPreservesReflexScopeAndKeepalive();
+    StarRailMultiplierKeepsFreshGuidesButRequiresNewSdkAcknowledgement();
     StarRailPauseClearsSixfoldOptions();
     PartialInvalidationCannotCertifyInflightTransactions();
     FailuresAfterPartialInvalidationRevokeBothAcknowledgements();

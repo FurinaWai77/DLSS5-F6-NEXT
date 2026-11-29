@@ -60,6 +60,14 @@ check("_generationState.Select(CurrentProviderOwner()" in dispatch, "selection i
 check("_framesToInterpolate = appliedInterpolationCount" not in dispatch, "request published as accepted count")
 check("_generationState.Record(optionsScope, willDispatchFrame" in dispatch, "accepted configuration lacks source identity")
 check("_generationState.Accepted(optionsScope, willDispatchFrame)" in dispatch, "final source admission lacks accepted config")
+input_owner = body(source, "dlssg::InputOwner DLSSG_Dx12::CurrentInputOwner()")
+check("_starRailRuntimeOwner || IsStarRailF5DsOwner()" in input_owner and
+      "liveStarRailMultiplier ? 0u :" in input_owner,
+      "a StarRail multiplier request invalidates recorded guides or a retained gap owner")
+check("scope.input.frames =" in scope and "FGDLSSGInterpolationCount.value_or_default()" in scope,
+      "a changed StarRail multiplier no longer invalidates the SDK options transaction")
+check("optionsScope.input.frames != static_cast<uint32_t>(requestedInterpolationCount)" in dispatch,
+      "a stale multiplier payload can be submitted under a newer options scope")
 check("nullptr" in query and "&dlssgOptions" not in source, "capability query can mutate SDK options")
 check("getState(viewport" not in source, "unmanaged SDK state reader remains")
 check("StreamlineProxy::DLSSGGetState()(viewport" not in source and
