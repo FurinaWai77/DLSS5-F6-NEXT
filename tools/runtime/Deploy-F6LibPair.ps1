@@ -79,14 +79,28 @@ function Get-PairDllPaths([string]$Installation, [string]$Dll, [string[]]$Links)
     @($dll) + @($cachePaths['nap_cn'], $cachePaths['hk4e_cn'], $cachePaths['hkrpg_bilibili'])
 }
 
+function Get-PairAsiEntries([string[]]$Paths, [System.Collections.IDictionary]$Candidate, [string]$OldAsi) {
+    $seen = @{}
+    foreach ($path in $Paths) {
+        if ($seen.ContainsKey($path)) { continue }
+        Assert-PairPath $path
+        $links = @(Get-PairLinks $path)
+        if ($path -notin $links) { throw "Missing ASI owner: $path" }
+        foreach ($link in $links) {
+            if ($link -notin $Paths -or $seen.ContainsKey($link)) { throw "Unexpected ASI hard link: $link" }
+            $seen[$link] = $true
+        }
+        New-PairEntry 'F6Mod' (@($path) + @($links | Where-Object { $_ -ne $path })) $Candidate $OldAsi
+    }
+}
+
 function Get-PairPlan([string]$Installation, [hashtable]$Candidates, [string]$OldDll, [string]$OldAsi) {
     $dll = Join-Path $Installation 'OptiScaler\local\F6-ASI\OptiScaler.dll'
     Assert-PairPath $dll
     $dllPaths = @(Get-PairDllPaths $Installation $dll @(Get-PairLinks $dll))
     New-PairEntry 'OptiScaler' $dllPaths $Candidates.Dll $OldDll
-    foreach ($path in $dllPaths) {
-        New-PairEntry 'F6Mod' @(Join-Path ([IO.Path]::GetDirectoryName($path)) 'F6Mod.asi') $Candidates.Asi $OldAsi
-    }
+    $asiPaths = @($dllPaths | ForEach-Object { Join-Path ([IO.Path]::GetDirectoryName($_)) 'F6Mod.asi' })
+    Get-PairAsiEntries $asiPaths $Candidates.Asi $OldAsi
 }
 
 function Assert-PairTopology([object[]]$Entries) {

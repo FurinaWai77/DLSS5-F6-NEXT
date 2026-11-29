@@ -46,11 +46,8 @@ function Write-PairBytes([IO.FileStream]$Stream, [byte[]]$Bytes, [string]$Hash) 
     & $realWrite $Stream $Bytes $Hash
 }
 
-$build = Join-Path $project 'build'
-Assert-PairPath $build $true
-$root = [IO.Path]::GetFullPath((Join-Path $build ('f6-lib-pair-test-' + [guid]::NewGuid().ToString('N'))))
-if ([IO.Path]::GetDirectoryName($root) -ne $build) { throw 'Unsafe fixture directory.' }
-$null = [IO.Directory]::CreateDirectory($root)
+$root = [IO.Directory]::CreateTempSubdirectory('f6-lib-pair-test-').FullName
+Assert-PairPath $root $true
 
 function Invoke-Fixture([string]$Name, [string]$Export = 'F6ModGetApiV6') {
     $receipt = [ordered]@{
@@ -62,7 +59,7 @@ function Invoke-Fixture([string]$Name, [string]$Export = 'F6ModGetApiV6') {
     }
     Invoke-PairTransaction $receipt $candidates {
         New-PairEntry OptiScaler $dllPaths $candidates.Dll $oldDllHash
-        foreach ($path in $asiPaths) { New-PairEntry F6Mod @($path) $candidates.Asi $oldAsiHash }
+        Get-PairAsiEntries $asiPaths $candidates.Asi $oldAsiHash
     }
     Get-Content -LiteralPath $receipt.ReceiptPath -Raw | ConvertFrom-Json
 }
@@ -131,6 +128,20 @@ try {
     Assert-Case ($result.Candidates[1].Exports -contains 'F6ModGetApiV6') 'ASI exports missing from receipt.'
     Assert-Case (@(Get-ChildItem -LiteralPath $root -Filter '*.next').Count -eq 0) 'A sidecar was created.'
     Assert-Case (@(Get-ChildItem -LiteralPath $root -Filter '*.fixture').Count -eq 10) 'Unexpected copies were created.'
+    Assert-Installed $candidates.Dll.Sha256 $candidates.Asi.Sha256
+    [IO.File]::WriteAllBytes($dllPaths[0], $oldDll)
+    foreach ($path in $asiPaths) { [IO.File]::WriteAllBytes($path, $oldAsi) }
+    [IO.File]::Delete($asiPaths[2])
+    $null = New-Item -ItemType HardLink -Path $asiPaths[2] -Target $asiPaths[0]
+    $rogue = Join-Path $root 'outside.fixture'
+    $null = New-Item -ItemType HardLink -Path $rogue -Target $asiPaths[0]
+    $result = Invoke-Fixture 'outside-asi'
+    Assert-Case ($result.Status -eq 'REJECTED_PAIR_UNCHANGED') 'ASI outside the whitelist was accepted.'
+    Assert-Installed $oldDllHash $oldAsiHash
+    [IO.File]::Delete($rogue)
+    $result = Invoke-Fixture 'shared-asi'
+    Assert-Case ($result.Status -eq 'DEPLOYED_PAIR_IN_PLACE' -and $result.Files.Count -eq 4) 'Shared ASI not updated exactly once.'
+    Assert-Case ($result.Files[1].Paths.Count -eq 2 -and $asiPaths[2] -in $result.Files[1].Paths) 'Receipt missing shared ASI alias.'
     Assert-Installed $candidates.Dll.Sha256 $candidates.Asi.Sha256
     "Passed $checks F6 Lib pair deployment checks (isolated fixture only)."
 } finally {
