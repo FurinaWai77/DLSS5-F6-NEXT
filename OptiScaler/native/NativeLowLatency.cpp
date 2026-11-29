@@ -17,6 +17,7 @@
 #include <misc/IdentifyGpu.h>
 #include <nvapi/NvApiHooks.h>
 #include <nvapi/fakenvapi.h>
+#include <runtime/PipelineTiming.h>
 #include <runtime/PrivateGraphicsScope.h>
 
 #include "NativeLowLatencyVkSync.h"
@@ -83,8 +84,11 @@ struct SourceFrame
     const void* source = nullptr;
     const void* submitQueue = nullptr;
     uint64_t frame = 0;
+    uint64_t simulationStart = 0, simulationEnd = 0;
+    bool bridge = false;
 };
 SourceFrame g_nextSourceFrame;
+SourceCpuTiming g_sourceCpuTiming;
 std::atomic<uint64_t> g_sourceAwaitingSubmit = 0;
 std::atomic<Decision> g_sourceDecision = Decision::NoF5Low;
 std::atomic<bool> g_sourceRunning = false;
@@ -531,12 +535,15 @@ void SourceFirstSubmit(const void* queue, void* caller, IUnknown* drawDevice, IU
     if (!SourceReflexCanContinue(providerReleased))
     {
         TakeSourceFrame();
+        g_sourceCpuTiming = {};
         ReflexHooks::forgetSourceReport(ReportApi(g_sourceTarget.api), const_cast<void*>(g_sourceTarget.device));
         return;
     }
 
-    ReflexHooks::sourceMarker(ReportApi(Api::D3D), const_cast<void*>(g_sourceTarget.device), pending,
-                              ReflexMarkerTiming::Point::SimEnd);
+    g_nextSourceFrame.simulationEnd = PipelineTiming::QpcNow();
+    if (!g_nextSourceFrame.bridge)
+        ReflexHooks::sourceMarker(ReportApi(Api::D3D), const_cast<void*>(g_sourceTarget.device), pending,
+                                  ReflexMarkerTiming::Point::SimEnd);
 }
 
 void ResetSourceMode()
@@ -545,6 +552,7 @@ void ResetSourceMode()
     g_sourceModeAccepted = false;
     g_sourceModeAt = 0.0;
     g_sourceRunning = false;
+    g_sourceCpuTiming = {};
     TakeSourceFrame();
 }
 
@@ -708,7 +716,8 @@ void PresentEnd(Api api, IUnknown* device, PresentSource source)
 }
 } // namespace
 
-void SourceReflexPresent::Begin(Api api, void* device, bool providerReleased, const void* source, const void* submitQueue)
+void SourceReflexPresent::Begin(Api api, void* device, bool providerReleased, const void* source, const void* submitQueue,
+                               bool bridge)
 {
     if (!device || State::Instance().isShuttingDown ||
         (!SourceReflexRequested() && g_sourceDecision.load(std::memory_order_relaxed) == Decision::NoF5Low))
@@ -720,8 +729,9 @@ void SourceReflexPresent::Begin(Api api, void* device, bool providerReleased, co
     std::scoped_lock lock(g_sourceMutex);
     auto pending = TakeSourceFrame();
     if (g_sourceTarget.device && (g_sourceTarget.device != device || g_sourceTarget.api != api ||
-        (pending.frame && (pending.source != source || pending.submitQueue != submitQueue))))
+        (pending.frame && (pending.source != source || pending.submitQueue != submitQueue || pending.bridge != bridge))))
     {
+        g_sourceCpuTiming = {};
         ReflexHooks::forgetSourceReport(ReportApi(g_sourceTarget.api), const_cast<void*>(g_sourceTarget.device));
         pending = {};
     }
@@ -793,13 +803,23 @@ void SourceReflexPresent::Begin(Api api, void* device, bool providerReleased, co
     device_ = device;
     source_ = source;
     submitQueue_ = submitQueue;
+    bridge_ = bridge;
     frame_ = pending.frame ? pending.frame : NextSourceFrame();
-    began_ = ReflexHooks::sourceMarker(ReportApi(api), device, frame_, ReflexMarkerTiming::Point::PresentStart) == NVAPI_OK;
+    simulationStart_ = pending.simulationStart;
+    simulationEnd_ = pending.simulationEnd;
+    if (!bridge_)
+        began_ = ReflexHooks::sourceMarker(ReportApi(api), device, frame_, ReflexMarkerTiming::Point::PresentStart) == NVAPI_OK;
+    presentStart_ = PipelineTiming::QpcNow();
 }
 
 void SourceReflexPresent::Begin(IUnknown* device, bool providerReleased, const void* source, const void* submitQueue)
 {
     Begin(Api::D3D, device, providerReleased, source, submitQueue);
+}
+
+void SourceReflexPresent::BeginDx11Bridge(IUnknown* sourceDevice, const void* source)
+{
+    Begin(Api::D3D, sourceDevice, true, source, nullptr, true);
 }
 
 void SourceReflexPresent::BeginVulkan(VkDevice device, bool providerReleased, const void* source)
@@ -810,16 +830,19 @@ void SourceReflexPresent::BeginVulkan(VkDevice device, bool providerReleased, co
 void SourceReflexPresent::Complete(bool presented)
 {
     if (!frame_ || completed_) return;
+    const auto presentEnd = PipelineTiming::QpcNow();
     const bool providerReleased = presented && SourceProviderReleased();
     std::scoped_lock lock(g_sourceMutex);
     if (g_sourceTarget.api != api_ || g_sourceTarget.device != device_) return;
     if (!presented || !SourceReflexCanContinue(providerReleased))
     {
         frame_ = 0;
+        g_sourceCpuTiming = {};
         ReflexHooks::forgetSourceReport(ReportApi(api_), device_);
         return;
     }
     completed_ = true;
+    g_sourceCpuTiming = { frame_, device_, api_, bridge_, simulationStart_, simulationEnd_, presentStart_, presentEnd };
     if (began_)
         ReflexHooks::sourceMarker(ReportApi(api_), device_, frame_, ReflexMarkerTiming::Point::PresentEnd);
 }
@@ -831,12 +854,14 @@ void SourceReflexPresent::Pace()
     const bool maySleep = SourceReflexCanContinue(SourceProviderReleased());
     const bool slept = maySleep && (api_ == Api::Vulkan ? VulkanSleep(static_cast<VkDevice>(device_), true)
         : ReflexHooks::sourceSleep(static_cast<IUnknown*>(device_)) == NVAPI_OK);
+    const auto simulationStart = slept ? PipelineTiming::QpcNow() : 0;
     const bool providerReleased = slept && SourceProviderReleased();
 
     std::scoped_lock lock(g_sourceMutex);
     if (g_sourceTarget.api != api_ || g_sourceTarget.device != device_) return;
     if (!slept || !SourceReflexCanContinue(providerReleased))
     {
+        g_sourceCpuTiming = {};
         ReflexHooks::forgetSourceReport(ReportApi(api_), device_);
         if (maySleep && !slept)
         {
@@ -848,15 +873,27 @@ void SourceReflexPresent::Pace()
     }
 
     const auto next = NextSourceFrame();
-    g_nextSourceFrame = { source_, submitQueue_, next };
-    if (ReflexHooks::sourceMarker(ReportApi(api_), device_, next, ReflexMarkerTiming::Point::SimStart) == NVAPI_OK &&
-        api_ == Api::D3D && source_)
+    g_nextSourceFrame = { source_, submitQueue_, next, simulationStart, 0, bridge_ };
+    if (!bridge_)
+        ReflexHooks::sourceMarker(ReportApi(api_), device_, next, ReflexMarkerTiming::Point::SimStart);
+    if (simulationStart && api_ == Api::D3D && source_)
         g_sourceAwaitingSubmit.store(next, std::memory_order_relaxed);
 }
 
 SourceReflexPresent::~SourceReflexPresent()
 {
     if (owns_) g_sourceInFlight.clear(std::memory_order_release);
+}
+
+SourceCpuTiming ReadSourceCpuTiming()
+{
+    if (!g_sourceRunning.load(std::memory_order_relaxed) ||
+        g_sourceDecision.load(std::memory_order_relaxed) != Decision::Run || !SourceReflexRequested() ||
+        State::Instance().externalFrameGeneration ||
+        State::Instance().isShuttingDown)
+        return {};
+    std::unique_lock lock(g_sourceMutex, std::try_to_lock);
+    return lock.owns_lock() && !ReflexHooks::gameCalledReflex() ? g_sourceCpuTiming : SourceCpuTiming {};
 }
 
 void OnPresentBegin(IUnknown* device, PresentSource source)

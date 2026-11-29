@@ -5,6 +5,7 @@
 #include <runtime/SourcePresent.h>
 #include <menu/PresentQueue.h>
 #include <runtime/ModuleLifetime.h>
+#include <runtime/PrivateGraphicsScope.h>
 #include <runtime/D3D12DeviceIdentity.h>
 #include <runtime/ComIdentity.h>
 #include <framegen/FinalOutputEndpoint.h>
@@ -30,11 +31,13 @@
 #include <framegen/ffx/FSRFG_Dx12.h>
 #include <framegen/xefg/XeFG_Dx12.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
+#include <framegen/dlssg/DlssgSourceSimulation.h>
 
 #include <inputs/FG/FSR3_Dx12_FG.h>
 #include <inputs/FG/FfxApi_Dx12_FG.h>
 
 #include <hudfix/Hudfix_Dx12.h>
+#include <resource_tracking/GenericDepth_Dx11.h>
 #include <resource_tracking/ResTrack_Dx12.h>
 
 #include <misc/FrameLimit.h>
@@ -56,6 +59,34 @@ static HANDLE _semaphore = nullptr;
 
 namespace
 {
+thread_local dlssg::simulation::SourceThread dlssgSimulation;
+std::mutex dlssgSimulationMutex;
+dlssg::simulation::Ticket dlssgSimulationOwner;
+dlssg::simulation::Sample dlssgSimulationSample;
+
+bool DlssgSoftwareSimulationEnabled()
+{
+    const auto& state = State::Instance();
+    const auto* config = Config::Instance();
+    return !state.isShuttingDown && !state.externalFrameGeneration && !state.gameCalledSlInit &&
+        state.activeFgInput == FGInput::Upscaler && state.activeFgOutput == FGOutput::DLSSG &&
+        config->FGEnabled.value_or_default() && config->NativeLatencySetting() == native::lowlatency::Setting::On &&
+        !ReflexHooks::gameCalledReflex() && !ReflexHooks::gameIsSendingMarkers();
+}
+
+bool IsDlssgGameSubmitCaller(void* caller)
+{
+    const auto module = Util::GetCallerModule(caller);
+    if (!module) return false;
+    if (module == GetModuleHandleW(nullptr)) return true;
+    if (module != GetModuleHandleW(L"UnityPlayer.dll")) return false;
+    wchar_t path[MAX_PATH];
+    const auto length = GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path)));
+    return length && length < std::size(path) &&
+        Util::IsSubpath(std::filesystem::path(path).lexically_normal(),
+                        Util::ExePath().parent_path().lexically_normal());
+}
+
 // FG SDK timing adapter begin
 // Only the real forwarded API is inside this interval. A synchronous raw
 // callback is already inside its source SDK call; an independent worker has
@@ -1796,6 +1827,27 @@ HRESULT FGHooks::hkFGPresent1(IDXGISwapChain1* This, UINT SyncInterval, UINT Fla
     return result;
 }
 
+void FGHooks::ObserveDlssgSourceSubmit(const void* queue, void* caller, IUnknown* drawDevice, IUnknown* drawAlias)
+{
+    if (!caller || !dlssgSimulation.Awaits(queue, drawDevice, drawAlias) || PrivateGraphics::Active() ||
+        SourcePresent::Scope::Active()) return;
+    const auto savedError = GetLastError();
+    if (DlssgSoftwareSimulationEnabled() && IsDlssgGameSubmitCaller(caller))
+        dlssgSimulation.FirstSubmit(PipelineTiming::QpcNow());
+    SetLastError(savedError);
+}
+
+dlssg::simulation::Sample FGHooks::ReadDlssgSourceSimulation()
+{
+    if (!DlssgSoftwareSimulationEnabled()) return {};
+    std::unique_lock lock(dlssgSimulationMutex, std::try_to_lock);
+    if (!lock || dlssgSimulationOwner.chain != State::Instance().currentFGSwapchain || !dlssgSimulationOwner.Current()) return {};
+    const auto now = PipelineTiming::QpcNow();
+    if (!dlssgSimulationSample.frame || now < dlssgSimulationSample.presentEnd ||
+        PipelineTiming::QpcDeltaMs(dlssgSimulationSample.presentEnd, now) > 2000.0) return {};
+    return dlssgSimulationSample;
+}
+
 HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                            const DXGI_PRESENT_PARAMETERS* pPresentParameters)
 {
@@ -2032,6 +2084,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         state.activeFgInput == FGInput::Upscaler && state.activeFgOutput == FGOutput::DLSSG &&
         executionOwner != nullptr && state.currentFG == fg && dynamic_cast<DLSSG_Dx12*>(fg) != nullptr;
     framegen::SourcePacingScope sourcePacingScope(ownedDlssgSource);
+    const auto sourceSimulation = sourcePacingScope.Owns() ? dlssgSimulation.Take() : dlssg::simulation::Observation{};
     // Inspect the provider only after the existing Present execution guard.
     // Disabled timing performs no added provider RTTI or metadata reads.
     const bool collectStarRailPacing = starRailTimingRequested && executionOwner != nullptr &&
@@ -2061,6 +2114,9 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
 
     sl::FrameToken* localToken = nullptr;
     FGPacingLeasePtr sourcePacingLease;
+    std::shared_ptr<framegen::DlssgPacingLifetime> sourcePacingLifetime;
+    uint64_t sourceSimulationEpoch = 0;
+    bool sourceDispatched = false;
     uint64_t sourcePacingTokenFrame = 0;
     bool sourcePacingStartCalled = false, sourcePacingEndCalled = false;
     dlssg::NativeSource nativeZzzMarkerSource {}; // SDK Present receipt even when game markers are selected.
@@ -2081,8 +2137,10 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                 const uint32_t frameId = static_cast<uint32_t>(sourceFrame);
                 if (sourcePacingScope.Owns())
                 {
+                    sourcePacingLifetime = executionOwner->PacingLifetime();
+                    if (sourcePacingLifetime) sourceSimulationEpoch = sourcePacingLifetime->MarkerEpoch();
                     sourcePacingLease=StreamlineHooks::BeginDlssgPacing(
-                        executionOwner->PacingLifetime(),StreamlineProxy::RawGetNewFrameToken(),
+                        sourcePacingLifetime,StreamlineProxy::RawGetNewFrameToken(),
                         StreamlineProxy::ReflexSleep(),StreamlineProxy::PCLSetMarker(),localToken,&frameId);
                     tokenResult=sourcePacingLease ? sl::Result::eOk : sl::Result::eErrorInvalidState;
                 }
@@ -2172,6 +2230,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
             // never enter here and retain their original Present pass-through.
             nativeZzzSourceAttempted=nativeZzzDlssg!=nullptr;
             const bool dispatched=fg->Present();
+            sourceDispatched = dispatched;
             // Native ZZZ's successful Dispatch has applied this source's Reflex
             // options/constants. Carry that receipt through the real SDK Present.
             if (nativeZzzDlssg)
@@ -2427,6 +2486,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     bool sourceReflexCalled=false,sourceLimiterCalled=false;
     uint32_t sourceReflexResult=0;
     bool sdkPresentReturned = false;
+    uint64_t sourceSimulationPresentStart = 0, sourceSimulationPresentEnd = 0;
     double fgPresentWallMs = 0.0;
     const bool collectSdkPresent=collectStarRailPacing || GenshinFgTimingRequested(Flags);
     native::lowlatency::SourceReflexPresent sourceReflex;
@@ -2456,7 +2516,13 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                     ? o_FGSCPresent(This, SyncInterval, Flags)
                     : o_FGSCPresent1((IDXGISwapChain1*) This, SyncInterval, Flags, effectivePresentParameters);
                 const auto apiLastError = GetLastError();
-                fgPresentWallMs = PipelineTiming::QpcDeltaMs(fgPresentBegin, PipelineTiming::QpcNow());
+                const auto fgPresentEnd = PipelineTiming::QpcNow();
+                fgPresentWallMs = PipelineTiming::QpcDeltaMs(fgPresentBegin, fgPresentEnd);
+                if (sourceSimulation.end && apiResult == S_OK)
+                {
+                    sourceSimulationPresentStart = fgPresentBegin;
+                    sourceSimulationPresentEnd = fgPresentEnd;
+                }
                 sourceReflex.Complete(apiResult == S_OK);
                 PipelineTiming::PublishStage(PipelineTiming::Stage::FgPresentCpu, fgPresentWallMs);
                 sourceSdkEnd=sourcePacingTick();
@@ -2739,6 +2805,26 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         willPresent, ownedDlssgSource, ownedDlssgSource, fgPacingAfterPresent,
         ownPacingMarkers, leaseValid, reflexOwnsCap, nativeOwnsCap, xellOwnsCap,
         state.activeFgOutput!=FGOutput::NoFG, dxvkExcluded, fgPacingGeneratedFrames });
+    dlssg::simulation::Ticket simulationTicket;
+    if (pacingDecision.reflexSleep && sdkPresentReturned && sourceDispatched && !nativeZzzDlssg &&
+        sourcePacingLifetime && DlssgSoftwareSimulationEnabled())
+    {
+        auto* device = dynamic_cast<DLSSG_Dx12*>(fg)->SourceSimulationDevice(sourcePacingTokenFrame);
+        auto* drawDevice = state.currentD3D11Device;
+        if (device && state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 &&
+            GenericDepthDx11::ObserveDlssgSourceDraws(drawDevice))
+            simulationTicket.source.drawDevice = drawDevice;
+        else if (device && state.swapchainInteropApi == SwapchainInteropApi::None)
+        {
+            const auto sourceQueue = MenuPresent::ResolveQueue(executionOwner->GameCommandQueue());
+            if (ResTrack_Dx12::HookSourceQueue(sourceQueue.Get())) simulationTicket.source.queue = sourceQueue.Get();
+        }
+        simulationTicket.lifetime = sourcePacingLifetime;
+        simulationTicket.epoch = sourceSimulationEpoch;
+        simulationTicket.presentedFrame = sourcePacingTokenFrame;
+        simulationTicket.chain = This;
+        simulationTicket.reflexDevice = device;
+    }
     const float pacingCapFps=config->FramerateLimit.value_or_default();
     const bool pacingProviderKnown=sourcePacing && state.currentFG==fg;
     const uint64_t pacingProviderFrame=pacingProviderKnown ? fg->FrameCount() : 0;
@@ -2759,6 +2845,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     }
     if (starRailF5DsScheduling) presentExecution.Finish();
 
+    bool sourceSleepSucceeded = false;
     if (sourcePacing)
     {
         // No provider, raw SDK token or mutable scheduling decision is accessed
@@ -2785,6 +2872,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
             sourceReflexCalled=true;sourceReflexBegin=sourcePacingTick();
             const auto sleepResult=pacingLease->Sleep();
             const auto apiLastError = GetLastError();
+            sourceSleepSucceeded = sleepResult == sl::Result::eOk;
             sourceReflexResult=static_cast<uint32_t>(sleepResult);
             sourceReflexEnd=sourcePacingTick();
             if (apiCpu) apiCpu->Stop();
@@ -2875,6 +2963,37 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     }
     LOG_DEBUG("Present finished");
 
+    if (sourceSimulation.start || (simulationTicket.reflexDevice && sourceSleepSucceeded))
+    {
+        const auto savedError = GetLastError();
+        if (sourceSimulation.start)
+        {
+            const auto sample = sourceSimulation.Bind(simulationTicket, sourceSimulationPresentStart, sourceSimulationPresentEnd);
+            {
+                std::lock_guard lock(dlssgSimulationMutex);
+                dlssgSimulationOwner = simulationTicket;
+                dlssgSimulationSample = sample;
+            }
+            if (sample.frame)
+            {
+                static thread_local ULONGLONG lastSimulationLog = 0;
+                const auto now = GetTickCount64();
+                if (!lastSimulationLog || now - lastSimulationLog >= 2000)
+                {
+                    lastSimulationLog = now;
+                    LOG_INFO("R858 DLSSG source CPU: pid={} frame={} report_device=0x{:x} dx11_bridge={} "
+                             "sim_ms={:.4f} present_ms={:.4f} simulation_source=first-submit clock=qpc",
+                             GetCurrentProcessId(), sample.frame, reinterpret_cast<uintptr_t>(sample.device),
+                             simulationTicket.source.drawDevice != nullptr,
+                             PipelineTiming::QpcDeltaMs(sample.simulationStart, sample.simulationEnd),
+                             PipelineTiming::QpcDeltaMs(sample.presentStart, sample.presentEnd));
+                }
+            }
+        }
+        if (simulationTicket.chain == state.currentFGSwapchain && DlssgSoftwareSimulationEnabled())
+            dlssgSimulation.AfterSleep(simulationTicket, sourceSleepSucceeded, PipelineTiming::QpcNow());
+        SetLastError(savedError);
+    }
     return result;
 }
 

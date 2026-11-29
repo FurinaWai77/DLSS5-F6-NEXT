@@ -1615,9 +1615,20 @@ void RenderLowLatencySection(Config* config)
     if (status.decision == Decision::Run || status.decision == Decision::GameRunsReflex)
     {
         const auto& sample = ReflexMonitor::Read();
+        const auto& range = sample.timingData[TimingType::TimeRange];
+        const auto& simulation = sample.timingData[TimingType::Simulation];
+        const bool hasSourceCpuSimulation = sample.frameId && sample.markerOnly &&
+            sample.simulation == ReflexMarkerTiming::Source::FirstSubmit &&
+            sample.present == ReflexMarkerTiming::Source::NativeBoundary &&
+            range && std::isfinite(range->length) && range->length > 0.0 &&
+            simulation && simulation->length > 0.0 && simulation->length <= 1.0;
+        const bool english = NextgenUi::English();
         if (sample.simulationLatencyMs)
-            MenuText::Text("%s：%.1f ms", ReflexMonitor::LatencyLabel(sample, NextgenUi::English()),
+            MenuText::Text("%s：%.1f ms", ReflexMonitor::LatencyLabel(sample, english),
                            *sample.simulationLatencyMs);
+        else if (hasSourceCpuSimulation)
+            MenuText::Text(english ? "Source-frame CPU simulation (estimate): %.1f ms" : "源帧 CPU 模拟（估算）：%.1f ms",
+                           simulation->length * (range->length / 1000.0));
         else
             MenuText::TextDisabled("延迟：等待同一帧的有效标记");
     }

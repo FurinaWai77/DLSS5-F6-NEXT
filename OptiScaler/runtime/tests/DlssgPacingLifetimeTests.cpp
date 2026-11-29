@@ -2,6 +2,7 @@
 // CPU-only tests of the production helper; no Streamline DLL is loaded.
 // Only fake SDK getters mint tokens. There is no guessed token ring or copy.
 #include "../../framegen/DlssgPacingLifetime.h"
+#include "../../framegen/dlssg/DlssgSourceSimulation.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -752,12 +753,67 @@ void ResolutionAndAdmissionAreAtomicWithApiReplacement()
     auto change=f.domain.TryChangeApi();Check(change.owns_lock(),"detachment allowed after resolved lease return");
     Check(f.lifetime->Idle()&&f.pins->Balanced(),"resolved path balances admission and module pins");
 }
+
+void SoftwareSimulationObservesOnlyOneRealSourcePair()
+{
+    auto lifetime = std::make_shared<Lifetime>();
+    Check(lifetime->OpenAdmission(), "source provider admitted");
+    int chain = 0, driver = 0, queue = 0, otherQueue = 0, draw = 0, otherDraw = 0;
+    dlssg::simulation::SourceThread source;
+    dlssg::simulation::Ticket ticket{lifetime, lifetime->MarkerEpoch(), 15864, &chain, &driver, {&queue, nullptr}};
+    auto presented = ticket;
+    ++presented.presentedFrame;
+
+    source.AfterSleep(ticket, false, 100);
+    Check(!source.Awaits(&queue, nullptr, nullptr), "failed Sleep cannot open a pair");
+    source.AfterSleep(ticket, true, 100);
+    Check(source.Awaits(&queue, nullptr, nullptr) && !source.Awaits(&otherQueue, nullptr, nullptr) &&
+        !source.Awaits(nullptr, &draw, nullptr), "only the bound D3D12 queue can close the pair");
+    source.FirstSubmit(150);
+    source.FirstSubmit(175);
+    const auto observation = source.Take();
+    const auto sample = observation.Bind(presented, 200, 225);
+    Check(sample.frame == 15865 && sample.device == &driver, "confirmed observation carries exact ordinary ID and SDK device");
+    Check(sample.simulationStart == 100 && sample.simulationEnd == 150 && sample.presentStart == 200 &&
+        sample.presentEnd == 225, "pair contains only the first real submit and the real Present interval");
+    Check(!source.Take().Bind(presented, 200, 225).frame, "the same observation cannot be reused on a later Present");
+    Check(!observation.Bind(ticket, 200, 225).frame, "a repeated or rewound frame cannot consume the observation");
+    ++presented.presentedFrame;
+    Check(!observation.Bind(presented, 200, 225).frame, "a skipped frame cannot consume the observation");
+    --presented.presentedFrame;
+    presented.reflexDevice = &otherDraw;
+    Check(!observation.Bind(presented, 200, 225).frame, "a replacement SDK device cannot consume the observation");
+    presented.reflexDevice = &driver;
+    Check(!observation.Bind(presented, 0, 0).frame && !observation.Bind(presented, 140, 225).frame,
+        "missing or out-of-order Present endpoints reject the software pair");
+
+    ticket.source = {nullptr, &draw};
+    presented.source = ticket.source;
+    source.AfterSleep(ticket, true, 300);
+    Check(source.Awaits(nullptr, &otherDraw, &draw) && !source.Awaits(nullptr, &otherDraw, nullptr) &&
+        !source.Awaits(&queue, &draw, nullptr), "D3D11 requires the watched original or unwrapped draw device");
+    Check(!source.Take().Bind(presented, 400, 425).frame, "Present cannot fill in a missing D3D11 submit endpoint");
+
+    source.AfterSleep(ticket, true, 300);
+    source.FirstSubmit(350);
+    lifetime->CloseAdmission();
+    Check(lifetime->OpenAdmission(), "provider can reopen after marker admission unwinds");
+    Check(!source.Take().Bind(presented, 400, 425).frame, "old epoch cannot publish after provider reopen");
+    source.AfterSleep(ticket, true, 300);
+    Check(!source.Awaits(nullptr, &draw, nullptr) && lifetime->Idle(), "stale epoch neither opens a pair nor takes pacing ownership");
+
+    ticket.epoch = lifetime->MarkerEpoch();
+    ticket.presentedFrame = (std::numeric_limits<uint32_t>::max)();
+    source.AfterSleep(ticket, true, 300);
+    Check(!source.Awaits(nullptr, &draw, nullptr), "software marks never wrap into or use a private high-bit ID");
+}
 } // namespace
 
 int main()
 {
     struct Case { const char* name; void (*run)(); };
     const std::array cases {
+        Case {"same-source software Simulation without another Sleep", &SoftwareSimulationObservesOnlyOneRealSourcePair},
         Case {"atomic callable resolution and admission", &ResolutionAndAdmissionAreAtomicWithApiReplacement},
         Case {"closed admission and drain", &AdmissionStartsClosedAndDrainsAllEntrants},
         Case {"missing prerequisites", &MissingPrerequisitesHaveNoSideEffects},

@@ -25,6 +25,12 @@ PRELUDE = r'''
 #include <runtime/PipelineTiming.h>
 #include <runtime/ReflexReportPolicy.h>
 #include <runtime/ReflexQueueTiming.h>
+#include <native/NativeLowLatencyRule.h>
+namespace native::lowlatency {
+// INSERT_CPU_TIMING
+static SourceCpuTiming sourceCpu;
+static SourceCpuTiming ReadSourceCpuTiming();
+}
 static ULONGLONG tick = 1000;
 static ULONGLONG TestTick() { return tick; }
 #define GetTickCount64 TestTick
@@ -69,6 +75,9 @@ static NV_LATENCY_RESULT_PARAMS d3d {};
 static NV_VULKAN_LATENCY_RESULT_PARAMS vk {};
 static NvAPI_Status fixtureApiStatus = NVAPI_OK;
 static bool gameOwnsDuringReport = false, gameOwnsAfterQuery = false;
+static native::lowlatency::SourceCpuTiming native::lowlatency::ReadSourceCpuTiming() {
+    return gameOwnsDuringReport ? SourceCpuTiming{} : sourceCpu;
+}
 struct DeviceStub : IUnknown {
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
@@ -340,6 +349,58 @@ int main() {
         };
         if (vulkan) checkSourceReports(vk); else checkSourceReports(d3d);
     }
+    using namespace native::lowlatency;
+    const auto nativeFrame = (uint64_t{1} << 63) | 71;
+    ReflexHooks::_sourceReportD3D = &d3dDevice;
+    ReflexHooks::_sourceReportVulkan = nullptr;
+    ReflexHooks::_sourceReportD3DFirstFrame = nativeFrame;
+    LARGE_INTEGER frequency;
+    Check(QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0, "QPC test clock available");
+    const auto ms = static_cast<uint64_t>(frequency.QuadPart) / 1000;
+    const auto now = PipelineTiming::QpcNow();
+    sourceCpu = {nativeFrame, &d3dDevice, Api::D3D, false, now - 10 * ms, now - 7 * ms, now - 2 * ms, now - ms};
+    d3d = {};
+    Fill(d3d.frameReport[63], 15865, 50000);
+    tick += 500;
+    Check(ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == nativeFrame && snapshot.markerOnly &&
+          snapshot.simulation == FirstSubmit && snapshot.present == NativeBoundary &&
+          std::abs(snapshot.timingData[Simulation]->length * snapshot.timingData[TimeRange]->length - 3000.0) < 4.0 &&
+          !snapshot.simulationLatencyMs && !snapshot.timingData[GpuRender] &&
+          raw.find("driver_newest_frame=15865 driver_source_frame=0 selected=source_cpu") != std::string::npos,
+          "ordinary driver ID cannot be joined with the independent high-bit QPC sample");
+    markerTiming.Accept(replacement, nativeFrame, PresentStart, NativeBoundary);
+    markerTiming.Accept(replacement, nativeFrame, PresentEnd, NativeBoundary);
+    d3d.frameReport[63] = {};
+    auto& presentOnly = d3d.frameReport[63];
+    presentOnly.frameID = nativeFrame;
+    presentOnly.presentStartTime = 52000;
+    presentOnly.presentEndTime = 52550;
+    tick += 500;
+    Check(ReflexHooks::updateTimingData(snapshot) && snapshot.markerOnly && snapshot.timingData[Simulation] &&
+          std::abs(snapshot.timingData[Present]->length * snapshot.timingData[TimeRange]->length - 1000.0) < 4.0 &&
+          raw.find("driver_source_frame=" + std::to_string(nativeFrame) + " selected=source_cpu") != std::string::npos,
+          "exact high-bit driver ID with Present only does not splice driver and QPC clocks");
+    presentOnly.simStartTime = 51000;
+    presentOnly.simEndTime = 51500;
+    markerTiming.Accept(replacement, nativeFrame, SimStart, NativeBoundary);
+    markerTiming.Accept(replacement, nativeFrame, SimEnd, FirstSubmit);
+    Check(ReflexHooks::updateTimingData(snapshot) && !snapshot.markerOnly && snapshot.timingData[Simulation],
+          "complete exact driver sample retains its own timing domain");
+    d3d = {};
+    sourceCpu.simulationEnd = 0;
+    fixtureApiStatus = NVAPI_ERROR;
+    Check(ReflexHooks::updateTimingData(snapshot) && snapshot.timingData[Present] && !snapshot.timingData[Simulation],
+          "query failure preserves only measured CPU boundaries; missing first submit never becomes simulation");
+    fixtureApiStatus = NVAPI_OK;
+    sourceCpu.presentEnd -= 3000 * ms;
+    sourceCpu.presentStart -= 3000 * ms;
+    Check(!ReflexHooks::updateTimingData(snapshot), "expired CPU sample cannot refresh on repeated polls");
+    sourceCpu.presentEnd = now - ms;
+    sourceCpu.presentStart = now - 2 * ms;
+    gameOwnsAfterQuery = true;
+    Check(!ReflexHooks::updateTimingData(snapshot), "game takeover during driver query also revokes the CPU fallback");
+    gameOwnsAfterQuery = gameOwnsDuringReport = false;
+    sourceCpu = {};
     ReflexHooks::_inited = false;
     ReflexHooks::sourceApiAvailable = false;
     Check(!ReflexHooks::updateTimingData(snapshot) && snapshot.frameId == 0, "uninitialized hook clears snapshot");
@@ -367,6 +428,11 @@ NATIVE_PRELUDE = r'''
 #include <runtime/ReflexMarkerTiming.h>
 using namespace native::lowlatency;
 using MarkerSource = ReflexMarkerTiming::Source;
+// INSERT_CPU_TIMING
+namespace PipelineTiming {
+    static uint64_t now = 100;
+    static uint64_t QpcNow() { return ++now; }
+}
 enum class FGOutput { NoFG, DLSSG, XeFG };
 enum class FGInput { Upscaler, ForceXeLL };
 enum class LowLatencyMode { Auto, Reflex, Other };
@@ -455,6 +521,7 @@ static CapInputs FrameCapInputs(Api) { return {}; }
 static unsigned sourceModeWrites = 0;
 static uint32_t sourceModeInterval = UINT32_MAX;
 static bool sleepSucceeds = true, gameTakesOverDuringSleep = false;
+static bool sourceMarkersAccepted = true;
 static NvAPI_Status SetSleepMode(Api, IUnknown*, bool on, uint32_t interval = 0, bool = false,
                                  bool sourceOnly = false) {
     if (sourceOnly && on) { ++sourceModeWrites; sourceModeInterval = interval; }
@@ -486,7 +553,7 @@ struct ReflexHooks {
                          point == PresentStart ? PRESENT_START : PRESENT_END;
         notes.push_back({api == ReflexMarkerTiming::Api::Vulkan ? Api::Vulkan : Api::D3D, device, frame, type,
                          point == SimEnd ? MarkerSource::FirstSubmit : MarkerSource::NativeBoundary});
-        return NVAPI_OK;
+        return sourceMarkersAccepted ? NVAPI_OK : NVAPI_ERROR;
     }
     static NvAPI_Status sourceSleep(IUnknown* device) {
         notes.push_back({Api::D3D, device, g_sourceFrame, NativeSleepCall, {}});
@@ -765,6 +832,37 @@ int main() {
     LegacyMarkerCases();
     SourceSleepCases();
     SourceSimulationCases();
+    for (const bool bridge : {false, true}) {
+        Reset();
+        sourceMarkersAccepted = false;
+        const auto runPresent = [&](bool presented) {
+            SourceReflexPresent present;
+            if (bridge) present.BeginDx11Bridge(gameDevice, &sourceStorage);
+            else present.Begin(gameDevice, true, &sourceStorage);
+            present.Complete(presented);
+            present.Pace();
+        };
+        runPresent(true);
+        const auto first = ReadSourceCpuTiming();
+        Check(first.frame != 0 && first.presentEnd > first.presentStart && first.bridge == bridge &&
+              first.simulationEnd == 0 && first.device == gameDevice,
+              "initial successful source publishes CPU Present even when driver markers are absent");
+        OnFirstSourceDraw(&wrongCallerStorage, gameDevice, nullptr);
+        OnFirstSourceDraw(&gameCallerStorage, bridgeDevice, nullptr);
+        const auto simEnd = PipelineTiming::now + 1;
+        OnFirstSourceDraw(&gameCallerStorage, gameDevice, nullptr);
+        OnFirstSourceDraw(&gameCallerStorage, gameDevice, nullptr);
+        runPresent(true);
+        const auto second = ReadSourceCpuTiming();
+        Check(second.frame > first.frame && second.simulationStart > first.presentEnd &&
+              second.simulationEnd == simEnd && simEnd < second.presentStart && second.presentStart < second.presentEnd,
+              "CPU sample uses same-frame post-Sleep/first-draw and Present, independently of NVAPI acceptance");
+        Check(Count(NativeSleepCall) == 2 && (!bridge || notes.size() == 2),
+              "one Sleep per accepted frame; bridge sends no cross-device driver markers");
+        runPresent(false);
+        Check(!ReadSourceCpuTiming().frame && Count(NativeSleepCall) == 2, "failed source invalidates CPU data without pacing");
+        sourceMarkersAccepted = true;
+    }
     std::printf("Native FG-off Reflex: %u/%u checks passed (production control flow, mocked providers)\n",
                 checks - failures, checks);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
@@ -788,8 +886,12 @@ def main():
     snapshot_end = header.index('\n    };', snapshot_start) + len('\n    };')
     method_start = source.index('#define UPDATE_TIMING_ENTRY')
     method_end = source.index('\n}\n', source.index('bool ReflexHooks::updateTimingData(', method_start)) + len('\n}\n')
+    native_header = (root / 'OptiScaler/native/NativeLowLatency.h').read_text(encoding='utf-8-sig')
+    cpu_start = native_header.index('struct SourceCpuTiming')
+    cpu_end = native_header.index('\n};', cpu_start) + len('\n};')
+    cpu_type = native_header[cpu_start:cpu_end]
     fixture = out / 'ReflexReportHookExtracted.cpp'
-    fixture.write_text(PRELUDE + header[enum_start:enum_end] + '\nclass ReflexHooks { public:\n' +
+    fixture.write_text(PRELUDE.replace('// INSERT_CPU_TIMING', cpu_type) + header[enum_start:enum_end] + '\nclass ReflexHooks { public:\n' +
                        header[snapshot_start:snapshot_end] + CLASS_BODY +
                        source[method_start:method_end] + CASES, encoding='utf-8')
     native_source = (root / 'OptiScaler/native/NativeLowLatency.cpp').read_text(encoding='utf-8-sig')
@@ -797,7 +899,6 @@ def main():
         offset = native_source.index(start)
         return native_source[offset:native_source.index(end, offset)]
     native_fixture = out / 'ReflexNativeMarkerExtracted.cpp'
-    native_header = (root / 'OptiScaler/native/NativeLowLatency.h').read_text(encoding='utf-8-sig')
     source_class_start = native_header.index('class SourceReflexPresent final')
     source_class_end = native_header.index('\n};', source_class_start) + len('\n};')
     status_start = native_header.index('struct Status\n')
@@ -805,7 +906,8 @@ def main():
     submit_start = native_header.index('void OnFirstSubmit(')
     submit_end = native_header.index(';', submit_start) + 1
     native_fixture.write_text(NATIVE_PRELUDE.replace('// INSERT_SOURCE_STATE',
-                                 between('std::atomic_flag g_sourceInFlight', '// NV_LATENCY_MARKER_TYPE')) +
+                                 between('std::atomic_flag g_sourceInFlight', '// NV_LATENCY_MARKER_TYPE')).replace(
+                                     '// INSERT_CPU_TIMING', cpu_type) +
                               native_header[status_start:status_end] + '\n' +
                               native_header[submit_start:submit_end] + '\n' +
                               native_header[source_class_start:source_class_end] + '\n' +

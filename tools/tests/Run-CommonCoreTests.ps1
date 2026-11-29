@@ -77,6 +77,7 @@ $suites = @(
     @{ Name = 'ReflexForwarding'; Source = 'OptiScaler/hooks/tests/ReflexForwardingTests.cpp' },
     @{ Name = 'FrameLimitTimer'; Source = 'OptiScaler/runtime/tests/FrameLimitTimerTests.cpp' },
     @{ Name = 'LowLatencyOutput'; Source = 'OptiScaler/menu/tests/LowLatencyOutputTests.cpp' },
+    @{ Name = 'OverlayTimingLayout'; Source = 'OptiScaler/menu/tests/OverlayTimingLayoutTests.cpp' },
     @{ Name = 'NrVitSplit'; Source = 'OptiScaler/dlssnr/tests/nr_vit_split.cpp' },
     @{ Name = 'DlssPresetMenu'; Source = 'OptiScaler/menu/tests/DlssPresetMenuTests.cpp' },
     @{ Name = 'NrPresentFb16Status'; Source = 'OptiScaler/menu/tests/NrPresentFb16StatusTests.cpp'; CompilerFlags = '/utf-8' },

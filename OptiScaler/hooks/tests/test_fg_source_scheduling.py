@@ -116,6 +116,22 @@ for forbidden in ("fg->","executionOwner->","*localToken","ReflexHooks::","Confi
     check(forbidden not in after,f"post-unlock pacing has no mutable/raw provider access: {forbidden}")
 check("pacingLease->Sleep()" in after and "pacingDecision.frameLimit" in after,
       "post-unlock pacing executes only its retained lease and immutable policy")
+simulation_gate=section(fg,"    dlssg::simulation::Ticket simulationTicket;","    const float pacingCapFps")
+check(all(term in simulation_gate for term in ("pacingDecision.reflexSleep", "sdkPresentReturned", "sourceDispatched",
+      "SourceSimulationDevice(sourcePacingTokenFrame)", "simulationTicket.epoch = sourceSimulationEpoch")),
+      "software Simulation is armed only by a successful source dispatch on the actual ordinary SDK frame")
+simulation_start=fg.index("dlssgSimulation.AfterSleep(")
+check(fg.index("pacingLease->Sleep()") < fg.index("FrameLimit::sleep(pacingDecision.fgActive") < simulation_start and
+      "sourceSleepSucceeded = sleepResult == sl::Result::eOk" in after,
+      "Simulation starts after successful existing Reflex Sleep and any explicit limiter")
+simulation_submit=function(fg,"void FGHooks::ObserveDlssgSourceSubmit(")
+check(all(term in simulation_submit for term in ("dlssgSimulation.Awaits(", "PrivateGraphics::Active()",
+      "SourcePresent::Scope::Active()", "IsDlssgGameSubmitCaller(caller)", "FirstSubmit(PipelineTiming::QpcNow())")),
+      "SDK, private work, nested Present and unbound submits do not end game Simulation")
+check("sourceSimulation.Bind(simulationTicket, sourceSimulationPresentStart, sourceSimulationPresentEnd)" in fg and
+      "sourceSimulation.end && apiResult == S_OK" in fg and "ReflexHooks::sourceMarker(" not in fg and
+      "SetFrameCount" not in simulation_submit and "Sleep(" not in simulation_submit,
+      "Simulation publishes only after the actual next source Present, without driver markers or additional pacing")
 state_hook=section(hooks,"sl::Result StreamlineHooks::hkslDLSSGGetState(",
                    "bool StreamlineHooks::hkreflex_slOnPluginLoad(")
 check("state.numFramesActuallyPresented =" not in state_hook,

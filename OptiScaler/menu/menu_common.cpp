@@ -35,6 +35,7 @@
 #include <runtime/F6InputPolicy.h>
 #include <framegen/dlssg/DlssgTelemetry.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
+#include <framegen/dlssg/DlssgSourceSimulation.h>
 #include <framegen/FgRuntimeStatus.h>
 #include <framegen/FgProviderIdentity.h>
 #include <framegen/GuideOrientation.h>
@@ -79,6 +80,7 @@
 #include <upscaler_time/UpscalerTime_Vk.h>
 #include <runtime/PipelineTiming.h>
 #include "OverlayStageHistory.h"
+#include "OverlayTimingLayout.h"
 #include <integration/HoYoShadeFilterTiming.h>
 
 #include <imgui/imgui_internal.h>
@@ -2466,24 +2468,11 @@ static OverlayGpuDuration ReadOverlayGpuDuration(const OverlayGpuTimings& sample
     return { ms };
 }
 
-// Reflex endpoints use report time. Per-stage GPU timestamps (MOD/ReShade/SR/NR)
-// have measured durations without a Reflex frame offset.
 struct OverlayTimingPlot
 {
-    double rangeMs = 1.0;
-    float width, labelWidth;
-
-    OverlayTimingPlot(float plotWidth, double reportMs)
-        : rangeMs(std::max(1.0, reportMs)), width(plotWidth), labelWidth(0.0f)
-    {
-    }
-
-    static bool Valid(const std::optional<TimingEntry>& timing)
-    {
-        return timing && std::isfinite(timing->position) && std::isfinite(timing->length) &&
-            timing->position >= 0.0 && timing->length >= 0.0 &&
-            std::isfinite(timing->position + timing->length);
-    }
+    double rangeMs;
+    float width;
+    float labelWidth = 0.0f;
 
     void Measure(const char* label, double ms)
     {
@@ -2492,58 +2481,30 @@ struct OverlayTimingPlot
         labelWidth = std::max(labelWidth, ImGui::CalcTextSize(text).x + ImGui::GetStyle().ItemInnerSpacing.x);
     }
 
-    void Include(const std::optional<TimingEntry>& timing, double reportMs, const char* label)
+    void Draw(const OverlayTimingLayout::IntervalRow& row, const char* label, ImVec4 color) const
     {
-        if (Valid(timing))
-        {
-            rangeMs = std::max(rangeMs, (timing->position + timing->length) * reportMs);
-            Measure(label, timing->length * reportMs);
-        }
-    }
-
-    void IncludeSpan(const char* label, double startMs, double durationMs)
-    {
-        if (std::isfinite(startMs) && std::isfinite(durationMs) && startMs >= 0.0 && durationMs >= 0.0)
-        {
-            rangeMs = std::max(rangeMs, startMs + durationMs);
-            Measure(label, durationMs);
-        }
-    }
-
-    void Draw(double startMs, double durationMs, ImVec4 color) const
-    {
+        const auto mappedColor = toneMapColor(color);
+        char text[96];
+        ImFormatString(text, sizeof(text), "%s %4.1fms", label, row.endMs - row.beginMs);
+        const float minBarWidth = ImGui::GetFontSize() * 4.0f;
+        ImGui::Dummy(ImVec2(std::max(width, labelWidth + minBarWidth), ImGui::GetTextLineHeight()));
         const auto min = ImGui::GetItemRectMin();
         const auto max = ImGui::GetItemRectMax();
         const float left = min.x + labelWidth;
         const float barWidth = max.x - left;
-        if (barWidth <= 0.0f) return;
         const float padY = std::max(1.0f, (max.y - min.y) * 0.16f);
         const float top = min.y + padY;
         const float bottom = std::max(top + 2.0f, max.y - padY);
         auto* draw = ImGui::GetWindowDrawList();
+        const auto barColor = ImGui::GetColorU32(mappedColor);
+        draw->AddText(min, barColor, text);
         draw->AddRectFilled(ImVec2(left, top), ImVec2(left + barWidth, bottom), IM_COL32(255, 255, 255, 18), 2.0f);
-        const float start = std::min(max.x - std::min(2.0f, barWidth), left + barWidth * static_cast<float>(std::clamp(startMs / rangeMs, 0.0, 1.0)));
-        const float end = std::max(start + 2.0f, left + barWidth * static_cast<float>((startMs + durationMs) / rangeMs));
-        draw->AddRectFilled(ImVec2(start, top), ImVec2(std::min(left + barWidth, end), bottom),
-                            ImGui::ColorConvertFloat4ToU32(color), 2.0f);
-    }
-
-    void DrawSpan(double startMs, double durationMs, const char* desc, ImVec4 color) const
-    {
-        const auto mappedColor = toneMapColor(color);
-        char text[96];
-        ImFormatString(text, sizeof(text), "%s %4.1fms", desc, durationMs);
-        ImGui::Dummy(ImVec2(width, ImGui::GetTextLineHeight()));
-        ImGui::GetWindowDrawList()->AddText(ImGui::GetItemRectMin(), ImGui::GetColorU32(mappedColor), text);
-        Draw(startMs, durationMs, mappedColor);
-    }
-
-    void DrawTiming(const std::optional<TimingEntry>& timing, const char* desc, ImVec4 color,
-                    double reportMs) const
-    {
-        if (!Valid(timing))
-            return;
-        DrawSpan(timing->position * reportMs, timing->length * reportMs, desc, color);
+        const float start = left + barWidth * static_cast<float>(row.beginMs / rangeMs);
+        const float end = left + barWidth * static_cast<float>(row.endMs / rangeMs);
+        if (end == start)
+            draw->AddLine(ImVec2(start, top), ImVec2(start, bottom), barColor);
+        else
+            draw->AddRectFilled(ImVec2(start, top), ImVec2(end, bottom), barColor);
     }
 };
 
@@ -2586,104 +2547,154 @@ struct OverlayPipelineBreakdown
     }
 };
 
-static void RenderOverlayTimingBars(
-    float maxWidth, bool hasTimeline, double reportMs, bool markerOnly,
-    const std::optional<TimingEntry>& simulation,
-    const std::optional<TimingEntry>& renderSubmit,
-    const std::optional<TimingEntry>& present,
-    const std::optional<TimingEntry>& driver,
-    const std::optional<TimingEntry>& beforeGpu,
-    const std::optional<TimingEntry>& osQueue,
-    const std::optional<TimingEntry>& gpuRender,
-    const OverlayGpuTimings& gpuTimings,
-    const OverlayGpuDuration& nrDuration,
-    const OverlayPipelineBreakdown& pipe)
+struct OverlayTimingReport
+{
+    double rangeMs = 0.0;
+    bool markerOnly = false;
+    std::optional<TimingEntry> simulation, renderSubmit, present, driver, beforeGpu, osQueue, gpuRender;
+    std::optional<TimingEntry> bridgeGpu, nrGpu;
+    std::optional<double> bridgeGpuMs, nrGpuMs, gpuActiveMs;
+};
+
+static void RenderOverlayTimingBars(float maxWidth, const OverlayTimingReport& report, bool nrEnabled,
+                                    const OverlayGpuDuration& nrDuration, const OverlayPipelineBreakdown& pipe)
 {
     const bool en = NextgenUi::English();
     const auto tr = [en](const char* cn, const char* eng) { return en ? eng : cn; };
+    using OverlayTimingLayout::ReportSpan;
+    const auto span = [](const std::optional<TimingEntry>& entry) -> std::optional<ReportSpan> {
+        return entry ? std::optional(ReportSpan{entry->position, entry->length}) : std::nullopt;
+    };
+    const auto ema = [](const PipelineTiming::StageSample& sample) -> std::optional<double> {
+        return sample.fresh ? std::optional(sample.emaMs) : std::nullopt;
+    };
+    const auto validDuration = [](const std::optional<double>& sample) -> std::optional<double> {
+        return sample && std::isfinite(*sample) && *sample >= 0.0 ? sample : std::nullopt;
+    };
 
-    const bool hasSim = hasTimeline && OverlayTimingPlot::Valid(simulation);
-    const bool hasSubmit = hasTimeline && OverlayTimingPlot::Valid(renderSubmit);
-    const bool hasPresent = hasTimeline && OverlayTimingPlot::Valid(present);
-    const bool hasDriver = hasTimeline && !markerOnly && OverlayTimingPlot::Valid(driver);
-    const bool hasBeforeGpu = hasTimeline && !markerOnly && OverlayTimingPlot::Valid(beforeGpu);
-    const bool hasQueue = hasTimeline && !markerOnly && OverlayTimingPlot::Valid(osQueue);
-    const bool hasGpuRender = hasTimeline && !markerOnly && OverlayTimingPlot::Valid(gpuRender);
-
-    const std::optional<double> modMs = (pipe.modGpu.fresh && std::isfinite(pipe.modGpu.emaMs) && pipe.modGpu.emaMs >= 0.0)
-        ? std::optional<double>(pipe.modGpu.emaMs) : std::nullopt;
     const auto& filterSample = pipe.filterGpu.sample;
-    const std::optional<double> srMs = (pipe.srGpu.fresh && std::isfinite(pipe.srGpu.emaMs) && pipe.srGpu.emaMs >= 0.0)
-        ? std::optional<double>(pipe.srGpu.emaMs) : std::nullopt;
-    std::optional<double> nrMs = nrDuration.milliseconds;
-    if (!nrMs && gpuTimings.nrEnabled && pipe.nrGpu.fresh && std::isfinite(pipe.nrGpu.emaMs) && pipe.nrGpu.emaMs >= 0.0)
-        nrMs = pipe.nrGpu.emaMs;
-
-    const double presentStartMs = hasPresent ? present->position * reportMs : 0.0;
-    const double presentLenMs = hasPresent ? (present->length * reportMs) : 0.0;
-
-    const char* beforeGpuLabel = tr("GPU 前时间", "Before GPU");
-    const char* queueLabel = tr("渲染队列", "RenderQueue");
-    const char* presentLabel = tr("呈现", "Present");
-    const char* reshadeLabel = tr("ReShade 超分前（近期）", "ReShade BeforeSR (recent)");
-
-    OverlayTimingPlot plot(maxWidth, reportMs);
-    if (hasTimeline)
+    const bool driverReport = report.rangeMs > 0.0 && !report.markerOnly;
+    const auto srReportMs = driverReport ? validDuration(report.bridgeGpuMs) : std::nullopt;
+    const auto nrReportMs = driverReport ? validDuration(report.nrGpuMs) : std::nullopt;
+    const auto nrMs = nrReportMs ? nrReportMs : nrDuration.milliseconds ? nrDuration.milliseconds : ema(pipe.nrGpu);
+    const char* average = tr("平滑", "EMA");
+    const char* recent = tr("近期", "recent");
+    const char* reportLabel = tr("报告", "report");
+    enum Stage { Sim, Submit, Present, Driver, BeforeGpu, OsQueue, GpuRender, GpuActive, Mod, ReShade, Sr, Nr, StageCount };
+    struct RowStyle { const char* label; ImVec4 color; const char* durationSource = nullptr; };
+    const std::array<RowStyle, StageCount> styles {{
+        { tr("模拟", "Sim"), { 0.768f, 0.169f, 0.169f, 1.0f } },
+        { tr("渲染提交", "Submit"), { 0.235f, 0.705f, 0.294f, 1.0f } },
+        { tr("呈现", "Present"), { 1.0f, 0.88f, 0.098f, 1.0f } },
+        { tr("驱动", "Driver"), { 0.263f, 0.388f, 0.847f, 1.0f } },
+        { tr("GPU 前时间", "Before GPU"), { 0.85f, 0.56f, 0.19f, 1.0f } },
+        { tr("渲染队列", "RenderQueue"), { 0.76f, 0.50f, 0.18f, 1.0f } },
+        { tr("GPU 渲染", "GPU Render"), { 0.569f, 0.117f, 0.705f, 1.0f } },
+        { tr("GPU 活跃时间", "GPU Active"), { 0.569f, 0.117f, 0.705f, 1.0f }, reportLabel },
+        { "MOD GPU", { 0.24f, 0.80f, 0.90f, 1.0f }, average },
+        { tr("ReShade 超分前", "ReShade BeforeSR"), { 0.92f, 0.45f, 0.78f, 1.0f }, recent },
+        { "SR GPU", { 0.38f, 0.62f, 1.0f, 1.0f }, srReportMs ? reportLabel : average },
+        { "NR GPU", { 0.38f, 0.82f, 0.44f, 1.0f }, nrReportMs ? reportLabel : nrDuration.milliseconds ? recent : average },
+    }};
+    std::array<OverlayTimingLayout::Sample, StageCount> samples {};
+    samples[Sim].sameReport = span(report.simulation);
+    samples[Submit].sameReport = span(report.renderSubmit);
+    samples[Present].sameReport = span(report.present);
+    if (driverReport)
     {
-        if (hasSim) plot.Include(simulation, reportMs, tr("模拟", "Sim"));
-        if (hasSubmit) plot.Include(renderSubmit, reportMs, tr("渲染提交", "Submit"));
-        if (hasDriver) plot.Include(driver, reportMs, tr("驱动", "Driver"));
-        if (hasBeforeGpu) plot.Include(beforeGpu, reportMs, beforeGpuLabel);
-        if (hasQueue) plot.Include(osQueue, reportMs, queueLabel);
-        if (hasGpuRender) plot.Include(gpuRender, reportMs, tr("GPU 渲染", "GPU Render"));
-        if (hasPresent) plot.IncludeSpan(presentLabel, presentStartMs, presentLenMs);
+        samples[Driver].sameReport = span(report.driver);
+        samples[BeforeGpu].sameReport = span(report.beforeGpu);
+        samples[OsQueue].sameReport = span(report.osQueue);
+        samples[GpuRender].sameReport = span(report.gpuRender);
+        samples[GpuActive].durationMs = report.gpuActiveMs;
     }
-    if (modMs) plot.IncludeSpan("MOD", 0, *modMs);
-    if (filterSample) plot.IncludeSpan(reshadeLabel, 0, filterSample->milliseconds);
-    if (srMs) plot.IncludeSpan("SR", 0, *srMs);
-    if (nrMs) plot.IncludeSpan("NR GPU", 0, *nrMs);
-
-    if (hasSim) plot.DrawTiming(simulation, tr("模拟", "Sim"), ImVec4(0.768f, 0.169f, 0.169f, 1.0f), reportMs);
-    if (hasSubmit) plot.DrawTiming(renderSubmit, tr("渲染提交", "Submit"), ImVec4(0.235f, 0.705f, 0.294f, 1.0f), reportMs);
-
-    if (hasDriver) plot.DrawTiming(driver, tr("驱动", "Driver"), ImVec4(0.263f, 0.388f, 0.847f, 1.0f), reportMs);
-    if (hasQueue)
-    {
-        plot.DrawTiming(osQueue, queueLabel, ImVec4(0.76f, 0.50f, 0.18f, 1.0f), reportMs);
-        MenuText::ItemHelp(MenuText::ItemHelpHovered(), tr("驱动报告的操作系统渲染队列区间；与 GPU 渲染可重叠，不能相加。",
-            "OS render queue interval in the driver report; may overlap GPU Render. Do not add the durations."));
-    }
-    if (hasTimeline && !markerOnly)
-    {
-        if (hasBeforeGpu)
-            plot.DrawTiming(beforeGpu, beforeGpuLabel, ImVec4(0.85f, 0.56f, 0.19f, 1.0f), reportMs);
-        else
-            MenuText::TextDisabled("%s: --", beforeGpuLabel);
-    }
-    if (hasGpuRender) plot.DrawTiming(gpuRender, tr("GPU 渲染", "GPU Render"), ImVec4(0.569f, 0.117f, 0.705f, 1.0f), reportMs);
-
-    if (hasPresent) plot.DrawSpan(presentStartMs, presentLenMs, presentLabel, ImVec4(1.0f, 0.88f, 0.098f, 1.0f));
-    const char* durationTip = tr("仅显示独立 GPU 耗时，不代表该阶段在此帧中的起点。",
-                                 "Independent GPU duration, not a start time within this frame.");
-
-    if (modMs)
-    {
-        plot.DrawSpan(0, *modMs, "MOD", ImVec4(0.24f, 0.80f, 0.90f, 1.0f));
-        MenuText::ItemHelp(MenuText::ItemHelpHovered(), durationTip);
-    }
+    samples[Mod].durationMs = ema(pipe.modGpu);
     if (filterSample)
+        samples[ReShade].durationMs = filterSample->milliseconds;
+    samples[Sr] = { driverReport ? span(report.bridgeGpu) : std::nullopt, srReportMs ? srReportMs : ema(pipe.srGpu) };
+    if (nrEnabled)
+        samples[Nr] = { driverReport ? span(report.nrGpu) : std::nullopt, nrMs };
+
+    const auto layout = OverlayTimingLayout::Build(report.rangeMs, samples);
+    bool hasBeforeGpu = false;
+    bool hasDriverSimulation = false;
+    bool hasNr = false;
+    if (layout.intervalCount)
     {
-        plot.DrawSpan(0, filterSample->milliseconds, reshadeLabel, ImVec4(0.92f, 0.45f, 0.78f, 1.0f));
-        if (MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
+        MenuText::TextDisabled("%s  0–%.1f ms", report.markerOnly ? tr("标记时间轴", "Marker timeline")
+                                                                  : tr("报告时间轴", "Report timeline"), report.rangeMs);
+        OverlayTimingPlot plot { report.rangeMs, maxWidth };
+        for (size_t index = 0; index < layout.intervalCount; ++index)
         {
-            MenuText::Text("%s", tr("已完成的 D3D12 GPU 时间：输入、滤镜、回写；不是当前帧或 CPU 等待。",
-                "Completed D3D12 GPU timing: input, effects and copyback; not the current frame or a CPU wait."));
-            MenuText::Text(tr("输入记录 %llu，%llu 毫秒前开始采样", "Input record %llu, sampling started %llu ms ago"),
-                filterSample->frame, filterSample->ageMs);
-            ImGui::EndTooltip();
+            const auto& row = layout.intervals[index];
+            plot.Measure(styles[row.index].label, row.endMs - row.beginMs);
+        }
+        for (size_t index = 0; index < layout.intervalCount; ++index)
+        {
+            const auto& row = layout.intervals[index];
+            const auto& style = styles[row.index];
+            plot.Draw(row, style.label, style.color);
+            hasBeforeGpu |= row.index == BeforeGpu;
+            hasDriverSimulation |= driverReport && row.index == Sim;
+            hasNr |= row.index == Nr;
+            if (MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
+            {
+                MenuText::Text(tr("报告内 %.2f–%.2f ms", "%.2f–%.2f ms in report"), row.beginMs, row.endMs);
+                if (row.index == OsQueue)
+                    MenuText::Text("%s", tr("驱动报告的操作系统渲染队列；可与 GPU 渲染重叠，耗时不能相加。",
+                        "OS render queue from the driver report; may overlap GPU Render. Do not add the durations."));
+                ImGui::EndTooltip();
+            }
         }
     }
-    else
+    if (driverReport && !hasBeforeGpu)
+        MenuText::TextDisabled("%s: --", styles[BeforeGpu].label);
+
+    if (!hasDriverSimulation)
+    {
+        const auto source = FGHooks::ReadDlssgSourceSimulation();
+        if (source.frame && source.device && source.simulationStart && source.simulationStart < source.simulationEnd &&
+            source.simulationEnd <= source.presentStart && source.presentStart < source.presentEnd)
+        {
+            const double simulationMs = PipelineTiming::QpcDeltaMs(source.simulationStart, source.simulationEnd);
+            if (simulationMs > 0.0)
+            {
+                MenuText::Text(tr("DLSSG 源帧 CPU 模拟（估算）：%.1f ms", "DLSSG source-frame CPU simulation (estimate): %.1f ms"),
+                    simulationMs);
+                if (MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
+                {
+                    MenuText::Text(tr("源帧 %llu：从休眠和限帧结束到首次匹配的游戏提交（QPC）。",
+                        "Source frame %llu: from the end of sleep and frame pacing to the first matching game submit (QPC)."),
+                        static_cast<unsigned long long>(source.frame));
+                    MenuText::Text("%s", tr("独立于驱动时间轴，不是端到端延迟。", "Separate from the driver timeline; not end-to-end latency."));
+                    ImGui::EndTooltip();
+                }
+            }
+        }
+    }
+
+    MenuText::TextDisabled("%s", tr("独立耗时（无时间轴）", "Independent durations (no timeline)"));
+    bool hasFilter = false;
+    for (size_t index = 0; index < layout.durationCount; ++index)
+    {
+        const auto& row = layout.durations[index];
+        const auto& style = styles[row.index];
+        MenuText::TextColored(toneMapColor(style.color), "%s (%s)  %.1f ms", style.label, style.durationSource, row.milliseconds);
+        hasNr |= row.index == Nr;
+        if (row.index == ReShade && filterSample)
+        {
+            hasFilter = true;
+            if (MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
+            {
+                MenuText::Text("%s", tr("已完成的 D3D12 GPU 时间：输入、滤镜、回写；不与当前报告对齐，也不是 CPU 等待。",
+                    "Completed D3D12 GPU timing: input, effects and copyback. Not aligned to this report or a CPU wait."));
+                MenuText::Text(tr("输入记录 %llu，%llu 毫秒前开始采样", "Input record %llu, sampling started %llu ms ago"),
+                    filterSample->frame, filterSample->ageMs);
+                ImGui::EndTooltip();
+            }
+        }
+    }
+    if (!hasFilter)
     {
         const bool skipped = pipe.filterGpu.attempt == HoYoShade::Diagnostics::FilterAttempt::NotExecuted;
         MenuText::TextDisabled("%s", skipped ? tr("ReShade 超分前：未执行", "ReShade BeforeSR: not executed")
@@ -2692,23 +2703,8 @@ static void RenderOverlayTimingBars(
             MenuText::ItemHelp(MenuText::ItemHelpHovered(), tr("最近一次尝试未应用超分前滤镜，不代表其他 ReShade 阶段未运行。",
                 "The latest attempt did not apply BeforeSR effects. Other ReShade stages may still run."));
     }
-    if (srMs)
-    {
-        plot.DrawSpan(0, *srMs, "SR", ImVec4(0.38f, 0.62f, 1.0f, 1.0f));
-        MenuText::ItemHelp(MenuText::ItemHelpHovered(), durationTip);
-    }
-    if (gpuTimings.nrEnabled)
-    {
-        if (nrMs)
-        {
-            plot.DrawSpan(0, *nrMs, "NR GPU", ImVec4(0.38f, 0.82f, 0.44f, 1.0f));
-            MenuText::ItemHelp(MenuText::ItemHelpHovered(), durationTip);
-        }
-        else
-        {
-            MenuText::TextDisabled("%s：%s", "NR GPU", tr("暂无数据", "No data"));
-        }
-    }
+    if (nrEnabled && !hasNr)
+        MenuText::TextDisabled("%s: %s", styles[Nr].label, tr("暂无数据", "No data"));
 }
 
 void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
@@ -3088,84 +3084,71 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 }
                 constexpr auto delayBetweenPollsMs = 100;
                 static auto previousPoll = 0.0;
-                static bool gotData = false;
                 static OverlayGpuTimings gpuTimings {};
                 const bool pollTimings = previousPoll <= 0.001 || now < previousPoll ||
                     previousPoll + delayBetweenPollsMs < now ||
                     gpuTimings.nrEnabled != config->DlssNrEnabled.value_or_default();
-
-                const auto pipeBreakdown = OverlayPipelineBreakdown::Capture(ctx.srTiming);
-
-#ifdef LOW_LATENCY_INPUTS
-                static TimingData timingData {};
-
                 if (pollTimings)
                 {
-                    gotData = InputCommon::get_timing_data(timingData);
                     gpuTimings.Capture(config->DlssNrEnabled.value_or_default(),
                         ctx.fgObservation.sourceFrame, state.reflexFrameId);
                     previousPoll = now;
                 }
 
                 const auto nrDuration = ReadOverlayGpuDuration(gpuTimings);
-                const bool hasTimeline = gotData && timingData.timeRange &&
-                    std::isfinite(timingData.timeRange->length) && timingData.timeRange->length > 0.0;
-                const double reportMs = hasTimeline ? timingData.timeRange->length / 1000.0 : 0.0;
+                const auto pipeBreakdown = OverlayPipelineBreakdown::Capture(ctx.srTiming);
                 const float maxWidth = config->FpsOverlayHorizontal.value_or_default()
                     ? fpsScale * 300.0f : plotSize.x;
 
-                RenderOverlayTimingBars(
-                    maxWidth, hasTimeline, reportMs, false,
-                    timingData.simulation, timingData.renderSubmit, timingData.present,
-                    timingData.driver, std::nullopt, timingData.osRenderQueue, timingData.gpuRender,
-                    gpuTimings, nrDuration, pipeBreakdown);
-#else
-                const auto& timingReport = ReflexMonitor::Read();
-                gotData = timingReport.frameId != 0;
+#ifdef LOW_LATENCY_INPUTS
+                static TimingData inputTiming {};
                 if (pollTimings)
                 {
-                    gpuTimings.Capture(config->DlssNrEnabled.value_or_default(),
-                        ctx.fgObservation.sourceFrame, state.reflexFrameId);
-                    previousPoll = now;
+                    inputTiming = {};
+                    if (!InputCommon::get_timing_data(inputTiming))
+                        inputTiming = {};
                 }
 
-                const auto& timingData = timingReport.timingData;
-                auto nrDuration = ReadOverlayGpuDuration(gpuTimings);
-                if (!nrDuration.milliseconds && gotData && gpuTimings.nrEnabled)
+                if (inputTiming.timeRange && std::isfinite(inputTiming.timeRange->length) && inputTiming.timeRange->length > 0.0)
                 {
-                    const auto& ms = timingReport.nrGpuMs;
-                    if (ms && std::isfinite(*ms) && *ms >= 0.0)
-                        nrDuration = { ms };
+                    RenderOverlayTimingBars(
+                        maxWidth, { .rangeMs = inputTiming.timeRange->length / 1000.0, .markerOnly = true,
+                            .simulation = inputTiming.simulation, .renderSubmit = inputTiming.renderSubmit,
+                            .present = inputTiming.present },
+                        gpuTimings.nrEnabled, nrDuration, pipeBreakdown);
                 }
-                const bool hasTimeline = gotData && timingData[TimingType::TimeRange] &&
-                    std::isfinite(timingData[TimingType::TimeRange]->length) &&
-                    timingData[TimingType::TimeRange]->length > 0.0;
-                const double reportMs = hasTimeline ? timingData[TimingType::TimeRange]->length / 1000.0 : 0.0;
-                const float maxWidth = config->FpsOverlayHorizontal.value_or_default()
-                    ? fpsScale * 300.0f : plotSize.x;
-
-                if (hasTimeline)
-                {
-                    const bool english = NextgenUi::English();
-                    MenuText::Text(english ? "Marker ID: %llu   Simulation: %s" : "标记 ID：%llu   模拟来源：%s",
-                                   static_cast<unsigned long long>(timingReport.frameId),
-                                   ReflexMarkerTiming::Name(timingReport.simulation));
-                    if (timingReport.simulationLatencyMs)
-                        MenuText::Text("%s: %.1f ms", ReflexMonitor::LatencyLabel(timingReport, english),
-                                       *timingReport.simulationLatencyMs);
-                }
-
-                RenderOverlayTimingBars(
-                    maxWidth, hasTimeline, reportMs, timingReport.markerOnly,
-                    timingData[TimingType::Simulation], timingData[TimingType::RenderSubmit],
-                    timingData[TimingType::Present], timingData[TimingType::Driver],
-                    timingData[TimingType::BeforeGpu], timingData[TimingType::OsRenderQueue], timingData[TimingType::GpuRender],
-                    gpuTimings, nrDuration, pipeBreakdown);
-
-                if (hasTimeline && timingReport.gpuActiveRenderTimeUs.has_value())
-                    MenuText::Text("GPU 活跃时间：%.1fms",
-                                   static_cast<double>(*timingReport.gpuActiveRenderTimeUs) / 1000.0);
+                else
 #endif
+                {
+                    const auto& timingReport = ReflexMonitor::Read();
+                    const auto& timingData = timingReport.timingData;
+                    const auto& range = timingData[TimingType::TimeRange];
+                    const bool hasTimeline = timingReport.frameId != 0 && range &&
+                        std::isfinite(range->length) && range->length > 0.0;
+                    const double reportMs = hasTimeline ? range->length / 1000.0 : 0.0;
+
+                    if (hasTimeline)
+                    {
+                        const bool english = NextgenUi::English();
+                        MenuText::Text(english ? "Marker ID: %llu   Simulation: %s" : "标记 ID：%llu   模拟来源：%s",
+                                       static_cast<unsigned long long>(timingReport.frameId),
+                                       ReflexMarkerTiming::Name(timingReport.simulation));
+                        if (timingReport.simulationLatencyMs)
+                            MenuText::Text("%s: %.1f ms", ReflexMonitor::LatencyLabel(timingReport, english),
+                                           *timingReport.simulationLatencyMs);
+                    }
+
+                    RenderOverlayTimingBars(
+                        maxWidth, { .rangeMs = reportMs, .markerOnly = timingReport.markerOnly,
+                            .simulation = timingData[TimingType::Simulation], .renderSubmit = timingData[TimingType::RenderSubmit],
+                            .present = timingData[TimingType::Present], .driver = timingData[TimingType::Driver],
+                            .beforeGpu = timingData[TimingType::BeforeGpu], .osQueue = timingData[TimingType::OsRenderQueue],
+                            .gpuRender = timingData[TimingType::GpuRender], .bridgeGpu = timingReport.bridgeGpu, .nrGpu = timingReport.nrGpu,
+                            .bridgeGpuMs = timingReport.bridgeGpuMs, .nrGpuMs = timingReport.nrGpuMs,
+                            .gpuActiveMs = timingReport.gpuActiveRenderTimeUs
+                                ? std::optional(static_cast<double>(*timingReport.gpuActiveRenderTimeUs) / 1000.0) : std::nullopt },
+                        gpuTimings.nrEnabled, nrDuration, pipeBreakdown);
+                }
                 // Non-blocking hardware-timestamp & QPC full-pipeline summary (zero CPU/GPU waits).
                 {
                     const bool en = NextgenUi::English();
@@ -3177,7 +3160,7 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
 
                     if (preGpu.fresh || modGpu.fresh || srGpu.fresh || nrGpu.fresh || fgCpu.fresh)
                     {
-                        std::string line = en ? "TS(ms):" : "时间戳(ms):";
+                        std::string line = en ? "EMA (ms):" : "平滑耗时 (ms):";
                         auto appendStage = [&](const char* label, const PipelineTiming::StageSample& s) {
                             if (s.fresh)
                                 line += StrFmt(" %s %.2f", label, s.emaMs);

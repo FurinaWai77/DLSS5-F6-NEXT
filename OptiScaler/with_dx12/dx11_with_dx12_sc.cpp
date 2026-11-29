@@ -822,8 +822,11 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
 #endif
     framegen::star_rail_menu::SourceScope menuEvidence(starRailF5DsTransport ? _fgSwapChain : nullptr);
     native::lowlatency::SourceReflexPresent sourceReflex;
-    GenericDepthDx11::ObserveSourceDraws(_dx11Device);
-    sourceReflex.Begin(_dx11Device, true, this);
+    if (State::Instance().currentWrappedSwapchain == this)
+    {
+        GenericDepthDx11::ObserveSourceDraws(_dx11Device);
+        sourceReflex.BeginDx11Bridge(_dx11Device, this);
+    }
     auto result = _fgSwapChain->Present(SyncInterval, Flags);
     sourceReflex.Complete(result == S_OK);
 

@@ -6,6 +6,7 @@
 #include <integration/HoYoShade.h>
 #include <integration/HoYoShadeExternalState.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
+#include <hooks/FG_Hooks.h>
 
 #include "ResTrack_dx12.h"
 
@@ -664,7 +665,9 @@ void ResTrack_Dx12::hkExecuteCommandLists(ID3D12CommandQueue* This, UINT NumComm
                                           ID3D12CommandList* const* ppCommandLists)
 {
     // Before the submit: the frame's first one is where the game's simulation ends and its render submit starts
-    native::lowlatency::OnFirstSubmit(This, NumCommandLists && ppCommandLists && ppCommandLists[0] ? _ReturnAddress() : nullptr);
+    auto* const caller = NumCommandLists && ppCommandLists && ppCommandLists[0] ? _ReturnAddress() : nullptr;
+    native::lowlatency::OnFirstSubmit(This, caller);
+    FGHooks::ObserveDlssgSourceSubmit(This, caller);
     if (!executeTracking.load(std::memory_order_relaxed))
     {
         o_ExecuteCommandLists(This, NumCommandLists, ppCommandLists);

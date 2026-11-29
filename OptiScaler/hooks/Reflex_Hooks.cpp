@@ -1084,7 +1084,9 @@ bool ReflexHooks::updateTimingData(TimingReportSnapshot& snapshot)
     if (!_inited && !hasSourceReflex(Timing::Api::D3D) && !hasSourceReflex(Timing::Api::Vulkan))
         return false;
 
+    uint64_t driverNewestFrame = 0, driverSourceFrame = 0;
     const auto selectFrame = [&](const auto& reports, const ReportRoute& route, uint64_t sourceFirstFrame) {
+        driverNewestFrame = reports[std::size(reports) - 1].frameID;
         if (!route.sourcePresentOnly) return ReflexReportPolicy::LatestCompleted(reports, route.markerOnly);
         std::lock_guard lock(markerTimingMutex);
         for (size_t index = std::size(reports); index-- > 0;)
@@ -1214,75 +1216,121 @@ bool ReflexHooks::updateTimingData(TimingReportSnapshot& snapshot)
 
         // Publish all timings, their report ID and provenance together before returning to the UI.
         snapshot = report;
+        if (route.sourcePresentOnly) driverSourceFrame = report.frameId;
         return true;
     };
 
-    Microsoft::WRL::ComPtr<IUnknown> sleepDevice;
-    bool sourceD3D = false;
-    uint64_t sourceFirstFrame = 0;
-    {
-        std::scoped_lock lock(_sleepModeMutex, _sleepObservationMutex);
-        auto* markersDev = _lastFrameId[SIMULATION_START].load() != 0 ? _lastDev[SIMULATION_START].load() : nullptr;
-        sourceD3D = !gameCalledReflex() && _sourceReportD3D;
-        if (sourceD3D)
+    const auto readDriver = [&]() -> bool {
+        Microsoft::WRL::ComPtr<IUnknown> sleepDevice;
+        bool sourceD3D = false;
+        uint64_t sourceFirstFrame = 0;
         {
-            sleepDevice = _sourceReportD3D;
-            sourceFirstFrame = _sourceReportD3DFirstFrame;
+            std::scoped_lock lock(_sleepModeMutex, _sleepObservationMutex);
+            auto* markersDev = _lastFrameId[SIMULATION_START].load() != 0 ? _lastDev[SIMULATION_START].load() : nullptr;
+            sourceD3D = !gameCalledReflex() && _sourceReportD3D;
+            if (sourceD3D)
+            {
+                sleepDevice = _sourceReportD3D;
+                sourceFirstFrame = _sourceReportD3DFirstFrame;
+            }
+            else if (gameCalledReflex() || !_sourceReportVulkan)
+                sleepDevice = _lastSleepDev ? _lastSleepDev : _observedSleepDev ? _observedSleepDev :
+                    _ownSleepDev ? _ownSleepDev : markersDev;
         }
-        else if (gameCalledReflex() || !_sourceReportVulkan)
-            sleepDevice = _lastSleepDev ? _lastSleepDev : _observedSleepDev ? _observedSleepDev :
-                _ownSleepDev ? _ownSleepDev : markersDev;
-    }
-    // Pin the exact D3D device; the external query and its callbacks run without
-    // either publication lock. No observation grants mode/cap ownership.
-    if (sleepDevice && o_NvAPI_D3D_GetLatency)
-    {
-        static thread_local NV_LATENCY_RESULT_PARAMS results;
-        results = {};
-        results.version = NV_LATENCY_RESULT_PARAMS_VER;
-        ReportRoute route;
-        if (sourceD3D) route = { ReportDevice(Timing::Api::D3D, sleepDevice.Get(), false), false, true };
-        const auto result = sourceD3D ? o_NvAPI_D3D_GetLatency(sleepDevice.Get(), &results)
-                                      : readD3DLatency(sleepDevice.Get(), &results, &route);
-        if (result != NVAPI_OK)
+        // Pin the exact D3D device; the external query and its callbacks run without
+        // either publication lock. No observation grants mode/cap ownership.
+        if (sleepDevice && o_NvAPI_D3D_GetLatency)
         {
-            LOG_WARN("NvAPI_D3D_GetLatency failed: {}", magic_enum::enum_name(result));
-            return false;
+            static thread_local NV_LATENCY_RESULT_PARAMS results;
+            results = {};
+            results.version = NV_LATENCY_RESULT_PARAMS_VER;
+            ReportRoute route;
+            if (sourceD3D) route = { ReportDevice(Timing::Api::D3D, sleepDevice.Get(), false), false, true };
+            const auto result = sourceD3D ? o_NvAPI_D3D_GetLatency(sleepDevice.Get(), &results)
+                                          : readD3DLatency(sleepDevice.Get(), &results, &route);
+            if (result != NVAPI_OK)
+            {
+                LOG_WARN("NvAPI_D3D_GetLatency failed: {}", magic_enum::enum_name(result));
+                return false;
+            }
+            // Selection follows completion order; never use the live marker ID.
+            const auto selection = selectFrame(results.frameReport, route, sourceFirstFrame);
+            if (sourceD3D)
+            {
+                std::scoped_lock lock(_sleepObservationMutex);
+                if (_sourceReportD3D != sleepDevice.Get() || _sourceReportD3DFirstFrame != sourceFirstFrame) return false;
+            }
+            return selection && processFrameReport(results.frameReport[selection->index], *selection, route);
         }
-        // Selection follows completion order; never use the live marker ID.
-        const auto selection = selectFrame(results.frameReport, route, sourceFirstFrame);
-        if (sourceD3D)
-        {
-            std::scoped_lock lock(_sleepObservationMutex);
-            if (_sourceReportD3D != sleepDevice.Get() || _sourceReportD3DFirstFrame != sourceFirstFrame) return false;
-        }
-        return selection && processFrameReport(results.frameReport[selection->index], *selection, route);
-    }
 
-    // Vulkan handles retain their existing serialized lifetime contract.
-    std::scoped_lock lock(_sleepModeMutex);
-    const bool sourceVulkan = !gameCalledReflex() && _sourceReportVulkan;
-    const auto vkDevice = sourceVulkan ? _sourceReportVulkan :
-        (_lastVkSleepDev ? _lastVkSleepDev : _vkTimingMarkerDevice.load(std::memory_order_relaxed));
-    if (vkDevice && o_NvAPI_Vulkan_GetLatency)
-    {
-        static NV_VULKAN_LATENCY_RESULT_PARAMS results;
-        results = {};
-        results.version = NV_VULKAN_LATENCY_RESULT_PARAMS_VER;
-        ReportRoute route;
-        if (sourceVulkan) route = { ReportDevice(Timing::Api::Vulkan, vkDevice, false), false, true };
-        const auto result = sourceVulkan ? o_NvAPI_Vulkan_GetLatency(vkDevice, &results)
-                                         : readVulkanLatency(vkDevice, &results, &route);
-        if (result != NVAPI_OK)
+        // Vulkan handles retain their existing serialized lifetime contract.
+        std::scoped_lock lock(_sleepModeMutex);
+        const bool sourceVulkan = !gameCalledReflex() && _sourceReportVulkan;
+        const auto vkDevice = sourceVulkan ? _sourceReportVulkan :
+            (_lastVkSleepDev ? _lastVkSleepDev : _vkTimingMarkerDevice.load(std::memory_order_relaxed));
+        if (vkDevice && o_NvAPI_Vulkan_GetLatency)
         {
-            LOG_WARN("NvAPI_Vulkan_GetLatency failed: {}", magic_enum::enum_name(result));
-            return false;
+            static NV_VULKAN_LATENCY_RESULT_PARAMS results;
+            results = {};
+            results.version = NV_VULKAN_LATENCY_RESULT_PARAMS_VER;
+            ReportRoute route;
+            if (sourceVulkan) route = { ReportDevice(Timing::Api::Vulkan, vkDevice, false), false, true };
+            const auto result = sourceVulkan ? o_NvAPI_Vulkan_GetLatency(vkDevice, &results)
+                                             : readVulkanLatency(vkDevice, &results, &route);
+            if (result != NVAPI_OK)
+            {
+                LOG_WARN("NvAPI_Vulkan_GetLatency failed: {}", magic_enum::enum_name(result));
+                return false;
+            }
+            const auto selection = selectFrame(results.frameReport, route, sourceVulkan ? _sourceReportVulkanFirstFrame : 0);
+            return selection && processFrameReport(results.frameReport[selection->index], *selection, route);
         }
-        const auto selection = selectFrame(results.frameReport, route, sourceVulkan ? _sourceReportVulkanFirstFrame : 0);
-        return selection && processFrameReport(results.frameReport[selection->index], *selection, route);
-    }
 
-    return false;
+        return false;
+    };
+
+    const bool hasDriver = readDriver();
+    const auto cpu = native::lowlatency::ReadSourceCpuTiming();
+    if (!cpu.frame) return hasDriver;
+
+    const auto now = PipelineTiming::QpcNow();
+    const auto presentUs = PipelineTiming::QpcDeltaMs(cpu.presentStart, cpu.presentEnd) * 1000.0;
+    if (!now || now < cpu.presentEnd || presentUs <= 0.0 || PipelineTiming::QpcDeltaMs(cpu.presentEnd, now) > 2000.0)
+        return hasDriver;
+
+    const auto simUs = cpu.simulationEnd <= cpu.presentStart
+        ? PipelineTiming::QpcDeltaMs(cpu.simulationStart, cpu.simulationEnd) * 1000.0 : 0.0;
+    const bool hasDriverSimulation = driverSourceFrame != 0 && snapshot.timingData[TimingType::Simulation].has_value();
+    const bool useCpu = !hasDriver || (!hasDriverSimulation && (simUs > 0.0 || !driverSourceFrame));
+    static std::atomic<ULONGLONG> nextCpuReport{0};
+    const auto cpuTick = GetTickCount64();
+    if (cpuTick >= nextCpuReport.load(std::memory_order_relaxed))
+    {
+        nextCpuReport.store(cpuTick + 500, std::memory_order_relaxed);
+        LOG_INFO("R858 Reflex source CPU: pid={} source_frame={} source_device=0x{:x} api={} dx11_bridge={} "
+                 "sim_ms={:.4f} present_ms={:.4f} clock=qpc driver_newest_frame={} driver_source_frame={} selected={}",
+                 GetCurrentProcessId(), cpu.frame, reinterpret_cast<uintptr_t>(cpu.device),
+                 cpu.api == native::lowlatency::Api::D3D ? "d3d" : "vulkan", cpu.bridge,
+                 simUs > 0.0 ? simUs / 1000.0 : -1.0, presentUs / 1000.0, driverNewestFrame, driverSourceFrame,
+                 useCpu ? "source_cpu" : "driver");
+    }
+    if (!useCpu) return hasDriver;
+
+    const auto start = simUs > 0.0 ? cpu.simulationStart : cpu.presentStart;
+    const auto rangeUs = PipelineTiming::QpcDeltaMs(start, cpu.presentEnd) * 1000.0;
+    const auto presentOffsetUs = PipelineTiming::QpcDeltaMs(start, cpu.presentStart) * 1000.0;
+    snapshot = {};
+    snapshot.frameId = cpu.frame;
+    snapshot.markerOnly = true;
+    snapshot.present = Timing::Source::NativeBoundary;
+    snapshot.timingData[TimingType::TimeRange] = TimingEntry{0.0, rangeUs};
+    snapshot.timingData[TimingType::Present] = TimingEntry{presentOffsetUs / rangeUs, presentUs / rangeUs};
+    if (simUs > 0.0)
+    {
+        snapshot.simulation = Timing::Source::FirstSubmit;
+        snapshot.timingData[TimingType::Simulation] = TimingEntry{0.0, simUs / rangeUs};
+    }
+    return true;
 }
 
 void ReflexHooks::refreshGameMode(bool isVulkan)

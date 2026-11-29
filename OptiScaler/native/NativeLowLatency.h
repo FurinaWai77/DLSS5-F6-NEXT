@@ -57,11 +57,16 @@ class SourceReflexPresent final
     const void* source_ = nullptr;
     const void* submitQueue_ = nullptr;
     uint64_t frame_ = 0;
+    uint64_t simulationStart_ = 0;
+    uint64_t simulationEnd_ = 0;
+    uint64_t presentStart_ = 0;
     bool owns_ = false;
     bool began_ = false;
     bool completed_ = false;
+    bool bridge_ = false;
 
-    void Begin(Api api, void* device, bool providerReleased, const void* source, const void* submitQueue);
+    void Begin(Api api, void* device, bool providerReleased, const void* source, const void* submitQueue,
+               bool bridge = false);
 
 public:
     SourceReflexPresent() = default;
@@ -70,11 +75,23 @@ public:
     SourceReflexPresent& operator=(const SourceReflexPresent&) = delete;
     void Begin(IUnknown* device, bool providerReleased = true, const void* source = nullptr,
                const void* submitQueue = nullptr);
+    void BeginDx11Bridge(IUnknown* sourceDevice, const void* source);
     void BeginVulkan(VkDevice device, bool providerReleased = true, const void* source = nullptr);
     void Complete(bool presented);
     bool ReadyForPace() const { return completed_; }
     void Pace();
 };
+
+struct SourceCpuTiming
+{
+    uint64_t frame = 0;
+    const void* device = nullptr;
+    Api api = Api::D3D;
+    bool bridge = false;
+    uint64_t simulationStart = 0, simulationEnd = 0, presentStart = 0, presentEnd = 0;
+};
+
+SourceCpuTiming ReadSourceCpuTiming();
 
 bool BlocksGameReflex();
 

@@ -1539,6 +1539,12 @@ std::shared_ptr<framegen::DlssgPacingLifetime> DLSSG_Dx12::PacingLifetime()
     return _pacingLifetime->OpenAdmission() ? _pacingLifetime : nullptr;
 }
 
+ID3D12Device* DLSSG_Dx12::SourceSimulationDevice(UINT64 frame) const
+{
+    return frame && frame == _frameCount && _haveRunningOptions && _generationState.acceptedGenerated &&
+        _generationState.Accepted(CurrentDispatchScope(static_cast<int>(frame % BUFFER_COUNT)), frame) ? _device : nullptr;
+}
+
 bool DLSSG_Dx12::Dispatch()
 {
     std::lock_guard continuityLock(_inputContinuityMutex);

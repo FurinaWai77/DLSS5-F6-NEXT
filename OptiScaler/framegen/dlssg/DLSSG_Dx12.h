@@ -485,6 +485,7 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     FGExecutionGuard GuardExecution(FGExecutionScope scope) override final;
     bool CanSubmitInputs() override final;
     std::shared_ptr<framegen::DlssgPacingLifetime> PacingLifetime() override final;
+    ID3D12Device* SourceSimulationDevice(UINT64 frame) const;
     enum class StarRailPresent { Proceed, NativeFallback, Failed };
     // Early call chooses independent current-picture NR. Final admission consumes
     // one real Dispatch; the first missing source sends Off+retain.
