@@ -52,7 +52,6 @@ namespace gimi::runtime
 namespace
 {
 using Microsoft::WRL::ComPtr;
-constexpr std::size_t OutputResourceCapacity = 4096, OutputViewCapacity = 4096;
 constexpr std::size_t WindowCapacity = 512, PendingWindows = 128;
 constexpr std::size_t FirstIndexWindowByteLimit = 512 * 1024, FirstIndexWindowFrameBytes = 1024 * 1024;
 constexpr unsigned FirstIndexWindowFrameLimit = 4;
@@ -274,35 +273,6 @@ std::size_t Bucket(std::uint64_t v, std::size_t capacity) noexcept
     v ^= v >> 33; v *= 0xff51afd7ed558ccdULL; v ^= v >> 33;
     return static_cast<std::size_t>(v) & (capacity - 1);
 }
-// Fixed open-addressed tables. Pointer keys ONLY locate a retained COM object;
-// the public Binding/Identity always carries a separately allocated lease ID.
-constexpr std::size_t RegistryProbeLimit = 32;
-template<class T, std::size_t N> struct Table
-{
-    struct Slot { std::uint64_t key = 0; std::shared_ptr<T> value; };
-    std::array<Slot, N> slots{};
-    std::size_t used = 0;
-    std::shared_ptr<T> Find(std::uint64_t key) const noexcept
-    {
-        if (!key) return {};
-        auto at = Bucket(key, N);
-        for (std::size_t i = 0; i < RegistryProbeLimit; ++i, at = (at + 1) & (N - 1))
-        {
-            if (!slots[at].key) return {};
-            if (slots[at].key == key) return slots[at].value;
-        }
-        return {};
-    }
-    bool Add(std::uint64_t key, std::shared_ptr<T> value) noexcept
-    {
-        if (!key) return false;
-        auto at = Bucket(key, N);
-        for (std::size_t i = 0; i < RegistryProbeLimit; ++i, at = (at + 1) & (N - 1))
-            if (!slots[at].key) { slots[at] = {key, std::move(value)}; ++used; return true; }
-            else if (slots[at].key == key) return slots[at].value == value;
-        return false;
-    }
-};
 template<class T> std::uint64_t Pointer(T* p) noexcept { return reinterpret_cast<std::uintptr_t>(p); }
 
 // Dedicated GIMI CPU authority: no Genshin payload/lease/hash authorizes it.
@@ -604,20 +574,109 @@ void MissedResourceEvent(CaptureRoute route, GameResource& resource, ID3D11Devic
             unsigned(resource.textureDesc.Usage), resource.textureDesc.BindFlags, unsigned(resource.textureDesc.Format),
             resource.textureDesc.MipLevels, CaptureLossName(contention));
 }
-struct OutputResource
+constexpr GUID OutputTextureTag = {0xf6a60005,0x080e,0x46ed,{0x99,0xa6,0xd1,0x2f,0xca,0xbe,0x05,0x37}};
+constexpr GUID OutputViewTag = {0xf6a60006,0x080e,0x46ed,{0x99,0xa6,0xd1,0x2f,0xca,0xbe,0x05,0x37}};
+struct OutputView;
+struct OutputViewState
 {
-    ComPtr<ID3D11Texture2D> texture;
-    IdentityRecord descriptor; // actual GetDesc, entirely separate from content/VS leases
-};
-struct OutputView final : Dx11GameLease
-{
-    std::shared_ptr<OutputResource> resource;
-    ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11DepthStencilView> dsv;
+    std::weak_ptr<OutputView> lease;
+    ResourceIdentity identity;
     Binding binding;
     OutputViewMetadata descriptor;
     DescriptorMatches matches;
 };
+struct OutputView final : Dx11GameLease
+{
+    std::shared_ptr<OutputViewState> state;
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    static Dx11OutputBinding Describe(const std::shared_ptr<const OutputView>& view) noexcept
+    {
+        return {view, view->rtv.Get(), view->dsv.Get(), view->texture.Get(),
+                view->state->binding, view->state->identity, view->state->descriptor};
+    }
+};
+struct OutputFailure
+{
+    const char* reason = nullptr;
+    Binding binding;
+    D3D11_TEXTURE2D_DESC texture{};
+    OutputViewMetadata view;
+    Id alias = InvalidId;
+};
+std::shared_ptr<OutputViewState> FindOutputViewState(ID3D11View* view, std::uint64_t generation) noexcept
+{
+    auto state = FindGameTag<OutputViewState>(view, OutputViewTag);
+    return state && state->binding.generation == generation ? std::move(state) : nullptr;
+}
+std::shared_ptr<OutputView> RetainOutputView(ID3D11Device* device, std::uint64_t generation,
+                                            const ComPtr<ID3D11RenderTargetView>& rtv,
+                                            const ComPtr<ID3D11DepthStencilView>& dsv, OutputFailure& failure) noexcept
+{
+    ID3D11View* native = dsv ? static_cast<ID3D11View*>(dsv.Get()) : rtv.Get();
+    if (!native || (rtv && dsv)) return {};
+    ComPtr<ID3D11Device> owner;
+    native->GetDevice(&owner);
+    failure.reason = "output-view-device";
+    if (owner.Get() != device) return {};
+    auto state = FindOutputViewState(native, generation);
+    if (state)
+        if (auto retained = state->lease.lock()) return retained;
+
+    ComPtr<ID3D11Resource> resource;
+    native->GetResource(&resource);
+    if (!resource) return {};
+    ComPtr<ID3D11Texture2D> texture;
+    failure.reason = "output-view-not-texture2d";
+    if (FAILED(resource.As(&texture)) || !texture) return {};
+    owner.Reset(); texture->GetDevice(&owner);
+    if (owner.Get() != device) { failure.reason = "output-texture-device"; return {}; }
+    try
+    {
+        if (!state)
+        {
+            auto& actual = failure.texture;
+            auto& descriptor = failure.view;
+            texture->GetDesc(&actual);
+            failure.reason = "output-view-description";
+            if (dsv)
+            {
+                D3D11_DEPTH_STENCIL_VIEW_DESC desc{}; dsv->GetDesc(&desc);
+                if (!DescribeOutputView(actual, desc, descriptor)) return {};
+            }
+            else
+            {
+                D3D11_RENDER_TARGET_VIEW_DESC desc{}; rtv->GetDesc(&desc);
+                if (!DescribeOutputView(actual, desc, descriptor)) return {};
+            }
+            failure.reason = "output-view-private-data";
+            auto identity = FindGameTag<IdentityRecord>(texture.Get(), OutputTextureTag);
+            if (!identity || identity->Snapshot().deviceGeneration != generation)
+            {
+                identity = std::make_shared<IdentityRecord>();
+                if (!identity->CreateTexture2DDescriptor(Ids(), generation, actual) ||
+                    !AttachGameTag(texture.Get(), OutputTextureTag, identity)) return {};
+            }
+            state = std::make_shared<OutputViewState>();
+            state->identity = identity->Snapshot();
+            state->descriptor = descriptor;
+            state->descriptor.view = state->descriptor.generation = Ids();
+            state->binding.object = state->identity.object;
+            state->binding.view = state->descriptor.view;
+            state->binding.generation = generation;
+            state->binding.format = state->descriptor.format;
+            if (!AttachGameTag(native, OutputViewTag, state)) return {};
+        }
+        auto lease = std::make_shared<OutputView>();
+        lease->state = state;
+        lease->texture = std::move(texture);
+        lease->rtv = rtv; lease->dsv = dsv;
+        state->lease = lease;
+        return lease;
+    }
+    catch (...) { failure.reason = "output-view-allocation"; return {}; }
+}
 ResourceIdentity GameIdentity(const GameResource& game) noexcept
 {
     if (game.CoverageUnknown()) return {};
@@ -801,8 +860,6 @@ struct Capture
     bool creationPolicyPublished = false;
     HookServices hooks;
     std::shared_ptr<GameCaptureBudget> gameBudget = std::make_shared<GameCaptureBudget>();
-    Table<OutputResource, OutputResourceCapacity> outputResources;
-    Table<OutputView, OutputViewCapacity> outputViews, outputViewIds;
     std::vector<BufferResizeRule> resizeRules; // Present-only publication
     std::uint64_t resizeRevision = 0, streamRevision = 1, streamBindingGap = 0;
     bool streamCoverage = false;
@@ -811,26 +868,18 @@ struct Capture
     std::array<ComPtr<ID3D11Buffer>, D3D11_SO_BUFFER_SLOT_COUNT> streamBuffers{};
     std::array<UINT, D3D11_SO_BUFFER_SLOT_COUNT> streamOffsets{};
     const char* stopReason = nullptr;
-    std::size_t stopUsed = 0, stopCapacity = 0;
     bool stopReported = false;
-    void Stop(const char* reason, std::size_t used = 0, std::size_t capacity = 0) noexcept
+    void Stop(const char* reason) noexcept
     {
         if (exhausted) return;
-        exhausted = true; stopReason = reason; stopUsed = used; stopCapacity = capacity;
-    }
-    template<class T, std::size_t N>
-    bool Register(Table<T, N>& table, std::uint64_t key, const std::shared_ptr<T>& value, const char* name) noexcept
-    {
-        if (table.Add(key, value)) return true;
-        Stop(name, table.used, N);
-        return false;
+        exhausted = true; stopReason = reason;
     }
     void ReportStop()
     {
         if (!exhausted || stopReported) return;
         stopReported = true;
-        LOG_WARN("MI capture stopped: pid={} generation={} reason={} used={} capacity={} probeLimit={} indexBytes={} constantBytes={} shaderBytes={}",
-            GetCurrentProcessId(), generation, stopReason, stopUsed, stopCapacity, RegistryProbeLimit,
+        LOG_WARN("MI capture stopped: pid={} generation={} reason={} indexBytes={} constantBytes={} shaderBytes={}",
+            GetCurrentProcessId(), generation, stopReason,
             gameBudget->indexBytes.load(), gameBudget->constantBytes.load(), RetainedShaderSourceBytes());
     }
 };
@@ -1546,6 +1595,8 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             session.reuseRasterTextures = false;
             session.pixelTextures.Clear();
             session.vertexTextures.Clear();
+            session.outputViews = {};
+            session.outputKnown.fill(false);
             session.previousDispatchVertex = {};
             session.dispatchHistoryPrimary = 0;
         }
@@ -1599,17 +1650,19 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     std::array<std::pair<std::uint64_t, unsigned>, PrivateTextureSlots> privateTextureIndex{};
     unsigned privateTextureIndexCount = 0;
     std::uint64_t privateTextureBytes = 0;
-    struct OutputFailure
-    {
-        const char* reason = nullptr;
-        Binding binding;
-        D3D11_TEXTURE2D_DESC texture{};
-        OutputViewMetadata view;
-        Id alias = InvalidId;
-    };
     mutable OutputFailure outputFailure;
-    mutable std::array<Binding, 9> outputBindings{};
+    mutable std::array<std::shared_ptr<OutputView>, 9> outputViews{};
     mutable std::array<bool, 9> outputKnown{};
+    std::shared_ptr<const OutputView> FindOutputOperand(Binding binding) const noexcept
+    {
+        if (!binding.view || binding.generation != capture->generation) return {};
+        for (const auto& view : outputViews)
+            if (view && Same(view->state->binding, binding)) return view;
+        for (const auto& alias : aliases)
+            if (alias.output.owner && alias.output.identity.origin == ResourceOrigin::Game &&
+                Same(alias.output.binding, binding)) return std::static_pointer_cast<const OutputView>(alias.output.owner);
+        return {};
+    }
     std::uint64_t drawInvalidation = 0, drawVertexReadRevision = 0, drawResourceGap = 0, drawStreamGap = 0, drawTextureEpoch = 0;
 
     Session(State& state, std::shared_ptr<Capture> store, std::shared_ptr<const Plan> compiled)
@@ -2385,8 +2438,8 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         context->PSGetShader(&ps, nullptr, nullptr);
         const auto vertex = FindGameShader(vs.Get(), capture->generation);
         const auto pixel = FindGameShader(ps.Get(), capture->generation);
-        const auto colorOwner = capture->outputViews.Find(Pointer(color.Get()));
-        const auto depthOwner = capture->outputViews.Find(Pointer(depth.Get()));
+        const auto colorOwner = FindOutputViewState(color.Get(), capture->generation);
+        const auto depthOwner = FindOutputViewState(depth.Get(), capture->generation);
         ComPtr<ID3D11Buffer> uv;
         UINT stride = 0, offset = 0;
         context->IAGetVertexBuffers(1, 1, &uv, &stride, &offset);
@@ -2572,10 +2625,10 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         const auto kind = static_cast<unsigned>(target.kind);
         const auto slot = kind < slotNames.size() ? slotNames[kind] : "unknown";
         const auto outputSlot = depth ? 8 : target.index;
-        const auto binding = output && outputSlot < outputBindings.size() && outputKnown[outputSlot] ? outputBindings[outputSlot] : Binding{};
-        const auto view = capture->outputViewIds.Find(binding.view);
-        const auto descriptor = view ? view->descriptor : outputFailure.view;
-        const auto texture = view ? view->resource->descriptor.Snapshot().texture : outputFailure.texture;
+        const auto view = output && outputSlot < outputViews.size() ? outputViews[outputSlot] : nullptr;
+        const auto binding = view ? view->state->binding : Binding{};
+        const auto descriptor = view ? view->state->descriptor : outputFailure.view;
+        const auto texture = view ? view->state->identity.texture : outputFailure.texture;
         const auto alias = output && outputFailure.alias < plan->Resources().size() ?
             std::string_view(plan->Resources()[outputFailure.alias].name) : "none";
         LOG_WARN("MI selected binding refused: pid={} capture={} session={} frame={} draw={} rule={} vs={:016X} ps={:016X} indexed={} first={} count={} consumed={} program={} phase={} command={} slot={}{} reason={} source={}:{} outputObject={} outputView={} textureFormat={} extent={}x{} mips={} array={} samples={} bind={:X} viewFormat={} viewDimension={} viewMip={} viewSlices={}:{} alias={} suppressed={}",
@@ -3154,59 +3207,6 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     { return static_cast<Session*>(raw)->ReadBufferScalar(binding,scalar,value); }
     bool CurrentBinding(Target target, Binding& out) const noexcept override
     { return ReadBinding(target, out, false); }
-    std::shared_ptr<OutputView> RetainOutputView(const ComPtr<ID3D11RenderTargetView>& rtv,
-                                                const ComPtr<ID3D11DepthStencilView>& dsv) const noexcept
-    {
-        const auto key = dsv ? Pointer(dsv.Get()) : Pointer(rtv.Get());
-        if (auto known = capture->outputViews.Find(key)) return known;
-        ComPtr<ID3D11Resource> resource;
-        ComPtr<ID3D11Device> device;
-        if (dsv) { dsv->GetResource(&resource); dsv->GetDevice(&device); }
-        else { rtv->GetResource(&resource); rtv->GetDevice(&device); }
-        outputFailure.reason = "output-view-device";
-        if (!resource || device.Get() != capture->device.Get()) return {};
-        ComPtr<ID3D11Texture2D> texture;
-        outputFailure.reason = "output-view-not-texture2d";
-        if (FAILED(resource.As(&texture)) || !texture) return {};
-        device.Reset(); texture->GetDevice(&device);
-        if (device.Get() != capture->device.Get()) { outputFailure.reason = "output-texture-device"; return {}; }
-        auto& actual = outputFailure.texture;
-        auto& descriptor = outputFailure.view;
-        texture->GetDesc(&actual);
-        outputFailure.reason = "output-view-description";
-        if (dsv)
-        {
-            D3D11_DEPTH_STENCIL_VIEW_DESC desc{}; dsv->GetDesc(&desc);
-            if (!DescribeOutputView(actual, desc, descriptor)) return {};
-        }
-        else
-        {
-            D3D11_RENDER_TARGET_VIEW_DESC desc{}; rtv->GetDesc(&desc);
-            if (!DescribeOutputView(actual, desc, descriptor)) return {};
-        }
-        try
-        {
-            outputFailure.reason = "output-view-registry";
-            auto retained = capture->outputResources.Find(Pointer(texture.Get()));
-            if (!retained)
-            {
-                retained = std::make_shared<OutputResource>(); retained->texture = texture;
-                if (!retained->descriptor.CreateTexture2DDescriptor(Ids(), capture->generation, actual) ||
-                    !capture->Register(capture->outputResources, Pointer(texture.Get()), retained, "output-resources")) return {};
-            }
-            const auto identity = retained->descriptor.Snapshot();
-            auto view = std::make_shared<OutputView>(); view->resource = retained;
-            view->rtv = rtv; view->dsv = dsv;
-            view->descriptor = descriptor;
-            view->descriptor.view = view->descriptor.generation = Ids();
-            view->binding.object = identity.object; view->binding.view = view->descriptor.view;
-            view->binding.generation = capture->generation; view->binding.format = view->descriptor.format;
-            if (!capture->Register(capture->outputViews, key, view, "output-views") ||
-                !capture->Register(capture->outputViewIds, view->binding.view, view, "output-view-ids")) return {};
-            return view;
-        }
-        catch (...) { outputFailure.reason = "output-view-allocation"; return {}; }
-    }
     bool ReadBinding(Target target, Binding& out, bool diagnoseIndex, const char** vertexFailure = nullptr) const noexcept
     {
         out = {};
@@ -3325,7 +3325,11 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
             const auto slot = depth ? 8 : target.index;
             if (!Current(capture->device.Get(), capture->context.Get(), snapshot.epochs))
             { outputFailure.reason = "output-view-epoch"; return false; }
-            if (outputKnown[slot]) { out = outputBindings[slot]; return true; }
+            if (outputKnown[slot])
+            {
+                if (const auto& view = outputViews[slot]) out = view->state->binding;
+                return true;
+            }
             ComPtr<ID3D11RenderTargetView> rtv;
             ComPtr<ID3D11DepthStencilView> dsv;
             // OM's getter addresses RTVs from slot zero. Release ALL returned refs.
@@ -3337,14 +3341,14 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
                 rtv.Attach(actual[target.index]);
                 for (UINT i = 0; i < target.index; ++i) if (actual[i]) actual[i]->Release();
             }
-            if (!dsv && !rtv) { outputBindings[slot] = {}; outputKnown[slot] = true; return true; }
-            const auto view = RetainOutputView(rtv, dsv);
+            if (!dsv && !rtv) { outputKnown[slot] = true; return true; }
+            auto view = RetainOutputView(capture->device.Get(), capture->generation, rtv, dsv, outputFailure);
             if (!view) return false;
             if (view->rtv.Get() != rtv.Get() || view->dsv.Get() != dsv.Get() ||
-                view->descriptor.depth != depth || view->binding.generation != capture->generation)
+                view->state->descriptor.depth != depth || view->state->binding.generation != capture->generation)
             { outputFailure.reason = "output-view-identity"; return false; }
             outputFailure = {};
-            out = view->binding; outputBindings[slot] = out; outputKnown[slot] = true; return true;
+            out = view->state->binding; outputViews[slot] = std::move(view); outputKnown[slot] = true; return true;
         }
         case TargetKind::PixelTexture: case TargetKind::VertexTexture:
         {
@@ -3462,15 +3466,15 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         if ((!depth && target.kind != TargetKind::RenderTarget) || (depth ? target.index != 0 : target.index >= 8) ||
             !Current(capture->device.Get(), capture->context.Get(), snapshot.epochs)) return false;
         const auto slot = depth ? 8 : target.index;
-        if (!outputKnown[slot] || !Same(binding, outputBindings[slot])) return false;
-        out.binding = binding;
-        if (!binding.object) { out.identity = ResourceIdentity::KnownNull(); return !binding.view; }
-        const auto view = capture->outputViewIds.Find(binding.view);
-        if (!view || !Same(view->binding, binding) || view->descriptor.depth != depth ||
-            !view->resource || !view->resource->texture) return false;
-        out.owner = view; out.rtv = view->rtv.Get(); out.dsv = view->dsv.Get();
-        out.texture = view->resource->texture.Get(); out.identity = view->resource->descriptor.Snapshot();
-        out.view = view->descriptor;
+        if (!outputKnown[slot]) return false;
+        const auto& view = outputViews[slot];
+        if (!view)
+        {
+            if (!Same(binding, {})) return false;
+            out.identity = ResourceIdentity::KnownNull(); return true;
+        }
+        if (!Same(view->state->binding, binding) || view->state->descriptor.depth != depth) return false;
+        out = OutputView::Describe(view);
         return out.identity.knowledge == Knowledge::Known && out.identity.kind == IdentityKind::Texture2D &&
             out.identity.object == binding.object && out.identity.deviceGeneration == capture->generation;
     }
@@ -3478,11 +3482,9 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     {
         out = {};
         if (!Current(capture->device.Get(), capture->context.Get(), snapshot.epochs) || !binding.object || !binding.view) return false;
-        const auto view = capture->outputViewIds.Find(binding.view);
-        if (!view || !Same(view->binding, binding) || !view->resource || !view->resource->texture) return false;
-        out.owner = view; out.rtv = view->rtv.Get(); out.dsv = view->dsv.Get();
-        out.texture = view->resource->texture.Get(); out.binding = binding;
-        out.identity = view->resource->descriptor.Snapshot(); out.view = view->descriptor;
+        const auto view = FindOutputOperand(binding);
+        if (!view) return false;
+        out = OutputView::Describe(view);
         return out.identity.knowledge == Knowledge::Known && out.identity.kind == IdentityKind::Texture2D &&
             out.identity.object == binding.object && out.identity.deviceGeneration == capture->generation;
     }
@@ -3657,11 +3659,12 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
     {
         const auto& s = *static_cast<Session*>(self);
         if (!binding.view || !s.Current(s.capture->device.Get(), s.capture->context.Get(), s.snapshot.epochs)) return nullptr;
-        const auto view = s.capture->outputViewIds.Find(binding.view);
-        if (!view || !Same(view->binding, binding)) return nullptr;
-        if (!view->matches.ready || view->matches.planGeneration != s.generation)
-            view->matches = PrepareTextureDescriptorMatches(*s.plan, s.generation, view->resource->descriptor.Snapshot(), view->descriptor);
-        return &view->matches;
+        const auto view = s.FindOutputOperand(binding);
+        if (!view) return nullptr;
+        auto& state = *view->state;
+        if (!state.matches.ready || state.matches.planGeneration != s.generation)
+            state.matches = PrepareTextureDescriptorMatches(*s.plan, s.generation, state.identity, state.descriptor);
+        return &state.matches;
     }
     static bool CompileGameIndexWindow(const WindowJob& job, const GameResource& game, IndexWindow& out) noexcept
     {
@@ -4107,8 +4110,8 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         }
         if (b.view && s.Current(s.capture->device.Get(), s.capture->context.Get(), s.snapshot.epochs))
         {
-            const auto view = s.capture->outputViewIds.Find(b.view);
-            if (view && Same(view->binding, b)) { r = view->resource->descriptor.Snapshot(); return true; }
+            const auto view = s.FindOutputOperand(b);
+            if (view) { r = view->state->identity; return true; }
         }
         return false;
     }
@@ -4362,7 +4365,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner
         // IDs. The stability epoch changes on writes/opaque invalidation, NOT
         // on every invocation (which would defeat positive/negative caching).
         snapshot.epochs = {generation, consumer, capture->generation, capture->generation, drawInvalidation};
-        pixelKnown.fill(false); vertexTextureKnown.fill(false); vertexKnown.fill(false); indexKnown = false; outputKnown.fill(false);
+        pixelKnown.fill(false); vertexTextureKnown.fill(false); vertexKnown.fill(false); indexKnown = false;
         outputFailure = {};
         ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps; ComPtr<ID3D11InputLayout> layout;
         ComPtr<ID3D11GeometryShader> gs;

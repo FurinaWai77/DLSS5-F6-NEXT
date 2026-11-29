@@ -152,6 +152,95 @@ for signature in ("struct CreationHookRequest", "class CpuContentSubmission fina
     fixture = fixture.replace("// HEADER: " + signature, extract(header, signature) + ";")
 if any(marker in fixture for marker in ("// PRODUCTION:", "// HEADER:", "// FORMAT:")):
     raise ValueError("Unresolved production insertion")
+
+if not args.texture_only:
+    fixture = '#include <mods/gimi/GimiDx11Resources.h>\n' + fixture
+    output_lifetime = "\n".join(extract(source, key) + end for key, end in (
+        ("constexpr GUID OutputTextureTag", ";"), ("constexpr GUID OutputViewTag", ";"),
+        ("struct OutputViewState", ";"), ("struct OutputView final", ";"), ("struct OutputFailure", ";"),
+        ("std::shared_ptr<OutputViewState> FindOutputViewState(", ""),
+        ("std::shared_ptr<OutputView> RetainOutputView(", ""),
+    ))
+    output_operand = extract(source, "std::shared_ptr<const OutputView> FindOutputOperand(")
+    binding_equals = extract(source, "bool Same(Binding a, Binding b)")
+    fixture = fixture.replace("int main(int argc, char** argv)", """
+namespace output_lifetime
+{
+using namespace gimi;
+struct OutputView;
+""" + output_lifetime + "\n" + binding_equals + """
+struct OutputOperands
+{
+    std::shared_ptr<Capture> capture = std::make_shared<Capture>();
+    std::array<std::shared_ptr<OutputView>, 9> outputViews{};
+    std::array<Dx11RetainedBinding, 1> aliases{};
+""" + output_operand + r"""
+};
+void CheckLifetimes(Device& owner, Device& foreign)
+{
+    constexpr std::uint64_t generation = 41;
+    OutputFailure failure;
+    OutputOperands operands;
+    operands.capture->generation = generation;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = desc.Height = 4;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    std::uint64_t previousView = 0;
+    for (unsigned index = 0; index < 4100; ++index)
+    {
+        const bool depth = index % 2 != 0;
+        desc.Format = depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.BindFlags = depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        ComPtr<ID3D11DepthStencilView> dsv;
+        Check(SUCCEEDED(owner.device->CreateTexture2D(&desc, nullptr, &texture)), "create transient WARP texture");
+        Check(SUCCEEDED(depth ? owner.device->CreateDepthStencilView(texture.Get(), nullptr, &dsv) :
+            owner.device->CreateRenderTargetView(texture.Get(), nullptr, &rtv)), "create transient WARP output view");
+        auto lease = RetainOutputView(owner.device.Get(), generation, rtv, dsv, failure);
+        Check(bool(lease), "historical output churn must not exhaust current admissions");
+        const auto binding = lease->state->binding;
+        Check(binding.view > previousView && lease->state->descriptor.depth == depth, "fresh exact RTV/DSV identity");
+        previousView = binding.view;
+        std::weak_ptr<OutputView> owned = lease;
+        std::weak_ptr<OutputViewState> viewTag = lease->state;
+        std::weak_ptr<IdentityRecord> textureTag = FindGameTag<IdentityRecord>(texture.Get(), OutputTextureTag);
+        if (!index)
+        {
+            Check(RetainOutputView(owner.device.Get(), generation, rtv, dsv, failure) == lease, "reuse active lease");
+            Check(!RetainOutputView(foreign.device.Get(), generation, rtv, dsv, failure), "reject another device even on cache hit");
+            lease.reset();
+            Check(owned.expired() && !viewTag.expired(), "tag never keeps a COM lease alive");
+            lease = RetainOutputView(owner.device.Get(), generation, rtv, dsv, failure);
+            Check(lease && Same(binding, lease->state->binding), "same native view keeps its identity without an active lease");
+            owned = lease;
+            operands.outputViews[0] = lease;
+            Check(operands.FindOutputOperand(binding) == lease, "resolve a current output");
+            operands.aliases[0].output = OutputView::Describe(lease);
+            operands.outputViews = {};
+            Check(operands.FindOutputOperand(binding) == lease, "committed alias retains the exact previous output");
+            operands.capture->generation = generation + 1;
+            auto renewed = RetainOutputView(owner.device.Get(), generation + 1, rtv, dsv, failure);
+            Check(renewed && renewed->state->binding.generation == generation + 1 &&
+                renewed->state->binding.view != binding.view && renewed->state->binding.object != binding.object &&
+                !FindOutputViewState(rtv.Get(), generation) && !operands.FindOutputOperand(binding), "reject prior capture generation");
+            Check(operands.aliases[0].output.rtv == rtv.Get() && !owned.expired(), "recapture does not drop a real retained owner");
+            operands.aliases = {};
+            operands.capture->generation = generation;
+            viewTag = renewed->state;
+            textureTag = FindGameTag<IdentityRecord>(texture.Get(), OutputTextureTag);
+        }
+        Check(!viewTag.expired() && !textureTag.expired(), "native objects own their descriptor tags");
+        lease.reset();
+        Check(owned.expired(), "last explicit lease releases while the app still owns its view");
+        dsv.Reset(); rtv.Reset(); texture.Reset();
+        Check(viewTag.expired() && textureTag.expired(), "releasing native objects frees both tags without a COM cycle");
+    }
+}
+}
+int main(int argc, char** argv)
+""").replace("Device main, auxiliary;", "Device main, auxiliary;\n        output_lifetime::CheckLifetimes(main, auxiliary);")
+
 output = ROOT / "build/gimi-owner-routing"
 label = args.negative or "positive"
 if args.runtime_source:
