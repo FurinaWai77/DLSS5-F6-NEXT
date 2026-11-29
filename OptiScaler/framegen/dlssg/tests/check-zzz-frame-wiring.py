@@ -174,8 +174,7 @@ check("_nativeGapOffProof.Ensure(owner,localViewport" in gap and
       "setOptions && StreamlineHooks::SubmitDlssgOptions(setOptions,viewport,options)==sl::Result::eOk" in gap,
       "Off success is fabricated rather than actual serialized SDK result")
 submit_options = body(sl, "sl::Result StreamlineHooks::SubmitDlssgOptions(")
-check("result=setOptions(viewport,options);" in submit_options and
-      "g_dlssgStateQueries.SubmitOptions(" in submit_options and "return result;" in submit_options,
+check(re.search(r"g_dlssgStateQueries\.SubmitOptions\(.*?\bresult\s*=\s*setOptions\(\s*viewport\s*,\s*options\s*\)\s*;.*?\}\s*\);\s*return\s+result\s*;", submit_options, re.S),
       "serialized Off path does not return the actual SDK result")
 check("options.mode=sl::DLSSGMode::eOff;" in gap and "eRetainResourcesWhenOff" in gap, "gap does not actually send Off+retain")
 check("CurrentInputOwner()==owner" in gap and "static_cast<uint32_t>(viewport)==localViewport" in gap, "Off publication not bound to current owner and provider viewport")
