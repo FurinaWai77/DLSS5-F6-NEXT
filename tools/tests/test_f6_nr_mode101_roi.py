@@ -142,6 +142,22 @@ class Mode101RoiTest(unittest.TestCase):
         self.assertEqual(coverage['hardDistrustInputFraction'], 4 / pixels)
         self.assertIn('The ROI does not distinguish these', result['scope'])
 
+    def test_round_trip_rejection_is_not_a_neighbour_veto(self):
+        guides = [(0, 0, -4, 0), (0, 0, -5, 0), (0, 0, -4, 0), (0, 0, math.nan, 0)]
+        motion = b''.join(struct.pack('<4e', *guide) for guide in guides + [(0, 0, 1, 1)] * 252)
+        planes = dict(pictureMotion=motion, fresh=shade(80) + bytes(255 * 4))
+        self.sample(20, stages=planes, guideReasonsEncoded=True)
+        self.sample(21, slot=1, stages=planes)
+        self.burst(20, 21)
+        frames = analyze([self.root])['frames']
+        counts = frames[0]['guideCoverage']['packedRejections']
+        self.assertEqual(counts['pixelsByCode'], {4: 2, 5: 1, 0: 1})
+        self.assertEqual(counts['freshRgbEditedPixelsByCode'][4], 1)
+        self.assertEqual(counts['closureFractionOfRoi'], 2 / 256)
+        self.assertEqual(counts['closureFractionOfRejected'], 2 / 4)
+        self.assertEqual(counts['neighbourVetoFractionOfRoi'], 1 / 256)
+        self.assertNotIn('packedRejections', frames[1]['guideCoverage'])
+
     def test_post_copy_target_compares_bytes_and_preserves_legacy_planes(self):
         corrected = shade(100) * 256
         self.sample(20, stages=dict(corrected=corrected))

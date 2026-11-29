@@ -216,12 +216,14 @@ def guide_candidate(guide, index, box, extent):
     return 0 <= previous_x < extent[0] and 0 <= previous_y < extent[1]
 
 
-def measure_sample(data, fmt, box, extent):
+def measure_sample(data, fmt, box, extent, reasons_encoded=False):
     pixels = box[2] * box[3]
     luminance = {name: [] for name in STAGES}
     raw_to_fresh, fresh_to_corrected = Counter(), Counter()
     no_edit_changed = alpha_changed = 0
     guide_covered = candidates = candidate_edits = candidate_edits_unchanged = 0
+    rejected = Counter()
+    rejected_edits = Counter()
     energy = 0.0
     codes = zip(*(storage_codes(data[name], fmt) for name in STAGES))
     values = zip(*(colours(data[name], fmt) for name in STAGES))
@@ -236,6 +238,11 @@ def measure_sample(data, fmt, box, extent):
         no_edit_changed += edit_step == 0 and correction_step > 0
         alpha_changed += output_code[3] != fresh_code[3]
         guide_covered += guide[3] == 1.0
+        if reasons_encoded and guide[3] == 0.0:
+            reason = -guide[2]
+            code = int(reason) if reason.is_integer() and 1 <= reason <= 8 else 0
+            rejected[code] += 1
+            rejected_edits[code] += edit_step > 0
         if guide_candidate(guide, index, box, extent):
             candidates += 1
             candidate_edits += edit_step > 0
@@ -260,6 +267,12 @@ def measure_sample(data, fmt, box, extent):
                          historyCandidateWithFreshRgbEditAndUnchangedRgbPixels=candidate_edits_unchanged,
                          hardDistrustInputTexels=hard_distrust, hardDistrustInputTexelCount=len(distrust),
                          hardDistrustInputFraction=hard_distrust / len(distrust))
+    if reasons_encoded:
+        guide_metrics['packedRejections'] = dict(
+            roiPixels=pixels, rejectedPixels=sum(rejected.values()), pixelsByCode=dict(rejected),
+            freshRgbEditedPixelsByCode=dict(rejected_edits), closureFractionOfRoi=rejected[4] / pixels,
+            closureFractionOfRejected=(rejected[4] / sum(rejected.values()) if rejected else None),
+            neighbourVetoFractionOfRoi=rejected[5] / pixels)
     return luminance, writes, distribution, guide_metrics
 
 
@@ -361,7 +374,10 @@ def analyze(paths):
                     'sample owner, queue, configuration, encoding or ROI changed')
             require(ordinal > last['ordinal'], 'sample directories must be in increasing source order')
 
-        luminance, writes, distribution, guide_metrics = measure_sample(data, fmt, meta['copyRect'], meta['sourceExtent'])
+        reasons_encoded = meta.get('guideReasonsEncoded', False)
+        require(type(reasons_encoded) is bool, 'invalid packed guide reason flag')
+        luminance, writes, distribution, guide_metrics = measure_sample(data, fmt, meta['copyRect'], meta['sourceExtent'],
+                                                                       reasons_encoded)
         previous_raw_match = None
         if last is not None and ordinal == last['ordinal'] + 1:
             if 'previousRaw' in data:
@@ -403,6 +419,8 @@ def analyze(paths):
                        'Guide candidates satisfy packed eligibility, finite motion, positive in-range confidence '
                        'and a rounded prior endpoint inside the full frame. An unchanged candidate may have no '
                        'accepted history, zero correction, or a sub-code correction. The ROI does not distinguish these. '
+                       'Packed rejection counts require explicitly encoded reasons. Code 4 is a centre round-trip failure, '
+                       '5 is a neighbour flow veto, and 0 is unclassified. Fractions describe the captured ROI only. '
                        'When available, the same-list post-copy target comparison covers the exact backbuffer ROI '
                        'before Present and overlays. Scanout remains unobserved. '
                        'Without a burst manifest the directories do not attest a shared capture request.'))
