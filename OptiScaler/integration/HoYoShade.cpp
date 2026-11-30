@@ -569,6 +569,8 @@ struct State : ExternalLane
         Diagnostics::ChangeReports<SelectionObservation> selectionReports;
     } natural[32]{};
     std::array<ExternalLane, 2> externalSiblings{};
+    unsigned externalPrepCursor = 0;
+    bool primaryPreviewEnabled = false;
     ExternalLane* FindExternalLane(reshade::api::effect_runtime* runtime) noexcept
     {
         if (!runtime) return nullptr;
@@ -579,6 +581,8 @@ struct State : ExternalLane
     }
     void ResetExternalLanes() noexcept
     {
+        primaryPreviewEnabled = false;
+        externalPrepCursor = 0;
         DropEntry();
         for (auto& lane : externalSiblings) lane = {};
     }

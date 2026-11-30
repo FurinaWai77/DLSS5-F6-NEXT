@@ -74,7 +74,8 @@ bool ExternalSpatialSelection(ExternalLane &lane)
         (!launchpad || ExternalDefinitionAllowed(lane.identity, launchpad->effect.c_str(), "LAUNCHPAD_DEBUG_OUTPUT", "0", call));
 }
 
-bool ExternalSelectionMatches(const Selection::Source &primary, const Selection::Source &sibling) noexcept
+bool ExternalSelectionMatches(const Selection::Source &primary, const Selection::Source &sibling,
+                              const Editor::Controller *editor, std::vector<size_t> *changes)
 {
     if (!primary.valid || !sibling.valid || primary.mxaoLaunchpadNormals != sibling.mxaoLaunchpadNormals ||
         primary.uniforms.size() != sibling.uniforms.size())
@@ -90,15 +91,64 @@ bool ExternalSelectionMatches(const Selection::Source &primary, const Selection:
     }
     if (std::any_of(primaryTechnique, primary.techniques.end(), [](const auto &item) { return item.enabled; }))
         return false;
-    return std::equal(primary.uniforms.begin(), primary.uniforms.end(), sibling.uniforms.begin(),
-        [](const auto &left, const auto &right) {
-            if (left.effect != right.effect || left.name != right.name || left.annotationSource != right.annotationSource ||
-                left.type != right.type || left.count != right.count || bool(left.bools) != bool(right.bools))
-                return false;
-            if (!left.annotationSource.empty()) return true;
-            return left.floats == right.floats && left.ints == right.ints && left.uints == right.uints &&
-                (!left.bools || std::equal(left.bools.get(), left.bools.get() + left.count, right.bools.get()));
+    for (size_t index = 0; index < primary.uniforms.size(); ++index) {
+        const auto &left = primary.uniforms[index];
+        const auto right = std::find_if(sibling.uniforms.begin(), sibling.uniforms.end(), [&](const auto &item) {
+            return left.effect == item.effect && left.name == item.name;
         });
+        if (right == sibling.uniforms.end() || left.annotationSource != right->annotationSource || left.type != right->type ||
+            left.rows != right->rows || left.columns != right->columns || left.length != right->length ||
+            left.count != right->count || bool(left.bools) != bool(right->bools)) return false;
+        if (!left.annotationSource.empty() || (left.floats == right->floats && left.ints == right->ints && left.uints == right->uints &&
+            (!left.bools || std::equal(left.bools.get(), left.bools.get() + left.count, right->bools.get())))) continue;
+        if (!changes || !editor || !editor->HasValueEdit(left)) return false;
+        changes->push_back(index);
+    }
+    return true;
+}
+
+bool ConfirmExternalSelection(State &state, ExternalLane &lane, const OwnedRuntime::Lease &lease, Editor::DraftSnapshot draft)
+{
+    auto &selection = lane.soleSelection;
+    auto *runtime = lease.Runtime();
+    const auto current = [&] { return state.soleSelection.valid && state.spatialAllowed &&
+        state.spatialRevision == Selection::Watch(state.identity).Read().revision && lane.identity == runtime &&
+        lane.receipt == lease.Receipt() && state.editor.ReadSatelliteDraft().revision == draft.revision; };
+    if (!current() || !selection.valid) return false;
+    const auto topology = Selection::Watch(runtime).Read().topology;
+    const std::array<uint64_t, 3> revisions{state.spatialRevision, selection.naturalRevision, draft.revision};
+    if (lane.sameSelection && lane.comparedRevisions == revisions) return true;
+    lane.sameSelection = false;
+    std::vector<size_t> changes;
+    if (!ExternalSelectionMatches(state.soleSelection, selection, draft ? &state.editor : nullptr, &changes)) return false;
+    for (const auto index : changes) {
+        if (!current() || !topology || Selection::Watch(runtime).Read().topology != topology) return false;
+        const auto &value = state.soleSelection.uniforms[index];
+        const auto effect = value.effect, name = value.name;
+        const Selection::CallBoundary call;
+        api::effect_uniform_variable handle{};
+        if (!call.Invoke([&] { handle = runtime->find_uniform_variable(effect.c_str(), name.c_str()); }) || !handle.handle) return false;
+        const auto set = [&](const auto *source) {
+            using Scalar = std::remove_cv_t<std::remove_pointer_t<decltype(source)>>;
+            auto values = std::make_unique<Scalar[]>(value.count);
+            std::copy_n(source, value.count, values.get());
+            Selection::SetValues(runtime, handle, values.get(), value.count);
+        };
+        if (value.bools) set(value.bools.get());
+        else if (!value.ints.empty()) set(value.ints.data());
+        else if (!value.uints.empty()) set(value.uints.data());
+        else if (!value.floats.empty()) set(value.floats.data());
+        else return false;
+    }
+    if (!changes.empty()) {
+        if (!current() || Selection::Watch(runtime).Read().topology != topology) return false;
+        Selection::InvalidateNatural(selection, false);
+        Selection::Capture(runtime, state.api, selection, false, lease.Generation(), Selection::CaptureAccess::SoleRuntime);
+        lane.spatialRevision = 0;
+        if (!current() || !ExternalSelectionMatches(state.soleSelection, selection, nullptr, nullptr)) return false;
+    }
+    lane.comparedRevisions = {state.spatialRevision, selection.naturalRevision, draft.revision};
+    return lane.sameSelection = ExternalSpatialSelection(lane);
 }
 
 bool PrepareExternalMirror(State &state, ExternalLane &lane, Editor::DraftSnapshot draft)
@@ -279,6 +329,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             unsigned blockingBindingSlot = 0;
             bool replayableOwner = false;
             unsigned laneIndex = 0;
+            const char *selectionStep = "capture";
             ~Report()
             {
                 try
@@ -288,10 +339,10 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                     if (report.emit)
                     {
                         LOG_INFO("HoYoShade external BeforeSR status={} observation={} stream={} depth_bound={} "
-                                 "techniques={} color_format={} depth_format={} blocking_binding_slot={} replayable_owner={} external_lane={}",
+                                 "techniques={} color_format={} depth_format={} blocking_binding_slot={} replayable_owner={} external_lane={} selection_step={}",
                                  Text(status.reason), report.count, status.stream, status.depthBound,
                                  status.techniques, input.color ? unsigned(input.color->GetDesc().Format) : 0,
-                                 input.depth ? unsigned(input.depth->GetDesc().Format) : 0, blockingBindingSlot, replayableOwner, laneIndex);
+                                 input.depth ? unsigned(input.depth->GetDesc().Format) : 0, blockingBindingSlot, replayableOwner, laneIndex, selectionStep);
                         ExternalBatch::Recording::Observation ext;
                         if (status.reason == Reason::EffectBatchPending && Get().ownedBinding.generation == status.generation &&
                             OwnedRuntime::TryObserveExternal(Get().ownedBinding, ext))
@@ -345,18 +396,55 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                 activeLane->ResetExternalPreview();
         };
         OwnedRuntime::Lease lease;
-        const auto acquire = [&](const OwnedRuntime::Binding &binding, unsigned index, ExternalLane &candidate) {
-            if (!multiLane) return OwnedRuntime::AcquireForRender(binding, state.coreModule, state.api, lease);
+        const auto acquire = [&](const OwnedRuntime::Binding &binding, unsigned index, ExternalLane &candidate, OwnedRuntime::Lease &target) {
+            if (!multiLane) return OwnedRuntime::AcquireForRender(binding, state.coreModule, state.api, target);
             ExternalLaneAcquireScope scope(candidate);
-            return OwnedRuntime::AcquireForRenderLane(binding, index, state.coreModule, state.api, lease);
+            return OwnedRuntime::AcquireForRenderLane(binding, index, state.coreModule, state.api, target);
         };
         const auto primaryCanReplay = [&] {
             return OwnedRuntime::WaitForExternalGpuIdle(state.ownedBinding, 0, 0) ==
                 OwnedRuntime::ExternalWaitResult::ReplayableSubmitted;
         };
         OwnedRuntime::TryCollect();
-        auto acquired = acquire(state.ownedBinding, 0, state);
+        auto acquired = acquire(state.ownedBinding, 0, state, lease);
         Editor::DraftSnapshot draft;
+        const auto confirmed = [&](const ExternalLane &candidate) {
+            return candidate.identity && candidate.sameSelection && candidate.comparedRevisions ==
+                std::array<uint64_t, 3>{state.spatialRevision, Selection::Watch(candidate.identity).Read().revision, draft.revision};
+        };
+        const auto prepare = [&](unsigned index, bool render) {
+            auto &candidate = state.externalSiblings[index - 1];
+            auto binding = state.ownedBinding;
+            OwnedRuntime::Lease idle;
+            if (!PrepareExternalMirror(state, candidate, draft) || !candidate.mirror.Configure(binding) ||
+                acquire(binding, index, candidate, idle) != OwnedRuntime::Status::Ready) return false;
+            struct Finish {
+                OwnedRuntime::Lease &idle;
+                ~Finish() { if (idle) { OwnedRuntime::Completion tail; idle.Submit(tail); } }
+            } finish{idle};
+            auto *runtime = idle.Runtime();
+            const auto receipt = idle.Receipt();
+            if (!runtime || !receipt || (candidate.identity && candidate.identity != runtime) ||
+                (candidate.receipt && candidate.receipt != receipt)) return false;
+            candidate.identity = runtime;
+            candidate.receipt = receipt;
+            if (render) { report.laneIndex = index; status.reason = Reason::SelectionPending; }
+            if (idle.BeginFrame() != OwnedRuntime::Status::Ready) return false;
+            const auto mirror = candidate.mirror.Advance(idle, draft);
+            if (mirror != Editor::SatellitePresetStatus::Ready) {
+                if (render) report.selectionStep = "preset";
+                if (mirror == Editor::SatellitePresetStatus::Unavailable) candidate.unavailableDraft = draft.revision;
+                candidate.ResetExternalPreview();
+                return false;
+            }
+            auto &selection = candidate.soleSelection;
+            Selection::Capture(runtime, state.api, selection, false, idle.Generation(), Selection::CaptureAccess::SoleRuntime);
+            if (!Selection::HasEnabledTechniques(selection) || selection.mappingDirty || selection.boundRuntime != runtime ||
+                selection.boundGeneration != idle.Generation()) { if (render) report.selectionStep = "capture"; return false; }
+            if (!ConfirmExternalSelection(state, candidate, idle, draft)) { if (render) report.selectionStep = "parity"; return false; }
+            if (render) { activeLane = &candidate; lease = std::move(idle); report.selectionStep = "ready"; }
+            return true;
+        };
         if (multiLane && acquired == OwnedRuntime::Status::GpuPending)
         {
             report.replayableOwner = primaryCanReplay();
@@ -364,20 +452,13 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                 state.spatialRevision == Selection::Watch(state.identity).Read().revision)
             {
                 draft = state.editor.ReadSatelliteDraft();
-                for (unsigned index = 1; index < state.ownedBinding.externalLaneCount; ++index)
-                {
-                    auto &candidate = state.externalSiblings[index - 1];
-                    if (!candidate.sameSelection && candidate.identity && candidate.comparedRevisions ==
-                        std::array<uint64_t, 3>{state.spatialRevision, Selection::Watch(candidate.identity).Read().revision, draft.revision}) continue;
-                    if (!PrepareExternalMirror(state, candidate, draft)) continue;
-                    if (!primaryCanReplay()) break;
-                    auto binding = state.ownedBinding;
-                    if (!candidate.mirror.Configure(binding)) continue;
-                    if (acquire(binding, index, candidate) != OwnedRuntime::Status::Ready) continue;
-                    activeLane = &candidate;
-                    report.laneIndex = index;
-                    acquired = OwnedRuntime::Status::Ready;
-                    break;
+                for (bool ready : {true, false}) {
+                    for (unsigned index = 1; index < state.ownedBinding.externalLaneCount && primaryCanReplay(); ++index)
+                        if (confirmed(state.externalSiblings[index - 1]) == ready && prepare(index, true)) {
+                            acquired = OwnedRuntime::Status::Ready;
+                            break;
+                        }
+                    if (lease) break;
                 }
             }
         }
@@ -418,11 +499,11 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                 return false;
             }
             OwnedRuntime::TryCollect();
-            acquired = acquire(state.ownedBinding, 0, state);
+            acquired = acquire(state.ownedBinding, 0, state, lease);
         }
         if (acquired != OwnedRuntime::Status::Ready)
         {
-            noteBackpressure(acquired);
+            if (!report.laneIndex) noteBackpressure(acquired);
             return false;
         }
         auto &lane = *activeLane;
@@ -443,7 +524,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             return false;
         lane.identity = runtime;
         lane.receipt = receipt;
-        if (const auto begun = lease.BeginFrame(); begun != OwnedRuntime::Status::Ready)
+        if (const auto begun = report.laneIndex ? OwnedRuntime::Status::Ready : lease.BeginFrame(); begun != OwnedRuntime::Status::Ready)
         {
             noteBackpressure(begun);
             return false;
@@ -453,29 +534,19 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         const auto gen = lease.Generation();
         auto &selection = lane.soleSelection;
         status.reason = Reason::SelectionPending;
-        if (report.laneIndex)
-        {
-            const auto mirrorStatus = lane.mirror.Advance(lease, draft);
-            if (mirrorStatus != Editor::SatellitePresetStatus::Ready)
-            {
-                if (mirrorStatus == Editor::SatellitePresetStatus::Unavailable) lane.unavailableDraft = draft.revision;
-                lane.ResetExternalPreview();
-                return false;
-            }
-        }
-        else
+        if (!report.laneIndex)
         {
             const auto edit = state.editor.OnRender(runtime, state.api, gen);
             if (edit != Editor::RenderChange::None)
             {
-                lane.ResetExternalPreview();
+                if (edit != Editor::RenderChange::Values) lane.ResetExternalPreview();
                 lane.spatialRevision = 0;
                 Selection::InvalidateNatural(selection, false);
             }
             if (edit == Editor::RenderChange::Reloading)
                 return false;
+            Selection::Capture(runtime, state.api, selection, false, gen, Selection::CaptureAccess::SoleRuntime);
         }
-        Selection::Capture(runtime, state.api, selection, false, gen, Selection::CaptureAccess::SoleRuntime);
         if (selection.capture.reason == Selection::CaptureReason::GlobalDisabled ||
             selection.capture.reason == Selection::CaptureReason::NoEnabledTechniques)
         {
@@ -487,14 +558,15 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             selection.boundRuntime != runtime || selection.boundGeneration != gen)
             return false;
         const bool spatial = multiLane && ExternalSpatialSelection(lane);
-        if (report.laneIndex) {
-            if (!spatial || state.spatialRevision != Selection::Watch(state.identity).Read().revision) return false;
-            const std::array<uint64_t, 3> revisions{state.spatialRevision, selection.naturalRevision, draft.revision};
-            if (lane.comparedRevisions != revisions) {
-                lane.sameSelection = ExternalSelectionMatches(state.soleSelection, selection);
-                lane.comparedRevisions = revisions;
+        if (!report.laneIndex && spatial && !blocked) {
+            draft = state.editor.ReadSatelliteDraft();
+            const unsigned siblings = state.ownedBinding.externalLaneCount - 1;
+            for (unsigned attempt = 0; attempt < siblings; ++attempt) {
+                const unsigned offset = state.externalPrepCursor++ % siblings;
+                if (!confirmed(state.externalSiblings[offset])) { prepare(offset + 1, false); break; }
             }
-            if (!lane.sameSelection) return false;
+            if (!selection.valid || selection.boundRuntime != runtime || selection.boundGeneration != gen ||
+                selection.naturalRevision != Selection::Watch(runtime).Read().revision) return false;
         }
         if (blocked)
         {
@@ -656,6 +728,8 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                        EffectRequirements::Effect(uniform.effect, MxaoEffect) &&
                        uniform.count == 1 && uniform.bools && uniform.bools[0];
             });
+        if (!report.laneIndex && multiLane && std::exchange(state.primaryPreviewEnabled, preview) && !preview)
+            for (auto &sibling : state.externalSiblings) sibling.ResetExternalPreview();
         const PreviewCadence::Key previewKey{f.stream, gen, state.appliedSettings.load(std::memory_order_acquire),
                                              preview ? OwnedDepthReloadSerial(runtime) : 0};
         if (preview)
@@ -690,6 +764,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             status.reason = Reason::EffectBatchPending;
             return false;
         }
+        report.selectionStep = "record";
         const bool recorded = ExternalState::WithRestoredState(
             list,
             [](NativeList *native, void *data) {

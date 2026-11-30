@@ -685,7 +685,7 @@ void CheckZenlessExternalRing(Host &host, unsigned slots, bool realMxao)
         Wait(host.done.Get(), host.serial);
     };
     const auto write = [&](Lane &lane, const char *message, bool allowWarmup) {
-        const auto deadline = GetTickCount64() + 10000;
+        const auto deadline = GetTickCount64() + 30000;
         do
         {
             const auto [wrote, status] = record(lane);
@@ -721,6 +721,15 @@ void CheckZenlessExternalRing(Host &host, unsigned slots, bool realMxao)
     };
 
     write(lanes[0], "A produces current-frame pixels", true);
+    if (realMxao) {
+        const auto deadline = GetTickCount64() + 30000;
+        do {
+            seedColor(lanes[0]);
+            write(lanes[0], "primary keeps writing while the two private catalogs initialize", false);
+            Sleep(5);
+        } while (dx12Inits < slots && GetTickCount64() < deadline);
+        Check(dx12Inits == slots, "private runtimes start before the first contended input");
+    }
     write(lanes[1], "B produces current-frame pixels while A remains replayable", true);
     if (slots == 3)
         write(lanes[2], "C produces current-frame pixels while A and B remain replayable", true);
@@ -795,6 +804,7 @@ void CheckZenlessExternalRing(Host &host, unsigned slots, bool realMxao)
             Check(status.view && Editor::Request({Editor::Action::Set, status.view->lifetime, status.view->topology,
                 "MartysMods_MXAO.fx", name, {}, std::move(value)}), "queue a real primary editor change");
         };
+        const auto reloads = allRuntimeReloads;
         edit("SHADING_RATE", std::vector<int32_t>{1});
         seedColor(fallback);
         write(fallback, "half-rate remains available on primary", true);
@@ -814,7 +824,21 @@ void CheckZenlessExternalRing(Host &host, unsigned slots, bool realMxao)
         }
         lanes[1].zeroAmount = true;
         seedColor(lanes[1]);
-        write(lanes[1], "retired sibling renders confirmed editor revision with zero AO", true);
+        write(lanes[1], "retired sibling renders confirmed editor revision with zero AO on first use", false);
+        edit("MXAO_DEBUG_VIEW_ENABLE", std::vector<uint8_t>{1});
+        for (unsigned frame = 0; frame <= 7; ++frame) {
+            seedColor(fallback);
+            const auto [wrote, status] = record(fallback);
+            Check(status.techniques == 2 && status.depthBound && (frame == 7 ? wrote :
+                !wrote && status.reason == Reason::ExternalPreviewProbe), "debug activation requires seven executed probes");
+            execute(fallback, true);
+        }
+        edit("MXAO_SSAO_AMOUNT", std::vector<float>{1.0f});
+        seedColor(fallback);
+        const auto [wrote, preview] = record(fallback);
+        Check(wrote && preview.techniques == 2 && preview.depthBound, "editing a slider keeps qualified preview writing on the first frame");
+        execute(fallback, true);
+        Check(allRuntimeReloads == reloads, "confirmed uniform edits do not recompile any runtime");
     }
     for (unsigned index = 1; index <= slots; ++index)
     {
@@ -826,8 +850,10 @@ void CheckZenlessExternalRing(Host &host, unsigned slots, bool realMxao)
     }
     HoYoShade::RetirePhysicalOutput(31);
     Hr(host.device->GetDeviceRemovedReason());
-    if (host.info)
-        for (UINT64 index = 0; index < host.info->GetNumStoredMessages(); ++index)
+    if (host.info) {
+        host.info->ClearRetrievalFilter();
+        const auto messages = host.info->GetNumStoredMessagesAllowedByRetrievalFilter();
+        for (UINT64 index = 0; index < messages; ++index)
         {
             SIZE_T bytes = 0;
             Hr(host.info->GetMessage(index, nullptr, &bytes));
@@ -838,5 +864,6 @@ void CheckZenlessExternalRing(Host &host, unsigned slots, bool realMxao)
                 std::fprintf(stderr, "D3D12 validation: %s\n", message->pDescription);
             Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, "no D3D12 validation error during ring execution");
         }
+    }
     std::printf("PASS Zenless real-core ring slots=%u consecutive=%u checks=%u\n", slots, rounds * slots, checks);
 }

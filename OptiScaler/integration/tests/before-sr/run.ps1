@@ -9,6 +9,7 @@ param(
     [switch]$Hardware,
     [ValidateSet(0, 2, 3)][int]$ZenlessRingSlots = 0,
     [string]$RingPreset,
+    [switch]$FullRingLibrary,
     [string]$EditorConfig,
     [string]$EditorPreset,
     [string]$AssetRoot = (Split-Path $CorePath -Parent)
@@ -20,6 +21,7 @@ if ($ZenlessRingSlots -and ($Mode -notin @('single-external-preview','single-ext
     throw 'Zenless ring coverage requires external preview or MXAO with the default typed input'
 }
 if ($RingPreset -and (!$ZenlessRingSlots -or $Mode -ne 'single-external-mxao')) { throw 'A ring preset requires a real MXAO ring test' }
+if ($FullRingLibrary -and (!$ZenlessRingSlots -or $Mode -ne 'single-external-mxao')) { throw 'A full library requires a real MXAO ring test' }
 if ($Mode -eq 'external-batch') {
     if ($TypelessInput -or $ReversedDepth -or $Hardware -or $EditorConfig -or $EditorPreset) {
         throw 'External-batch mode uses an independent WARP fixture without input or editor overrides'
@@ -159,13 +161,14 @@ try {
         $stdout = Join-Path $output 'zzz-result.log'
         if ($ZenlessRingSlots) {
             $ringConfig = if ($Mode -eq 'single-external-preview') { $config.Replace('PreprocessorDefinitions=', 'PreprocessorDefinitions=F6_PREVIEW_RING_COLOR=1,') } else { $config }
+            if ($FullRingLibrary) { $ringConfig = $ringConfig.Replace("EffectSearchPaths=$effects", 'EffectSearchPaths=' + (Join-Path $AssetRoot 'reshade-shaders/Shaders/**')).Replace('SkipLoadingDisabledEffects=0','SkipLoadingDisabledEffects=1') }
             [IO.File]::WriteAllText((Join-Path $output 'ReShade.ini'), $ringConfig)
             $stderr = Join-Path $output 'zzz-result.err.log'
             $process = Start-Process -FilePath (Join-Path $output 'ZenlessZoneZero.exe') `
                 -ArgumentList ('"{0}" {1} ring-{2}' -f $output, $Mode, $ZenlessRingSlots) `
                 -WorkingDirectory $output -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
             try {
-                if (!$process.WaitForExit(60000)) {
+                if (!$process.WaitForExit($(if ($FullRingLibrary) { 180000 } else { 60000 }))) {
                     $process.Kill()
                     $process.WaitForExit()
                     throw 'Zenless ring fixture timed out (possible GPU queue cycle)'

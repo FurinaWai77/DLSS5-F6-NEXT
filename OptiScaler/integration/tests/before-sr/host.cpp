@@ -495,6 +495,7 @@ struct Host {
 };
 unsigned dx11Inits = 0, dx12Inits = 0, liveRuntimes = 0, peakRuntimes = 0, destroys = 0;
 unsigned managedReloads = 0;
+unsigned allRuntimeReloads = 0;
 api::effect_runtime* managedRuntime = nullptr;
 void RuntimeInit(api::effect_runtime* r) {
     ++liveRuntimes;
@@ -503,7 +504,7 @@ void RuntimeInit(api::effect_runtime* r) {
     if (r->get_device()->get_api() == api::device_api::d3d12) { ++dx12Inits; managedRuntime = r; }
 }
 void RuntimeDestroy(api::effect_runtime*) { --liveRuntimes; ++destroys; }
-void RuntimeReload(api::effect_runtime* r) { if (r == managedRuntime) ++managedReloads; }
+void RuntimeReload(api::effect_runtime* r) { ++allRuntimeReloads; if (r == managedRuntime) ++managedReloads; }
 Host* observedHost = nullptr;
 void Finished(api::effect_runtime* runtime,api::command_list*,api::resource_view rtv,api::resource_view) { if(observedHost) observedHost->ObserveTextures(runtime,rtv); }
 

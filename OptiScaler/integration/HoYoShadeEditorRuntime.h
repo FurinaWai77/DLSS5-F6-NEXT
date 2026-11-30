@@ -296,6 +296,7 @@ inline std::string PresetPath(api::effect_runtime* runtime)
 struct DraftSnapshot {
     const CSimpleIniA* preset = nullptr;
     uint64_t revision = 0;
+    uint64_t graphRevision = 0;
     explicit operator bool() const noexcept { return preset && revision; }
 };
 
@@ -411,7 +412,7 @@ public:
             Workspace lane;
             lane.draft = CopyIni(*latest.preset);
             if (!lane.draft || !ReadIni(settings, source.config) || !lane.Materialize(settings, true)) return {};
-            return FromWorkspace(std::move(lane), latest.revision, true);
+            return FromWorkspace(std::move(lane), latest.graphRevision, true);
         } catch (...) { return {}; }
     }
 
@@ -443,7 +444,7 @@ public:
             entry = receipt;
             PrivateGraphics::Scope privateGraphics;
             Detail::SatelliteRuntime runtime{lease};
-            return preset.Advance(runtime, latest);
+            return preset.Advance(runtime, {latest.preset, latest.graphRevision});
         } catch (...) { return SatellitePresetStatus::Unavailable; }
     }
 };
@@ -575,7 +576,7 @@ inline bool ReadUniform(api::effect_runtime* runtime, api::effect_uniform_variab
     return call.Current();
 }
 
-enum class RenderChange { None, Edited, Reloading };
+enum class RenderChange { None, Edited, Values, Reloading };
 
 class Controller {
     std::mutex mailbox;
@@ -586,7 +587,7 @@ class Controller {
     std::optional<bool> deferredSave, savedSourceValues;
     bool presetDirty = false;
     std::atomic<uint64_t> interestedUntil{0};
-    uint64_t nextRead = 0, reflectedTopology = 0, activeLifetime = 0, editSlot = 0, draftRevision = 1;
+    uint64_t nextRead = 0, reflectedTopology = 0, activeLifetime = 0, editSlot = 0, draftRevision = 1, graphRevision = 1;
     std::string effect;
     std::vector<Definition> sourceDefinitions;
     struct PresetConfirmation {
@@ -606,6 +607,7 @@ class Controller {
     };
     std::optional<Confirmation> confirmation;
     bool draftChanged = false;
+    std::vector<std::pair<std::string, std::string>> editedUniforms;
     static constexpr const char* Launchpad = "MartysMods_LAUNCHPAD.fx";
     static constexpr const char* MxaoEffect = "MartysMods_MXAO.fx";
 
@@ -617,9 +619,16 @@ class Controller {
 public:
     Workspace workspace; // published once by the managed core connection worker
 
+    bool HasValueEdit(const Selection::Uniform& uniform) const noexcept
+    {
+        return std::any_of(editedUniforms.begin(), editedUniforms.end(), [&](const auto& key) {
+            return key.first == uniform.effect && key.second == uniform.name;
+        });
+    }
+
     DraftSnapshot ReadSatelliteDraft() const noexcept
     {
-        return confirmation || !workspace.files || !workspace.draft ? DraftSnapshot{} : DraftSnapshot{workspace.draft.get(), draftRevision};
+        return confirmation || !workspace.files || !workspace.draft ? DraftSnapshot{} : DraftSnapshot{workspace.draft.get(), draftRevision, graphRevision};
     }
 
     Status Read(bool managed, bool available, bool sourceValues) noexcept
@@ -777,6 +786,7 @@ public:
             }
             nextRead = now + 450;
             if (confirmation) return RenderChange::Reloading;
+            if (edited && edit && (edit->action == Action::Set || edit->action == Action::Reset)) return RenderChange::Values;
             if (edited) return RenderChange::Edited;
             return RenderChange::None;
         } catch (...) {
@@ -792,9 +802,10 @@ public:
         }
     }
 private:
-    void NoteDraftEdit() noexcept
+    void NoteDraftEdit(bool graphChanged = true) noexcept
     {
         if (draftRevision) ++draftRevision;
+        if (graphChanged) { graphRevision = draftRevision; editedUniforms.clear(); }
     }
 
     static bool MxaoEnabled(const std::vector<Technique>& techniques)
@@ -1109,7 +1120,9 @@ private:
             if (!updated.Current()) return Result::Stale;
             draftChanged = true;
             if (!StoreUniform(*workspace.draft, edit.effect, current)) return Result::IoError;
-            NoteDraftEdit();
+            const auto key = std::make_pair(edit.effect, edit.name);
+            if (std::find(editedUniforms.begin(), editedUniforms.end(), key) == editedUniforms.end()) editedUniforms.push_back(key);
+            NoteDraftEdit(false);
             return Result::Applied;
         }
         }
