@@ -7,6 +7,7 @@
 #include <functional>
 #include <cstdio>
 #include <cstdlib>
+#include "../../../inputs/Dx11FeatureSource.h"
 using Microsoft::WRL::ComPtr;
 #define LOG_INFO(...) ((void)0)
 enum class Upscaler {DLSS_on12,FSR22};
@@ -44,6 +45,14 @@ int main(){
     ComPtr<ID3D11Device> device,other;ComPtr<ID3D11DeviceContext> context,otherContext;
     Check(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context)),"source WARP");
     Check(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&other,nullptr,&otherContext)),"other WARP");
+    Dx11FeatureSource scene{device}, secondary{other};
+    Check(scene.OwnsContext(context.Get()) && !scene.OwnsContext(otherContext.Get()), "scene rebuild uses its creation device");
+    Check(secondary.OwnsContext(otherContext.Get()) && !secondary.OwnsContext(context.Get()), "secondary device isolated");
+    Check(scene.SkipEvaluation(2) && secondary.SkipEvaluation(2), "each handle begins its own warmup");
+    secondary.evaluationsSinceInit = 0;
+    Check(!scene.SkipEvaluation(2) && secondary.SkipEvaluation(2), "secondary rebuild cannot skip scene output");
+    scene.evaluationsSinceInit = INT_MAX;
+    Check(!scene.SkipEvaluation(INT_MAX) && scene.evaluationsSinceInit == INT_MAX, "long-running counter saturates");
     Dx11wDx12SC early(device.Get()),unrelated(other.Get()),notOwner(device.Get(),false);
     Check(!early.StarRailF5DsTransport(),"wrapper before any feature has no committed backend");
     IFeature_Dx11 dlss(Upscaler::DLSS_on12);

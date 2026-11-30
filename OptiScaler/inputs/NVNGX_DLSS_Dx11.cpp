@@ -13,6 +13,7 @@
 #include <upscalers/FeatureTransition.h>
 
 #include "NVNGX_DLSS.h"
+#include "Dx11FeatureSource.h"
 #include "NVNGX_Parameter.h"
 #include "proxies/NVNGX_Proxy.h"
 
@@ -31,8 +32,11 @@
 
 static ID3D11Device* D3D11Device = nullptr;
 static ID3D11Device* taaAttachedDevice = nullptr; // nonowning; the TAA session retains the actual device
-static ankerl::unordered_dense::map<unsigned int, ContextData<IFeature_Dx11>> Dx11Contexts;
-static int evalCounter = 0;
+struct Dx11FeatureContext : Dx11FeatureSource, ContextData<IFeature_Dx11>
+{
+    bool reportedCurrentOutput = false;
+};
+static ankerl::unordered_dense::map<unsigned int, Dx11FeatureContext> Dx11Contexts;
 static bool shutdown = false;
 static bool _skipInit = false;
 static wchar_t const** paths;
@@ -613,6 +617,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_CreateFeature(ID3D11DeviceContext
                                              true))
         {
             LOG_ERROR("Can't create {} feature", UpscalerDisplayName(upscalerChoice));
+            Dx11Contexts.erase(handleId);
             return NVSDK_NGX_Result_Fail;
         }
     }
@@ -626,33 +631,31 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_CreateFeature(ID3D11DeviceContext
                                              true))
         {
             LOG_ERROR("Can't create DLSSD feature");
+            Dx11Contexts.erase(handleId);
             return NVSDK_NGX_Result_Fail;
         }
+    }
+
+    auto& createdContext = Dx11Contexts.at(handleId);
+    InDevCtx->GetDevice(&createdContext.sourceDevice);
+    if (!createdContext.sourceDevice)
+    {
+        LOG_ERROR("Can't get Dx11Device from InDevCtx!");
+        Dx11Contexts.erase(handleId);
+        return NVSDK_NGX_Result_Fail;
     }
 
     // Register every successfully created handle immediately. A later menu Apply
     // must reach handles that have not issued their first Evaluate yet.
     State::Instance().changeBackend[handleId] = false;
     State::Instance().api = DX11;
-    auto deviceContext = Dx11Contexts[handleId].feature.get();
+    auto deviceContext = createdContext.feature.get();
     *OutHandle = deviceContext->Handle();
-
-    // Always get device from context to avoid issues with Dx11 w/Dx12
-    LOG_DEBUG("Get Dx11Device from InDevCtx!");
-    InDevCtx->GetDevice(&D3D11Device);
-    evalCounter = 0;
-
-    if (!D3D11Device)
-    {
-        LOG_ERROR("Can't get Dx11Device from InDevCtx!");
-        return NVSDK_NGX_Result_Fail;
-    }
-
-    D3D11Device->Release();
 
     State::Instance().autoExposure.reset();
 
-    if (deviceContext->ModuleLoaded() && FeatureProvider_Dx11::InitializeFeature(deviceContext,D3D11Device,InDevCtx,InParameters))
+    if (deviceContext->ModuleLoaded() && FeatureProvider_Dx11::InitializeFeature(
+            deviceContext, createdContext.sourceDevice.Get(), InDevCtx, InParameters))
     {
         State::Instance().currentFeature = deviceContext;
 
@@ -852,33 +855,43 @@ static NVSDK_NGX_Result EvaluateDx11(ID3D11DeviceContext* InDevCtx,
 
     GuideDiagnostics::EvaluationScope evaluateObservation(FrameTrace::Api::D3D11, handleId,
         reinterpret_cast<uint64_t>(InDevCtx));
-    evalCounter++;
-    if (Config::Instance()->SkipFirstFrames.has_value() && evalCounter < Config::Instance()->SkipFirstFrames.value())
+    auto existingContext = Dx11Contexts.find(handleId);
+    if (existingContext == Dx11Contexts.end())
     {
-
         evaluateObservation.Result(NVSDK_NGX_Result_Success);
         return noOutput(NVSDK_NGX_Result_Success);
     }
+    auto* activeContext = &existingContext->second;
 
     if (InCallback)
         LOG_INFO("callback exist");
 
     IFeature_Dx11* deviceContext = nullptr;
-    auto activeContext = &Dx11Contexts[handleId];
 
     if (state.changeBackend[handleId])
     {
-        auto successfulPhase = FeatureProvider_Dx11::ChangeFeature(D3D11Device, InDevCtx, handleId,
+        if (!activeContext->OwnsContext(InDevCtx))
+        {
+            evaluateObservation.Result(NVSDK_NGX_Result_Success);
+            return noOutput(NVSDK_NGX_Result_Success);
+        }
+        auto successfulPhase = FeatureProvider_Dx11::ChangeFeature(activeContext->sourceDevice.Get(), InDevCtx, handleId,
                                                                    InParameters, activeContext,
                                                                    true);
-
-        evalCounter = 0;
 
         if (activeContext->changeBackendCounter != 0 || !successfulPhase)
         {
             evaluateObservation.Result(NVSDK_NGX_Result_Success);
             return noOutput(NVSDK_NGX_Result_Success);
         }
+        activeContext->evaluationsSinceInit = 0;
+        activeContext->reportedCurrentOutput = false;
+    }
+
+    if (activeContext->SkipEvaluation(Config::Instance()->SkipFirstFrames.value_or(0)))
+    {
+        evaluateObservation.Result(NVSDK_NGX_Result_Success);
+        return noOutput(NVSDK_NGX_Result_Success);
     }
 
     if (activeContext->feature == nullptr) // prevent source api name flicker when dlssg is active
@@ -925,7 +938,17 @@ static NVSDK_NGX_Result EvaluateDx11(ID3D11DeviceContext* InDevCtx,
         receipt->provider_frame = static_cast<uint64_t>(deviceContext->FrameCount());
         if (upscaleResult && orderedOutput &&
             reinterpret_cast<uintptr_t>(orderedOutput) == receipt->output)
+        {
             receipt->status = neo::ngx::F6OutputStatus::current_output_ordered;
+            if (!activeContext->reportedCurrentOutput)
+            {
+                LOG_INFO("DX11 first current output: handle={} backend={} render={}x{} display={}x{} request={}",
+                    handleId, UpscalerDisplayName(deviceContext->GetUpscalerType()), deviceContext->RenderWidth(),
+                    deviceContext->RenderHeight(), deviceContext->DisplayWidth(), deviceContext->DisplayHeight(),
+                    receipt->request_id);
+                activeContext->reportedCurrentOutput = true;
+            }
+        }
     }
 
 
@@ -943,7 +966,7 @@ static NVSDK_NGX_Result EvaluateDx11(ID3D11DeviceContext* InDevCtx,
             auto cq = WithDx12::GetD3D12CommandQueue();
             auto device = WithDx12::GetD3D12Device();
 
-            UpscalerInputsDx11wDx12::Init(D3D11Device, InDevCtx, device, cq);
+            UpscalerInputsDx11wDx12::Init(activeContext->sourceDevice.Get(), InDevCtx, device, cq);
 
             UpscalerInputsDx11wDx12::UpscaleStart(InParameters, deviceContext);
             UpscalerInputsDx11wDx12::UpscaleEnd(InParameters, deviceContext);
