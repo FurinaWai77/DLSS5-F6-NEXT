@@ -1223,15 +1223,30 @@ int main(int argc, char** argv) {
                 aliasOwner.Attach(alias);
                 ID3D12CommandList *batch[]{alias, abandoned.Get()};
                 auto reserved = monitor.Begin(host.queue.Get(), 2, batch);
-                Check(reserved == lost && !alias->identityQueries,"native batch match avoids querying preceding wrappers");
+                Check(reserved == lost,"unrelated wrapper before native target does not hide the recorded list");
                 Check(lost->State() == Progress::Lost,"missing preparation quarantines submission");
                 monitor.Reset(abandoned.Get());
                 bool sealed = true;
                 Check(lost->State(&sealed) == Progress::Lost && !sealed,"reset does not seal an in-flight reservation");
                 Check(!monitor.Arm(unused),"lost reservation blocks replacement");
                 reserved->Submitted(nullptr);
-                Check(!monitor.Begin(host.queue.Get(), 1, batch) && !alias->identityQueries,"sealed lost monitor bypasses wrapper QI");
+                const auto priorQueries = alias->identityQueries;
+                Check(!monitor.Begin(host.queue.Get(), 1, batch) && alias->identityQueries == priorQueries,"sealed lost monitor bypasses wrapper QI");
                 Check(!monitor.Arm(unused) && lost->State() == Progress::Lost,"lost generation is never collectible or replaceable");
+
+                const auto checkTimingIdentity = [&](ID3D12GraphicsCommandList* wrapped, bool unique) {
+                    auto use = std::make_shared<Recording>(abandoned.Get());
+                    use->Prepared(host.done.Get(), host.serial);
+                    ComPtr<ID3D12CommandList> wrappedList;
+                    wrappedList.Attach(new ListAlias(wrapped));
+                    ID3D12CommandList* observed[]{wrappedList.Get(), abandoned.Get()};
+                    Check(use->Begin(host.queue.Get(), 2, observed), "batch contains the native target");
+                    use->Submitted(host.queue.Get());
+                    Check((use->TimingQueue(false).Get() == host.queue.Get()) == unique,
+                          "only a unique native recording identifies an unambiguous timing queue");
+                };
+                checkTimingIdentity(host.list.Get(), true);
+                checkTimingIdentity(abandoned.Get(), false);
             }
             abandoned.Reset();
             Check(unused->Complete() && !unused->Executed(),"native list destruction closes an unsubmitted generation");
@@ -1251,7 +1266,7 @@ int main(int argc, char** argv) {
                 Check(HoYoShade::OwnedRuntime::AcquireForRender(stale,core,apiBridge,rejected)==HoYoShade::OwnedRuntime::Status::StaleGeneration && !rejected,
                     "delayed or unannounced generation cannot acquire a recycled owner");
             }
-            if(host.info) for(UINT64 i=0;i<host.info->GetNumStoredMessages();++i) {
+            if(host.info) for(UINT64 i=0;i<host.info->GetNumStoredMessagesAllowedByRetrievalFilter();++i) {
                 SIZE_T size=0; Hr(host.info->GetMessage(i,nullptr,&size)); std::vector<unsigned char> storage(size);
                 auto* m=reinterpret_cast<D3D12_MESSAGE*>(storage.data()); Hr(host.info->GetMessage(i,m,&size));
                 if(m->Severity<=D3D12_MESSAGE_SEVERITY_ERROR) std::fprintf(stderr,"D3D12 %s\n",m->pDescription);
