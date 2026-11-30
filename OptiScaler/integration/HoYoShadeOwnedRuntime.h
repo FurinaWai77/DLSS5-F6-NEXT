@@ -327,6 +327,9 @@ void PublishBinding(uint64_t owner, uint64_t generation) noexcept;
 // Stop new calls immediately; an existing active lease may finish/submit safely.
 // generation==0 retires every generation of owner, owner==0 retires the pool.
 void Retire(uint64_t owner = 0, uint64_t generation = 0) noexcept;
+// Wait up to timeoutMs only when the matching live entry has submitted-but-unfinished
+// external command-list GPU work. Never waits on unsubmitted lists.
+bool WaitForExternalGpuIdle(const Binding& binding, DWORD timeoutMs) noexcept;
 struct Collection
 {
     unsigned destroyed = 0, pending = 0, active = 0, quarantined = 0, wrongThread = 0, resourceOwners = 0;

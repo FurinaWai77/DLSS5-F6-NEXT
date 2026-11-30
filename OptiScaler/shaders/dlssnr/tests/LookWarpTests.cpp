@@ -1744,6 +1744,27 @@ int main(int argc, char** argv)
             CurrentSourceResolve(current, checks);
             HdrRangeIdentity(current, checks);
             FinishedPictureReducedResolve(current, checks);
+            {
+                const UINT nativeW = 2560, nativeH = 1600;
+                const float workScale = 0.69f;
+                const UINT mvW = 1280, mvH = 800;
+                DlssNr::Spatial::Settings s;
+                s.enabled = true;
+                s.centerX = s.centerY = 70.0f;
+                s.workX = s.workY = 80.0f;
+                const auto lowResLayout = DlssNr::Spatial::Build(s, nativeW, nativeH, workScale);
+                const auto lowResRegions = DlssNr::ResolveGuideRegions({mvW, mvH}, {mvW, mvH}, {mvW, mvH}, {nativeW, nativeH}, true, 0, 0, 0, 0);
+                const float gameMvScaleX = -1280.0f, gameMvScaleY = -800.0f;
+                const float spatialMvX = gameMvScaleX * (static_cast<float>(lowResLayout.nativeW) / static_cast<float>(lowResRegions.motion.width));
+                const float spatialMvY = gameMvScaleY * (static_cast<float>(lowResLayout.nativeH) / static_cast<float>(lowResRegions.motion.height));
+                const auto lowResConstants = DlssNr::Spatial::MakeConstants(lowResLayout, 101, lowResRegions, spatialMvX, spatialMvY);
+                const auto highResRegions = DlssNr::ResolveGuideRegions({nativeW, nativeH}, {nativeW, nativeH}, {nativeW, nativeH}, {nativeW, nativeH}, false, 0, 0, 0, 0);
+                const auto highResConstants = DlssNr::Spatial::MakeConstants(lowResLayout, 101, highResRegions, -2560.0f, -1600.0f);
+                checks.Expect(std::abs(lowResConstants.motionScale[0] - highResConstants.motionScale[0]) < 1e-3f &&
+                              std::abs(lowResConstants.motionScale[1] - highResConstants.motionScale[1]) < 1e-3f &&
+                              std::abs(lowResConstants.motionScale[0] + 2560.0f) < 1e-3f,
+                              "MVLowRes spatial guide packing scales render-subrect vectors to exact native pixels");
+            }
             if (argc > 1)
             {
                 Fixture baseline(ReadSource(argv[1]));

@@ -22,6 +22,7 @@ class Recording final
         UINT64 value = 0;
     };
     std::array<Tail, 4> tails_{};
+    std::array<std::shared_ptr<void>, 4> keepAlives_{};
     mutable std::mutex mutex_;
     // Serialize only submissions containing this executable generation. Different
     // direct queues can legally replay it and must order its shared FX scratch.
@@ -161,6 +162,91 @@ class Recording final
         }
         return tail.queue;
     }
+    bool KeepAlive(const std::shared_ptr<void> &owner) noexcept
+    {
+        if (!owner) return false;
+        try
+        {
+            std::lock_guard lock(mutex_);
+            for (auto &slot : keepAlives_)
+                if (!slot)
+                {
+                    slot = owner;
+                    return true;
+                }
+            return false;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+    Progress GpuState() const noexcept
+    {
+        std::lock_guard lock(mutex_);
+        if (lost_) return Progress::Lost;
+        if (submitting_) return Progress::Pending;
+        if (!closed_.load(std::memory_order_relaxed) && !tails_.front().queue)
+            return Progress::Pending;
+        if (prepared_)
+        {
+            const auto done = prepared_->GetCompletedValue();
+            if (done == UINT64_MAX) return Progress::Lost;
+            if (done < preparedValue_) return Progress::Pending;
+        }
+        for (const auto &tail : tails_)
+            if (tail.queue)
+            {
+                const auto done = tail.fence ? tail.fence->GetCompletedValue() : UINT64_MAX;
+                if (done == UINT64_MAX) return Progress::Lost;
+                if (done < tail.value) return Progress::Pending;
+            }
+        return Progress::Complete;
+    }
+    bool GpuIdle() const noexcept { return GpuState() == Progress::Complete; }
+    bool WaitForGpuIdle(DWORD timeoutMs) noexcept
+    {
+        struct WaitTarget { Fence fence; UINT64 value = 0; };
+        std::array<WaitTarget, 5> pending{};
+        size_t count = 0;
+        {
+            std::lock_guard lock(mutex_);
+            if (lost_ || submitting_ || !tails_.front().queue)
+                return false;
+            if (prepared_)
+            {
+                const auto done = prepared_->GetCompletedValue();
+                if (done == UINT64_MAX) return false;
+                if (done < preparedValue_) pending[count++] = {prepared_, preparedValue_};
+            }
+            for (const auto &tail : tails_)
+                if (tail.queue)
+                {
+                    const auto done = tail.fence ? tail.fence->GetCompletedValue() : UINT64_MAX;
+                    if (done == UINT64_MAX) return false;
+                    if (done < tail.value && count < pending.size()) pending[count++] = {tail.fence, tail.value};
+                }
+        }
+        if (!count) return true;
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) return false;
+        const auto start = GetTickCount64();
+        bool ok = true;
+        for (size_t i = 0; i < count; ++i)
+        {
+            const auto elapsed = GetTickCount64() - start;
+            const DWORD remain = elapsed >= timeoutMs ? 0 : static_cast<DWORD>(timeoutMs - elapsed);
+            ResetEvent(ev);
+            if (FAILED(pending[i].fence->SetEventOnCompletion(pending[i].value, ev)) ||
+                WaitForSingleObject(ev, remain) != WAIT_OBJECT_0)
+            {
+                ok = false;
+                break;
+            }
+        }
+        CloseHandle(ev);
+        return ok && GpuIdle();
+    }
     Progress State(bool *noMoreSubmissions = nullptr) const noexcept
     {
         std::lock_guard lock(mutex_);
@@ -184,21 +270,32 @@ class Recording final
 using Use = std::shared_ptr<Recording>;
 class Monitor final
 {
+    static constexpr size_t Capacity = 8;
     std::mutex mutex_;
-    Use active_;
+    std::array<Use, Capacity> active_{};
     std::atomic<bool> watching_{};
     bool poisoned_ = false;
 
     void Refresh()
     {
-        if (!active_ || !active_->Closed()) return;
-        bool sealed = false;
-        const auto progress = active_->State(&sealed);
-        if (!sealed) return;
-        watching_.store(false, std::memory_order_release);
-        if (progress == Progress::Pending) return;
-        poisoned_ = progress == Progress::Lost;
-        active_.reset();
+        bool any = false;
+        for (auto &slot : active_)
+        {
+            if (!slot) continue;
+            if (slot->Closed())
+            {
+                bool sealed = false;
+                const auto progress = slot->State(&sealed);
+                if (sealed && progress != Progress::Pending)
+                {
+                    poisoned_ |= progress == Progress::Lost;
+                    slot.reset();
+                    continue;
+                }
+            }
+            any = true;
+        }
+        watching_.store(any, std::memory_order_release);
     }
 
   public:
@@ -206,9 +303,22 @@ class Monitor final
     {
         std::lock_guard lock(mutex_);
         Refresh();
-        if (poisoned_ || active_ || !use)
+        if (poisoned_ || !use)
             return false;
-        active_ = use;
+        Use *empty = nullptr;
+        for (auto &slot : active_)
+        {
+            if (!slot)
+            {
+                if (!empty) empty = &slot;
+                continue;
+            }
+            if (slot->GpuState() != Progress::Complete)
+                return false;
+        }
+        if (!empty)
+            return false;
+        *empty = use;
         watching_.store(true, std::memory_order_release);
         return true;
     }
@@ -216,22 +326,27 @@ class Monitor final
     {
         if (!watching_.load(std::memory_order_acquire))
             return {};
-        Use use;
+        std::array<Use, Capacity> snapshot{};
+        size_t n = 0;
         {
             std::lock_guard lock(mutex_);
             Refresh();
             if (!watching_.load(std::memory_order_relaxed)) return {};
-            use = active_;
+            for (const auto &slot : active_)
+                if (slot) snapshot[n++] = slot;
         }
-        return use->Begin(queue, count, lists) ? use : Use{};
+        for (size_t i = 0; i < n; ++i)
+            if (snapshot[i]->Begin(queue, count, lists))
+                return snapshot[i];
+        return {};
     }
     void Reset(ID3D12CommandList *list)
     {
         if (!watching_.load(std::memory_order_acquire))
             return;
         std::lock_guard lock(mutex_);
-        if (active_)
-            active_->Reset(list);
+        for (auto &slot : active_)
+            if (slot) slot->Reset(list);
         Refresh();
     }
 };

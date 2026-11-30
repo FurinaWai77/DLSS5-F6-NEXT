@@ -283,6 +283,60 @@ void CheckExternalPreview(Host &host, bool zenless)
         Sleep(5);
     }
     Check(replacementWrites == 2, "disable and retirement do not keep a diagnostic owner on the old runtime");
+    {
+        ComPtr<ID3D12CommandAllocator> ringAlloc;
+        ComPtr<ID3D12GraphicsCommandList> ringList;
+        Hr(host.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ringAlloc)));
+        Hr(host.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ringAlloc.Get(), nullptr,
+                                          IID_PPV_ARGS(&ringList)));
+        Hr(ringList->Close());
+        (void)State::Blocked(ringList.Get()); // enroll list before first Reset, matching HookLateNrQueue
+
+        host.Upload(true, true);
+        auto *ringDepth = host.depth[0].Get();
+        Downstream::Transition(host.list.Get(), host.color.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Downstream::Transition(host.list.Get(), ringDepth, D3D12_RESOURCE_STATE_COPY_DEST,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const HoYoShade::ExternalSrInput ringInput1{host.color.Get(), ringDepth, 0, 0, 0, 0, Width, Height, true, false, 20};
+        const bool wroteRing1 = HoYoShade::RecordExternalBeforeSr(host.list.Get(), ringInput1);
+        const auto ringStatus1 = HoYoShade::ReadStatus().latest;
+        host.Submit(); // Submitted & GPU-complete, but host.list is NOT Reset() yet!
+        Check(wroteRing1 && ringStatus1.techniques == 1, "first ring list records and submits external effects");
+
+        Hr(ringAlloc->Reset());
+        Hr(ringList->Reset(ringAlloc.Get(), nullptr));
+        State::ResetNative(ringList.Get(), nullptr);
+        Downstream::Transition(ringList.Get(), host.color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               D3D12_RESOURCE_STATE_COMMON);
+        Downstream::Transition(ringList.Get(), host.color.Get(), D3D12_RESOURCE_STATE_COMMON,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Downstream::Transition(ringList.Get(), ringDepth, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               D3D12_RESOURCE_STATE_COMMON);
+        Downstream::Transition(ringList.Get(), ringDepth, D3D12_RESOURCE_STATE_COMMON,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const bool wroteRing2 = HoYoShade::RecordExternalBeforeSr(ringList.Get(), ringInput1);
+        const auto ringStatus2 = HoYoShade::ReadStatus().latest;
+        Hr(ringList->Close());
+        ID3D12CommandList *ringLists[] = {ringList.Get()};
+        host.queue->ExecuteCommandLists(1, ringLists);
+        Hr(host.queue->Signal(host.done.Get(), ++host.serial));
+        Wait(host.done.Get(), host.serial);
+        if (!wroteRing2 || ringStatus2.techniques != 1)
+            std::printf("ring2 wrote=%d reason=%s tech=%llu depth=%d blocked=%d\n",
+                        wroteRing2, HoYoShade::Text(ringStatus2.reason), ringStatus2.techniques,
+                        ringStatus2.depthBound,
+                        HoYoShade::ExternalState::Blocked(ringList.Get()) ? 1 : 0);
+        Check(wroteRing2 && ringStatus2.techniques == 1,
+              "second command list records immediately after GPU completion without waiting for prior list Reset");
+
+        host.Begin();
+        Hr(host.list->Close());
+        Hr(ringAlloc->Reset());
+        Hr(ringList->Reset(ringAlloc.Get(), nullptr));
+        State::ResetNative(ringList.Get(), nullptr);
+        Hr(ringList->Close());
+    }
     std::printf("PASS real-core preview zenless=%d alternating_pending=%u recovery_scratch=%u writes=%u checks=%u\n",
                 zenless, alternating, probes, writes, checks);
 }

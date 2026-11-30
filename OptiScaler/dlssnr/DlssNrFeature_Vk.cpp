@@ -1053,11 +1053,12 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
         outputWidth = declaredWidth;
         outputHeight = declaredHeight;
     }
+    const bool motionLowRes = (createFlags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
     const auto guides = ResolveGuideRegions(
         { depth->Resource.ImageViewInfo.Width, depth->Resource.ImageViewInfo.Height },
         { motion->Resource.ImageViewInfo.Width, motion->Resource.ImageViewInfo.Height },
         { renderWidth, renderHeight }, { outputWidth, outputHeight },
-        (createFlags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0, depthX, depthY, motionX, motionY);
+        motionLowRes, depthX, depthY, motionX, motionY);
     if (!guides.depth.valid() || !guides.motion.valid())
         return;
     const auto guideWidth = guides.depth.width, guideHeight = guides.depth.height;
@@ -2099,11 +2100,17 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
                                                          {}, {} };
         const DlssNrSpatial_Vk::Read guideReads[3] = { {}, depthRead, motionRead };
 
+        const float spatialMvX = (motionLowRes && guides.motion.width > 0)
+            ? gameMvX * (static_cast<float>(spatialLayout.nativeW) / static_cast<float>(guides.motion.width))
+            : gameMvX;
+        const float spatialMvY = (motionLowRes && guides.motion.height > 0)
+            ? gameMvY * (static_cast<float>(spatialLayout.nativeH) / static_cast<float>(guides.motion.height))
+            : gameMvY;
         const bool packed =
             depthRead.view != VK_NULL_HANDLE &&
             EdgeCompressionVk::pass->Dispatch(cmdBuffer, MakeConstants(spatialLayout, 100, guides, 1.0f, 1.0f),
                                               colourReads, EdgeCompressionVk::color.view, VK_NULL_HANDLE) &&
-            EdgeCompressionVk::pass->Dispatch(cmdBuffer, MakeConstants(spatialLayout, 101, guides, gameMvX, gameMvY),
+            EdgeCompressionVk::pass->Dispatch(cmdBuffer, MakeConstants(spatialLayout, 101, guides, spatialMvX, spatialMvY),
                                               guideReads, EdgeCompressionVk::depth.view, EdgeCompressionVk::motion.view);
 
         if (!packed)
@@ -2123,9 +2130,11 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     }
     else
     {
-        // Match D3D12: preserve the game's vector encoding, then adjust only for the NR working scale.
-        mvX *= (float) workWidth / width;
-        mvY *= (float) workHeight / height;
+        // Match D3D12: under MVLowRes, raw * gameMv encodes motionWidth x motionHeight render pixels.
+        const float denomX = (motionLowRes && guides.motion.width > 0) ? static_cast<float>(guides.motion.width) : static_cast<float>(width);
+        const float denomY = (motionLowRes && guides.motion.height > 0) ? static_cast<float>(guides.motion.height) : static_cast<float>(height);
+        mvX *= static_cast<float>(workWidth) / denomX;
+        mvY *= static_cast<float>(workHeight) / denomY;
     }
 
     OwnedImage* answer = &g_vk.output;

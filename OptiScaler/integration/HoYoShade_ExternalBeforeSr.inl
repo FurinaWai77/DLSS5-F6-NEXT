@@ -127,7 +127,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             return false;
 #endif
         auto &state = Get();
-        std::lock_guard lock(state.executionMutex);
+        std::unique_lock lock(state.executionMutex);
         if (stageActive || inCallback || ownedOperation)
             return false;
         PrivateGraphics::Scope privateGraphics;
@@ -213,7 +213,23 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         };
         OwnedRuntime::Lease lease;
         OwnedRuntime::TryCollect();
-        const auto acquired = OwnedRuntime::AcquireForRender(state.ownedBinding, state.coreModule, state.api, lease);
+        auto acquired = OwnedRuntime::AcquireForRender(state.ownedBinding, state.coreModule, state.api, lease);
+        if (acquired == OwnedRuntime::Status::GpuPending)
+        {
+            const auto bindingCopy = state.ownedBinding;
+            const auto waitStart = std::chrono::steady_clock::now();
+            lock.unlock();
+            const bool waited = OwnedRuntime::WaitForExternalGpuIdle(bindingCopy, 16);
+            const auto waitMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - waitStart).count();
+            if (waited)
+                PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::BeforeSrWait, waitMs);
+            lock.lock();
+            if (!state.accepted.load(std::memory_order_acquire) || !Selected(Stage::BeforeSr))
+                return false;
+            OwnedRuntime::TryCollect();
+            acquired = OwnedRuntime::AcquireForRender(state.ownedBinding, state.coreModule, state.api, lease);
+        }
         if (acquired != OwnedRuntime::Status::Ready)
         {
             noteBackpressure(acquired);
@@ -355,8 +371,6 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         inputs->color = f.color;
         if (depth)
             inputs->depth = f.depth;
-        if (!lease.KeepAlive(state.scratch) || !lease.KeepAlive(inputs))
-            return false;
         const EffectPreparation::Key key{gen,
                                          f.stream,
                                          state.ownedBinding.generation,
@@ -365,7 +379,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                                          needs.normalsMode};
         const bool warmup =
             needs.launchpadNormals && !(state.externalWarmup == key && state.externalWarmupUse &&
-                                        state.externalWarmupUse->Complete() && state.externalWarmupUse->Executed());
+                                        state.externalWarmupUse->GpuIdle() && state.externalWarmupUse->Executed());
         ExternalEffects effects{f, list, runtime, target, selection, gen, transform, *colorState,
                                 depthState.value_or(D3D12_RESOURCE_STATE_COMMON), depth, warmup};
         const bool preview = ExternalIdentity::IsZenlessProcess() &&
@@ -381,7 +395,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         if (preview)
         {
             const auto prior = std::move(state.externalPreviewProbe);
-            if (prior && state.externalProbeKey == previewKey && prior->Complete() && prior->Executed())
+            if (prior && state.externalProbeKey == previewKey && prior->GpuIdle() && prior->Executed())
                 state.externalPreviewCadence.Recorded(previewKey);
             effects.previewProbe = state.externalPreviewCadence.ProbeOnly(previewKey);
         }
@@ -400,8 +414,10 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             CoreApi &api;
             OwnedRuntime::Lease &lease;
             ExternalEffects &effects;
+            std::shared_ptr<OwnedRuntime::Resource> scratch;
+            std::shared_ptr<ExternalInputs> inputs;
             ExternalBatch::Use use;
-        } call{state.api, lease, effects};
+        } call{state.api, lease, effects, state.scratch, inputs};
         const bool recorded = ExternalState::WithRestoredState(
             list,
             [](NativeList *native, void *data) {
@@ -409,6 +425,11 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                 c.use = c.lease.BeginExternal(native);
                 if (!c.use)
                     return false;
+                if (!c.use->KeepAlive(c.scratch) || !c.use->KeepAlive(c.inputs))
+                {
+                    c.use->Quarantine();
+                    return false;
+                }
                 try
                 {
                     return c.api.recordExternalList(c.effects.runtime, native, ExternalEffects::Record, &c.effects);
