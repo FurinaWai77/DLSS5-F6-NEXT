@@ -700,6 +700,7 @@
     <ClInclude Include="menu\MiPreviewCache.h" />
     <ClInclude Include="menu\MiRocketCards.h" />
     <ClInclude Include="menu\F6Motion.h" />
+    <ClInclude Include="menu\NextgenSection.h" />
     <ClInclude Include="menu\NextgenUi.h" />
     <ClInclude Include="menu\MenuInputPolicy.h" />
     <ClInclude Include="menu\menu_dx11.h" />

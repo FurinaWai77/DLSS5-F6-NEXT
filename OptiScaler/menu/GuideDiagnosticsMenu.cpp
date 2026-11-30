@@ -451,6 +451,7 @@ void RenderHistoryWindow(Config* config) {
     const bool visible=MenuText::Begin("NR 每帧细节保留调试###NrHistoryPerFrame",&historyWindowOpen);
     if(!visible||!historyWindowOpen)
     {NrHistoryDebug::Request(false);GuideCapture::RequestHistoryMeasurement(false);ImGui::End();return;}
+    NextgenUi::DrawWindowShadow();
     NrHistoryDebug::Request(!historyTableFrozen);
     static NrHistoryDebug::View view;
     const bool reconstruction=config->DlssNrReconstruction.value_or_default();

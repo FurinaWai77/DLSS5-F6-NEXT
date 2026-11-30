@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "HoYoShadeLocalization.h"
+#include "NextgenSection.h"
 #include "UiLocalization.h"
 #include <integration/HoYoShade.h>
 #include <integration/HoYoShadeEditor.h>
@@ -385,7 +386,7 @@ inline void RenderEditor(bool english, const HoYoShade::StatusSnapshot& runtime)
                     ImGui::PopID();
                 }
                 ImGui::BeginDisabled(status.busy);
-                if (!view->definitions.empty() && ImGui::CollapsingHeader(tr("编译定义###definitions", "Preprocessor definitions###definitions"))) {
+                if (!view->definitions.empty() && NextgenSection::Header(tr("编译定义###definitions", "Preprocessor definitions###definitions"))) {
                     for (const auto& def : view->definitions) {
                         ImGui::PushID(def.name.c_str());
                         const auto* localized = english ? nullptr : L10n::Find(L10n::Definitions, def.name);
@@ -498,7 +499,7 @@ inline void Render(ConfigType* config, bool vulkan, BeforeSrPath beforeSrPath)
     }
 
     ImGui::Spacing();
-    if (ImGui::CollapsingHeader(tr("运行状态与 UI 遮罩诊断###hoyo-diag", "Runtime status & UI mask diagnostics###hoyo-diag")))
+    if (NextgenSection::Header(tr("运行状态与 UI 遮罩诊断###hoyo-diag", "Runtime status & UI mask diagnostics###hoyo-diag")))
     {
         if (!vulkan) RenderMaskStatus(english);
         MenuText::SeparatorText(tr("本次运行", "This session"));

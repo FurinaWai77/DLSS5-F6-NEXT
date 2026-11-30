@@ -431,6 +431,9 @@
     </ClInclude>
     <ClInclude Include="mods\gimi\GimiSelection.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="mods\gimi\GimiSelectionPlan.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="menu\NextgenSection.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="menu\NextgenUi.h">
       <Filter>Header Files</Filter>
     </ClInclude>

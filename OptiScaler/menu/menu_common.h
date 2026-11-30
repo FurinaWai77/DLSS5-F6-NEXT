@@ -1,6 +1,8 @@
 #pragma once
 
 #include "SysUtils.h"
+#include "F6Motion.h"
+#include "NextgenSection.h"
 #include <Config.h>
 
 #include <imgui/imgui.h>
@@ -104,6 +106,8 @@ class ScopedCollapsingHeader
 
         if (card)
             ImGui::PopStyleColor(3);
+        if (nextgen && _depth == 0)
+            NextgenSection::Marker(_headerOpen);
         if (nextgen && _headerOpen)
         {
             _indent = ImGui::GetFontSize() * .5f;

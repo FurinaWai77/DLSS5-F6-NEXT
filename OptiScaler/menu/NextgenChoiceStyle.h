@@ -17,8 +17,8 @@ inline bool Button(const char* stable, bool selected, float width)
     const ImVec4 fillCol = F6Motion::LerpColor(ImVec4(0, 0, 0, 0), style.Colors[ImGuiCol_HeaderActive], selT);
     const ImVec4 borderCol = F6Motion::LerpColor(style.Colors[ImGuiCol_Border], style.Colors[ImGuiCol_CheckMark], selT);
     const ImVec4 textCol = F6Motion::LerpColor(style.Colors[ImGuiCol_TextDisabled], style.Colors[ImGuiCol_Text], selT);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,ImGui::GetFontSize()*.28f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,selT > 0.15f ? 1.f : 0.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, style.FrameRounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, selT > 0.15f ? 1.f : 0.f);
     ImGui::PushStyleColor(ImGuiCol_Button, fillCol);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered,style.Colors[ImGuiCol_HeaderHovered]);
     ImGui::PushStyleColor(ImGuiCol_ButtonActive,style.Colors[ImGuiCol_HeaderActive]);
@@ -97,11 +97,9 @@ inline bool Segmented(const char* stable, int* selected, const char* const* item
     const ImVec2 extent(contentWidth, y + height + 2.f * pad);
     auto* draw = ImGui::GetWindowDrawList();
     const auto& style = ImGui::GetStyle();
-    const float rounding = ImGui::GetFontSize() * .35f;
+    const float rounding = std::min(extent.y * .5f, ImGui::GetFontSize() * .6f);
     draw->AddRectFilled(origin, ImVec2(origin.x + extent.x, origin.y + extent.y),
                         ImGui::GetColorU32(ImGuiCol_FrameBg), rounding);
-    draw->AddRect(origin, ImVec2(origin.x + extent.x, origin.y + extent.y),
-                  ImGui::GetColorU32(ImGuiCol_Border), rounding);
     bool changed = false;
     for (const auto& item : layout)
     {

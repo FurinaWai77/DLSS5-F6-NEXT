@@ -25,6 +25,7 @@
 #include <Util.h>
 #include <runtime/GameIdentity.h>
 #include <menu/menu_common.h>
+#include <menu/NextgenSection.h>
 #include <menu/MenuPages.h>
 #include <menu/UiLocalization.h>
 #include <menu/HoYoShadeControls.h>
@@ -3971,7 +3972,7 @@ void RenderF5LowInUpscaler(Config* config, bool defaultOpen)
 
     const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
     const ImGuiTreeNodeFlags flags = defaultOpen ? ImGuiTreeNodeFlags_DefaultOpen : 0;
-    if (ImGui::CollapsingHeader(tr("Optical F5Low（无超分／TAA 输入时兜底）###f5low-sr",
+    if (NextgenSection::Header(tr("Optical F5Low（无超分／TAA 输入时兜底）###f5low-sr",
                                    "Optical F5Low (fallback when no upscaler / TAA)###f5low-sr"), flags))
     {
         const NrCommon nr = ReadNrCommon(config);
@@ -4100,7 +4101,7 @@ void RenderMenu(Config* config, float menuResScale, MenuPages::Page page)
         RenderOutputPage(config, menuResScale, nr);
         RenderInputExtras(config, menuResScale, nr);
         RenderColourAndLighting(config, menuResScale);
-        if (ImGui::CollapsingHeader(tr("高级选项与方向修正###nr-options-adv",
+        if (NextgenSection::Header(tr("高级选项与方向修正###nr-options-adv",
                                        "Advanced options & orientation###nr-options-adv")))
         {
             RenderOptionsPage(config, menuResScale, nr);
@@ -4115,7 +4116,7 @@ void RenderMenu(Config* config, float menuResScale, MenuPages::Page page)
         const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
         RenderFirstLayerParameters(config, menuResScale);
         RenderLayerLook(config, 0u);
-        if (ImGui::CollapsingHeader(tr("上采样（所有层共享）###nr-shared-upsampling", "Upsampling (shared across layers)###nr-shared-upsampling")))
+        if (NextgenSection::Header(tr("上采样（所有层共享）###nr-shared-upsampling", "Upsampling (shared across layers)###nr-shared-upsampling")))
         {
             RenderSharedUpsampling(config, menuResScale, nr);
         }

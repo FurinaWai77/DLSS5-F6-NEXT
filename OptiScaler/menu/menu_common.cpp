@@ -2155,6 +2155,7 @@ void MenuCommon::RenderSplashWindow(RenderMenuContext& ctx)
     {
         if (now > splashStart && now < splashLimit)
         {
+            NextgenUi::OverlayStyleScope overlayStyle;
 
             ImGui::SetNextWindowSize({ 0.0f, 0.0f });
             ImGui::SetNextWindowBgAlpha(config->FpsOverlayAlpha.value_or_default());
@@ -2219,6 +2220,7 @@ void MenuCommon::RenderSplashWindow(RenderMenuContext& ctx)
 
 void MenuCommon::RenderNotifications(RenderMenuContext& ctx)
 {
+    NextgenUi::OverlayStyleScope overlayStyle;
     auto config = ctx.config;
     auto& io = ctx.io;
 
@@ -2415,14 +2417,18 @@ void MenuCommon::RenderNrCompareTags()
     auto drawTag = [&](const char* text, float x, ImVec2 clipMin, ImVec2 clipMax)
     {
         const ImVec2 size = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
+        const float padX = fontSize * .45f;
+        const float padY = fontSize * .18f;
 
         // Never let a label run off the visible frame as it grows.
-        x = std::min(std::max(x, 0.0f), screen.x - size.x);
+        x = std::min(std::max(x, padX), screen.x - size.x - padX);
         float y = std::min(margin, screen.y - size.y - margin);
-        y = std::max(y, 0.0f);
+        y = std::max(y, padY);
 
         dl->PushClipRect(clipMin, clipMax, true);
-        dl->AddText(font, fontSize, ImVec2(x + 2.0f, y + 2.0f), IM_COL32(0, 0, 0, 210), text);
+        dl->AddRectFilled(ImVec2(x - padX, y - padY), ImVec2(x + size.x + padX, y + size.y + padY),
+                          IM_COL32(0, 0, 0, 150), (size.y + 2.0f * padY) * 0.5f);
+        dl->AddText(font, fontSize, ImVec2(x + 2.0f, y + 2.0f), IM_COL32(0, 0, 0, 140), text);
         dl->AddText(font, fontSize, ImVec2(x, y), IM_COL32(255, 255, 255, 255), text);
         dl->PopClipRect();
     };
@@ -2737,6 +2743,7 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
     // If Fps overlay is visible
     if (config->ShowFps.value_or_default())
     {
+        NextgenUi::OverlayStyleScope overlayStyle;
         bool stylePushed = false;
 
         const static auto defaultStyle = ImGuiStyle();
@@ -8534,7 +8541,7 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
         case Page::Debug:
         {
             const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
-            if (ImGui::CollapsingHeader(tr("NR 对比与输入诊断###diag-nr-compare", "NR compare & input preview###diag-nr-compare"),
+            if (NextgenSection::Header(tr("NR 对比与输入诊断###diag-nr-compare", "NR compare & input preview###diag-nr-compare"),
                                         ImGuiTreeNodeFlags_DefaultOpen))
             {
                 if (nrCaptureCountdown.Armed())
@@ -8550,7 +8557,7 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
                 GuideDiagnosticsMenu::Render(ctx.config);
                 DlssNr::RenderMenu(ctx.config, ctx.menuResScale, page);
             }
-            if (ImGui::CollapsingHeader(tr("NR 运行状态与 GPU 计时###diag-nr-status", "NR runtime status & GPU timing###diag-nr-status")))
+            if (NextgenSection::Header(tr("NR 运行状态与 GPU 计时###diag-nr-status", "NR runtime status & GPU timing###diag-nr-status")))
             {
                 NextgenF5Panels::RenderDiagnostics(ctx.config);
             }
@@ -8722,8 +8729,8 @@ void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
         ImGui::SetCursorScreenPos(ImVec2(rightAlignedX, rowStart.y));
     if (unsaved)
     {
-        // A steady selected surface marks unsaved edits without a separate status line.
-        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+        // Unsaved edits promote Save to the filled accent call-to-action.
+        NextgenUi::PushPrimaryButton();
     }
     if (ImGui::Button(saveLabel.c_str(), saveSize))
     {
@@ -8731,7 +8738,7 @@ void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
         config->SaveIni(); // Only Config's successful persistence advances the saved snapshot.
         HoYoShade::Editor::SavePreset();
     }
-    if (unsaved) ImGui::PopStyleColor();
+    if (unsaved) NextgenUi::PopPrimaryButton();
     if (ImGui::IsItemHovered())
     {
         if (config->LastSaveFailed()) MenuText::SetTooltip("保存失败；未保存的更改仍保留，请检查文件路径及写入权限。");
@@ -8805,6 +8812,7 @@ void MenuCommon::RenderHudlessResourcesWindow(RenderMenuContext& ctx, ImGuiWindo
 
         if (MenuText::Begin("去 HUD 资源", nullptr, flags))
         {
+            NextgenUi::DrawWindowShadow();
             if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))
                 ImGui::SetWindowFocus();
 
@@ -8976,6 +8984,7 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
     {
         if (!_showHudlessWindow && !ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))
             ImGui::SetWindowFocus();
+        NextgenUi::DrawWindowShadow();
 
         _selectedScale = config->MenuScale.has_value() ? ((int) (menuResScale * 10.0f)) - 4 : 0;
 
@@ -9077,6 +9086,7 @@ void RenderExposureScanIndicator(float alpha)
         lamp = ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, 1.0f);
     }
 
+    NextgenUi::OverlayStyleScope overlayStyle;
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - 12.0f, vp->WorkPos.y + 12.0f),
                             ImGuiCond_Always, ImVec2(1.0f, 0.0f));
@@ -9174,6 +9184,7 @@ bool MenuCommon::RenderMenu(bool inputSampled)
     RenderNotifications(ctx);
     if (ctx.newFrame && nrCaptureCountdown.CountingDown())
     {
+        NextgenUi::OverlayStyleScope overlayStyle;
         const auto* viewport = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f, viewport->WorkPos.y + 16.0f),
                                 ImGuiCond_Always, ImVec2(0.5f, 0.0f));
@@ -9193,7 +9204,16 @@ bool MenuCommon::RenderMenu(bool inputSampled)
     grantInput.presented = false;
     RenderMainMenuWindow(ctx);
     if (!grantInput.presented) grantInput.Clear();
-    if(_isVisible)GuideDiagnosticsMenu::RenderHistoryWindow(ctx.config);
+    if (_isVisible)
+    {
+        struct NextgenStyleActivity
+        {
+            NextgenStyleActivity() { nextgenStyleActive = true; }
+            ~NextgenStyleActivity() { nextgenStyleActive = false; }
+        } nextgenStyleActivity;
+        NextgenUi::StyleScope nextgenStyle(ctx.config->LightTheme.value_or_default());
+        GuideDiagnosticsMenu::RenderHistoryWindow(ctx.config);
+    }
 
     if (ctx.newFrame)
         ImGui::EndFrame();
