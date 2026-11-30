@@ -252,9 +252,12 @@ passive_record = body("void DLSSG_Dx12::RecordPassiveGuideTag(")
 passive_end = body("void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(")
 passive_consts = body("void DLSSG_Dx12::ObservePassiveGuideConstantsAccepted(")
 passive_submit = body("void DLSSG_Dx12::ObservePassiveGuideSubmission(")
+passive_teardown = body("void DLSSG_Dx12::ObservePassiveGuideTeardownSubmission(")
+passive_capture = body("void DLSSG_Dx12::CapturePassiveAcceptedGuides(")
+passive_colour = body("void DLSSG_Dx12::CapturePassivePresentColour(")
 passive_owner = body("dlssg::passive_guide::OwnerKey DLSSG_Dx12::CurrentPassiveGuideOwner(")
 passive_wants = body("bool DLSSG_Dx12::WantsPassiveGuideToken(")
-for fn in (passive_begin, passive_record, passive_end, passive_consts, passive_submit):
+for fn in (passive_begin, passive_record, passive_end, passive_consts, passive_submit, passive_teardown, passive_capture, passive_colour):
     assert "_guideTags" not in fn
     assert "!OwnsDepthContract()" in fn or "OwnsDepthContract()" in fn
     for forbidden in ("->Signal(", "->Wait(", "ExecuteCommandLists(", "WaitForSingleObject(", "->Reset("):
@@ -267,12 +270,15 @@ assert "GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acq
 assert "receipt.Invalidate();" in passive_end[passive_end.index("!GuideDiagnostics::ConsumerObservationDemand()"):]
 for required in ("receipt.DepthFlipRecorded()", "receipt.MotionFlipRecorded()",
                  "receipt.MotionYNegatedRecorded()", "receipt.DepthBoundsValid()",
-                 "receipt.MotionBoundsValid()", "receipt.MarkRecordedPublished()"):
+                 "receipt.MotionBoundsValid()", "receipt.MarkRecordedPublished()",
+                 "CapturePassiveAcceptedGuides("):
     assert required in passive_end
 # Do not publish prepared Evaluate scalars as SDK-accepted constants during tag recording.
 assert "snapshot.scaleX" not in passive_end and "snapshot.jitterX" not in passive_end
 assert "snapshot.scaleX = constData.mvecScale.x" in passive_consts
 assert "snapshot.jitterX = constData.jitterOffset.x" in passive_consts
+assert "snapshot.sdkConstantsKnown = true" in passive_consts
+assert "GuideDiagnostics::UpdateAcceptedConstants(GuideDiagnostics::Consumer::Fg, snapshot)" in passive_consts
 dispatch = body("bool DLSSG_Dx12::Dispatch(")
 assert dispatch.index("StreamlineProxy::SetConstants()") < dispatch.index("ObservePassiveGuideConstantsAccepted(")
 assert "GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire)" in set_resource
@@ -282,15 +288,18 @@ assert set_resource.index("StreamlineProxy::SetTagForFrame()") < token_gate < to
 assert set_resource.index("passiveTokenCaptured = true;") < set_resource.index("RecordPassiveGuideTag(")
 assert "passiveTokenCaptured &&" in set_resource
 assert "dlssg::depth_contract::Region(" in set_resource
-assert "fResource->GetResource()->GetDesc()" in set_resource
+assert "taggedResource->GetDesc()" in set_resource
 assert "passivePublicationOwner == CurrentPassiveGuideOwner()" in set_resource
 assert receipt < ui_submit.index("ObservePassiveGuideSubmission(index,_uiFence")
-assert "fence != _uiFence" in passive_submit and "_teardownFence" in passive_submit
-assert "receipt.CanSubmit(" in passive_submit
+assert "fence != _uiFence" in passive_submit and "receipt.CanSubmit(" in passive_submit
+assert "_teardownFence" in passive_teardown and "receipt.CanSubmitForTeardownDrain(" in passive_teardown
+assert "RequestGuideHooks();" in passive_capture and "GuideCapture::TryRecord(" in passive_capture
+assert "CapturePassivePresentColour(" in present and present.index("CapturePassivePresentColour(") < present.index("SubmitUICommandList(")
+assert "TryOpenGuidePreviewRecording(slot)" in passive_colour and "GuideCapture::TryRecord(" in passive_colour
 lifetime = (ROOT / "framegen/dlssg/DLSSG_Dx12_Lifetime.cpp").read_text(encoding="utf-8-sig")
 drain_fn = lifetime[lifetime.index("bool DLSSG_Dx12::CompletePendingTeardown("):lifetime.index("bool DLSSG_Dx12::WaitForTeardownTarget(")]
 drain_signal = drain_fn.index("drain.queue->Signal(drain.fence.Get(), drain.value)")
-drain_submit = drain_fn.index("ObservePassiveGuideSubmission(i, drain.fence.Get(), drain.value)")
+drain_submit = drain_fn.index("ObservePassiveGuideTeardownSubmission(i, drain.queue.Get(), drain.fence.Get(), drain.value)")
 drain_poll = drain_fn.index("PollGuideObservations();")
 drain_reset = drain_fn.index("drain.fence.Reset();")
 assert drain_signal < drain_submit < drain_poll < drain_reset

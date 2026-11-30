@@ -69,6 +69,7 @@ struct Snapshot {
     bool rawMappingKnown=false;
     std::array<Value,static_cast<unsigned>(Field::Count)> fields{};
     float scaleX=0,scaleY=0,jitterX=0,jitterY=0;
+    bool sdkConstantsKnown=false;
     bool depthFlip=false,motionFlip=false,yNegated=false,depthInverted=false;
     bool opticalFlow=false,phaseVerified=false,accepted=false,modelSuccess=false;
     bool addressPhaseKnown=false,motionJitterKnown=false,motionJittered=false;
@@ -238,6 +239,29 @@ inline void Publish(Consumer consumer,Snapshot snapshot) noexcept {
             event.facts=TraceFacts(snapshot,FrameTrace::Kind::ConsumerTransition);
             AppendEvent(s,std::move(event));
         }
+    }catch(...){}
+}
+// Merges late SetConstants acceptance onto matching source/domain snapshots without downgrading Stage or altering tick.
+inline void UpdateAcceptedConstants(Consumer consumer,const Snapshot& update) noexcept {
+    try {
+        auto& s=Storage();std::unique_lock lock(s.mutex,std::try_to_lock);
+        if(!lock.owns_lock()){s.dropped.fetch_add(1,std::memory_order_relaxed);return;}
+        auto& lane=s.view.lanes[static_cast<unsigned>(consumer)];
+        const auto matches=[&](const Snapshot& dst) noexcept {
+            return dst.stage!=Stage::Unknown && dst.source==update.source &&
+                   dst.epoch==update.epoch && dst.feature==update.feature &&
+                   dst.configuration==update.configuration;
+        };
+        const auto apply=[&](Snapshot& dst) noexcept {
+            dst.scaleX=update.scaleX;dst.scaleY=update.scaleY;
+            dst.jitterX=update.jitterX;dst.jitterY=update.jitterY;
+            dst.depthInverted=update.depthInverted;
+            dst.sdkConstantsKnown=true;
+        };
+        bool updated=false;
+        if(matches(lane.latest)){apply(lane.latest);updated=true;}
+        if(matches(lane.completed)){apply(lane.completed);updated=true;}
+        if(updated)++s.view.revision;
     }catch(...){}
 }
 inline bool Read(View& view) noexcept {

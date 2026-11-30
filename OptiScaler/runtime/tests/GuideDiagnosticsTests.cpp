@@ -312,6 +312,62 @@ int main(){try{
         check(!r.RecordTag(true, 71, 12617, 4, 2, 0xABCD, ownScaleChanged, 12617, depthRes, true, false, false, false, false));
         check(r.Finish(25, 71, 12617, 4, 2, ownFlipChanged) == FinalizeResult::InvalidatedReentry);
         check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12617, 4, ownA));
+
+        // 14. Teardown drain submission uses frozen pre-deactivation epoch and drain queue against incremented current epoch.
+        auto inputDeactivated = inputA;
+        inputDeactivated.epoch = 2;
+        const OwnerKey ownDeactivated{inputDeactivated, 0x300};
+        r.Begin(26, 72, 516, 12618, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 72, 12618, 4, 2, 0xABCD, ownA, 12618, mvRes, true, false, false, false, false));
+        check(r.RecordTag(true, 72, 12618, 4, 2, 0xABCD, ownA, 12618, depthRes, true, false, false, false, false));
+        check(r.Finish(26, 72, 12618, 4, 2, ownA) == FinalizeResult::AcceptedPair);
+        r.MarkRecordedPublished();
+        check(!r.CanSubmit(2, 0xABCD, 12618, 4, ownDeactivated)); // normal path rejects incremented epoch
+        check(!r.CanSubmitForTeardownDrain(2, 0xABCD, 12618, 4, ownDeactivated, 0x201, 1, 2)); // wrong queue
+        check(!r.CanSubmitForTeardownDrain(2, 0xABCD, 12618, 4, ownDeactivated, 0x200, 2, 2)); // non-incremented epoch
+        check(r.CanSubmitForTeardownDrain(2, 0xABCD, 12618, 4, ownDeactivated, 0x200, 1, 2));
+        r.MarkSubmitted();
+        check(!r.CanSubmitForTeardownDrain(2, 0xABCD, 12618, 4, ownDeactivated, 0x200, 1, 2));
+    }
+
+    // Late SetConstants acceptance merges onto Completed/Submitted/Recorded without downgrading Stage or altering tick.
+    {
+        Snapshot fg;
+        fg.source = 700;
+        fg.epoch = 5;
+        fg.feature = 11;
+        fg.configuration = 3;
+        fg.tick = 4321;
+        fg.stage = Stage::Submitted;
+        fg.sdkConstantsKnown = false;
+        Publish(Consumer::Fg, fg);
+        fg.stage = Stage::Completed;
+        fg.tick = 4321;
+        Publish(Consumer::Fg, fg);
+
+        Snapshot constUpdate = fg;
+        constUpdate.scaleX = -0.0005f;
+        constUpdate.scaleY = 0.000625f;
+        constUpdate.jitterX = 0.125f;
+        constUpdate.jitterY = -0.25f;
+        constUpdate.depthInverted = true;
+        UpdateAcceptedConstants(Consumer::Fg, constUpdate);
+
+        View v;
+        check(Read(v));
+        check(v.lanes[2].latest.stage == Stage::Completed && v.lanes[2].latest.tick == 4321);
+        check(v.lanes[2].latest.sdkConstantsKnown && v.lanes[2].latest.scaleX == -0.0005f &&
+              v.lanes[2].latest.jitterY == -0.25f && v.lanes[2].latest.depthInverted);
+        check(v.lanes[2].completed.stage == Stage::Completed && v.lanes[2].completed.tick == 4321);
+        check(v.lanes[2].completed.sdkConstantsKnown && v.lanes[2].completed.scaleY == 0.000625f);
+
+        // Mismatched configuration/source must be ignored.
+        Snapshot wrongConfig = constUpdate;
+        wrongConfig.configuration = 99;
+        wrongConfig.scaleX = 9.0f;
+        UpdateAcceptedConstants(Consumer::Fg, wrongConfig);
+        check(Read(v));
+        check(v.lanes[2].latest.scaleX == -0.0005f);
     }
 
     // Completed domain transitions while pipelined (configuration/feature changes).

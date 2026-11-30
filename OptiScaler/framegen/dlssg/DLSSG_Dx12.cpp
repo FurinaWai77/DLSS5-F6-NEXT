@@ -2049,6 +2049,7 @@ bool DLSSG_Dx12::Dispatch()
             auto& observation=_guideObservations[fIndex];auto& snapshot=observation.snapshot;
             snapshot.scaleX=constData.mvecScale.x;snapshot.scaleY=constData.mvecScale.y;
             snapshot.jitterX=constData.jitterOffset.x;snapshot.jitterY=constData.jitterOffset.y;
+            snapshot.sdkConstantsKnown=true;
             snapshot.depthInverted=constData.depthInverted==sl::Boolean::eTrue;
             snapshot.accepted=true;
             snapshot.uiProtected=options.enableUserInterfaceRecomposition==sl::eTrue;
@@ -2527,6 +2528,9 @@ bool DLSSG_Dx12::Present()
         (_dx11GuideSealedFrame[fIndex]!=_frameCount ||
          GuideCapture::GetPreviewMode()==GuideCapture::PreviewMode::FgColour))
         CaptureAcceptedGuides(static_cast<UINT>(fIndex));
+    if (!inputGap && !OwnsDepthContract() &&
+        GuideCapture::GetPreviewMode()==GuideCapture::PreviewMode::FgColour)
+        CapturePassivePresentColour(static_cast<UINT>(fIndex));
     LOG_DEBUG("fIndex: {}", fIndex);const auto failSubmission = [&]() {
         // Includes a UI Execute followed by failed Signal: commands are already
         // submitted, so retain every real owner until the existing safe host drain.
@@ -3125,13 +3129,16 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
         }
         else if ((type == FG_ResourceType::Depth || type == FG_ResourceType::Velocity) &&
                  passiveTokenCaptured &&
-                 GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire) &&
+                 (GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire) ||
+                  GuideCapture::PreviewWanted(GuideCapture::Stream::Fg) ||
+                  GuideCapture::OfflineWanted(GuideCapture::Stream::Fg)) &&
                  !OwnsDepthContract() && CanSubmitInputs() && sourceFrame == _frameCount &&
                  sourceGeneration == _inputContinuity.SourceGeneration() &&
                  publicationOwner == CurrentInputOwner() &&
                  passivePublicationOwner == CurrentPassiveGuideOwner())
         {
-            const auto actualDesc = fResource->GetResource()->GetDesc();
+            auto* taggedResource = fResource->GetResource();
+            const auto actualDesc = taggedResource->GetDesc();
             const GuideDiagnostics::Resource actual {
                 true, static_cast<UINT>(actualDesc.Format), actualDesc.Width, actualDesc.Height,
                 { fResource->left, fResource->top, static_cast<UINT>(fResource->width), fResource->height }
@@ -3139,8 +3146,8 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
             const bool regionValid = dlssg::depth_contract::Region(
                 actualDesc, fResource->left, fResource->top, fResource->width, fResource->height);
             RecordPassiveGuideTag(fIndex, type == FG_ResourceType::Depth, passivePublicationOwner,
-                sourceFrame, sourceGeneration, fResource->cmdList, acceptedToken, actual, regionValid,
-                orientation, flipped);
+                sourceFrame, sourceGeneration, fResource->cmdList, acceptedToken, actual,
+                taggedResource, fResource->state, regionValid, orientation, flipped);
         }
         if ((type==FG_ResourceType::HudlessColor || type==FG_ResourceType::UIColor) &&
             sourceFrame==_frameCount && sourceGeneration==_inputContinuity.SourceGeneration() &&

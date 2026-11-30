@@ -3333,13 +3333,22 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     const unsigned coordinateKey = coordinateMapping.key;
     const bool coordinateKeyChanged = g_nr.guideCoordinateKey != coordinateKey;
     const bool jitterReset = frame.Reset || frame.FreshColorResetFallback || g_nr.reset || coordinateKeyChanged;
+    const auto* jitterOwnerSrc = frame.NativePreSrRoute ? frame.NativePreSrOwner : frame.SceneGuideOwner;
+    const DlssNr::MotionJitterCancellation::Identity jitterIdentity {
+        frame.SourceCaptureSerial,
+        { jitterOwnerSrc[0], jitterOwnerSrc[1], jitterOwnerSrc[2] },
+        frame.RenderSubrectWidth, frame.RenderSubrectHeight,
+        width, height,
+        motionWidth, motionHeight,
+        frame.MotionVectorsLowResolution
+    };
     const auto mvJitterCancel = DlssNr::MotionJitterCancellation::Compute(
         g_nr.mvJitterState, frame.NativeMotionJitterKnown, frame.NativeMotionVectorsJittered,
         frame.MotionIsPictureFlow || frame.MotionIsPictureAligned,
         frame.NativeCurrentJitterKnown, frame.NativeJitterX, frame.NativeJitterY,
         jitterReset, g_nr.guideMvScaleX, g_nr.guideMvScaleY,
-        frame.SourceCaptureSerial, frame.SceneGuideOwner[0], frame.SceneGuideOwner[1],
-        motionWidth, motionHeight);
+        jitterIdentity);
+
     if (mvJitterCancel.active != g_nr.mvJitterCancelLogged)
     {
         g_nr.mvJitterCancelLogged = mvJitterCancel.active;

@@ -19,8 +19,12 @@ void Check(bool value)
 int main()
 {
     for (unsigned flags = 0; flags < 32; ++flags)
+    {
         Check(DlssNr::GenshinBridgeCompressionRecording(flags & 1, flags & 2, flags & 4, flags & 8, flags & 16) ==
             (flags == 15));
+        Check(DlssNr::DirectBridgeCompressionRecording(flags & 1, flags & 2, flags & 4, flags & 8, flags & 16) ==
+            (flags == 15));
+    }
     using namespace native::nrfilter;
     const Key zeroEpochCopy {1, 2, 2, 0, 3};
     Check(MatchesOrderedCopyScope(zeroEpochCopy, zeroEpochCopy));

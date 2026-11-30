@@ -169,16 +169,28 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void PollGuideObservations() noexcept;
     void ObserveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept;
     dlssg::passive_guide::SlotReceipt _passiveGuideReceipts[BUFFER_COUNT] {};
+    struct PassivePreviewSide
+    {
+        ID3D12Resource* resource = nullptr;
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+        GuideDiagnostics::Rect rect {};
+    };
+    PassivePreviewSide _passivePreviewSides[BUFFER_COUNT][2] {};
     uint64_t _passiveGuideScopeSerial = 0;
     dlssg::passive_guide::OwnerKey CurrentPassiveGuideOwner() const;
     bool WantsPassiveGuideToken(int slot, FG_ResourceType type) const noexcept;
     void RecordPassiveGuideTag(int slot, bool isDepth, const dlssg::passive_guide::OwnerKey& owner,
         UINT64 sourceFrame, UINT64 sourceGeneration, ID3D12GraphicsCommandList* cmdList, uint32_t token,
-        const GuideDiagnostics::Resource& resource, bool regionValid,
+        const GuideDiagnostics::Resource& resource, ID3D12Resource* taggedResource,
+        D3D12_RESOURCE_STATES taggedState, bool regionValid,
         const framegen::GuideOrientation& orientation, bool flipped) noexcept;
     void ObservePassiveGuideConstantsAccepted(UINT slot, UINT64 frame, UINT64 sourceGeneration,
         const sl::Constants& constData) noexcept;
     void ObservePassiveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept;
+    void ObservePassiveGuideTeardownSubmission(UINT slot, ID3D12CommandQueue* drainQueue,
+        ID3D12Fence* fence, UINT64 value) noexcept;
+    void CapturePassiveAcceptedGuides(UINT slot) noexcept;
+    void CapturePassivePresentColour(UINT slot) noexcept;
     void RequestGuideHooks();
     void ResetCompletedGuideRecordings() noexcept;
     void RecordDx11GuideSubmission(UINT slot) noexcept;
@@ -287,6 +299,7 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void RetryReflexOff(); // Caller holds the existing continuity lock.
     bool _deactivationRequested = false, _unretainedOffPending = false;
     dlssg::options::ProviderOwner _deactivationOwner {};
+    UINT64 _preDeactivationInputEpoch = 0;
     UINT64 _deactivationInputEpoch = 0;
     void RetryUnretainedProviderOff();
     bool _managedRetained = false;

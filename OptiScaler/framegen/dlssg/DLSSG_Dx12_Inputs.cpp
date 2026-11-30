@@ -319,7 +319,9 @@ dlssg::passive_guide::OwnerKey DLSSG_Dx12::CurrentPassiveGuideOwner() const
 bool DLSSG_Dx12::WantsPassiveGuideToken(int slot, FG_ResourceType type) const noexcept
 {
     return (type == FG_ResourceType::Depth || type == FG_ResourceType::Velocity) &&
-           GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire) &&
+           (GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire) ||
+            GuideCapture::PreviewWanted(GuideCapture::Stream::Fg) ||
+            GuideCapture::OfflineWanted(GuideCapture::Stream::Fg)) &&
            !OwnsDepthContract() &&
            slot >= 0 && static_cast<size_t>(slot) < std::size(_passiveGuideReceipts) &&
            _passiveGuideReceipts[slot].open && !_passiveGuideReceipts[slot].invalidated;
@@ -328,7 +330,9 @@ bool DLSSG_Dx12::WantsPassiveGuideToken(int slot, FG_ResourceType type) const no
 uint64_t DLSSG_Dx12::BeginPassiveUpscalerGuideObservation(IFeature* feature, const NVSDK_NGX_Parameter* parameters,
     UINT64 sourceFrame, ID3D12GraphicsCommandList* cmdList) noexcept
 {
-    if (!GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire))
+    if (!GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire) &&
+        !GuideCapture::PreviewWanted(GuideCapture::Stream::Fg) &&
+        !GuideCapture::OfflineWanted(GuideCapture::Stream::Fg))
         return 0;
 
     std::lock_guard continuityLock(_inputContinuityMutex);
@@ -353,6 +357,9 @@ uint64_t DLSSG_Dx12::BeginPassiveUpscalerGuideObservation(IFeature* feature, con
         if (slot < 0 || static_cast<size_t>(slot) >= std::size(_guideObservations))
             return 0;
 
+        _passivePreviewSides[slot][0] = {};
+        _passivePreviewSides[slot][1] = {};
+
         if (++_passiveGuideScopeSerial == 0)
             ++_passiveGuideScopeSerial;
         const auto serial = _passiveGuideScopeSerial;
@@ -368,6 +375,7 @@ uint64_t DLSSG_Dx12::BeginPassiveUpscalerGuideObservation(IFeature* feature, con
         snapshot.epoch = _inputContinuity.SourceGeneration();
         snapshot.owner = _providerOwnerGeneration;
         snapshot.configuration = _guideObservationConfiguration;
+        snapshot.sdkConstantsKnown = false;
         snapshot.colourChoice = "generic dx11w12 passive observation; final colour not observed";
 
         using Field = GuideDiagnostics::Field;
@@ -414,16 +422,20 @@ uint64_t DLSSG_Dx12::BeginPassiveUpscalerGuideObservation(IFeature* feature, con
 
 void DLSSG_Dx12::RecordPassiveGuideTag(int slot, bool isDepth, const dlssg::passive_guide::OwnerKey& owner,
     UINT64 sourceFrame, UINT64 sourceGeneration, ID3D12GraphicsCommandList* cmdList, uint32_t token,
-    const GuideDiagnostics::Resource& resource, bool regionValid,
+    const GuideDiagnostics::Resource& resource, ID3D12Resource* taggedResource,
+    D3D12_RESOURCE_STATES taggedState, bool regionValid,
     const framegen::GuideOrientation& orientation, bool flipped) noexcept
 {
     if (OwnsDepthContract() || slot < 0 || static_cast<size_t>(slot) >= std::size(_passiveGuideReceipts))
         return;
 
-    _passiveGuideReceipts[slot].RecordTag(isDepth, GuideDiagnostics::CurrentEvaluation().ordinal,
-        sourceFrame, sourceGeneration, static_cast<uint32_t>(slot), reinterpret_cast<uintptr_t>(cmdList),
-        owner, token, resource, regionValid, flipped, orientation.depthFlipY, orientation.motionFlipY,
-        orientation.motionYInverted);
+    if (_passiveGuideReceipts[slot].RecordTag(isDepth, GuideDiagnostics::CurrentEvaluation().ordinal,
+            sourceFrame, sourceGeneration, static_cast<uint32_t>(slot), reinterpret_cast<uintptr_t>(cmdList),
+            owner, token, resource, regionValid, flipped, orientation.depthFlipY, orientation.motionFlipY,
+            orientation.motionYInverted))
+    {
+        _passivePreviewSides[slot][isDepth ? 0 : 1] = { taggedResource, taggedState, resource.region };
+    }
 }
 
 void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int slot) noexcept
@@ -432,6 +444,11 @@ void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int sl
         return;
 
     std::lock_guard continuityLock(_inputContinuityMutex);
+    struct ClearPreviewSides
+    {
+        PassivePreviewSide (&sides)[2];
+        ~ClearPreviewSides() { sides[0] = {}; sides[1] = {}; }
+    } clearPreviewSides { _passivePreviewSides[slot] };
     try
     {
         auto& receipt = _passiveGuideReceipts[slot];
@@ -441,7 +458,9 @@ void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int sl
         if (outcome == dlssg::passive_guide::FinalizeResult::Ignored)
             return;
 
-        if (!GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire))
+        if (!GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire) &&
+            !GuideCapture::PreviewWanted(GuideCapture::Stream::Fg) &&
+            !GuideCapture::OfflineWanted(GuideCapture::Stream::Fg))
         {
             receipt.Invalidate();
             return;
@@ -475,7 +494,7 @@ void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int sl
 
             std::string reason =
                 "generic dx11w12 depth/MV SDK tags accepted (passive observation); sdk_constants=pending; "
-                "submission pending; preview/readback not authorized; pixel_orientation=UNKNOWN";
+                "submission pending; pixel_orientation=UNKNOWN";
             if (receipt.DepthFlipRequestedNotRecorded())
                 reason += "; depth_flip_requested_not_recorded";
             if (receipt.MotionTransformRequestedNotRecorded())
@@ -487,6 +506,7 @@ void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int sl
 
             PublishGuideObservation(slot, GuideDiagnostics::Stage::Recorded, reason.c_str());
             receipt.MarkRecordedPublished();
+            CapturePassiveAcceptedGuides(static_cast<UINT>(slot));
             return;
         }
 
@@ -545,6 +565,7 @@ void DLSSG_Dx12::ObservePassiveGuideConstantsAccepted(UINT slot, UINT64 frame, U
         snapshot.jitterX = constData.jitterOffset.x;
         snapshot.jitterY = constData.jitterOffset.y;
         snapshot.depthInverted = (constData.depthInverted == sl::Boolean::eTrue);
+        snapshot.sdkConstantsKnown = true;
 
         auto& pending = _guidePendingCompletions[slot];
         if (pending.submitted && pending.frame == observation.frame &&
@@ -557,11 +578,10 @@ void DLSSG_Dx12::ObservePassiveGuideConstantsAccepted(UINT slot, UINT64 frame, U
             pending.snapshot.jitterX = snapshot.jitterX;
             pending.snapshot.jitterY = snapshot.jitterY;
             pending.snapshot.depthInverted = snapshot.depthInverted;
+            pending.snapshot.sdkConstantsKnown = true;
         }
 
-        PublishGuideObservation(static_cast<int>(slot),
-            observation.submitted ? GuideDiagnostics::Stage::Submitted : GuideDiagnostics::Stage::Recorded,
-            "generic dx11w12 depth/MV tags and SDK SetConstants accepted (passive observation); preview/readback not authorized; pixel_orientation=UNKNOWN");
+        GuideDiagnostics::UpdateAcceptedConstants(GuideDiagnostics::Consumer::Fg, snapshot);
     }
     catch (...) {}
 }
@@ -569,8 +589,7 @@ void DLSSG_Dx12::ObservePassiveGuideConstantsAccepted(UINT slot, UINT64 frame, U
 void DLSSG_Dx12::ObservePassiveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept
 {
     if (OwnsDepthContract() || slot >= std::size(_guideObservations) || !fence ||
-        (fence != _uiFence && (_teardownFence == nullptr || fence != _teardownFence)) ||
-        !value || value == UINT64_MAX)
+        fence != _uiFence || !value || value == UINT64_MAX)
         return;
 
     try
@@ -589,6 +608,146 @@ void DLSSG_Dx12::ObservePassiveGuideSubmission(UINT slot, ID3D12Fence* fence, UI
         PublishGuideObservation(static_cast<int>(slot), GuideDiagnostics::Stage::Submitted,
             "generic dx11w12 guide Execute returned and actual owner Signal succeeded; GPU pending");
         _guidePendingCompletions[slot] = observation;
+    }
+    catch (...) {}
+}
+
+void DLSSG_Dx12::ObservePassiveGuideTeardownSubmission(UINT slot, ID3D12CommandQueue* drainQueue,
+    ID3D12Fence* fence, UINT64 value) noexcept
+{
+    if (OwnsDepthContract() || slot >= std::size(_guideObservations) || !drainQueue ||
+        !fence || _teardownFence == nullptr || fence != _teardownFence ||
+        !value || value == UINT64_MAX)
+        return;
+
+    try
+    {
+        auto& receipt = _passiveGuideReceipts[slot];
+        auto& observation = _guideObservations[slot];
+        if (!receipt.CanSubmitForTeardownDrain(slot, reinterpret_cast<uintptr_t>(_uiCommandList[slot]),
+                observation.frame, observation.snapshot.epoch, CurrentPassiveGuideOwner(),
+                reinterpret_cast<uintptr_t>(drainQueue), _preDeactivationInputEpoch,
+                _deactivationInputEpoch))
+            return;
+
+        receipt.MarkSubmitted();
+        observation.fence = fence;
+        observation.value = value;
+        observation.submitted = true;
+        observation.snapshot.submission = value;
+        PublishGuideObservation(static_cast<int>(slot), GuideDiagnostics::Stage::Submitted,
+            "generic dx11w12 teardown drain Execute returned and teardown fence Signal succeeded; GPU pending");
+        _guidePendingCompletions[slot] = observation;
+    }
+    catch (...) {}
+}
+
+void DLSSG_Dx12::CapturePassiveAcceptedGuides(UINT slot) noexcept
+{
+    if (OwnsDepthContract() || slot >= std::size(_passiveGuideReceipts) || _uiCloseFailed[slot] ||
+        !_uiCommandListResetted[slot] || !_uiCommandList[slot])
+        return;
+
+    const bool previewWanted = GuideCapture::PreviewWanted(GuideCapture::Stream::Fg);
+    const bool offline = GuideCapture::OfflineWanted(GuideCapture::Stream::Fg);
+    if (!previewWanted && !offline)
+        return;
+
+    const auto mode = GuideCapture::GetPreviewMode();
+    if (previewWanted && mode == GuideCapture::PreviewMode::FgColour && !offline)
+        return;
+
+    GuideCapture::SampleToken sample;
+    const bool preview = previewWanted && mode != GuideCapture::PreviewMode::FgColour &&
+        GuideCapture::TryBeginSample(GuideCapture::Stream::Fg, sample);
+    if (!preview && !offline)
+        return;
+    struct Cancel { GuideCapture::SampleToken& token; ~Cancel() { GuideCapture::CancelSample(token); } } cancel { sample };
+
+    try
+    {
+        const auto& receipt = _passiveGuideReceipts[slot];
+        if (!receipt.pairAccepted || !receipt.recordedPublished || receipt.invalidated ||
+            receipt.cmdList != reinterpret_cast<uintptr_t>(_uiCommandList[slot]) ||
+            !receipt.DepthBoundsValid() || !receipt.MotionBoundsValid())
+            return;
+
+        const auto& depthSide = _passivePreviewSides[slot][0];
+        const auto& motionSide = _passivePreviewSides[slot][1];
+        if (!depthSide.resource || !motionSide.resource ||
+            !depthSide.rect.width || !depthSide.rect.height ||
+            !motionSide.rect.width || !motionSide.rect.height)
+            return;
+
+        GuideCapture::Inputs inputs;
+        inputs.depth = depthSide.resource;
+        inputs.motion = motionSide.resource;
+        inputs.depthState = depthSide.state;
+        inputs.motionState = motionSide.state;
+        inputs.depthRect = depthSide.rect;
+        inputs.motionRect = motionSide.rect;
+        inputs.motionToUvX = _mvScaleX[slot] / static_cast<float>(motionSide.rect.width);
+        inputs.motionToUvY = _mvScaleY[slot] / static_cast<float>(motionSide.rect.height);
+        if (!std::isfinite(inputs.motionToUvX) || !std::isfinite(inputs.motionToUvY))
+            return;
+
+        RequestGuideHooks();
+        inputs.independentRecording = true;
+        const auto& snapshot = _guideObservations[slot].snapshot;
+        if (preview) GuideCapture::TryRecord(sample, _uiCommandList[slot], inputs, snapshot);
+        if (offline) GuideCapture::RecordOffline(GuideCapture::Stream::Fg, _uiCommandList[slot], inputs, snapshot);
+    }
+    catch (...) {}
+}
+
+void DLSSG_Dx12::CapturePassivePresentColour(UINT slot) noexcept
+{
+    if (OwnsDepthContract() || slot >= std::size(_guideObservations) || _uiCloseFailed[slot] ||
+        !GuideCapture::PreviewWanted(GuideCapture::Stream::Fg) ||
+        GuideCapture::GetPreviewMode() != GuideCapture::PreviewMode::FgColour)
+        return;
+
+    GuideCapture::SampleToken sample;
+    if (!GuideCapture::TryBeginSample(GuideCapture::Stream::Fg, sample))
+        return;
+    struct Cancel { GuideCapture::SampleToken& token; ~Cancel() { GuideCapture::CancelSample(token); } } cancel { sample };
+
+    try
+    {
+        RequestGuideHooks();
+        if (!TryOpenGuidePreviewRecording(slot))
+            return;
+
+        std::shared_lock resources(_resourceMutex[slot], std::try_to_lock);
+        if (!resources.owns_lock())
+            return;
+
+        auto pickColour = [&](FG_ResourceType resType) -> Dx12Resource* {
+            const auto tagged = _frameResources[slot].find(resType);
+            const auto ready = _resourceReady[slot].find(resType);
+            if (tagged != _frameResources[slot].end() && ready != _resourceReady[slot].end() && ready->second &&
+                tagged->second.GetResource())
+                return &tagged->second;
+            return nullptr;
+        };
+
+        auto* actual = pickColour(FG_ResourceType::PresentColor);
+        if (!actual) actual = pickColour(FG_ResourceType::HudlessColor);
+        if (!actual)
+            return;
+
+        auto* colour = actual->GetResource();
+        if (!colour || !actual->width || !actual->height)
+            return;
+
+        GuideCapture::Inputs inputs;
+        inputs.colour = colour;
+        inputs.colourState = actual->state;
+        inputs.colourRect = { actual->left, actual->top, static_cast<UINT>(actual->width), actual->height };
+        inputs.colourHdr = DlssNr::NativeInputColourSpace(_swapChain, colour->GetDesc().Format) !=
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        inputs.independentRecording = true;
+        GuideCapture::TryRecord(sample, _uiCommandList[slot], inputs, _guideObservations[slot].snapshot);
     }
     catch (...) {}
 }

@@ -137,6 +137,7 @@ void DLSSG_Dx12::Deactivate()
         _deactivationInputEpoch != _inputOwnerEpoch;
     if (!_dispatchOptions.Deactivate(wasActive || _haveRunningOptions || releaseOwnerChanged, _deactivationRequested, [&] {
         InvalidateDispatchOptions();
+        _preDeactivationInputEpoch = _inputOwnerEpoch;
         ++_inputOwnerEpoch;
         _teardownOffAccepted = false;
     }))
@@ -326,7 +327,7 @@ bool DLSSG_Dx12::CompletePendingTeardown()
             return false;
         }
         for (UINT i = 0; i < BUFFER_COUNT; ++i)
-            if (drainedUiSlot[i]) ObservePassiveGuideSubmission(i, drain.fence.Get(), drain.value);
+            if (drainedUiSlot[i]) ObservePassiveGuideTeardownSubmission(i, drain.queue.Get(), drain.fence.Get(), drain.value);
         drain.phase = TeardownDrain::Phase::Polling;
         LOG_INFO("F6 FG teardown host drain submitted: queue={:X} fence={:X} target={} asynchronous={}; retirement pending",
             reinterpret_cast<uintptr_t>(drain.queue.Get()), reinterpret_cast<uintptr_t>(drain.fence.Get()),

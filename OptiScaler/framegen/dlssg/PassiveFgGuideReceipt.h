@@ -224,6 +224,24 @@ struct SlotReceipt
                depth.accepted && motion.accepted && depth.token == motion.token;
     }
 
+    bool CanSubmitForTeardownDrain(uint32_t slotIndex, uintptr_t list, uint64_t obsFrame, uint64_t obsGen,
+                                   const OwnerKey& currentOwner, uintptr_t drainQueue,
+                                   uint64_t preDeactivationEpoch, uint64_t deactivatedEpoch) const noexcept
+    {
+        return pairAccepted && recordedPublished && !open && !submitted && !invalidated &&
+               slotIndex == slot && list != 0 && list == cmdList &&
+               obsFrame == providerFrame && obsGen == generation &&
+               owner.input.device == currentOwner.input.device &&
+               drainQueue != 0 && owner.input.queue == drainQueue &&
+               owner.input.queue == currentOwner.input.queue &&
+               owner.swapchain == currentOwner.swapchain &&
+               preDeactivationEpoch < deactivatedEpoch &&
+               owner.input.epoch == preDeactivationEpoch &&
+               currentOwner.input.epoch == deactivatedEpoch &&
+               depth.owner == owner && motion.owner == owner &&
+               depth.accepted && motion.accepted && depth.token == motion.token;
+    }
+
     void MarkSubmitted() noexcept
     {
         submitted = true;

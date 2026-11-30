@@ -2265,27 +2265,26 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
         // bridge queue before FG consumes the full-size picture.
         const bool starRailBridgeCompression = nativeStarRail && persistentBridge &&
             orderedProducer && orderedProducer == presentQueue && slot.fence && frame.IndependentCommands;
-        static const bool genshinProcess = GameRouting::IsGenshinExecutable(Util::ExePath().native());
         const auto* privateRecording = DetailReuse::RealSubmittedCommands(cmd);
-        const bool currentGenshinSource = genshinProcess && directDlssScene && persistentBridge &&
+        const bool currentDirectBridgeSource = directDlssScene && persistentBridge &&
             exactBridgePicture && capturedBridgeSource && (!selectedSource || selectedSource == capturedBridgeSource) &&
             slot.fence && native::nrfilter::ReadyValueValid(slot.ready, slot.fence->GetCompletedValue());
-        const bool orderedGenshinCopy = currentGenshinSource && native::nrfilter::BridgeScope::HasOrderedOriginalCopy(
+        const bool orderedBridgeCopy = currentDirectBridgeSource && native::nrfilter::BridgeScope::HasOrderedOriginalCopy(
             swapchain, color.Get(), orderedProducerQueue, queue, epoch);
-        const bool privateGenshinList = frame.IndependentCommands && privateRecording && privateRecording != slot.producer;
-        const bool sameGenshinQueue = orderedProducer && orderedProducer == presentQueue;
+        const bool privateBridgeList = frame.IndependentCommands && privateRecording && privateRecording != slot.producer;
+        const bool sameBridgeQueue = orderedProducer && orderedProducer == presentQueue;
         const bool externalFg = State::Instance().externalFrameGeneration;
         frame.FrameGenerationInput |= dx11Bridge;
-        frame.FgCompressionRecording = starRailBridgeCompression || GenshinBridgeCompressionRecording(
-            currentGenshinSource, privateGenshinList, orderedGenshinCopy, sameGenshinQueue, externalFg);
-        if (genshinProcess && dx11Bridge && reconstructionConfig.DlssNrSpatialCompression.value_or_default())
+        frame.FgCompressionRecording = starRailBridgeCompression || DirectBridgeCompressionRecording(
+            currentDirectBridgeSource, privateBridgeList, orderedBridgeCopy, sameBridgeQueue, externalFg);
+        if (dx11Bridge && reconstructionConfig.DlssNrSpatialCompression.value_or_default())
         {
-            const unsigned mask = unsigned(currentGenshinSource) | (unsigned(privateGenshinList) << 1) |
-                (unsigned(orderedGenshinCopy) << 2) | (unsigned(sameGenshinQueue) << 3) | (unsigned(!externalFg) << 4);
+            const unsigned mask = unsigned(currentDirectBridgeSource) | (unsigned(privateBridgeList) << 1) |
+                (unsigned(orderedBridgeCopy) << 2) | (unsigned(sameBridgeQueue) << 3) | (unsigned(!externalFg) << 4);
             static unsigned lastMask = ~0u;
             if (mask != lastMask)
-                LOG_INFO("NR Genshin edge admission: sourceEpoch={} globalEpoch={} currentCapture={} privateList={} originalCopyOrdered={} sameRealQueue={} externalFG={} admitted={}",
-                    captureEpoch, epoch, currentGenshinSource, privateGenshinList, orderedGenshinCopy, sameGenshinQueue, externalFg, frame.FgCompressionRecording);
+                LOG_INFO("NR bridge edge admission: sourceEpoch={} globalEpoch={} currentCapture={} privateList={} originalCopyOrdered={} sameRealQueue={} externalFG={} admitted={}",
+                    captureEpoch, epoch, currentDirectBridgeSource, privateBridgeList, orderedBridgeCopy, sameBridgeQueue, externalFg, frame.FgCompressionRecording);
             lastMask = mask;
         }
         frame.ColourIsLinearHdr = pq || scrgb;

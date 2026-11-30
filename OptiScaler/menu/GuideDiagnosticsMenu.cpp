@@ -562,8 +562,12 @@ void Render(Config* config) {
             }
             MenuText::TextWrapped("原因：%s",s.reason.c_str());
             MenuText::Text("源 %llu；代次 %llu；配置 %llu；相位 %s",s.source,s.epoch,s.configuration,s.phaseVerified?"已验证":"未知");
-            MenuText::Text("深度行翻转 %d／运动行翻转 %d／运动 Y 取反 %d；SDK scale %.7g, %.7g；jitter %.7g, %.7g",
-                s.depthFlip,s.motionFlip,s.yNegated,s.scaleX,s.scaleY,s.jitterX,s.jitterY);
+            if(n==2&&!s.sdkConstantsKnown)
+                MenuText::Text("深度行翻转 %d／运动行翻转 %d／运动 Y 取反 %d；SDK scale 未知；jitter 未知",
+                    s.depthFlip,s.motionFlip,s.yNegated);
+            else
+                MenuText::Text("深度行翻转 %d／运动行翻转 %d／运动 Y 取反 %d；SDK scale %.7g, %.7g；jitter %.7g, %.7g",
+                    s.depthFlip,s.motionFlip,s.yNegated,s.scaleX,s.scaleY,s.jitterX,s.jitterY);
             if(n==0)MenuText::Text("模型实际成功：%s",s.modelSuccess?"是":"未证明");
             if(n==1){MenuText::Text("历史源 %llu；可用 %d；融合已录制 %d；重置：%s",
                 s.historySource,s.historyAvailable,s.fusionRecorded,s.resetReason.c_str());

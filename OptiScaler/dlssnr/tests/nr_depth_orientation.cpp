@@ -82,35 +82,84 @@ int main()
     // NGX MVJittered frame-to-frame jitter cancellation
     {
         using DlssNr::MotionJitterCancellation::Compute;
+        using DlssNr::MotionJitterCancellation::Identity;
         using DlssNr::MotionJitterCancellation::State;
+        const Identity lowResId { 100, { 1, 2, 3 }, 1280, 800, 2560, 1600, 1280, 800, true };
+        auto nextId = [](Identity id, uint64_t serial) { id.serial = serial; return id; };
+
         State s;
-        const auto f0 = Compute(s, true, true, false, true, 0.25f, -0.375f, false, -1280.0f, -800.0f, 100, 1, 2, 1280, 800);
+        const auto f0 = Compute(s, true, true, false, true, 0.25f, -0.375f, false, -1280.0f, -800.0f, nextId(lowResId, 100));
         Require(!f0.active && f0.rawOffsetX == 0.0f && f0.rawOffsetY == 0.0f, "first frame has no prior jitter");
-        const auto f1 = Compute(s, true, true, false, true, -0.375f, 0.25f, false, -1280.0f, -800.0f, 101, 1, 2, 1280, 800);
+        const auto f1 = Compute(s, true, true, false, true, -0.375f, 0.25f, false, -1280.0f, -800.0f, nextId(lowResId, 101));
         Require(f1.active, "second consecutive jittered-MV frame activates cancellation");
         const float residualX = f1.rawOffsetX * (-1280.0f) - ((-0.375f) - 0.25f);
         const float residualY = f1.rawOffsetY * (-800.0f) - (0.25f - (-0.375f));
-        Require(std::abs(residualX) < 1e-6f && std::abs(residualY) < 1e-6f, "cancellation matches delta jitter / scale");
+        Require(std::abs(residualX) < 1e-6f && std::abs(residualY) < 1e-6f, "low-res MV cancellation matches delta jitter / scale");
+
+        // MotionYInverted sign flip swaps decodedScaleY sign cleanly
+        State sInv;
+        const auto inv0 = Compute(sInv, true, true, false, true, 0.25f, -0.375f, false, -1280.0f, 800.0f, nextId(lowResId, 100));
+        const auto inv1 = Compute(sInv, true, true, false, true, -0.375f, 0.25f, false, -1280.0f, 800.0f, nextId(lowResId, 101));
+        Require(!inv0.active && inv1.active && std::abs(inv1.rawOffsetY * 800.0f - (0.25f - (-0.375f))) < 1e-6f,
+                "MotionYInverted keeps cancellation sign aligned with decoded scale");
+
+        // Full-res MV (MVLowRes=false) must scale render-pixel jitter delta by output/render (e.g. 2x for 1280->2560)
+        const Identity fullResId { 200, { 1, 2, 3 }, 1280, 800, 2560, 1600, 2560, 1600, false };
+        State sFull;
+        const auto fr0 = Compute(sFull, true, true, false, true, 0.25f, -0.375f, false, -2560.0f, -1600.0f, nextId(fullResId, 200));
+        const auto fr1 = Compute(sFull, true, true, false, true, -0.375f, 0.25f, false, -2560.0f, -1600.0f, nextId(fullResId, 201));
+        Require(!fr0.active && fr1.active, "full-res consecutive jittered-MV frame activates cancellation");
+        const float frOutX = fr1.rawOffsetX * (-2560.0f);
+        const float frOutY = fr1.rawOffsetY * (-1600.0f);
+        Require(std::abs(frOutX - 2.0f * (-0.375f - 0.25f)) < 1e-6f &&
+                std::abs(frOutY - 2.0f * (0.25f - (-0.375f))) < 1e-6f,
+                "full-res output-pixel MV scales render jitter delta by output/render");
 
         const auto n = DlssNr::Spatial::NormalizeGuides(regions, false, false, f1.rawOffsetX, f1.rawOffsetY);
         Require(n.mode == 104 && n.motionScale[0] == f1.rawOffsetX && n.motionScale[1] == f1.rawOffsetY,
                 "NormalizeGuides forwards motion offset into mode 104 constants");
 
-        const auto gap = Compute(s, true, true, false, true, 0.125f, -0.125f, false, -1280.0f, -800.0f, 103, 1, 2, 1280, 800);
+        // Serial==0 and all-zero owner must be rejected and never chain
+        State sZero;
+        const auto sz0 = Compute(sZero, true, true, false, true, 0.1f, 0.2f, false, -1280.0f, -800.0f, nextId(lowResId, 0));
+        const auto sz1 = Compute(sZero, true, true, false, true, 0.2f, 0.3f, false, -1280.0f, -800.0f, nextId(lowResId, 0));
+        const auto sz2 = Compute(sZero, true, true, false, true, 0.3f, 0.4f, false, -1280.0f, -800.0f, nextId(lowResId, 1));
+        Require(!sz0.active && !sz1.active && !sz2.active, "serial 0 never activates or seeds cancellation");
+
+        Identity zeroOwner = lowResId;
+        zeroOwner.owner = { 0, 0, 0 };
+        State sNoOwn;
+        const auto no0 = Compute(sNoOwn, true, true, false, true, 0.1f, 0.2f, false, -1280.0f, -800.0f, nextId(zeroOwner, 10));
+        const auto no1 = Compute(sNoOwn, true, true, false, true, 0.2f, 0.3f, false, -1280.0f, -800.0f, nextId(zeroOwner, 11));
+        Require(!no0.active && !no1.active, "zero owner suppresses cancellation");
+
+        const auto gap = Compute(s, true, true, false, true, 0.125f, -0.125f, false, -1280.0f, -800.0f, nextId(lowResId, 103));
         Require(!gap.active, "non-consecutive source frame suppresses cancellation");
-        const auto resetFrame = Compute(s, true, true, false, true, 0.25f, -0.25f, true, -1280.0f, -800.0f, 104, 1, 2, 1280, 800);
+        const auto resetFrame = Compute(s, true, true, false, true, 0.25f, -0.25f, true, -1280.0f, -800.0f, nextId(lowResId, 104));
         Require(!resetFrame.active, "reset frame suppresses cancellation");
-        const auto nonJittered = Compute(s, true, false, false, true, -0.25f, 0.25f, false, -1280.0f, -800.0f, 105, 1, 2, 1280, 800);
+        const auto nonJittered = Compute(s, true, false, false, true, -0.25f, 0.25f, false, -1280.0f, -800.0f, nextId(lowResId, 105));
         Require(!nonJittered.active, "MVJittered=false suppresses cancellation");
-        const auto picFlow = Compute(s, true, true, true, true, 0.1f, 0.1f, false, -1280.0f, -800.0f, 106, 1, 2, 1280, 800);
+        const auto picFlow = Compute(s, true, true, true, true, 0.1f, 0.1f, false, -1280.0f, -800.0f, nextId(lowResId, 106));
         Require(!picFlow.active, "picture-aligned motion suppresses cancellation");
-        const auto ownerChange = Compute(s, true, true, false, true, 0.1f, 0.1f, false, -1280.0f, -800.0f, 107, 1, 9, 1280, 800);
-        Require(!ownerChange.active, "owner change suppresses cancellation");
-        const auto sizeChange = Compute(s, true, true, false, true, 0.2f, 0.2f, false, -1280.0f, -800.0f, 108, 1, 9, 1920, 1080);
+
+        Identity ownerGen2 = lowResId;
+        ownerGen2.owner[2] = 99;
+        const auto seedBeforeGen = Compute(s, true, true, false, true, 0.1f, 0.1f, false, -1280.0f, -800.0f, nextId(lowResId, 107));
+        const auto genChange = Compute(s, true, true, false, true, 0.2f, 0.2f, false, -1280.0f, -800.0f, nextId(ownerGen2, 108));
+        Require(!seedBeforeGen.active && !genChange.active, "owner[2] generation change suppresses cancellation");
+
+        Identity preSrOwner = lowResId;
+        preSrOwner.owner = { 0, 0xAAAA, 1 };
+        const auto preSrChange = Compute(s, true, true, false, true, 0.3f, 0.3f, false, -1280.0f, -800.0f, nextId(preSrOwner, 109));
+        Require(!preSrChange.active, "pre-SR owner change suppresses cancellation");
+
+        Identity resized = preSrOwner;
+        resized.motionW = 1920; resized.motionH = 1080;
+        const auto sizeChange = Compute(s, true, true, false, true, 0.2f, 0.2f, false, -1280.0f, -800.0f, nextId(resized, 110));
         Require(!sizeChange.active, "motion size change suppresses cancellation");
-        const auto zeroScale = Compute(s, true, true, false, true, 0.3f, 0.3f, false, 0.0f, -1080.0f, 109, 1, 9, 1920, 1080);
+        const auto zeroScale = Compute(s, true, true, false, true, 0.3f, 0.3f, false, 0.0f, -1080.0f, nextId(resized, 111));
         Require(!zeroScale.active, "zero MV scale suppresses cancellation");
-        const auto nanJitter = Compute(s, true, true, false, true, std::numeric_limits<float>::quiet_NaN(), 0.0f, false, -1920.0f, -1080.0f, 110, 1, 9, 1920, 1080);
+        const auto nanJitter = Compute(s, true, true, false, true, std::numeric_limits<float>::quiet_NaN(), 0.0f, false, -1920.0f, -1080.0f, nextId(resized, 112));
         Require(!nanJitter.active && !s.prevValid, "NaN jitter resets prior jitter state");
     }
     std::printf("NR depth orientation CPU PASS checks=%u; native rows/GPU/pixels remain UNKNOWN\n", checks);

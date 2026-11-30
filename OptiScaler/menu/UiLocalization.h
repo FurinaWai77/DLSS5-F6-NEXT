@@ -479,6 +479,7 @@ inline const std::pair<const char*, const char*> Dictionary[] = {
     { "原因：%s", "Reason: %s" },
     { "源 %llu；代次 %llu；配置 %llu；相位 %s", "Source %llu; epoch %llu; configuration %llu; phase %s" },
     { "已验证", "Verified" },
+    { "深度行翻转 %d／运动行翻转 %d／运动 Y 取反 %d；SDK scale 未知；jitter 未知", "Depth row flip %d / motion row flip %d / motion Y inversion %d; SDK scale unknown; jitter unknown" },
     { "深度行翻转 %d／运动行翻转 %d／运动 Y 取反 %d；SDK scale %.7g, %.7g；jitter %.7g, %.7g", "Depth row flip %d / motion row flip %d / motion Y inversion %d; SDK scale %.7g, %.7g; jitter %.7g, %.7g" },
     { "模型实际成功：%s", "Actual model success: %s" },
     { "历史源 %llu；可用 %d；融合已录制 %d；重置：%s", "History source %llu; available %d; fusion recorded %d; reset: %s" },
