@@ -209,8 +209,7 @@ int main(int argc,char** argv) {
         Check(argc==3,"BeforeNR fixture arguments");
         const std::string_view mode(argv[2]); const auto root=std::filesystem::absolute(argv[1]);
         const bool depthMode=mode=="nr-depth", lp=mode=="nr-launchpad", fault=mode=="nr-uncertain";
-        for(auto name:{L"RESHADE_DISABLE_GRAPHICS_HOOK",L"RESHADE_DISABLE_LOADING_CHECK",L"RESHADE_DISABLE_INPUT_HOOK",L"RESHADE_DISABLE_NETWORK_HOOK"}) SetEnvironmentVariableW(name,L"1");
-        auto core=LoadLibraryW((root/"HoYoShade/ReShade64.dll").c_str()); Check(core!=nullptr,"pinned core load");
+        const auto core=LoadPinnedCore(root);
         Check(HoYoShade::Testing::ConnectHost(GetModuleHandleW(nullptr),(root/"natural.ini").string().c_str(),HoYoShade::Stage::BeforeNr),"real BeforeNR handshake");
         NrHost host(core,root/"natural.ini",depthMode||lp); observedHost=&host;
         WrapperDeclarationChecks(host);

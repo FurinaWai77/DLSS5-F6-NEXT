@@ -532,19 +532,11 @@ struct State
     std::shared_ptr<OwnedRuntime::Resource> externalDepth;
     uint64_t externalDepthGeneration = 0;
     reshade::api::effect_runtime* externalDepthRuntime = nullptr;
-    reshade::api::resource_view boundExternalDepthView{ 0 };
-    bool boundExternalDepthActive = false;
-    bool boundExternalDepthReversed = false;
-    bool boundExternalDepthFlipped = false;
     void ResetExternalDepth() noexcept
     {
         externalDepth.reset();
         externalDepthRuntime = nullptr;
         externalDepthGeneration = 0;
-        boundExternalDepthView = { 0 };
-        boundExternalDepthActive = false;
-        boundExternalDepthReversed = false;
-        boundExternalDepthFlipped = false;
     }
     uint64_t scratchGeneration = 0;
     reshade::api::format scratchFormat = reshade::api::format::unknown;

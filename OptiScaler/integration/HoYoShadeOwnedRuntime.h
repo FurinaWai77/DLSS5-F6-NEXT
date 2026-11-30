@@ -299,7 +299,6 @@ public:
     // Reserve a caller-list generation before recording. Submit publishes its private preparation fence.
     // The entry remains exclusive until every execution retires and Reset closes replay.
     ExternalBatch::Use BeginExternal(ID3D12GraphicsCommandList* list) noexcept;
-    bool HasUnresetExternals() const noexcept;
 
     // Flushes the owned SDK immediate list, advances the runtime frame through
     // its real export, then signals the exact native queue. Render effects on the
@@ -330,7 +329,8 @@ void PublishBinding(uint64_t owner, uint64_t generation) noexcept;
 void Retire(uint64_t owner = 0, uint64_t generation = 0) noexcept;
 // Wait up to timeoutMs only when the matching live entry has submitted-but-unfinished
 // external command-list GPU work. Never waits on unsubmitted lists.
-enum class ExternalWaitResult { NoPending, Idle, TimedOut };
+enum class ExternalWaitResult { NoPending, Replayable, Idle, TimedOut };
+bool TryObserveExternal(const Binding& binding, ExternalBatch::Recording::Observation& observation) noexcept;
 ExternalWaitResult WaitForExternalGpuIdle(const Binding& binding, DWORD timeoutMs) noexcept;
 struct Collection
 {

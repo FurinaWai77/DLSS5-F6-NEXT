@@ -64,6 +64,31 @@ void Hr(HRESULT hr, const std::source_location& at = std::source_location::curre
 template<class Function> Function Export(HMODULE module, const char* name) {
     auto value = reinterpret_cast<Function>(GetProcAddress(module, name)); Check(value != nullptr, name); return value;
 }
+HMODULE LoadPinnedCore(const std::filesystem::path& root) {
+    wchar_t path[32768]{};
+    const auto length = GetEnvironmentVariableW(L"F6_TEST_RESHADE_CORE_PATH", path, DWORD(std::size(path)));
+    Check(length && length < std::size(path), "explicit pinned core path is required");
+    const std::filesystem::path corePath(path);
+    Check(corePath.is_absolute() && std::filesystem::is_regular_file(corePath), "pinned core path must be an absolute file");
+    Check(root.is_absolute() && std::filesystem::is_regular_file(root / "ReShade.ini"), "fixture must have its own ReShade.ini");
+    Check(SetEnvironmentVariableW(L"RESHADE_BASE_PATH_OVERRIDE", root.c_str()), "set private ReShade base directory");
+    for (const auto name : {L"RESHADE_DISABLE_GRAPHICS_HOOK", L"RESHADE_DISABLE_LOADING_CHECK",
+                           L"RESHADE_DISABLE_INPUT_HOOK", L"RESHADE_DISABLE_NETWORK_HOOK"})
+        Check(SetEnvironmentVariableW(name, L"1"), "set fixture hook isolation");
+    const auto core = LoadLibraryW(corePath.c_str());
+    if (!core) std::printf("LoadLibrary error %lu\n", GetLastError());
+    Check(core != nullptr, "load pinned core in place");
+    const auto loadedLength = GetModuleFileNameW(core, path, DWORD(std::size(path)));
+    Check(loadedLength && loadedLength < std::size(path) && std::filesystem::equivalent(path, corePath),
+          "loaded core has the requested identity path");
+    char base[32768]{};
+    size_t baseLength = sizeof(base);
+    Export<HoYoShade::CoreApi::GetBasePath>(core, "ReShadeGetBasePath")(base, &baseLength);
+    Check(*base && baseLength < sizeof(base) && std::filesystem::equivalent(std::filesystem::u8path(base), root),
+          "pinned core uses the fixture directory, not its installation directory");
+    std::printf("pinned core loaded in place: %ls; fixture base: %ls\n", corePath.c_str(), root.c_str());
+    return core;
+}
 void Wait(ID3D12Fence* fence, uint64_t value, const std::source_location& at = std::source_location::current()) {
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr); Check(event != nullptr, "completion event");
     Hr(fence->SetEventOnCompletion(value, event));
@@ -1001,13 +1026,7 @@ int main(int argc, char** argv) {
         const bool typelessInput = reversedInput || partialInput || (argc == 4 && std::string_view(argv[3]) == "typeless");
         const bool hardware = (directDepth || mxaoDepth) && argc == 4 && std::string_view(argv[3]) == "hardware";
         const auto root = std::filesystem::absolute(argv[1]);
-        SetEnvironmentVariableW(L"RESHADE_DISABLE_GRAPHICS_HOOK", L"1");
-        SetEnvironmentVariableW(L"RESHADE_DISABLE_LOADING_CHECK", L"1");
-        SetEnvironmentVariableW(L"RESHADE_DISABLE_INPUT_HOOK", L"1");
-        SetEnvironmentVariableW(L"RESHADE_DISABLE_NETWORK_HOOK", L"1");
-        auto core = LoadLibraryW((root / "HoYoShade/ReShade64.dll").c_str());
-        if (!core) std::printf("LoadLibrary error %lu\n", GetLastError());
-        Check(core != nullptr, "load sandbox pinned core");
+        const auto core = LoadPinnedCore(root);
         if (editor || backlog || (external && !externalMxao && !externalPreview)) Check(HoYoShade::Testing::PrepareHostEditor((root / "ReShade.ini").string().c_str(), root.string().c_str(),
             EditorSavePath(root).string().c_str()), "prepare the normal managed editor with a sandbox save path");
         Check(HoYoShade::Testing::ConnectHost(GetModuleHandleW(nullptr), (root / (single ? "ReShade.ini" : "natural.ini")).string().c_str(), HoYoShade::Stage::BeforeSr, single), "real API20 identity handshake");
@@ -1084,21 +1103,29 @@ int main(int argc, char** argv) {
                 if(applied && !replayed) {
                     ComPtr<ID3D12CommandQueue> other;
                     const D3D12_COMMAND_QUEUE_DESC desc{}; Hr(host.device->CreateCommandQueue(&desc,IID_PPV_ARGS(&other)));
+                    ComPtr<ID3D12CommandAllocator> unrelatedAlloc, idleResetAlloc;
+                    ComPtr<ID3D12GraphicsCommandList> unrelatedList;
+                    Hr(host.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&unrelatedAlloc)));
+                    Hr(host.device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,unrelatedAlloc.Get(),nullptr,IID_PPV_ARGS(&unrelatedList)));
+                    Hr(unrelatedList->Close());
+                    Hr(host.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&idleResetAlloc)));
                     ComPtr<ID3D12CommandList> alias; alias.Attach(new ListAlias(host.list.Get()));
-                    ComPtr<ID3D12CommandList> unrelated; unrelated.Attach(new ListAlias(altList.Get()));
+                    ComPtr<ID3D12CommandList> unrelated; unrelated.Attach(new ListAlias(unrelatedList.Get()));
                     ID3D12CommandList* wrong[]{unrelated.Get()};
                     Check(!HoYoShade::ExternalBatch::Submissions().Begin(other.Get(),1,wrong),"same device does not identify a recording");
                     ID3D12CommandList* forwarded[]{unrelated.Get(),alias.Get()};
                     auto tail=HoYoShade::ExternalBatch::Submissions().Begin(other.Get(),2,forwarded);
-                    Check(tail && !tail.Complete(),"completed queue retains executable generation for replay");
-                    ID3D12CommandList* actual[]{altList.Get(),host.list.Get()};
-                    ComPtr<ID3D12Fence> replayGate; Hr(host.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&replayGate)));
+                    Check(tail.Count()==1 && !tail.Complete(),"only the still-executable generation is tracked for replay");
+                    ID3D12CommandList* actual[]{unrelatedList.Get(),host.list.Get()};
+                    ComPtr<ID3D12Fence> replayGate, replayDone;
+                    Hr(host.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&replayGate)));
+                    Hr(host.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&replayDone)));
                     Hr(other->Wait(replayGate.Get(),1)); other->ExecuteCommandLists(2,actual); tail.Submitted(other.Get());
-                    Hr(other->Signal(host.done.Get(),++host.serial));
-                    Hr(host.list->Reset(altAllocator.Get(),nullptr)); HoYoShade::ExternalState::Reset(alias.Get(),nullptr);
+                    Hr(other->Signal(replayDone.Get(),1));
+                    Hr(host.list->Reset(idleResetAlloc.Get(),nullptr)); HoYoShade::ExternalState::Reset(alias.Get(),nullptr);
                     Hr(host.list->Close()); alias.Reset();
                     const bool pendingAfterReset=!tail.Complete();
-                    Hr(replayGate->Signal(1)); Wait(host.done.Get(),host.serial);
+                    Hr(replayGate->Signal(1)); Wait(replayDone.Get(),1);
                     Check(pendingAfterReset && tail.Complete(),"alias Reset closes replay only after the second queue fence completes");
                     downstream.Verify(host,frame);
                     replayed=true;
@@ -1119,6 +1146,7 @@ int main(int argc, char** argv) {
                     }
                     ++succeeded;
                 } else if(frame%40==0) std::printf("external pending frame=%u\n",frame);
+                host.Begin(); Hr(host.list->Close());
                 Sleep(8);
             }
             Check(succeeded==targetFrames && discarded && disabled && replayed && reloaded && delayed,"owner rotation, discard, disabled frame and replay complete");

@@ -33,6 +33,7 @@ class Recording final
     bool lost_ = false;
     bool timingAmbiguous_ = false;
     ID3D12CommandList *const list_; // The list-owned state observer closes this generation on destruction.
+    const void *const writableDomain_;
 
     bool RecordTailLocked(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value) noexcept
     {
@@ -50,10 +51,42 @@ class Recording final
         return true;
     }
   public:
-    explicit Recording(ID3D12CommandList *list) : list_(list)
+    explicit Recording(ID3D12CommandList *list, const void *writableDomain = nullptr)
+        : list_(list), writableDomain_(writableDomain)
     {
     }
     ID3D12CommandList *List() const noexcept { return list_; }
+    const void *WritableDomain() const noexcept { return writableDomain_; }
+    struct FenceObservation
+    {
+        uintptr_t queue = 0, fence = 0;
+        UINT64 target = 0, completed = 0;
+    };
+    struct Observation
+    {
+        uintptr_t list = 0;
+        unsigned submitting = 0;
+        bool closed = false, lost = false;
+        FenceObservation preparation;
+        std::array<FenceObservation, 4> tails{};
+    };
+    bool TryObserve(Observation &out) const noexcept
+    {
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        out = {};
+        out.list = reinterpret_cast<uintptr_t>(list_);
+        out.submitting = submitting_;
+        out.closed = closed_.load(std::memory_order_relaxed);
+        out.lost = lost_;
+        if (prepared_) out.preparation = {0, reinterpret_cast<uintptr_t>(prepared_.Get()), preparedValue_, prepared_->GetCompletedValue()};
+        for (size_t index = 0; index < tails_.size(); ++index)
+        {
+            const auto &tail = tails_[index];
+            if (tail.fence) out.tails[index] = {reinterpret_cast<uintptr_t>(tail.queue.Get()), reinterpret_cast<uintptr_t>(tail.fence.Get()), tail.value, tail.fence->GetCompletedValue()};
+        }
+        return true;
+    }
     void Quarantine() noexcept
     {
         std::lock_guard lock(mutex_);
@@ -127,13 +160,6 @@ class Recording final
             return false;
         }
         timingAmbiguous_ |= matches > 1 || bool(tails_.front().queue);
-        for (const auto &tail : tails_)
-            if (tail.queue && tail.fence)
-            {
-                const auto done = tail.fence->GetCompletedValue();
-                if (done == UINT64_MAX || (tail.queue.Get() != queue && done < tail.value &&
-                    (!queue || FAILED(queue->Wait(tail.fence.Get(), tail.value))))) lost_ = true;
-            }
         if (!prepared_ || prepared_->GetCompletedValue() == UINT64_MAX)
             lost_ = true;
         if (prepared_ && prepared_->GetCompletedValue() < preparedValue_ &&
@@ -314,6 +340,12 @@ class Recording final
         if (noMoreSubmissions) *noMoreSubmissions = sealed;
         if (lost_) return Progress::Lost;
         bool pending = !sealed;
+        if (prepared_)
+        {
+            const auto done = prepared_->GetCompletedValue();
+            if (done == UINT64_MAX) return Progress::Lost;
+            pending |= done < preparedValue_;
+        }
         for (const auto &tail : tails_)
             if (tail.queue)
             {
@@ -557,15 +589,8 @@ class Monitor final
         if (poisoned_ || !use)
             return false;
         for (const auto &slot : active_)
-            if (slot && slot->GpuState() != Progress::Complete)
+            if (slot && (slot->WritableDomain() == use->WritableDomain() || slot->List() == use->List()))
                 return false;
-        for (const auto &tail : sharedTails_)
-            if (tail.queue)
-            {
-                const auto done = tail.fence ? tail.fence->GetCompletedValue() : UINT64_MAX;
-                if (done == UINT64_MAX) { poisoned_ = true; return false; }
-                if (done < tail.value) return false;
-            }
         for (auto &slot : active_)
         {
             if (!slot)
@@ -643,13 +668,6 @@ class Monitor final
                 }
             }
             if (!matchedCount) return {};
-            for (const auto &tail : sharedTails_)
-                if (tail.queue && tail.fence)
-                {
-                    const auto done = tail.fence->GetCompletedValue();
-                    if (done == UINT64_MAX) lost = true;
-                    else if (tail.queue.Get() != queue && done < tail.value) addWait(tail.fence, tail.value);
-                }
             if (poisoned_) lost = true;
         }
 

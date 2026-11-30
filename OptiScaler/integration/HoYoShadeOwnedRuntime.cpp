@@ -57,7 +57,7 @@ struct Entry
     ComPtr<IDXGIFactory2> factory;
     ComPtr<IDXGISwapChain1> swapchain;
     ComPtr<ID3D12Fence> fence;
-    std::array<ExternalBatch::Use, 8> externals{};
+    ExternalBatch::Use external;
     ExternalBatch::Use lastArmedExternal;
     // Actual factory queue/creator and each typed returned owner stay separate.
     // These receipts authorize only their own swapchain/fence, never a list,
@@ -394,7 +394,7 @@ bool ReleasePayloads(Entry& e)
     return true;
 }
 
-Status CompletionStatus(Entry& e, Diagnostics* report = nullptr, bool allowSubmittedGpuIdle = false)
+Status CompletionStatus(Entry& e, Diagnostics* report = nullptr)
 {
     // GetData uses the game immediate context; the pool mutex does not serialize
     // another game thread. Collect only at its original execution boundary.
@@ -406,20 +406,12 @@ Status CompletionStatus(Entry& e, Diagnostics* report = nullptr, bool allowSubmi
         if (report && FAILED(hr)) report->Code(CodeKind::HResult, static_cast<uint32_t>(hr));
         return Status::CompletionUnknown;
     }
-    for (auto& ext : e.externals)
+    if (e.external)
     {
-        if (!ext) continue;
-        const auto progress = ext->State();
+        const auto progress = e.external->State();
         if (progress == ExternalBatch::Progress::Lost) return Status::CompletionUnknown;
-        if (progress == ExternalBatch::Progress::Complete)
-        {
-            ext.reset();
-            continue;
-        }
-        if (!allowSubmittedGpuIdle) return Status::GpuPending;
-        const auto gpu = ext->GpuState();
-        if (gpu == ExternalBatch::Progress::Lost) return Status::CompletionUnknown;
-        if (gpu == ExternalBatch::Progress::Pending) return Status::GpuPending;
+        if (progress != ExternalBatch::Progress::Complete) return Status::GpuPending;
+        e.external.reset();
     }
     if (!e.fenceValue) return Status::Ready;
     if(e.context11) {
@@ -629,34 +621,14 @@ Status Lease::BeginFrame(Detail* detail) noexcept
 ExternalBatch::Use Lease::BeginExternal(ID3D12GraphicsCommandList* list) noexcept
 {
     auto* e = Active(_slot, _token, _thread, _submitted);
-    if (!e || !_updated || !list || !e->headless || e->lastArmedExternal) return {};
-    ExternalBatch::Use* freeSlot = nullptr;
-    for (auto& slot : e->externals)
-    {
-        if (!slot)
-        {
-            if (!freeSlot) freeSlot = &slot;
-            continue;
-        }
-        if (!slot->GpuIdle()) return {};
-    }
-    if (!freeSlot) return {};
+    if (!e || !_updated || !list || !e->headless || e->external || e->lastArmedExternal) return {};
     try {
-        auto use = std::make_shared<ExternalBatch::Recording>(list);
+        auto use = std::make_shared<ExternalBatch::Recording>(list, e->runtime);
         if (!ExternalBatch::Submissions().Arm(use)) return {};
-        *freeSlot = use;
+        e->external = use;
         e->lastArmedExternal = use;
         return use;
     } catch (...) { return {}; }
-}
-bool Lease::HasUnresetExternals() const noexcept
-{
-    auto* e = Active(_slot, _token, _thread, _submitted);
-    if (!e) return false;
-    std::lock_guard lock(Get().mutex);
-    for (const auto& slot : e->externals)
-        if (slot) return true;
-    return false;
 }
 Status Lease::Submit(Completion& completion, Detail* detail, const WarmupTrace* trace) noexcept
 {
@@ -877,7 +849,7 @@ Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acc
         }
         else
         {
-            const auto completed = CompletionStatus(e, &report, true);
+            const auto completed = CompletionStatus(e, &report);
             if (completed == Status::CompletionUnknown) { Quarantine(e); return report.Result(completed); }
             if (completed == Status::GpuPending || completed == Status::WrongThread)
             {
@@ -889,12 +861,8 @@ Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acc
             // renewed lifetime or permission to call the previous SDK object.
             report.At(DiagnosticOperation::RuntimeIdentity);
             if (!RuntimeMatches(e)) { Quarantine(e); return report.Result(Status::IdentityMismatch); }
-            bool allExternalsRetired = true;
-            for (const auto& ext : e.externals)
-                if (ext) { allExternalsRetired = false; break; }
             report.At(DiagnosticOperation::ReleasePayloads);
-            const bool released = allExternalsRetired ? ReleasePayloads(e) : ReleaseRetiredResources(e);
-            if (!released) { Quarantine(e); return report.Result(Status::CompletionUnknown); }
+            if (!ReleasePayloads(e)) { Quarantine(e); return report.Result(Status::CompletionUnknown); }
         }
         report.At(DiagnosticOperation::ImmediateList);
         if (!MeasureWarmup(measured, WallOperation::ImmediateList, [&] { return GetList(e); }))
@@ -1015,11 +983,29 @@ void Retire(uint64_t owner, uint64_t generation) noexcept
     for (auto& e : pool.entries)
         if (e.phase != Phase::Free && (!owner || e.owner == owner) && (!generation || e.generation == generation)) e.retiring = true;
 }
+bool TryObserveExternal(const Binding& b, ExternalBatch::Recording::Observation& observation) noexcept
+{
+    ExternalBatch::Use use;
+    uintptr_t privateQueue = 0;
+    {
+        std::unique_lock lock(Get().mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        for (const auto& e : Get().entries)
+            if (e.phase == Phase::Live && !e.active && e.owner == b.owner && e.generation == b.generation && e.external)
+            {
+                use = e.external;
+                privateQueue = reinterpret_cast<uintptr_t>(e.queue.Get());
+                break;
+            }
+    }
+    if (!use || !use->TryObserve(observation)) return false;
+    observation.preparation.queue = privateQueue;
+    return true;
+}
 ExternalWaitResult WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs) noexcept
 {
     if (!b.owner || !b.generation || !timeoutMs) return ExternalWaitResult::NoPending;
-    std::array<ExternalBatch::Use, 8> pending{};
-    size_t count = 0;
+    ExternalBatch::Use pending;
     ComPtr<ID3D12Fence> entryFence;
     uint64_t entryFenceValue = 0;
     {
@@ -1029,9 +1015,8 @@ ExternalWaitResult WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs) noe
             if (e.phase != Phase::Live || e.active || e.retiring ||
                 e.owner != b.owner || e.generation != b.generation)
                 continue;
-            for (const auto& ext : e.externals)
-                if (ext && ext->Executed() && !ext->GpuIdle() && count < pending.size())
-                    pending[count++] = ext;
+            if (e.external && !e.external->Closed()) return ExternalWaitResult::Replayable;
+            if (e.external && e.external->Executed() && !e.external->GpuIdle()) pending = e.external;
             if (e.fenceValue && e.fence && !e.context11)
             {
                 const auto done = Completed(e.fence.Get());
@@ -1044,15 +1029,9 @@ ExternalWaitResult WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs) noe
             break;
         }
     }
-    if (!count && !entryFence) return ExternalWaitResult::NoPending;
+    if (!pending && !entryFence) return ExternalWaitResult::NoPending;
     const auto start = GetTickCount64();
-    for (size_t i = 0; i < count; ++i)
-    {
-        const auto elapsed = GetTickCount64() - start;
-        const DWORD remain = elapsed >= timeoutMs ? 0 : static_cast<DWORD>(timeoutMs - elapsed);
-        if (!pending[i]->WaitForGpuIdle(remain))
-            return ExternalWaitResult::TimedOut;
-    }
+    if (pending && !pending->WaitForGpuIdle(timeoutMs)) return ExternalWaitResult::TimedOut;
     if (entryFence)
     {
         const auto done = Completed(entryFence.Get());

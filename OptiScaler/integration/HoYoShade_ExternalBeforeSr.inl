@@ -159,6 +159,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             const LatestStageStatus &status;
             const ExternalSrInput &input;
             unsigned blockingBindingSlot = 0;
+            bool replayableOwner = false;
             ~Report()
             {
                 try
@@ -166,11 +167,23 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                     static Diagnostics::ChangeReports<std::pair<Reason, unsigned>> changes;
                     const auto report = changes.Next({status.reason, blockingBindingSlot}, GetTickCount64());
                     if (report.emit)
+                    {
                         LOG_INFO("HoYoShade external BeforeSR status={} observation={} stream={} depth_bound={} "
-                                 "techniques={} color_format={} depth_format={} blocking_binding_slot={}",
+                                 "techniques={} color_format={} depth_format={} blocking_binding_slot={} replayable_owner={}",
                                  Text(status.reason), report.count, status.stream, status.depthBound,
                                  status.techniques, input.color ? unsigned(input.color->GetDesc().Format) : 0,
-                                 input.depth ? unsigned(input.depth->GetDesc().Format) : 0, blockingBindingSlot);
+                                 input.depth ? unsigned(input.depth->GetDesc().Format) : 0, blockingBindingSlot, replayableOwner);
+                        ExternalBatch::Recording::Observation ext;
+                        if (status.reason == Reason::EffectBatchPending && Get().ownedBinding.generation == status.generation &&
+                            OwnedRuntime::TryObserveExternal(Get().ownedBinding, ext))
+                        {
+                            const auto &prep = ext.preparation;
+                            LOG_INFO("BeforeSR pending list={:X} generation={} closed={} submitting={} lost={} private_queue={:X} prepare_fence={:X} target={} completed={}",
+                                     ext.list, status.generation, ext.closed, ext.submitting, ext.lost, prep.queue, prep.fence, prep.target, prep.completed);
+                            for (const auto &tail : ext.tails)
+                                if (tail.fence) LOG_INFO("BeforeSR retirement list={:X} queue={:X} fence={:X} target={} completed={}", ext.list, tail.queue, tail.fence, tail.target, tail.completed);
+                        }
+                    }
                 }
                 catch (...)
                 {
@@ -223,7 +236,8 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             const auto waited = OwnedRuntime::WaitForExternalGpuIdle(bindingCopy, 16);
             const auto waitMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - waitStart).count();
-            if (waited != OwnedRuntime::ExternalWaitResult::NoPending)
+            report.replayableOwner = waited == OwnedRuntime::ExternalWaitResult::Replayable;
+            if (waited == OwnedRuntime::ExternalWaitResult::Idle || waited == OwnedRuntime::ExternalWaitResult::TimedOut)
                 PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::BeforeSrWait, waitMs);
             lock.lock();
             if (!state.accepted.load(std::memory_order_acquire) || !state.soleRuntime.load() ||
@@ -245,6 +259,11 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             status.generation = state.ownedBinding.generation;
             status.observedAt = GetTickCount64();
             status.reason = Reason::NoRuntime;
+            if (report.replayableOwner)
+            {
+                status.reason = Reason::EffectBatchPending;
+                return false;
+            }
             OwnedRuntime::TryCollect();
             acquired = OwnedRuntime::AcquireForRender(state.ownedBinding, state.coreModule, state.api, lease);
         }
@@ -307,16 +326,10 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             status.reason = Reason::EffectOrderInvalid;
             return false;
         }
-        const bool hasUnreset = lease.HasUnresetExternals();
         if (state.scratchGeneration != gen || state.scratchRuntime != runtime ||
             state.scratchFormat != formats.working || state.scratchSrgb != formats.srgb ||
             !state.scratch)
         {
-            if (hasUnreset)
-            {
-                status.reason = Reason::EffectBatchPending;
-                return false;
-            }
             if (state.scratch && state.scratchGeneration == gen && state.scratchRuntime == runtime)
                 Depth::Clear(runtime);
             state.scratch.reset();
@@ -383,8 +396,6 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             {
                 const bool desiredReversed = f.reversed != Depth::ReversesZ(transform);
                 const bool desiredFlipped = flip != Depth::FlipsY(transform);
-                bool existingMatches = false;
-                api::resource_view existingView{ 0 };
                 if (state.externalDepth && state.externalDepthGeneration == gen &&
                     state.externalDepthRuntime == runtime)
                 {
@@ -394,82 +405,40 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                         existing.sourceFormat == storage && existing.typedFormat == view &&
                         (transform == Depth::Transform::None || existing.transformedSrv.handle))
                     {
-                        existingMatches = true;
-                        existingView = transform == Depth::Transform::None ? existing.srv : existing.transformedSrv;
                         depthOwner = state.externalDepth;
                         depthCache = &existing;
                     }
                 }
-                if (hasUnreset)
+                if (!depthOwner)
                 {
-                    // ReShade D3D12 updates DEPTH in a runtime-global GPU descriptor table.
-                    // Never change the bound view, cache format, or clear DEPTH while un-reset
-                    // replayable recordings still reference the previous descriptor binding.
-                    if (!existingMatches || !state.boundExternalDepthActive ||
-                        existingView.handle != state.boundExternalDepthView.handle ||
-                        desiredReversed != state.boundExternalDepthReversed ||
-                        desiredFlipped != state.boundExternalDepthFlipped)
+                    auto fresh = std::make_unique<OwnedDepthCacheBundle>();
+                    if (Depth::PrepareCopy(sdk, runtime, fresh->depth, f.width, f.height, storage, view, transform))
                     {
-                        status.reason = Reason::EffectBatchPending;
-                        return false;
+                        std::unique_ptr<OwnedRuntime::Resource> depthResource(std::move(fresh));
+                        std::shared_ptr<OwnedRuntime::Resource> adoptedDepth;
+                        if (!lease.AdoptResource(depthResource, adoptedDepth))
+                        {
+                            depthResource->DestroyGpuObjects(sdk);
+                            return false;
+                        }
+                        state.externalDepth = adoptedDepth;
+                        state.externalDepthGeneration = gen;
+                        state.externalDepthRuntime = runtime;
+                        depthOwner = adoptedDepth;
+                        depthCache = &static_cast<OwnedDepthCacheBundle *>(depthOwner.get())->depth;
                     }
-                    depth = true;
+                    else fresh->DestroyGpuObjects(sdk);
                 }
-                else
+                if (depthCache)
                 {
-                    if (!depthOwner)
-                    {
-                        auto fresh = std::make_unique<OwnedDepthCacheBundle>();
-                        if (Depth::PrepareCopy(sdk, runtime, fresh->depth, f.width, f.height, storage, view, transform))
-                        {
-                            std::unique_ptr<OwnedRuntime::Resource> depthResource(std::move(fresh));
-                            std::shared_ptr<OwnedRuntime::Resource> adoptedDepth;
-                            if (!lease.AdoptResource(depthResource, adoptedDepth))
-                            {
-                                depthResource->DestroyGpuObjects(sdk);
-                                return false;
-                            }
-                            state.externalDepth = adoptedDepth;
-                            state.externalDepthGeneration = gen;
-                            state.externalDepthRuntime = runtime;
-                            depthOwner = adoptedDepth;
-                            depthCache = &static_cast<OwnedDepthCacheBundle *>(depthOwner.get())->depth;
-                        }
-                        else
-                        {
-                            fresh->DestroyGpuObjects(sdk);
-                        }
-                    }
-                    if (depthCache)
-                    {
-                        const auto boundView = transform == Depth::Transform::None ? depthCache->srv : depthCache->transformedSrv;
-                        depth = Depth::BindTexture(runtime, boundView, desiredReversed, desiredFlipped);
-                        if (depth)
-                        {
-                            state.boundExternalDepthActive = true;
-                            state.boundExternalDepthView = boundView;
-                            state.boundExternalDepthReversed = desiredReversed;
-                            state.boundExternalDepthFlipped = desiredFlipped;
-                        }
-                    }
+                    const auto boundView = transform == Depth::Transform::None ? depthCache->srv : depthCache->transformedSrv;
+                    depth = Depth::BindTexture(runtime, boundView, desiredReversed, desiredFlipped);
                 }
             }
         }
         if (!depth)
         {
-            if (hasUnreset && state.boundExternalDepthActive)
-            {
-                status.reason = Reason::EffectBatchPending;
-                return false;
-            }
-            if (!hasUnreset)
-            {
-                Depth::Clear(runtime);
-                state.boundExternalDepthActive = false;
-                state.boundExternalDepthView = { 0 };
-                state.boundExternalDepthReversed = false;
-                state.boundExternalDepthFlipped = false;
-            }
+            Depth::Clear(runtime);
             depthOwner.reset();
             depthCache = nullptr;
         }

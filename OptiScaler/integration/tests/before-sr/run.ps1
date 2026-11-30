@@ -3,7 +3,7 @@
 param(
     [string]$CorePath = 'D:/APPS/test/TEST/HoYoShadeHub_Portable_1.4.5.0_x64_Full/HoYoShade/ReShade64.dll',
     [string]$OutputDirectory = 'build/genshin-reshade-20261114/real-core-test',
-    [ValidateSet('color','depth','launchpad','single-external-depth','single-external-mxao','single-external-preview','single-color','single-depth','single-direct-depth','single-mxao','single-mxao-unassisted','single-mxao-depth','single-editor','single-selection','single-backlog','selection-cache','nr-color','nr-depth','nr-launchpad','nr-uncertain')][string]$Mode = 'color',
+    [ValidateSet('color','depth','launchpad','external-batch','single-external-depth','single-external-mxao','single-external-preview','single-color','single-depth','single-direct-depth','single-mxao','single-mxao-unassisted','single-mxao-depth','single-editor','single-selection','single-backlog','selection-cache','nr-color','nr-depth','nr-launchpad','nr-uncertain')][string]$Mode = 'color',
     [switch]$TypelessInput,
     [switch]$ReversedDepth,
     [switch]$Hardware,
@@ -14,6 +14,15 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+if ($Mode -eq 'external-batch') {
+    if ($TypelessInput -or $ReversedDepth -or $Hardware -or $EditorConfig -or $EditorPreset) {
+        throw 'External-batch mode uses an independent WARP fixture without input or editor overrides'
+    }
+    $batchArgs = @{}
+    if ($PSBoundParameters.ContainsKey('OutputDirectory')) { $batchArgs.OutputDirectory = $OutputDirectory }
+    & (Join-Path $PSScriptRoot 'run-external-batch.ps1') @batchArgs
+    return
+}
 if ($TypelessInput -and $Mode.StartsWith('nr-')) { throw 'Typeless input contract is BeforeSR only' }
 if ($Hardware -and ($Mode -notin @('single-direct-depth','single-mxao-depth') -or $TypelessInput -or $ReversedDepth)) {
     throw 'Hardware is supported only by the fixed-input depth probes'
@@ -23,10 +32,13 @@ if ([bool]$EditorConfig -ne [bool]$EditorPreset -or ($EditorConfig -and $Mode -n
 }
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../../..'))
 $output = [IO.Path]::GetFullPath($OutputDirectory, $root)
-$null = [IO.Directory]::CreateDirectory((Join-Path $output 'HoYoShade'))
+$buildPrefix = (Join-Path $root 'build') + [IO.Path]::DirectorySeparatorChar
+if (!$output.StartsWith($buildPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'Use an output subdirectory under build' }
+$core = (Get-Item -LiteralPath $CorePath).FullName
+if ($output -ieq (Split-Path $core -Parent)) { throw 'The fixture directory must not be the pinned core directory' }
 $expected = '3C981B4E0F85441AC3A3E91F8FBEC9CC0526DFC6E4F6AA83FFAE121E14BDA8D3', '0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7'
-if ((Get-FileHash -LiteralPath $CorePath -Algorithm SHA256).Hash -notin $expected) { throw 'Pinned core identity differs' }
-Copy-Item -LiteralPath $CorePath -Destination (Join-Path $output 'HoYoShade/ReShade64.dll') -Force
+if ((Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash -notin $expected) { throw 'Pinned core identity differs' }
+$null = [IO.Directory]::CreateDirectory($output)
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Probe.fx') -Destination (Join-Path $output 'Probe.fx') -Force
 $preset = "Techniques=Probe@Probe.fx`nTechniqueSorting=Probe@Probe.fx`n"
 if ($Mode -in @('selection-cache','single-selection')) {
@@ -117,13 +129,13 @@ exit /b %errorlevel%
 "@
 [IO.File]::WriteAllText((Join-Path $output 'compile.cmd'), $batch.Replace("`r`n", "`n").Replace("`n", "`r`n"))
 $previousLocalAppData = $env:LOCALAPPDATA
+$previousCorePath = $env:F6_TEST_RESHADE_CORE_PATH
 Push-Location $output
 try {
-    if ($Mode -eq 'single-external-preview') {
-        $env:LOCALAPPDATA = [IO.Directory]::CreateDirectory((Join-Path $output 'local-appdata')).FullName
-    }
     & cmd.exe /d /c (Join-Path $output 'compile.cmd') *> (Join-Path $output 'compile.log')
     if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $output 'compile.log') -Tail 24; throw 'Host compilation failed' }
+    $env:LOCALAPPDATA = [IO.Directory]::CreateDirectory((Join-Path $output 'local-appdata')).FullName
+    $env:F6_TEST_RESHADE_CORE_PATH = $core
     $hostArguments = @($output, $Mode)
     if ($Hardware) { $hostArguments += 'hardware' }
     elseif ($ReversedDepth) { $hostArguments += 'typeless-reversed' }
@@ -158,6 +170,7 @@ try {
         if ($partialResult -ne 0) { throw "Real-core partial-input test failed: $partialResult" }
     }
 } finally {
+    $env:F6_TEST_RESHADE_CORE_PATH = $previousCorePath
     $env:LOCALAPPDATA = $previousLocalAppData
     Pop-Location
 }

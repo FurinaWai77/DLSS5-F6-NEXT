@@ -471,130 +471,81 @@ void CheckExternalPreview(Host &host, bool zenless)
               "first ring list records and submits external effects with R32_FLOAT depth");
         checkRg(colorA.Get(), 64, 64, "initial list A execution writes depthA (G=64) to colorA");
 
-        // P1 #2 format-switch guard test: changing depth format (R32_FLOAT -> R16_UNORM) while
-        // un-reset list A is still replayable must refuse cleanly without mutating ReShade's DEPTH slot.
-        Hr(ringAlloc->Reset());
-        Hr(ringList->Reset(ringAlloc.Get(), nullptr));
-        State::ResetNative(ringList.Get(), nullptr);
-        Downstream::Transition(ringList.Get(), colorB.Get(), D3D12_RESOURCE_STATE_COMMON,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Downstream::Transition(ringList.Get(), depthR16.Get(), D3D12_RESOURCE_STATE_COMMON,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE);
         const HoYoShade::ExternalSrInput ringInputR16{colorB.Get(), depthR16.Get(), 0, 0, 0, 0, Width, Height, true, false, 20};
-        const bool wroteMismatch = HoYoShade::RecordExternalBeforeSr(ringList.Get(), ringInputR16);
-        const auto mismatchStatus = HoYoShade::ReadStatus().latest;
-        Check(!wroteMismatch && mismatchStatus.reason == Reason::EffectBatchPending,
-              "changing depth format while an earlier recording remains un-reset is refused without descriptor aliasing");
-        Hr(ringList->Close());
-
-        // Record B (colorB + same-format R32_FLOAT depthB=0.75) while A is un-reset.
-        Hr(ringAlloc->Reset());
-        Hr(ringList->Reset(ringAlloc.Get(), nullptr));
-        State::ResetNative(ringList.Get(), nullptr);
-        Downstream::Transition(ringList.Get(), colorB.Get(), D3D12_RESOURCE_STATE_COMMON,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Downstream::Transition(ringList.Get(), depthB.Get(), D3D12_RESOURCE_STATE_COMMON,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE);
         const HoYoShade::ExternalSrInput ringInputB{colorB.Get(), depthB.Get(), 0, 0, 0, 0, Width, Height, true, false, 20};
-        const bool wroteRingB = HoYoShade::RecordExternalBeforeSr(ringList.Get(), ringInputB);
-        const auto ringStatusB = HoYoShade::ReadStatus().latest;
-        Downstream::Transition(ringList.Get(), colorB.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                               D3D12_RESOURCE_STATE_COMMON);
-        Downstream::Transition(ringList.Get(), depthB.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                               D3D12_RESOURCE_STATE_COMMON);
-        Hr(ringList->Close());
-        if (!wroteRingB || ringStatusB.techniques != 1 || !ringStatusB.depthBound)
-            std::printf("ringB wrote=%d reason=%s tech=%llu depth=%d\n",
-                        wroteRingB, HoYoShade::Text(ringStatusB.reason), ringStatusB.techniques, ringStatusB.depthBound);
-        Check(wroteRingB && ringStatusB.techniques == 1 && ringStatusB.depthBound,
-              "second command list records immediately with matching depth format while A remains un-reset");
+        const auto recordB = [&](const HoYoShade::ExternalSrInput &input) {
+            Hr(ringAlloc->Reset());
+            Hr(ringList->Reset(ringAlloc.Get(), nullptr));
+            State::ResetNative(ringList.Get(), nullptr);
+            Downstream::Transition(ringList.Get(), input.color, D3D12_RESOURCE_STATE_COMMON,
+                                   D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Downstream::Transition(ringList.Get(), input.depth, D3D12_RESOURCE_STATE_COMMON,
+                                   D3D12_RESOURCE_STATE_COPY_SOURCE);
+            const bool wrote = HoYoShade::RecordExternalBeforeSr(ringList.Get(), input);
+            const auto status = HoYoShade::ReadStatus().latest;
+            Downstream::Transition(ringList.Get(), input.color, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                   D3D12_RESOURCE_STATE_COMMON);
+            Downstream::Transition(ringList.Get(), input.depth, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                   D3D12_RESOURCE_STATE_COMMON);
+            Hr(ringList->Close());
+            return std::pair{wrote, status};
+        };
+        const auto submitB = [&](bool recorded) {
+            ID3D12CommandList *lists[]{ringList.Get()};
+            auto sub = HoYoShade::ExternalBatch::Submissions().Begin(host.queue.Get(), 1, lists);
+            Check(bool(sub) == recorded, "B is tracked only if effects were recorded");
+            host.queue->ExecuteCommandLists(1, lists);
+            if (sub) sub.Submitted(host.queue.Get());
+            Hr(host.queue->Signal(host.done.Get(), ++host.serial));
+            Wait(host.done.Get(), host.serial);
+        };
+        const auto refused = [](const auto &result) {
+            return !result.first && result.second.reason == Reason::EffectBatchPending;
+        };
+        const auto verifyB = [&](const auto &result, const char *message) {
+            const auto &[wrote, status] = result;
+            if (!wrote || status.techniques != 1 || !status.depthBound)
+                std::printf("ringB wrote=%d reason=%s tech=%llu depth=%d\n",
+                            wrote, HoYoShade::Text(status.reason), status.techniques, status.depthBound);
+            Check(wrote && status.techniques == 1 && status.depthBound, message);
+        };
+        Check(refused(recordB(ringInputR16)), "changing depth format cannot replace a GPU-idle replayable recording");
+        Check(refused(recordB(ringInputB)), "matching depth format cannot replace a GPU-idle replayable recording");
+        submitB(false);
+        checkRg(colorB.Get(), 128, 32, "host submission proceeds without rejected B effects");
 
-        // Cross-queue replay ordering test (P1 #2 + P1 #3):
-        // Submit B on queue2 behind replayGate, then replay A on host.queue before releasing replayGate.
         resetColorsTo128(false);
         ComPtr<ID3D12CommandQueue> queue2;
         const D3D12_COMMAND_QUEUE_DESC q2Desc{};
         Hr(host.device->CreateCommandQueue(&q2Desc, IID_PPV_ARGS(&queue2)));
-        ComPtr<ID3D12Fence> done2, replayGate, batchGate;
+        ComPtr<ID3D12Fence> done2, replayGate;
         Hr(host.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done2)));
         Hr(host.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&replayGate)));
-        Hr(host.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&batchGate)));
-
-        ID3D12CommandList *listsB[]{ringList.Get()};
-        Hr(queue2->Wait(replayGate.Get(), 1));
-        auto subB = HoYoShade::ExternalBatch::Submissions().Begin(queue2.Get(), 1, listsB);
-        Check(bool(subB), "second queue submission matches recording B");
-        queue2->ExecuteCommandLists(1, listsB);
-        subB.Submitted(queue2.Get());
-        Hr(queue2->Signal(done2.Get(), 1));
-
         ID3D12CommandList *listsA[]{host.list.Get()};
-        auto subA = HoYoShade::ExternalBatch::Submissions().Begin(host.queue.Get(), 1, listsA);
-        Check(bool(subA), "replay submission on queue1 matches recording A while queue2 is pending");
-        host.queue->ExecuteCommandLists(1, listsA);
-        subA.Submitted(host.queue.Get());
-        Hr(host.queue->Signal(host.done.Get(), ++host.serial));
-
+        auto replay = HoYoShade::ExternalBatch::Submissions().Begin(queue2.Get(), 1, listsA);
+        Check(replay.Count() == 1, "second queue observes a legal replay of A");
+        Hr(queue2->Wait(replayGate.Get(), 1));
+        queue2->ExecuteCommandLists(1, listsA);
+        replay.Submitted(queue2.Get());
+        Hr(queue2->Signal(done2.Get(), 1));
+        Hr(host.list->Reset(idleResetAlloc.Get(), nullptr));
+        State::ResetNative(host.list.Get(), nullptr);
+        Hr(host.list->Close());
+        const bool pending = !replay.Complete();
+        const auto whilePending = recordB(ringInputB);
         Hr(replayGate->Signal(1));
         Wait(done2.Get(), 1);
-        Wait(host.done.Get(), host.serial);
-        checkRg(colorA.Get(), 64, 64, "cross-queue replay preserves A depth (G=64) and scratch output in colorA");
-        checkRg(colorB.Get(), 64, 191, "cross-queue execution preserves B depth (G=191) and scratch output in colorB");
+        Check(pending && refused(whilePending) && replay.Complete(),
+              "Reset cannot admit B before the replay queue completes");
+        checkRg(colorA.Get(), 64, 64, "cross-queue replay preserves the original A depth and output");
+        checkRg(colorB.Get(), 128, 32, "pending replay leaves B input unfiltered");
+        verifyB(recordB(ringInputB), "matching format succeeds after A fully retires");
+        submitB(true);
+        checkRg(colorB.Get(), 64, 191, "post-retirement B uses its own depth and output");
 
-        // Multi-list combined [A, B] batch submission test (P1 #1):
         resetColorsTo128(false);
-        ID3D12CommandList *batch[]{host.list.Get(), ringList.Get()};
-        Hr(host.queue->Wait(batchGate.Get(), 1));
-        auto batchSub = HoYoShade::ExternalBatch::Submissions().Begin(host.queue.Get(), 2, batch);
-        Check(batchSub.Count() == 2,
-              "multi-list ExecuteCommandLists tracks both A and B");
-        host.queue->ExecuteCommandLists(2, batch);
-        batchSub.Submitted(host.queue.Get());
-        Hr(host.queue->Signal(host.done.Get(), ++host.serial));
-
-        // Reset second list B immediately with a separate idle allocator before GPU finishes the batch.
-        Hr(idleResetAlloc->Reset());
-        Hr(ringList->Reset(idleResetAlloc.Get(), nullptr));
-        State::ResetNative(ringList.Get(), nullptr);
-        Hr(ringList->Close());
-        Check(!batchSub.Complete(), "Resetting second list B in [A, B] batch cannot retire before batch GPU fence completes");
-        auto probeRec = std::make_shared<HoYoShade::ExternalBatch::Recording>(ringList.Get());
-        Check(!HoYoShade::ExternalBatch::Submissions().Arm(probeRec),
-              "Pending [A, B] batch blocks new Arm even after B was Reset");
-
-        Hr(batchGate->Signal(1));
-        Wait(host.done.Get(), host.serial);
-        Check(batchSub.GpuIdle() && !batchSub.Complete(),
-              "[A, B] batch is GPU-idle while un-reset A keeps full batch replayable");
-        checkRg(colorA.Get(), 64, 64, "[A, B] batch produces exact colorA output (R=64, G=64)");
-        checkRg(colorB.Get(), 64, 191, "[A, B] batch produces exact colorB output (R=64, G=191)");
-
-        host.Begin();
-        Hr(host.list->Close());
-        Check(batchSub.Complete(), "[A, B] batch completes once both B and A are Reset");
-
-        // Now both A and B are Reset and retired: R16_UNORM depth format switch must succeed cleanly.
-        resetColorsTo128(false);
-        Hr(ringAlloc->Reset());
-        Hr(ringList->Reset(ringAlloc.Get(), nullptr));
-        State::ResetNative(ringList.Get(), nullptr);
-        Downstream::Transition(ringList.Get(), colorB.Get(), D3D12_RESOURCE_STATE_COMMON,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Downstream::Transition(ringList.Get(), depthR16.Get(), D3D12_RESOURCE_STATE_COMMON,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE);
-        const bool wroteR16 = HoYoShade::RecordExternalBeforeSr(ringList.Get(), ringInputR16);
-        const auto r16Status = HoYoShade::ReadStatus().latest;
-        Downstream::Transition(ringList.Get(), colorB.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                               D3D12_RESOURCE_STATE_COMMON);
-        Downstream::Transition(ringList.Get(), depthR16.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                               D3D12_RESOURCE_STATE_COMMON);
-        Hr(ringList->Close());
-        Check(wroteR16 && r16Status.techniques == 1 && r16Status.depthBound,
-              "R16_UNORM depth format switch succeeds once all prior recordings reset");
-        ID3D12CommandList *r16Lists[]{ringList.Get()};
-        host.queue->ExecuteCommandLists(1, r16Lists);
-        Hr(host.queue->Signal(host.done.Get(), ++host.serial));
-        Wait(host.done.Get(), host.serial);
+        verifyB(recordB(ringInputR16), "R16_UNORM depth format switch succeeds once B resets and retires");
+        submitB(true);
         checkRg(colorB.Get(), 64, 191, "post-reset R16_UNORM execution writes depthR16 (G=191) to colorB");
 
         Hr(ringAlloc->Reset());
