@@ -2128,9 +2128,9 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     }
     else
     {
-        // Match D3D12: under MVLowRes, raw * gameMv encodes uncropped renderWidth x renderHeight pixels.
+        // Match D3D12: nvngx_dlssnr interprets DLSSNR.MVecScale in MVecSubrect (guides.motion) pixels.
         const auto unitScale = DlssNr::Spatial::ResolveMotionToTargetScale(
-            workWidth, workHeight, width, height, renderWidth, renderHeight,
+            guides.motion.width, guides.motion.height, width, height, renderWidth, renderHeight,
             guides.motion.width, guides.motion.height, motionLowRes, false);
         mvX *= unitScale.x;
         mvY *= unitScale.y;

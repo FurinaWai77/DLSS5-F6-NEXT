@@ -1837,19 +1837,23 @@ int main(int argc, char** argv)
                 const auto cropCenter = cropOut.colourDepth.At(layout.modelW / 2, layout.modelH / 2);
 
                 const auto nonSpatialScale = DlssNr::Spatial::ResolveMotionToTargetScale(
-                    nativeW, nativeH, nativeW, nativeH, renderW, renderH,
+                    cropRegions.motion.width, cropRegions.motion.height, nativeW, nativeH, renderW, renderH,
                     cropRegions.motion.width, cropRegions.motion.height, true, false);
-                const float nonSpatialNativeX = rawMvX * gameMvX * nonSpatialScale.x;
-                const float nonSpatialNativeY = rawMvY * gameMvY * nonSpatialScale.y;
+                const float nonSpatialUvX = (rawMvX * gameMvX * nonSpatialScale.x) / static_cast<float>(cropRegions.motion.width);
+                const float nonSpatialUvY = (rawMvY * gameMvY * nonSpatialScale.y) / static_cast<float>(cropRegions.motion.height);
+                const auto uncroppedScale = DlssNr::Spatial::ResolveMotionToTargetScale(
+                    renderW, renderH, nativeW, nativeH, renderW, renderH, renderW, renderH, true, false);
 
                 checks.Expect(cropRegions.motion.width == 104u &&
                               std::abs(fullCenter.r - 8.0f) < 1e-3f &&
                               std::abs(fullCenter.g - 4.0f) < 1e-3f &&
                               std::abs(cropCenter.r - 8.0f) < 1e-3f &&
                               std::abs(cropCenter.g - 4.0f) < 1e-3f &&
-                              std::abs(nonSpatialNativeX - 8.0f) < 1e-3f &&
-                              std::abs(nonSpatialNativeY - 4.0f) < 1e-3f,
-                              "WARP GPU mode-101 and non-spatial MVLowRes keep exact displacement even under cropped subrects");
+                              std::abs(nonSpatialUvX * static_cast<float>(nativeW) - 8.0f) < 1e-3f &&
+                              std::abs(nonSpatialUvY * static_cast<float>(nativeH) - 4.0f) < 1e-3f &&
+                              std::abs(uncroppedScale.x - 1.0f) < 1e-6f &&
+                              std::abs(uncroppedScale.y - 1.0f) < 1e-6f,
+                              "WARP GPU mode-101 and non-spatial MVLowRes keep exact displacement without work/render double scaling");
             }
             if (argc > 1)
             {

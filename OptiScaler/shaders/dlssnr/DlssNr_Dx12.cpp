@@ -5362,14 +5362,14 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         modelMotion = EdgeCompression::motion;
     }
 
-    // Ordinary routes retain their existing full-frame ABI. Canonical scene MODEL
-    // motion above is already in work pixels; native HISTORY separately keeps source units.
+    // Ordinary routes hand NGX subrects directly to nvngx_dlssnr.dll, whose MVecScale
+    // is interpreted in MVecSubrect pixels (not model working pixels).
     const bool sceneSourceUnits = sceneAdmission.Admitted() && !frame.MotionIsPictureFlow;
     const auto unitScale = DlssNr::Spatial::ResolveMotionToTargetScale(
-        workWidth, workHeight, width, height, frame.RenderSubrectWidth, frame.RenderSubrectHeight,
+        motionWidth, motionHeight, width, height, frame.RenderSubrectWidth, frame.RenderSubrectHeight,
         motionWidth, motionHeight, frame.MotionVectorsLowResolution, frame.MotionIsPictureFlow);
-    const float mvToWorkX = sceneSourceUnits ? float(workWidth) / sourceMotionW : unitScale.x;
-    const float mvToWorkY = sceneSourceUnits ? float(workHeight) / sourceMotionH : unitScale.y;
+    const float mvToModelSubrectX = sceneSourceUnits ? (sourceMotionW ? float(motionWidth) / sourceMotionW : 1.0f) : unitScale.x;
+    const float mvToModelSubrectY = sceneSourceUnits ? (sourceMotionH ? float(motionHeight) / sourceMotionH : 1.0f) : unitScale.y;
 
 
     SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
@@ -5391,8 +5391,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             sceneModelGuides ? 0u : depthBaseX, sceneModelGuides ? 0u : depthBaseY,
             sceneModelMotionCanonical ? 0u : motionBaseX, sceneModelMotionCanonical ? 0u : motionBaseY,
             g_nr.guideDepthInverted, proxyReset,
-            sceneModelMotionCanonical ? 1.0f : g_nr.guideMvScaleX * mvToWorkX,
-            sceneModelMotionCanonical ? 1.0f : g_nr.guideMvScaleY * mvToWorkY);
+            sceneModelMotionCanonical ? 1.0f : g_nr.guideMvScaleX * mvToModelSubrectX,
+            sceneModelMotionCanonical ? 1.0f : g_nr.guideMvScaleY * mvToModelSubrectY);
 
         SceneCut::ModelRecorded(sceneCutAttempt, cmdList, 0, 0, proxyReset, proxyResult == 1);
         SceneCut::EndModelAttempt(sceneCutAttempt);
@@ -5546,8 +5546,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     const unsigned int evalMotionH = spatial ? modelHeight : sceneModelMotionCanonical ? workHeight : motionHeight;
     const unsigned int evalDepthX = spatial || sceneModelGuides ? 0u : depthBaseX;
     const unsigned int evalDepthY = spatial || sceneModelGuides ? 0u : depthBaseY;
-    const float evalMvScaleX = spatial || sceneModelMotionCanonical ? 1.0f : g_nr.guideMvScaleX * mvToWorkX;
-    const float evalMvScaleY = spatial || sceneModelMotionCanonical ? 1.0f : g_nr.guideMvScaleY * mvToWorkY;
+    const float evalMvScaleX = spatial || sceneModelMotionCanonical ? 1.0f : g_nr.guideMvScaleX * mvToModelSubrectX;
+    const float evalMvScaleY = spatial || sceneModelMotionCanonical ? 1.0f : g_nr.guideMvScaleY * mvToModelSubrectY;
 
     // Reuse detail between frames (DlssNr_DetailReuse.inl): every other frame skips the model and moves the previous
     // frame's detail onto this frame's input instead. On such a frame the answer lands in g_nr.output (at rest, UAV).
@@ -5597,14 +5597,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     reuseFrame.depthInverted = g_nr.guideDepthInverted;
     reuseFrame.passthrough = !isHdrBuffer;
     reuseFrame.reversibleMode = encodeParams.ReversibleMode;
-    // Derive reuse's motion-grid units from the exact scale passed to the base model.
-    // The model consumes raw * evalMvScale in work pixels. Reuse divides by the
-    // motion subrect, so its scale must satisfy reuseScale / motionSize ==
-    // evalMvScale / workSize. Passing the producer scale unchanged only matched
-    // when the motion subrect and the input picture had the same extent.
-    // Compose inverts this same scale back to raw units before model evaluation.
-    reuseFrame.mvScaleX = (evalMvScaleX / static_cast<float>(workWidth)) * motionWidth;
-    reuseFrame.mvScaleY = (evalMvScaleY / static_cast<float>(workHeight)) * motionHeight;
+    // Derive reuse's motion-grid units from the MVecSubrect-pixel scale passed to the base model.
+    // The model consumes raw * evalMvScale in evalMotionW x evalMotionH pixels, and reuse
+    // divides reuseFrame.mvScale by motionWidth x motionHeight.
+    reuseFrame.mvScaleX = evalMotionW ? (evalMvScaleX / static_cast<float>(evalMotionW)) * motionWidth : g_nr.guideMvScaleX * mvToModelSubrectX;
+    reuseFrame.mvScaleY = evalMotionH ? (evalMvScaleY / static_cast<float>(evalMotionH)) * motionHeight : g_nr.guideMvScaleY * mvToModelSubrectY;
     // Native NGX source units are motion-subrect pixels, not final-colour pixels.
     // StarRail history remains on its existing readable guide/phase path.
     if (frame.NativeSceneRoute && frame.NativeGuideMetadataKnown)
@@ -6013,7 +6010,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             capture.colourRect={0,0,modelWidth,modelHeight};
             capture.depthRect={evalDepthX,evalDepthY,evalGuideW,evalGuideH};
             capture.motionRect={actualModelMotionBaseX,actualModelMotionBaseY,evalMotionW,evalMotionH};
-            capture.motionToUvX=evalMvScaleX/modelWidth; capture.motionToUvY=evalMvScaleY/modelHeight;
+            capture.motionToUvX=evalMotionW?evalMvScaleX/static_cast<float>(evalMotionW):0.0f; capture.motionToUvY=evalMotionH?evalMvScaleY/static_cast<float>(evalMotionH):0.0f;
             capture.independentRecording=true;
             auto stamp=DlssNrGuideObservation::Source(frame);
             stamp.configuration=reuseFrame.revision; stamp.phaseVerified=nativePhase.verified;
@@ -6425,9 +6422,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             reconIn.motionWidth = sceneModelMotionCanonical ? workWidth : motionWidth;
             reconIn.motionHeight = sceneModelMotionCanonical ? workHeight : motionHeight;
             reconIn.mvToUvX = sceneModelMotionCanonical ? (1.0f / static_cast<float>(workWidth))
-                : (reconIn.motionWidth ? (g_nr.guideMvScaleX / static_cast<float>(reconIn.motionWidth)) : 0.0f);
+                : (reconIn.motionWidth ? (g_nr.guideMvScaleX * mvToModelSubrectX / static_cast<float>(reconIn.motionWidth)) : 0.0f);
             reconIn.mvToUvY = sceneModelMotionCanonical ? (1.0f / static_cast<float>(workHeight))
-                : (reconIn.motionHeight ? (g_nr.guideMvScaleY / static_cast<float>(reconIn.motionHeight)) : 0.0f);
+                : (reconIn.motionHeight ? (g_nr.guideMvScaleY * mvToModelSubrectY / static_cast<float>(reconIn.motionHeight)) : 0.0f);
             reconIn.depthPhaseUvX = (!sceneModelGuides && nativePhase.verified) ? nativePhase.depthX : 0.0f;
             reconIn.depthPhaseUvY = (!sceneModelGuides && nativePhase.verified) ? nativePhase.depthY : 0.0f;
             reconIn.motionPhaseUvX = (!sceneModelMotionCanonical && nativePhase.verified) ? nativePhase.motionX : 0.0f;

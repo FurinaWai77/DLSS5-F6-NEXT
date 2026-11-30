@@ -1559,6 +1559,68 @@ void RunQualitySuite(TestDevice& dev)
                 dev.Flush();
                 engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
             }
+
+            // Smooth flat background with disappearing residual halo under motion vs static:
+            // static still boosts tauSlow cleanly, whereas active motion sheds the halo much faster.
+            {
+                auto measureSmoothHaloShed = [&](float mvXpx) -> float
+                {
+                    DlssNr::ReconstructV2::Engine haloEngine;
+                    std::vector<Float4> flatRaw(W * H, { 0.40f, 0.40f, 0.40f, 1.0f });
+                    std::vector<Float4> flatHalo(W * H, { 0.425f, 0.425f, 0.425f, 1.0f }); // +0.025 halo on smooth wall
+                    std::vector<float> flatZ(W * H, 0.5f);
+                    std::vector<float> flatMv(W * H * 2, 0.0f);
+                    for (uint32_t i = 0; i < W * H; ++i)
+                        flatMv[i * 2 + 0] = mvXpx;
+                    dev.UploadTexture(rawTex.Get(), PackHalf4(flatRaw).data(), 8, W, H);
+                    dev.UploadTexture(depthTex.Get(), flatZ.data(), 4, W, H);
+                    dev.UploadTexture(mvTex.Get(), flatMv.data(), 8, W, H);
+
+                    // Build up 16 frames of settled +0.025 halo on smooth flat background
+                    dev.UploadTexture(freshTex.Get(), PackHalf4(flatHalo).data(), 8, W, H);
+                    for (uint32_t f = 0; f < 16; ++f)
+                    {
+                        dev.Begin();
+                        auto in = makeBaseInputs(300.0 + f * (1.0 / 24.0), f == 0); // ~42 ms like 24->144 FG
+                        in.isFinishedPicture = true;
+                        in.strength = 1.0f;
+                        in.historySeconds = 0.25f;
+                        in.depthTolerance = 0.247f;
+                        in.colorTolerance = 0.228f;
+                        in.motionTolerance = 35.32f;
+                        haloEngine.Execute(in);
+                        dev.Flush();
+                        haloEngine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+                    }
+
+                    // Drop fresh NR halo back to 0.0 (hair moved away from this smooth wall pixel)
+                    dev.UploadTexture(freshTex.Get(), PackHalf4(flatRaw).data(), 8, W, H);
+                    ID3D12Resource* out = nullptr;
+                    for (uint32_t f = 16; f < 22; ++f)
+                    {
+                        dev.Begin();
+                        auto in = makeBaseInputs(300.0 + f * (1.0 / 24.0), false);
+                        in.isFinishedPicture = true;
+                        in.strength = 1.0f;
+                        in.historySeconds = 0.25f;
+                        in.depthTolerance = 0.247f;
+                        in.colorTolerance = 0.228f;
+                        in.motionTolerance = 35.32f;
+                        out = haloEngine.Execute(in);
+                        dev.Flush();
+                        haloEngine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+                    }
+                    auto rb = dev.ReadbackHalf4(out, W, H);
+                    return rb[32 * W + 32].r - 0.40f;
+                };
+
+                const float staticLeftover = measureSmoothHaloShed(0.0f);
+                const float movingLeftover = measureSmoothHaloShed(4.0f);
+                std::printf("  Smooth halo leftover after 6 frames: static=%.5f moving=%.5f\n",
+                            staticLeftover, movingLeftover);
+                Check(movingLeftover < staticLeftover * 0.65f && movingLeftover < 0.008f,
+                      "Active motion sheds smooth-wall residual halos noticeably faster than static flat surfaces");
+            }
         }
     }
 }

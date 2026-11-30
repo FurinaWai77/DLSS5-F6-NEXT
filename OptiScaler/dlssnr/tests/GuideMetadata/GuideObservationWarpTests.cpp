@@ -18,6 +18,15 @@ int main() {
     const auto rawStamp=DlssNrGuideObservation::Source(raw);
     assert(rawStamp.motionJitterKnown && !rawStamp.motionJittered);
     assert(!rawStamp.addressPhaseKnown); // final SR color/raw guide grids are not yet aligned
+    {
+        DlssNrFrameInfo bridge1;
+        bridge1.SourceCaptureSerial=10; bridge1.SourceCaptureEpoch=20;
+        bridge1.SceneGuideOwner[0]=1000001; bridge1.SceneGuideOwner[1]=0x1234; bridge1.SceneGuideOwner[2]=1000001;
+        auto bridge2=bridge1; bridge2.SourceCaptureSerial=11; bridge2.SourceCaptureEpoch=21;
+        const auto s1=DlssNrGuideObservation::Source(bridge1);
+        const auto s2=DlssNrGuideObservation::Source(bridge2);
+        assert(s1.source==10 && s2.source==11 && s1.epoch==1000001 && s2.epoch==1000001);
+    }
     ComPtr<IDXGIFactory4> factory;ComPtr<IDXGIAdapter> adapter;
     ComPtr<ID3D12Device> device;
     assert(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));

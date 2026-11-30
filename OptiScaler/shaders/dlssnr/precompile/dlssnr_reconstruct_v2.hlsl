@@ -528,18 +528,21 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
         const float  antilagThresh = (lerp(2.4, 0.65, resp) * noiseSigma + 0.008) * clamp(antiLagGain, 0.25, 3.0);
         const float  antilag = 1.0 - saturate(resp * 1.15) * smoothstep(antilagThresh, antilagThresh * 1.6, diffMag);
 
-        // Broad-illumination stability boost on flat, settled, high-trust surfaces (crushes large-scale breathing!).
-        const float settled     = smoothstep(6.0, 14.0, prevHistLen);
-        const float flatSurface = (1.0 - smoothstep(0.03, 0.12, rawContrast)) * smoothstep(0.75, 0.95, reprojTrust) * settled;
-        const float effTauSlow  = lerp(tauSlow, min(tauSlow * 2.2, 0.55), flatSurface * antilag);
+        // Broad-illumination stability boost on flat, settled, near-still surfaces (crushes static breathing).
+        // Under active motion, stop boosting tauSlow and shrink the minimum clamp floor so thin NR halos shed quickly.
+        const float stillness    = 1.0 - smoothstep(0.25, 1.50, mvPixels);
+        const float motionFactor = smoothstep(0.35, 2.00, mvPixels);
+        const float settled      = smoothstep(6.0, 14.0, prevHistLen);
+        const float flatSurface  = (1.0 - smoothstep(0.03, 0.12, rawContrast)) * smoothstep(0.75, 0.95, reprojTrust) * settled * stillness;
+        const float effTauSlow   = lerp(tauSlow * lerp(1.0, 0.65, motionFactor), min(tauSlow * 2.2, 0.55), flatSurface * antilag);
 
         newHistLen = min(prevHistLen * reprojTrust * lerp(0.10, 1.0, antilag) + 1.0, 64.0);
         const float maxBlend = exp(-dt / effTauSlow) * reprojTrust * lerp(0.05, 1.0, antilag);
         const float slowBlend = min(maxBlend, (newHistLen - 1.0) / max(newHistLen, 1.0));
 
         // Soft variance-guided history rectification around fast history (NRD RELAX style).
-        const float3 clampRad = max(lerp(3.5, 1.6, resp) * (sigmaLocal + sqrt(max(newTempVar, 0.0))),
-                                    float3(0.025, 0.018, 0.018));
+        const float3 minClampFloor = lerp(float3(0.025, 0.018, 0.018), float3(0.008, 0.006, 0.006), motionFactor);
+        const float3 clampRad = max(lerp(3.5, 1.6, resp) * (sigmaLocal + sqrt(max(newTempVar, 0.0))), minClampFloor);
         const float3 rectifiedSlow = lerp(newFast, clamp(prevSlow, newFast - clampRad, newFast + clampRad),
                                           lerp(0.20, 1.0, antilag));
         newSlow = lerp(cleanRes, rectifiedSlow, slowBlend);
