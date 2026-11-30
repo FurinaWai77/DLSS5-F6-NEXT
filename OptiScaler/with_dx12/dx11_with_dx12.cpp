@@ -745,50 +745,52 @@ bool Dx11WithDx12::CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTU
             if (DT->Buffer() == nullptr)
                 DT->CreateBufferResource(Dx11Device, InResource);
 
-            if (DT->Buffer() == nullptr)
+            auto* transferTexture = DT->Buffer();
+            if (transferTexture == nullptr)
             {
                 LOG_ERROR("DepthTransfer_Dx11 buffer creation failed");
                 originalTexture->Release();
                 return false;
             }
 
-            if (DT->Dispatch(Dx11Device, Dx11DeviceContext, originalTexture, DT->Buffer()))
+            if (!DT->Dispatch(Dx11Device, Dx11DeviceContext, originalTexture, transferTexture))
             {
-                if (OutResource->SharedTexture != DT->Buffer())
-                    ReleaseSharedResource(OutResource);
+                LOG_ERROR("DepthTransfer_Dx11 dispatch failed");
+                originalTexture->Release();
+                return false;
+            }
 
-                IDXGIResource1* resource = nullptr;
-                result = DT->Buffer()->QueryInterface(IID_PPV_ARGS(&resource));
+            const bool hasTransferHandle = OutResource->SharedTexture == transferTexture && OutResource->Dx11Handle &&
+                !OutResource->OwnsSharedTexture && !OutResource->UsesNTHandle &&
+                OutResource->Desc.Format == DXGI_FORMAT_R32_FLOAT && OutResource->Desc.Width == sourceDesc.Width &&
+                OutResource->Desc.Height == sourceDesc.Height && OutResource->Desc.MiscFlags == D3D11_RESOURCE_MISC_SHARED;
+            if (!hasTransferHandle)
+            {
+                ReleaseSharedResource(OutResource);
 
-                if (result != S_OK || resource == nullptr)
+                Microsoft::WRL::ComPtr<IDXGIResource1> resource;
+                result = transferTexture->QueryInterface(IID_PPV_ARGS(&resource));
+                if (result != S_OK || !resource)
                 {
                     LOG_ERROR("QueryInterface(resource) error: {0:x}", result);
                     originalTexture->Release();
                     return false;
                 }
 
-                D3D11_TEXTURE2D_DESC transferDesc = {};
-                DT->Buffer()->GetDesc(&transferDesc);
-                ASSIGN_DESC(OutResource->Desc, transferDesc);
-                OutResource->SharedTexture = DT->Buffer();
-                OutResource->OwnsSharedTexture = false;
-                OutResource->UsesNTHandle = false;
-
-                result = resource->GetSharedHandle(&OutResource->Dx11Handle);
-                resource->Release();
-
-                if (result != S_OK || OutResource->Dx11Handle == NULL)
+                HANDLE transferHandle = nullptr;
+                result = resource->GetSharedHandle(&transferHandle);
+                if (result != S_OK || transferHandle == nullptr)
                 {
                     LOG_ERROR("GetSharedHandle error: {0:x}", result);
                     originalTexture->Release();
                     return false;
                 }
-            }
-            else
-            {
-                LOG_ERROR("DepthTransfer_Dx11 dispatch failed");
-                originalTexture->Release();
-                return false;
+
+                D3D11_TEXTURE2D_DESC transferDesc = {};
+                transferTexture->GetDesc(&transferDesc);
+                OutResource->Desc = CaptureDesc(transferDesc);
+                OutResource->SharedTexture = transferTexture;
+                OutResource->Dx11Handle = transferHandle;
             }
         }
         else
@@ -916,31 +918,31 @@ bool Dx11WithDx12::PrepareTextureFrom11To12(const std::string& name, ID3D12Devic
     if (resource == nullptr || shared == nullptr || dx12Device == nullptr)
         return false;
 
-    ID3D11Texture2D* texture = nullptr;
-    auto result = resource->QueryInterface(IID_PPV_ARGS(&texture));
-    if (result != S_OK || texture == nullptr)
-    {
-        LOG_ERROR("{} is not a D3D11 texture: {:X}", name, (UINT) result);
-        return false;
-    }
-
-    D3D11_TEXTURE2D_DESC sourceDesc = {};
-    texture->GetDesc(&sourceDesc);
-    const auto sourceDescCache = CaptureDesc(sourceDesc);
-
-    const bool sameSource = shared->SourceTexture == texture;
-    const bool sameSourceDesc = TextureDescEquals(shared->SourceDesc, sourceDescCache);
     const bool sameFrame = frameId != 0 && shared->LastPreparedFrame == frameId;
     const bool sameUsage = shared->LastPreparedCopy == copy && shared->LastPreparedDepth == depth;
     const bool sameDx12Device = shared->OpenedDx12Device == dx12Device;
     const bool hasOpenDx12Resource = shared->Dx12Resource != nullptr && shared->Dx12Handle == shared->Dx11Handle;
 
-    texture->Release();
-
-    if (sameSource && sameSourceDesc && sameFrame && sameUsage && sameDx12Device && hasOpenDx12Resource)
+    if (sameFrame && sameUsage && sameDx12Device && hasOpenDx12Resource)
     {
-        LOG_TRACE("{} cache hit for frame {}", name, frameId);
-        return true;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        const auto result = resource->QueryInterface(IID_PPV_ARGS(&texture));
+        if (result != S_OK || !texture)
+        {
+            LOG_ERROR("{} is not a D3D11 texture: {:X}", name, (UINT) result);
+            return false;
+        }
+
+        if (shared->SourceTexture == texture.Get())
+        {
+            D3D11_TEXTURE2D_DESC sourceDesc = {};
+            texture->GetDesc(&sourceDesc);
+            if (TextureDescEquals(shared->SourceDesc, CaptureDesc(sourceDesc)))
+            {
+                LOG_TRACE("{} cache hit for frame {}", name, frameId);
+                return true;
+            }
+        }
     }
 
     if (!CopyTextureFrom11To12(resource, shared, copy, depth, dontUseNTShared, forcePrivateCopy))

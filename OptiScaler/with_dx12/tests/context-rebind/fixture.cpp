@@ -14,10 +14,14 @@
 #include <cstdio>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 
 using Microsoft::WRL::ComPtr;
 constexpr size_t DX11WDX12_COMMAND_BUFFER_COUNT = 3;
 unsigned checks = 0, waitCalls = 0;
+unsigned transferQueries = 0, sameFrameQueries = 0, depthDispatches = 0;
+bool failTransferHandle = false;
+ID3D11Texture2D* lastDepthSource = nullptr;
 bool simulateNewWrapper = false, simulateCacheDrift = false, failClose = false, failEvent = false, failWait = false;
 
 void Check(bool condition, const char* message)
@@ -37,6 +41,35 @@ HRESULT TestContextWait(ID3D11DeviceContext4* context, ID3D11Fence* fence, UINT6
     return failWait ? E_FAIL : context->Wait(fence, value);
 }
 #define LOG_ERROR(...) ((void)0)
+#define LOG_TRACE(...) ((void)0)
+HRESULT TestTransferHandle(IDXGIResource1* resource, HANDLE* handle)
+{
+    ++transferQueries;
+    return failTransferHandle ? E_FAIL : resource->GetSharedHandle(handle);
+}
+struct DepthTransfer_Dx11
+{
+    ComPtr<ID3D11Texture2D> output;
+    DepthTransfer_Dx11(const char*, ID3D11Device*) {}
+    ID3D11Texture2D* Buffer() const { return output.Get(); }
+    void CreateBufferResource(ID3D11Device* device, ID3D11Resource* input)
+    {
+        ComPtr<ID3D11Texture2D> texture;
+        Hr(input->QueryInterface(IID_PPV_ARGS(&texture)));
+        D3D11_TEXTURE2D_DESC desc {};
+        texture->GetDesc(&desc);
+        desc.Format = DXGI_FORMAT_R32_FLOAT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+        Hr(device->CreateTexture2D(&desc, nullptr, &output));
+    }
+    bool Dispatch(ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D* input, ID3D11Texture2D* target)
+    {
+        ++depthDispatches;
+        lastDepthSource = input;
+        return target == output.Get();
+    }
+};
 namespace CallerCpuTrace
 {
 enum class Op { CreateObjects };
@@ -65,6 +98,21 @@ struct State
 };
 struct Dx11WithDx12
 {
+#include "Dx11DepthTypes.inl"
+    inline static std::unique_ptr<DepthTransfer_Dx11> DT;
+    inline static D3D11_TEXTURE2D_DESC DepthTransferSourceDesc {};
+    inline static bool DepthTransferSourceDescValid = false;
+    inline static std::unique_ptr<DepthTransfer_Dx11> retiredTransfer;
+    static void RetireAllocationLocked(ID3D12Resource*, ID3D11Texture2D*, HANDLE,
+                                       std::unique_ptr<DepthTransfer_Dx11> transfer) { retiredTransfer = std::move(transfer); }
+    static void ReleaseSharedResource(D3D11_TEXTURE2D_RESOURCE_C* entry) { *entry = {}; }
+    static bool CopyTextureFrom11To12(ID3D11Resource*, D3D11_TEXTURE2D_RESOURCE_C*, bool, bool, bool, bool);
+    static bool PrepareTextureFrom11To12(const std::string&, ID3D12Device*, ID3D11Resource*,
+                                       D3D11_TEXTURE2D_RESOURCE_C*, bool, bool, bool, UINT64, bool);
+    static bool OpenHandle(const std::string&, ID3D12Device*, ID3D11Resource*, D3D11_TEXTURE2D_RESOURCE_C* entry)
+    {
+        return entry->Dx11Handle != nullptr;
+    }
     class UpscalerContextUse
     {
         friend struct Dx11WithDx12;
@@ -130,6 +178,66 @@ struct IFeature_Dx11wDx12
     }
 };
 #include "Dx11ContextRebindProduction.inl"
+#include "Dx11DepthCacheProduction.inl"
+
+void CheckDepthCache(ID3D11Device* device, ID3D12Device* peer)
+{
+    using Cache = Dx11WithDx12;
+    D3D11_TEXTURE2D_DESC desc {};
+    desc.Width = desc.Height = 8;
+    desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> first, second, resized;
+    Hr(device->CreateTexture2D(&desc, nullptr, &first));
+    Hr(device->CreateTexture2D(&desc, nullptr, &second));
+    desc.Width = 16;
+    Hr(device->CreateTexture2D(&desc, nullptr, &resized));
+    Cache::D3D11_TEXTURE2D_RESOURCE_C depth;
+    auto prepare = [&](ID3D11Texture2D* source, UINT64 frame) {
+        return Cache::PrepareTextureFrom11To12("Depth", peer, source, &depth, true, true, true, frame, false);
+    };
+    Check(prepare(first.Get(), 1), "initial packed depth obtains the real legacy handle");
+    const auto handle = depth.Dx11Handle;
+    auto* transfer = depth.SharedTexture;
+    Check(prepare(second.Get(), 2) && depth.SharedTexture == transfer && depth.Dx11Handle == handle &&
+          depth.SourceTexture == second.Get() && lastDepthSource == second.Get() && depthDispatches == 2 &&
+          transferQueries == 1 && sameFrameQueries == 0, "new source frame dispatches without requerying either cache");
+    D3D12_HEAP_PROPERTIES heap {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC consumerDesc {};
+    consumerDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    consumerDesc.Width = 16;
+    consumerDesc.DepthOrArraySize = consumerDesc.MipLevels = 1;
+    consumerDesc.Height = consumerDesc.SampleDesc.Count = 1;
+    consumerDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> consumer;
+    Hr(peer->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &consumerDesc, D3D12_RESOURCE_STATE_COMMON,
+                                    nullptr, IID_PPV_ARGS(&consumer)));
+    depth.Dx12Resource = consumer.Get();
+    depth.OpenedDx12Device = peer;
+    depth.Dx12Handle = handle;
+    Check(prepare(second.Get(), 2) && depthDispatches == 2 && sameFrameQueries == 1,
+          "same-frame hit verifies the source without another dispatch");
+    Check(prepare(first.Get(), 2) && depthDispatches == 3 && sameFrameQueries == 2 && transferQueries == 1 &&
+          depth.SourceTexture == first.Get() && lastDepthSource == first.Get(),
+          "different source in the same frame cannot reuse preparation");
+    Cache::read = std::make_shared<interop::SharedInputRead>(nullptr);
+    Check(!prepare(second.Get(), 3) && depth.LastPreparedFrame == 2 && depthDispatches == 3,
+          "cached handle cannot bypass an active reader");
+    Cache::read->CancelUntouched();
+    Cache::read.reset();
+    failTransferHandle = true;
+    Check(!prepare(resized.Get(), 3) && !depth.Dx11Handle && !depth.SharedTexture &&
+          Cache::retiredTransfer && Cache::retiredTransfer->Buffer() == transfer,
+          "resize retires the old transfer and a failed query publishes nothing");
+    failTransferHandle = false;
+    Check(prepare(resized.Get(), 3) && depth.SharedTexture != transfer && depth.Desc.Width == 16 &&
+          depth.LastPreparedFrame == 3 && transferQueries == 3, "new transfer retries and publishes once ready");
+    Cache::DT.reset();
+    Cache::retiredTransfer.reset();
+}
 
 void Run()
 {
@@ -237,6 +345,7 @@ void Run()
     Hr(shared12->SetEventOnCompletion(2, feature.Dx12FenceEvent));
     Check(WaitForSingleObject(feature.Dx12FenceEvent, 5000) == WAIT_OBJECT_0, "shared handoff fence completes on WARP");
     Cache::read.reset();
+    CheckDepthCache(sourceDevice.Get(), device.Get());
     Cache::ContextOwner.Reset();
 }
 
