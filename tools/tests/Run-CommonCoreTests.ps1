@@ -57,6 +57,8 @@ $suites = @(
     @{ Name = 'Dx11StateGuardWarp'; Source = 'OptiScaler/upscalers/tests/upstream-absorption/StateGuardWarpTests.cpp'; Libraries = 'd3d11.lib d3dcompiler.lib' },
     @{ Name = 'DepthFinderLifecycle'; Source = 'OptiScaler/runtime/tests/DepthFinderLifecycleTests.cpp'; AdditionalSource = 'OptiScaler/native/DepthFinderCore.cpp' },
     @{ Name = 'Dx11ShaderOwnership'; Source = 'OptiScaler/upscalers/tests/upstream-absorption/ShaderOwnershipTests.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d11.lib' },
+    @{ Name = 'UeLowLatencyTick'; Source = 'OptiScaler/low_latency/tests/UeLowLatencyTickTests.cpp'; StubInclude = 'build/common-core-tests' },
+    @{ Name = 'DescriptorHeapRangesWarp'; Source = 'OptiScaler/resource_tracking/tests/DescriptorHeapRangesWarpTests.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'PresentQueue'; Source = 'OptiScaler/menu/tests/PresentQueueTests.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'DlssgGameInterface'; Source = 'OptiScaler/framegen/dlssg/tests/DlssgGameInterfaceTests.cpp' },
     @{ Name = 'DlssgStartup'; Source = 'OptiScaler/framegen/dlssg/tests/StreamlineStartupTests.cpp' },
@@ -230,6 +232,19 @@ if ('Dx11ShaderOwnership' -in $suites.Name) {
 if ('Dx11BackendBinding' -in $suites.Name) {
     & $Python -B (Join-Path $root 'OptiScaler/upscalers/tests/backend-binding/prepare.py')
     if ($LASTEXITCODE -ne 0) { throw 'Cannot extract actual DX11 backend/source binding' }
+}
+if ('UeLowLatencyTick' -in $suites.Name) {
+    $declarations = Get-Content -Raw -LiteralPath (Join-Path $root 'OptiScaler/low_latency/input/input_common.h')
+    $results = [regex]::Match($declarations, '(?ms)^enum class InputResult : uint32_t\s*\{.*?^\};')
+    $tick = Get-Content -Raw -LiteralPath (Join-Path $root 'OptiScaler/low_latency/input/input_uell.cpp')
+    $implementation = [regex]::Match($tick, '(?ms)^static bool IsUeInputError\b.+\z')
+    if (!$results.Success -or !$implementation.Success) { throw 'Cannot extract current UE tick implementation' }
+    Set-Content -LiteralPath (Join-Path $output 'UeLowLatencyTickProduction.inl') -Value $implementation.Value -Encoding utf8
+    Set-Content -LiteralPath (Join-Path $output 'UeInputResultProduction.inl') -Value $results.Value -Encoding utf8
+}
+if ('DescriptorHeapRangesWarp' -in $suites.Name) {
+    & $Python -B (Join-Path $root 'OptiScaler/resource_tracking/tests/prepare_descriptor_heap_ranges.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot extract current descriptor heap registration and lookup' }
 }
 if ('FgHandoffWarp' -in $suites.Name) {
     & $Python -B (Join-Path $root 'OptiScaler/with_dx12/tests/fg-handoff/prepare.py')

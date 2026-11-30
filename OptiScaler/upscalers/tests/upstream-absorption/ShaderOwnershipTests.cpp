@@ -7,6 +7,7 @@
 using Microsoft::WRL::ComPtr;
 #define SAFE_RELEASE(value) do { if (value) { (value)->Release(); (value) = nullptr; } } while (false)
 #define LOG_ERROR(...) ((void)0)
+#define LOG_FUNC() ((void)0)
 struct State
 {
     bool isShuttingDown = false;
@@ -16,6 +17,7 @@ struct CreationDevice
 {
     ID3D11Device* real;
     bool failSrv = false, failUav = false;
+    bool failTexture = false;
     HRESULT CreateShaderResourceView(ID3D11Resource* resource, const D3D11_SHADER_RESOURCE_VIEW_DESC* view,
         ID3D11ShaderResourceView** result)
     {
@@ -27,6 +29,11 @@ struct CreationDevice
         ID3D11UnorderedAccessView** result)
     {
         return failUav ? E_OUTOFMEMORY : real->CreateUnorderedAccessView(resource, view, result);
+    }
+    HRESULT CreateTexture2D(const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* data,
+        ID3D11Texture2D** result)
+    {
+        return failTexture ? E_OUTOFMEMORY : real->CreateTexture2D(desc, data, result);
     }
 };
 // Private host declarations only: the runner extracts all five method bodies
@@ -56,6 +63,20 @@ struct RCAS_Dx11 : Shader_Dx11
     ID3D11Texture2D* _currentMotionVectors = nullptr;
     ID3D11Texture2D* _currentDepth = nullptr;
     ~RCAS_Dx11();
+};
+struct FSR31FeatureDx11
+{
+    struct D3D11_TEXTURE2D_RESOURCE_C
+    {
+        struct { UINT Width, Height; DXGI_FORMAT Format; UINT BindFlags; } Desc {};
+        ID3D11Texture2D* Texture = nullptr;
+        bool usingOriginal = false;
+    };
+    CreationDevice* Device;
+    ID3D11DeviceContext* DeviceContext;
+    D3D11_TEXTURE2D_RESOURCE_C bufferColor {};
+    bool CopyTexture(ID3D11Resource*, D3D11_TEXTURE2D_RESOURCE_C*, UINT, bool);
+    void ReleaseResources();
 };
 #include "UpstreamShaderOwnership.inl"
 namespace
@@ -119,6 +140,38 @@ int main()
         Check(References(first.Get()) == firstBefore + 2, "RCAS releases owned view, not borrowed motion resource");
         Check(References(second.Get()) == secondBefore + 2, "RCAS releases owned view, not borrowed depth resource");
         first->Release(); first->Release(); second->Release(); second->Release();
+
+        const UINT requiredFlags = desc.BindFlags;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> copySource, resizedSource;
+        Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &copySource)), "create FSR source that requires a copy");
+        desc.Width *= 2;
+        Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &resizedSource)), "create resized FSR source");
+        FSR31FeatureDx11 fsr { &creation, context.Get() };
+        auto& color = fsr.bufferColor;
+        Check(fsr.CopyTexture(copySource.Get(), &color, requiredFlags, false) && color.Texture && !color.usingOriginal,
+              "FSR allocates its private texture");
+        ComPtr<ID3D11Texture2D> privateCopy = color.Texture;
+        const auto privateReferences = References(privateCopy.Get());
+        Check(fsr.CopyTexture(first.Get(), &color, requiredFlags, false) && color.Texture == first.Get() &&
+              color.usingOriginal, "FSR switches to the exact borrowed texture");
+        Check(References(privateCopy.Get()) == privateReferences - 1, "FSR releases the owned copy exactly once");
+        Check(References(first.Get()) == firstBefore, "FSR does not retain the borrowed texture");
+        fsr.ReleaseResources();
+        Check(References(first.Get()) == firstBefore, "FSR cleanup does not release a borrowed texture");
+        Check(fsr.CopyTexture(copySource.Get(), &color, requiredFlags, false) && !color.usingOriginal,
+              "FSR can switch from a borrowed texture back to a copy");
+        Check(References(first.Get()) == firstBefore, "FSR reallocation leaves the borrowed reference alone");
+        privateCopy = color.Texture;
+        const auto beforeFailure = References(privateCopy.Get());
+        creation.failTexture = true;
+        Check(!fsr.CopyTexture(resizedSource.Get(), &color, requiredFlags, false) && !color.Texture,
+              "failed replacement cannot leave a stale released pointer");
+        Check(References(privateCopy.Get()) == beforeFailure - 1, "failed reallocation releases the previous copy");
+        creation.failTexture = false;
+        Check(fsr.CopyTexture(resizedSource.Get(), &color, requiredFlags, false) && color.Texture,
+              "FSR retries allocation after failure");
+        fsr.ReleaseResources();
     }
     catch (const std::exception& error) { std::fprintf(stderr, "FAILED: %s\n", error.what()); return 1; }
     std::printf("Dx11ShaderOwnership: %u checks passed\n", checks);

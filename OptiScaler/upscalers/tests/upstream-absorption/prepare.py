@@ -1,4 +1,4 @@
-"""Compile the production shader cache/destructors against a private creation-failure seam."""
+"""Compile the production DX11 resource caches against a private creation-failure seam."""
 from pathlib import Path
 import argparse
 
@@ -21,11 +21,15 @@ args = parser.parse_args()
 root = args.source_root
 shader = (root / "OptiScaler/shaders/Shader_Dx11.cpp").read_text(encoding="utf-8-sig")
 rcas = (root / "OptiScaler/shaders/rcas/RCAS_Dx11.cpp").read_text(encoding="utf-8-sig")
+fsr = (root / "OptiScaler/upscalers/fsr31/FSR31Feature_Dx11.cpp").read_text(encoding="utf-8-sig")
 result = "\n".join(function(shader, name) for name in (
     "Shader_Dx11::~Shader_Dx11()", "DXGI_FORMAT Shader_Dx11::TranslateTypelessFormats(",
     "bool Shader_Dx11::InitializeSRV(", "bool Shader_Dx11::InitializeUAV("))
 result += function(rcas, "RCAS_Dx11::~RCAS_Dx11()")
+result += fsr[fsr.index("#define ASSIGN_DESC"):fsr.index("FSR31FeatureDx11::FSR31FeatureDx11")]
+result += function(fsr, "bool FSR31FeatureDx11::CopyTexture(")
+result += function(fsr, "void FSR31FeatureDx11::ReleaseResources()")
 output = args.output or root / "build/common-core-tests/UpstreamShaderOwnership.inl"
 output.parent.mkdir(parents=True, exist_ok=True)
 output.write_text(result, encoding="utf-8")
-print(f"Extracted five production definitions to {output}")
+print(f"Extracted DX11 shader and FSR resource ownership definitions to {output}")
