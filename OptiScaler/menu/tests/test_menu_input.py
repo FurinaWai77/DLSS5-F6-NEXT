@@ -1,6 +1,6 @@
 """Run isolated F6 input regressions against repository ImGui and production code.
 
-python OptiScaler/menu/tests/test_menu_input.py [--vcvars PATH]
+python OptiScaler/menu/tests/test_menu_input.py [--vcvars PATH | --hotpath-only]
 Only OS acquisition/window services are seams. Extracted C++ is compiled, never
 reimplemented here. No product build, window creation, game access or ASI loading.
 """
@@ -134,6 +134,26 @@ def platform_inventory(overrides=None):
     return calls
 
 
+def check_input_hotpath():
+    cpp = INPUT / "input_system.cpp"
+    begin = block(cpp, r'^static void BeginFrameLocked\(')
+    validation = block(INPUT / "input_system_window.cpp", r'^void ValidateInputWindowAndSubclassLocked\(')
+    calls = re.findall(r'\b(ValidateTargetWindowLocked|ValidateInputWindowLocked|ValidateInputWindowAndSubclassLocked|UpdateFocusState)\(',
+                       mask_cpp(begin))
+    if calls != ["ValidateTargetWindowLocked", "ValidateInputWindowAndSubclassLocked", "UpdateFocusState"]:
+        raise RuntimeError(f"BeginFrame validation/focus call order changed: {calls}")
+    if len(re.findall(r'\bValidateInputWindowLocked\(', mask_cpp(validation))) != 1 or not re.search(
+            r'if \(!ValidateInputWindowLocked\(\) \|\| !_state.UseWndProcSubclass \|\| !_state.WndProcSubclassed\)',
+            validation):
+        raise RuntimeError("Input identity must be validated once before checking subclass ownership")
+    health = mask_cpp(block(cpp, r'^void LogInputHealthSnapshotLocked\('))
+    if len(re.findall(r'\bGetForegroundWindow\(', health)) != 1 or len(re.findall(
+            r'\bGetWindowThreadProcessId\(', health)) != 1 or not re.search(
+            r'if \(shouldLogHealth\)\s*\{\s*#if OPTIINPUT_VERBOSE_LOGGING\b[^#]*GetWindowThreadProcessId\(', health):
+        raise RuntimeError("EndFrame health must sample HWND once and resolve PID/TID only for verbose output")
+    print("PASS: single input window identity check and verbose-only health PID/TID", flush=True)
+
+
 def check_wiring():
     """Supplement executable coverage with production caller-boundary checks."""
     common = ROOT / "OptiScaler/menu/menu_common.cpp"
@@ -232,7 +252,11 @@ def run(vcvars):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vcvars", help="Explicit vcvars64.bat; otherwise use repository discovery")
+    parser.add_argument("--hotpath-only", action="store_true", help="Check the input frame call paths without building the fixture")
     # Consistent with adjacent test entrypoints, but runtime is always enabled.
     parser.add_argument("--runtime", action="store_true", help=argparse.SUPPRESS)
-    check_wiring()
-    run(parser.parse_args().vcvars)
+    args = parser.parse_args()
+    check_input_hotpath()
+    if not args.hotpath_only:
+        check_wiring()
+        run(args.vcvars)

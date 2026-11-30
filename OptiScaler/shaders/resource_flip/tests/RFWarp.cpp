@@ -134,7 +134,8 @@ struct Harness
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         parameters[0].DescriptorTable.NumDescriptorRanges = 2;
         parameters[0].DescriptorTable.pDescriptorRanges = ranges;
-        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        parameters[1].Constants.Num32BitValues = RFConstantCount;
         D3D12_ROOT_SIGNATURE_DESC signature {};
         signature.NumParameters = 2;
         signature.pParameters = parameters;
@@ -245,10 +246,6 @@ struct Harness
         case 8: constants.width = 0xffffffffu; break;
         default: break;
         }
-        auto cb = Buffer(sizeof(constants), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-        Hr(cb->Map(0, &noRead, reinterpret_cast<void**>(&mapped)), "constants map");
-        std::memcpy(mapped, &constants, sizeof(constants));
-        cb->Unmap(0, nullptr);
 
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc {};
         heapDesc.NumDescriptors = 2;
@@ -290,7 +287,7 @@ struct Harness
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(root.Get());
         list->SetComputeRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
-        list->SetComputeRootConstantBufferView(1, cb->GetGPUVirtualAddress());
+        list->SetComputeRoot32BitConstants(1, RFConstantCount, &constants, 0);
         // Extra groups deliberately cover destination padding on both axes.
         list->Dispatch(region.groupsX + 1, region.groupsY + 1, 1);
         Transition(list.Get(), destination.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);

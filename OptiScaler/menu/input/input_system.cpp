@@ -223,12 +223,7 @@ void LogInputHealthSnapshotLocked(const char* origin)
 
     frameIndex++;
 
-    HWND foregroundHwnd = GetForegroundWindow();
-    DWORD foregroundProcessId = 0;
-    DWORD foregroundThreadId = 0;
-
-    if (foregroundHwnd != nullptr)
-        foregroundThreadId = GetWindowThreadProcessId(foregroundHwnd, &foregroundProcessId);
+    const HWND foregroundHwnd = GetForegroundWindow();
 
     RefreshInputAcquisitionModeLocked();
 
@@ -255,6 +250,10 @@ void LogInputHealthSnapshotLocked(const char* origin)
     if (shouldLogHealth)
     {
 #if OPTIINPUT_VERBOSE_LOGGING
+        DWORD foregroundProcessId = 0;
+        const DWORD foregroundThreadId = foregroundHwnd != nullptr
+            ? GetWindowThreadProcessId(foregroundHwnd, &foregroundProcessId) : 0;
+
         LOG_DEBUG(
             "{} health frame:{} mode:{} target:{} targetPid:{} input:{} inputPid:{} explicitInput:{} externalTarget:{} "
             "foreground:{} foregroundPid:{} foregroundTid:{} focused:{} menu:{} subclassed:{} hooks:{} recvWnd:{} "
@@ -1245,8 +1244,7 @@ static void BeginFrameLocked(HWND targetHwnd, HWND inputHwnd, bool hasInputHwnd,
         SetInputWindow(inputHwnd, _state.UseWndProcSubclass, true);
 
     ValidateTargetWindowLocked();
-    ValidateInputWindowLocked();
-    ValidateWindowSubclassLocked();
+    ValidateInputWindowAndSubclassLocked();
 
     UpdateFocusState(_state.TargetHwnd);
     EnsureExternalRawInputSinkLocked();
