@@ -35,6 +35,8 @@
 
 BeforeSR 离屏回归（真实 ReShade 核心、WARP 和 RTX 4060）：直读与复制均通过深度像素回读，Y 宏两种约定都匹配，无深度的下一帧不会采到上一帧；MXAO 单技术也能产生阴影。`depth_direct=true` 是转换着色器直读源深度，效果采样的是转换结果。以上不构成 PID 2200 的最终画面凭据；下一步在同一 Evaluate 对齐源深度、滤镜写回、SR 输出与非生成的呈现帧。
 
+另有一条可直接复核的预设路径差异：会话中的 `cfg-ReShade.ini` 和 `cfg-ReShade2.ini` 都把 `PresetPath` 指向旧 `1.4.5.1_x64_Full`，复核时文件不存在；当前 `1.4.5.0_x64_Full/cache/games/hkrpg_bilibili/Mod OFF - 星穹铁道.ini` 存在，启用顺序是 Launchpad、MXAO。实机 BeforeSR 记录 `techniques=1`，未按名证明是哪项。请先在实际生效的 ReShade 实例中核实预设及技术名称，再看 DisplayDepth/MXAO；这条路径差异并不证明源深度丢失，未更改玩家配置。
+
 ## 下一步怎么查
 
 1. 固定同一场景、模型及 SHA、渲染/输出分辨率、Look、倍率和前台焦点。分开采原地 10 秒及固定路线跑动 10 秒，NR 开/关交替多次。报告源间隔 median/P95/P99、NR 分段和采样数；仅把同一完成 fence 的分段用于 NR 内部比较。优先核实实际模型、输入尺寸、每个源帧执行几次，再优化模型段；不要靠关闭历史或放松拒绝阈值换速度。
