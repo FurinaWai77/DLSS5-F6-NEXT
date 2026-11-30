@@ -651,7 +651,7 @@ inline const std::pair<const char*, const char*> Dictionary[] = {
     { "Look 当前使用所有层共享的参数；逐层独立 Look 尚未实现。", "Look currently uses values shared by all layers; independent per-layer Look is not implemented." },
     { "以下设置影响所有处理层；模型分辨率在 NR 全局，逐层独立分辨率、放大与 DLSS 尚不可用。", "These settings affect every layer. Model resolution is under NR / Global; independent per-layer resolution, upsampling and DLSS are unavailable." },
     { "待实现：第二层独立分辨率、放大与 DLSS。模型分辨率在 NR 全局，上采样使用第一层页面标明的共享设置。", "Pending: independent layer 2 resolution, upsampling and DLSS. Model resolution is under NR / Global; upsampling uses the shared settings on Layer 1." },
-    { "待实现：当前细节调整仅支持全局最终合成；共享细节设置保留在 NR 未整理，模型分辨率在 NR 全局，共享上采样在第一层。 ", "Pending: detail adjustment affects global final composition. Shared detail remains under NR unsorted, model resolution under NR / Global, and shared upsampling on Layer 1." },
+    { "当前细节调整仅支持全局最终合成；模型分辨率默认跟随 NR 核心，多层时可逐层覆盖。共享上采样在第一层。", "Detail adjustment applies to final composition. Layers follow the NR core resolution unless overridden. Upsampling is shared on Layer 1." },
     { "降低 NR 处理像素数，保持中央清晰并压缩边缘。节省 GPU 时间，边缘可能稍软。在 NR 全局页面设置。", "NR works on fewer pixels: the middle stays sharp and the edges are compressed. Saves GPU time; edges may be slightly softer. Set under NR / Global." },
     { "前往 NR 全局##f5lowcompress", "Go to NR Global##f5lowcompress" },
     { "启用本层独立细节", "Enable independent detail for this layer" },

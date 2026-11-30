@@ -253,11 +253,11 @@ Pixel Unpack(const void* data, DXGI_FORMAT format)
 class Fixture
 {
 public:
-    Fixture(const std::string& source = {}, bool basicColourOnly = false)
+    Fixture(const std::string& source = {}, bool basicColourOnly = false, bool layerSizesOnly = false, bool hardware = false)
     {
         D3D_FEATURE_LEVEL level {};
-        RequireHr(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
-                                   D3D11_SDK_VERSION, &device, &level, &context), "Create WARP device");
+        RequireHr(D3D11CreateDevice(nullptr, hardware ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                   D3D11_SDK_VERSION, &device, &level, &context), "Create test device");
         if (level < D3D_FEATURE_LEVEL_11_0)
             throw std::runtime_error("WARP feature level 11.0 is required");
 
@@ -276,10 +276,12 @@ public:
         // declaration. All production branch bodies/resources remain intact.
         // The unspecialized multi-mode CS faults this Windows WARP build on
         // first dispatch; these are the same mode-14 and resolve pixel paths.
-        for (unsigned mode : {0u, 1u, 2u, 12u, 14u, 15u, 16u, 18u, 20u, 21u})
+        for (unsigned mode : {0u, 1u, 2u, 12u, 14u, 15u, 16u, 18u, 20u, 21u, 22u, 23u})
         {
+            if (layerSizesOnly && mode < 22u) continue;
             if (basicColourOnly && mode > 2u) continue;
-            const auto modePath = mode >= 15u ? shaderPath.parent_path() / "dlssnr_scene_history.hlsl" : shaderPath;
+            const auto modePath = mode >= 22u ? shaderPath.parent_path() / "dlssnr_layer_resolution.hlsl" :
+                                  mode >= 15u ? shaderPath.parent_path() / "dlssnr_scene_history.hlsl" : shaderPath;
             auto specialized = text;
             if (mode >= 15u)
             {
@@ -289,8 +291,9 @@ public:
             }
             const auto anchor = mode >= 15u ? specialized.find("[numthreads(") : specialized.find("float SkinColourWeight(");
             if (anchor == std::string::npos) throw std::runtime_error("Production mode anchor missing");
-            specialized.insert(anchor, "#define gLayerLookUiMask gLayerLookFlags\n#define gMode " +
-                                        std::to_string(mode) + "u\n");
+            if (mode < 22u)
+                specialized.insert(anchor, "#define gLayerLookUiMask gLayerLookFlags\n#define gMode " +
+                                            std::to_string(mode) + "u\n");
             ComPtr<ID3DBlob> code, errors;
             const auto pathText = modePath.string();
             const auto result = D3DCompile(specialized.data(), specialized.size(), pathText.c_str(), nullptr,
@@ -317,6 +320,103 @@ public:
         return RunPass(inputs, constants, constants.Mode, constants.Width, constants.Height,
             shaders.at(constants.Mode).Get(), storage,
             constants.Mode == DlssNrMode_Encode || constants.Mode == DlssNrMode_HistoryScene);
+    }
+
+    void TimeLayerTransfers()
+    {
+        constexpr std::array<UINT, 4> widths {1920, 960, 960, 1920}, heights {1080, 544, 544, 1080};
+        std::array<ComPtr<ID3D11ShaderResourceView>, 4> reads;
+        std::array<ComPtr<ID3D11UnorderedAccessView>, 4> writes;
+        for (unsigned image = 0; image < widths.size(); ++image)
+        {
+            auto desc = TextureDesc(widths[image], heights[image]);
+            desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+            ComPtr<ID3D11Texture2D> texture;
+            std::vector<uint16_t> pattern;
+            D3D11_SUBRESOURCE_DATA initial {};
+            if (image == 0 || image == 2)
+            {
+                pattern.resize(size_t(widths[image]) * heights[image] * 4);
+                uint32_t seed = image + 1;
+                for (auto& value : pattern)
+                {
+                    seed = seed * 1664525u + 1013904223u;
+                    value = static_cast<uint16_t>(0x3000u + (seed >> 21));
+                }
+                initial.pSysMem = pattern.data();
+                initial.SysMemPitch = widths[image] * 8;
+            }
+            RequireHr(device->CreateTexture2D(&desc, initial.pSysMem ? &initial : nullptr, &texture), "Allocate timing image");
+            RequireHr(device->CreateShaderResourceView(texture.Get(), nullptr, &reads[image]), "Timing SRV");
+            RequireHr(device->CreateUnorderedAccessView(texture.Get(), nullptr, &writes[image]), "Timing UAV");
+        }
+        std::array<ComPtr<ID3D11Buffer>, 2> constants;
+        for (unsigned phase = 0; phase < constants.size(); ++phase)
+        {
+            Constants params {};
+            params.Mode = phase ? DlssNrMode_LayerReturn : DlssNrMode_LayerInput;
+            params.Width = widths[phase ? 3 : 1];
+            params.Height = heights[phase ? 3 : 1];
+            D3D11_BUFFER_DESC desc {};
+            desc.ByteWidth = sizeof(params);
+            desc.Usage = D3D11_USAGE_IMMUTABLE;
+            desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            D3D11_SUBRESOURCE_DATA data {&params, 0, 0};
+            RequireHr(device->CreateBuffer(&desc, &data, &constants[phase]), "Timing constants");
+        }
+        auto query = [&](D3D11_QUERY type) {
+            ComPtr<ID3D11Query> result;
+            D3D11_QUERY_DESC desc {type, 0};
+            RequireHr(device->CreateQuery(&desc, &result), "Timing query");
+            return result;
+        };
+        auto disjoint = query(D3D11_QUERY_TIMESTAMP_DISJOINT), start = query(D3D11_QUERY_TIMESTAMP), finish = query(D3D11_QUERY_TIMESTAMP);
+        std::vector<double> samples;
+        context->CSSetSamplers(0, 1, sampler.GetAddressOf());
+        constexpr unsigned pairs = 16;
+        for (unsigned batch = 0; batch < 8; ++batch)
+        {
+            context->Begin(disjoint.Get());
+            context->End(start.Get());
+            for (unsigned iteration = 0; iteration < pairs; ++iteration)
+                for (unsigned phase = 0; phase < 2; ++phase)
+                {
+                    ID3D11ShaderResourceView* views[] = {reads[phase ? 2 : 0].Get(), phase ? reads[1].Get() : nullptr, phase ? reads[0].Get() : nullptr};
+                    ID3D11ShaderResourceView* emptyReads[3] {};
+                    ID3D11UnorderedAccessView* emptyWrite {};
+                    const unsigned output = phase ? 3 : 1;
+                    context->CSSetShader(shaders[phase ? DlssNrMode_LayerReturn : DlssNrMode_LayerInput].Get(), nullptr, 0);
+                    context->CSSetConstantBuffers(0, 1, constants[phase].GetAddressOf());
+                    context->CSSetShaderResources(0, 3, views);
+                    context->CSSetUnorderedAccessViews(0, 1, writes[output].GetAddressOf(), nullptr);
+                    context->Dispatch((widths[output] + 7) / 8, (heights[output] + 7) / 8, 1);
+                    context->CSSetShaderResources(0, 3, emptyReads);
+                    context->CSSetUnorderedAccessViews(0, 1, &emptyWrite, nullptr);
+                }
+            context->End(finish.Get());
+            context->End(disjoint.Get());
+            context->Flush();
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            const auto read = [&](ID3D11Query* handle, auto& value) {
+                HRESULT status;
+                while ((status = context->GetData(handle, &value, sizeof(value), D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE && Clock::now() < deadline) Sleep(1);
+                if (status != S_OK) throw std::runtime_error("GPU timing unavailable");
+            };
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT timebase {};
+            UINT64 begin {}, end {};
+            read(disjoint.Get(), timebase); read(start.Get(), begin); read(finish.Get(), end);
+            if (batch && !timebase.Disjoint && timebase.Frequency && end > begin)
+                samples.push_back(double(end - begin) * 1000. / double(timebase.Frequency) / pairs);
+        }
+        if (samples.empty()) throw std::runtime_error("no valid GPU timestamps");
+        ComPtr<IDXGIDevice> graphics; ComPtr<IDXGIAdapter> adapter; DXGI_ADAPTER_DESC desc {};
+        RequireHr(device.As(&graphics), "DXGI device"); RequireHr(graphics->GetAdapter(&adapter), "DXGI adapter");
+        RequireHr(adapter->GetDesc(&desc), "Adapter description");
+        std::sort(samples.begin(), samples.end());
+        std::wcout << desc.Description << L"; FP16 1920x1080 -> 960x544 -> 1920x1080; transfers only (no NR); "
+                   << samples.size() << L" GPU batches of " << pairs << L"; median " << samples[samples.size()/2]
+                   << L" ms/pair; range " << samples.front() << L".." << samples.back() << L" ms\n";
     }
 
     DispatchResult RunSpatial(const Inputs& inputs, const DlssNr::Spatial::Constants& constants,
@@ -473,7 +573,7 @@ private:
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    std::array<ComPtr<ID3D11ComputeShader>, DlssNrMode_LightVisibilityInspect + 1> shaders;
+    std::array<ComPtr<ID3D11ComputeShader>, DlssNrMode_LayerReturn + 1> shaders;
     ComPtr<ID3D11ComputeShader> spatialShader;
     ComPtr<ID3D11ComputeShader> spatialGuidesShader;
     ComPtr<ID3D11SamplerState> sampler;
@@ -1723,11 +1823,57 @@ void SceneDomainHistory(Fixture& f, Checks& checks)
     }
 }
 
+static void LayerSizeRoundtrip(Fixture& fixture, Checks& checks)
+{
+    TextureStorage storage;
+    storage.inputs.fill(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    storage.output = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    Inputs inputs {};
+    auto& original = inputs[2];
+    for (unsigned row = 0; row < original.height; ++row)
+        for (unsigned column = 0; column < original.width; ++column)
+        {
+            const float value = (row + column) % 2 ? .125f : .875f;
+            original.At(column, row) = {value, .5f, .25f, value};
+        }
+    for (float scale : {.5f, 1.5f})
+    {
+        Constants constants {};
+        constants.Mode = DlssNrMode_LayerInput;
+        constants.Width = static_cast<unsigned>(original.width * scale);
+        constants.Height = static_cast<unsigned>(original.height * scale);
+        inputs[0] = original;
+        inputs[1] = fixture.Run(inputs, constants, storage).primary;
+        if (scale == .5f) checks.Expect(Near(inputs[1].At(2, 2).r, .5f), "downsample integrates the checkerboard");
+        inputs[0] = inputs[1];
+        constants.Mode = DlssNrMode_LayerReturn;
+        constants.Width = original.width;
+        constants.Height = original.height;
+        checks.ImageExact(fixture.Run(inputs, constants, storage).primary, original, "neutral resized layer preserves native details and alpha");
+        for (auto& pixel : inputs[0].pixels) pixel.g -= .125f;
+        Image expected = original;
+        for (auto& pixel : expected.pixels) pixel.g -= .125f;
+        checks.ImageExact(fixture.Run(inputs, constants, storage).primary, expected, "signed layer edit survives return to native grid");
+    }
+}
+
 int main(int argc, char** argv)
 {
     try
     {
         Checks checks;
+        if (argc > 1 && std::string(argv[1]) == "--layer-resolution-timing")
+        {
+            Fixture fixture({}, false, true, true);
+            fixture.TimeLayerTransfers();
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--layer-resolution")
+        {
+            Fixture fixture({}, false, true);
+            LayerSizeRoundtrip(fixture, checks);
+            return checks.Finish();
+        }
         const bool negative = argc > 1 && std::string(argv[1]) == "--negative-control";
         const bool rangeOnly = argc > 1 && std::string(argv[1]) == "--hdr-range";
         std::string source;
@@ -1786,6 +1932,7 @@ int main(int argc, char** argv)
         {
             FaithfulSkin(current, checks);
             FusedLayerFeedback(current, checks);
+            LayerSizeRoundtrip(current, checks);
             ExposureIndependentHistory(current, checks);
             SceneDomainHistory(current, checks);
             ResolvePreservesModelLighting(current, checks);

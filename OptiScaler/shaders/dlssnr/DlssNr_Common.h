@@ -35,6 +35,8 @@ enum DlssNrMode : uint32_t
     DlssNrMode_LightComposeInPlace = 19,
     DlssNrMode_LightVisibilitySeed = 20,
     DlssNrMode_LightVisibilityInspect = 21,
+    DlssNrMode_LayerInput = 22,
+    DlssNrMode_LayerReturn = 23,
     DlssNrMode_AutoExposure = 13 // the 64x64 meter's tile means -> one exposure value, 1x1
 };
 

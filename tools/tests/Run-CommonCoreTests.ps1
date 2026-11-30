@@ -82,6 +82,7 @@ $suites = @(
     @{ Name = 'LowLatencyOutput'; Source = 'OptiScaler/menu/tests/LowLatencyOutputTests.cpp' },
     @{ Name = 'OverlayTimingLayout'; Source = 'OptiScaler/menu/tests/OverlayTimingLayoutTests.cpp' },
     @{ Name = 'NrVitSplit'; Source = 'OptiScaler/dlssnr/tests/nr_vit_split.cpp' },
+    @{ Name = 'NrLayerResolution'; Source = 'OptiScaler/dlssnr/tests/NrLayerResolutionTests.cpp'; StubInclude = 'external/vulkan/include' },
     @{ Name = 'DlssPresetMenu'; Source = 'OptiScaler/menu/tests/DlssPresetMenuTests.cpp' },
     @{ Name = 'NrPresentFb16Status'; Source = 'OptiScaler/menu/tests/NrPresentFb16StatusTests.cpp'; CompilerFlags = '/utf-8' },
     @{ Name = 'NrCaptureCountdown'; Source = 'OptiScaler/menu/tests/NrCaptureCountdownTests.cpp' },

@@ -2,6 +2,7 @@
 
 #include "SysUtils.h"
 #include <dlssnr/PassLimits.h>
+#include <dlssnr/LayerResolution.h>
 #include "State.h"
 #include "native/NativeLowLatencyRule.h"
 #include "native/FramerateLatencyInput.h"
@@ -614,6 +615,7 @@ class Config
     // DlssNrReducedUpscaleMethod before the resolve. Above 1.0 the answer is averaged back down with
     // DlssNrScalingDownscaler's chosen filter, as before.
     CustomOptional<float> DlssNrWorkingScale { 1.0f };
+    std::array<DlssNr::LayerResolution::Percent, DlssNr::MaxPassCount> DlssNrLayerResolution;
 
     // Below 100% model resolution only: how the model's answer is enlarged back to native
     // before the resolve. 0 = Bilinear -- the pre-SGSR1 implicit sampler tap the resolve

@@ -62,6 +62,7 @@
 #include "DlssNr_LutStatus.h"
 #include "DlssNr_LutFile.h"
 #include "PassProfiles.h"
+#include "LayerResolution.h"
 #include <menu/NextgenLookControls.h>
 #include <menu/NextgenNrLayers.h>
 #include <menu/FramerateLatencyOutput.h>
@@ -3363,6 +3364,39 @@ static float AppliedModelScale(Config* config, const NrCommon& nr)
     return autoActive ? DlssNr::CurrentModelResolutionPercent() / 100.0f : config->DlssNrWorkingScale.value_or_default();
 }
 
+static void RenderLayerResolution(Config* config, unsigned pass)
+{
+    if (VisiblePassCount(config) <= 1) return;
+    auto& option = config->DlssNrLayerResolution[pass];
+    const auto stored = option.Read();
+    ImGui::PushID(static_cast<int>(pass));
+    auto* storage = ImGui::GetStateStorage();
+    const auto edit = ImGui::GetID("layer-resolution-edit");
+    const auto seen = ImGui::GetID("layer-resolution-frame");
+    const int frame = ImGui::GetFrameCount();
+    const int pending = storage->GetInt(seen, -2) == frame - 1 ? storage->GetInt(edit, 0) : 0;
+    storage->SetInt(seen, frame);
+    const float core = 100.f * AppliedModelScale(config, ReadNrCommon(config));
+    int percent = pending ? pending : static_cast<int>(stored.value_or(static_cast<unsigned>(
+        std::lround(std::isfinite(core) ? std::clamp(core, 25.f, 200.f) : 100.f))));
+    const bool follow = !pending && !stored.has_value();
+    const char* label = NextgenUi::English() ? "Layer resolution###layer-resolution" : "本层分辨率###layer-resolution";
+    const char* format = follow ? (NextgenUi::English() ? "Follow default" : "跟随默认") : "%d%%";
+    const bool edited = ImGui::SliderInt(label, &percent, LayerResolution::MinPercent, LayerResolution::MaxPercent,
+                                         format, ImGuiSliderFlags_NoInput);
+    const int value = edited ? percent : pending;
+    const bool commit = ImGui::IsItemDeactivatedAfterEdit() && value;
+    if (commit) option.Store(static_cast<unsigned>(value));
+    storage->SetInt(edit, commit ? 0 : value);
+    ImGui::SameLine();
+    if (MenuText::SmallButton("重置##layer-resolution", stored.has_value() || value))
+    {
+        option.Store(std::nullopt);
+        storage->SetInt(edit, 0);
+    }
+    ImGui::PopID();
+}
+
 static void RenderSharedUpsampling(Config* config, float menuResScale, const NrCommon& nr)
 {
     ImGui::PushItemWidth(220.0f * menuResScale);
@@ -3371,7 +3405,8 @@ static void RenderSharedUpsampling(Config* config, float menuResScale, const NrC
     // model's own picture and the two modes are identical, so the control says so by going grey.
     {
         // The applied scale, not the slider: with Auto after SR the slider can say 100% while NR runs smaller.
-        const bool reduced = AppliedModelScale(config, nr) < 0.999f;
+        const bool reduced = LayerResolution::Resolve(AppliedModelScale(config, nr), VisiblePassCount(config),
+                                                     config->DlssNrLayerResolution).shared < 0.999f;
 
         if (!reduced)
             ImGui::BeginDisabled();
@@ -3579,6 +3614,7 @@ static void RenderRemainingPasses(Config* config, float menuResScale)
         auto& settings = config->DlssNrExtraPasses[pass - 3];
         if (!MenuText::TreeNode(std::format("Pass {}", pass + 1).c_str()))
             continue;
+        RenderLayerResolution(config, pass);
         ImGui::BeginDisabled(profilesLocked);
         InheritedProfileCombo("风格", &settings.style, styles, IM_ARRAYSIZE(styles));
         ImGui::EndDisabled();
@@ -4114,6 +4150,7 @@ void RenderMenu(Config* config, float menuResScale, MenuPages::Page page)
     case Page::NrLayer1:
     {
         const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
+        RenderLayerResolution(config, 0u);
         RenderFirstLayerParameters(config, menuResScale);
         RenderLayerLook(config, 0u);
         if (NextgenSection::Header(tr("上采样（所有层共享）###nr-shared-upsampling", "Upsampling (shared across layers)###nr-shared-upsampling")))
@@ -4125,6 +4162,7 @@ void RenderMenu(Config* config, float menuResScale, MenuPages::Page page)
     case Page::NrLayer2:
         if (VisiblePassCount(config) >= 2u)
         {
+            RenderLayerResolution(config, 1u);
             RenderLayerLook(config, 1u);
             NextgenNrLayers::SecondLayerControls([&] { RenderSecondLayerParameters(config, menuResScale); });
         }
@@ -4132,6 +4170,7 @@ void RenderMenu(Config* config, float menuResScale, MenuPages::Page page)
     case Page::NrLayer3:
         if (VisiblePassCount(config) >= 3u)
         {
+            RenderLayerResolution(config, 2u);
             RenderThirdLayerParameters(config, menuResScale);
             RenderLayerLook(config, 2u);
         }

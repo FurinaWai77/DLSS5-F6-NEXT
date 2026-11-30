@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../PassProfiles.h"
+#include "../../LayerResolution.h"
 #include <array>
 #include <cstdio>
 #include <stdexcept>
@@ -12,6 +13,7 @@ struct Resources {
     std::array<bool,16> passPendingSubmission{};
 } g_nr;
 Config cfg;
+DlssNr::LayerResolution::Plan layerPlan;
 unsigned effects=0,active=0,checks=0;
 void Dispatch(unsigned requestedPasses) {
     auto* device=&gpu;
@@ -40,5 +42,7 @@ int main(){try{
     g_nr.passPendingSubmission[2]=false;Run(3,true,3);
     g_nr.passPendingSubmission[2]=true;
     cfg.DlssNrPass2Preset=1u;cfg.DlssNrPass3Preset=1u;Run(3,true,2);
+    layerPlan.conversions=2;Run(3,false);
+    g_nr.passPendingSubmission[2]=false;Run(3,true,3);
     std::printf("PASS production NVFP4/FP8 admission: %u checks; incomplete requests have no colour/guide/timer work\n",checks);return 0;
 }catch(const std::exception& e){std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;}}

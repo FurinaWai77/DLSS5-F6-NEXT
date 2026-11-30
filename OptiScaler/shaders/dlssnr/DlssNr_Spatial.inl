@@ -132,7 +132,8 @@ bool ReserveFrame(ID3D12Device* device, const Config& cfg, const Sp::Layout& l, 
                   DXGI_FORMAT colourFormat, DXGI_FORMAT gameColourFormat, DXGI_FORMAT keepFormat,
                   bool cropColor, bool normalizeGuides,
                   const DlssNr::GuideRegions& guides, ID3D12Resource* depthSource, ID3D12Resource* motionSource,
-                  bool beforeUpscale, bool rayReconstruction, bool canonicalSceneGuides)
+                  bool beforeUpscale, bool rayReconstruction, bool canonicalSceneGuides,
+                  const DlssNr::LayerResolution::Plan& layers, unsigned layerSlot)
 {
     FrameReservation plan(device);
     g_nrGpuWork.VisitRetiredResources([&](ID3D12Resource* resource) { plan.Keep(resource); });
@@ -144,6 +145,18 @@ bool ReserveFrame(ID3D12Device* device, const Config& cfg, const Sp::Layout& l, 
              g_nr.diagGridReadback, g_nr.diagExposureReadback, g_nr.diagProxyReadback })
         plan.Keep(current);
     for (auto* current : g_nr.meterReadback) plan.Keep(current);
+    const bool replaceLayers = g_nr.layerPlan.custom != layers.custom ||
+        (g_nr.output && g_nr.output->GetDesc().Format != kFormat) ||
+        (g_nr.colorCopy && g_nr.colorCopy->GetDesc().Format != colourFormat);
+    for (unsigned slot = 0; slot < g_nr.layerSlots.size(); ++slot)
+    for (unsigned pass = 0; pass < DlssNr::MaxPassCount; ++pass)
+    {
+        const auto extent = layers.custom[pass];
+        const auto& pair = g_nr.layerSlots[slot].surfaces[pass];
+        for (auto* image : {pair.input, pair.answer})
+            if (slot == layerSlot && extent.width && layers.owner[pass] == pass) plan.Require(image, kFormat, extent.width, extent.height, replaceLayers);
+            else plan.Keep(image);
+    }
     // Reuse is gated off for a packed frame, but its old history may still be resident
     // before BeforeModel parks it. Parking it later must not hide its cost.
     for (auto* current : { DetailReuse::detail[0], DetailReuse::detail[1], DetailReuse::colourDepth[0],

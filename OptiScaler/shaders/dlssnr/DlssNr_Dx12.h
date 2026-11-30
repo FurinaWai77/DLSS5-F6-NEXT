@@ -118,6 +118,8 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     bool _detailReusePipelineFailed = false;
     ID3D12PipelineState* _reconstructionPipelineState[2] {};
     ID3D12PipelineState* _cameraFitPipelineState = nullptr;
+    ID3D12PipelineState* _layerTransferPipeline = nullptr;
+    bool _layerTransferFailed = false;
     bool _cameraFitPipelineFailed = false;
     bool _reconstructionPipelineFailed[2] {};
 

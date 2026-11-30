@@ -626,6 +626,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrCompareTags.set_from_config(readBool("DlssNr", "CompareTags"));
             DlssNrTagScale.set_from_config(readFloat("DlssNr", "TagScale"));
             DlssNrWorkingScale.set_from_config(readFloat("DlssNr", "WorkingScale"));
+            for (unsigned pass = 0; pass < DlssNr::MaxPassCount; ++pass)
+            {
+                const auto key = std::format("Pass{}ResolutionPercent", pass + 1);
+                DlssNrLayerResolution[pass].LoadIfAbsent(readUInt("DlssNr", key.c_str()));
+            }
             DlssNrReducedUpscaleMethod.set_from_config(readUInt("DlssNr", "ReducedUpscaleMethod"));
             // Only 0 (Bilinear) and 1 (SGSR1) exist -- an old config or hand-edited ini past that
             // range falls back to Bilinear rather than being read raw by the enlarge-filter checks.
@@ -1907,6 +1912,9 @@ void Config::WriteSettings(Sink& target)
     target.SetValue("DlssNr", "TagScale",
                  GetFloatValue(this->DlssNrTagScale.value_for_config()).c_str());
     target.SetValue("DlssNr", "WorkingScale", GetFloatValue(this->DlssNrWorkingScale.value_for_config()).c_str());
+    for (unsigned pass = 0; pass < DlssNr::MaxPassCount; ++pass)
+        target.SetValue("DlssNr", std::format("Pass{}ResolutionPercent", pass + 1).c_str(),
+                        GetIntValue(DlssNrLayerResolution[pass].Read()).c_str());
     target.SetValue("DlssNr", "ReducedUpscaleMethod",
                  GetIntValue(this->DlssNrReducedUpscaleMethod.value_for_config()).c_str());
     target.SetValue("DlssNr", "ModelResolutionAuto",
