@@ -61,13 +61,13 @@ function New-PairEntry([string]$Role, [string[]]$Paths, [System.Collections.IDic
 }
 
 function Get-PairDllPaths([string]$Installation, [string]$Dll, [string[]]$Links) {
-    if ($links.Count -ne 4 -or $dll -notin $links) { throw 'Expected exactly the F6-ASI DLL and its three sanctioned cache links.' }
+    if ($links.Count -notin 4,5 -or $dll -notin $links) { throw 'Expected the F6-ASI DLL and its three or four sanctioned cache links.' }
     $cachePaths = @{}
     $runtimeIds = @()
     $prefix = [regex]::Escape((Join-Path $Installation 'cache\games'))
     foreach ($link in $links) {
         if ($link -eq $dll) { continue }
-        if ($link -notmatch "\A$prefix\\(nap_cn|hk4e_cn|hkrpg_bilibili)\\OptiRuntime\\([0-9a-fA-F]{16})\\OptiScaler\.dll\z") {
+        if ($link -notmatch "\A$prefix\\(nap_cn|hk4e_cn|hkrpg_bilibili|custom_6bb2fb6c098e)\\OptiRuntime\\([0-9a-fA-F]{16})\\OptiScaler\.dll\z") {
             throw "DLL hard link is outside the sanctioned F6-ASI cache paths: $link"
         }
         $game = $Matches[1]
@@ -75,8 +75,11 @@ function Get-PairDllPaths([string]$Installation, [string]$Dll, [string[]]$Links)
         if ($cachePaths.ContainsKey($game)) { throw "Multiple DLL cache links for $game" }
         $cachePaths[$game] = $link
     }
+    foreach ($required in @('nap_cn', 'hk4e_cn', 'hkrpg_bilibili')) {
+        if (!$cachePaths.ContainsKey($required)) { throw "Missing required cache link for $required" }
+    }
     if (@($runtimeIds | Sort-Object -Unique).Count -ne 1) { throw 'DLL cache links do not share one runtime slot ID.' }
-    @($dll) + @($cachePaths['nap_cn'], $cachePaths['hk4e_cn'], $cachePaths['hkrpg_bilibili'])
+    @($dll) + @('nap_cn', 'hk4e_cn', 'hkrpg_bilibili', 'custom_6bb2fb6c098e' | Where-Object { $cachePaths.ContainsKey($_) } | ForEach-Object { $cachePaths[$_] })
 }
 
 function Get-PairAsiEntries([string[]]$Paths, [System.Collections.IDictionary]$Candidate, [string]$OldAsi) {

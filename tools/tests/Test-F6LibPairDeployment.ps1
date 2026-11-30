@@ -28,11 +28,17 @@ $fakeLinks = @($fakeDll) + @('nap_cn','hk4e_cn','hkrpg_bilibili' | ForEach-Objec
     Join-Path $fakeInstallation "cache/games/$_/OptiRuntime/784CEF0274B47D8E/OptiScaler.dll"
 })
 Assert-Case ((@(Get-PairDllPaths $fakeInstallation $fakeDll $fakeLinks) -join ';') -eq ($fakeLinks -join ';')) 'Cache whitelist rejected sanctioned links.'
+$fourGameLinks = $fakeLinks + @(Join-Path $fakeInstallation 'cache/games/custom_6bb2fb6c098e/OptiRuntime/784CEF0274B47D8E/OptiScaler.dll')
+Assert-Case ((@(Get-PairDllPaths $fakeInstallation $fakeDll $fourGameLinks) -join ';') -eq ($fourGameLinks -join ';')) 'Cache whitelist rejected sanctioned 4-game links.'
 $invalidLinks = $fakeLinks.Clone()
 $invalidLinks[2] = $invalidLinks[2].Replace('hk4e_cn', 'unauthorized_cn')
 $rejected = $false
 try { $null = Get-PairDllPaths $fakeInstallation $fakeDll $invalidLinks } catch { $rejected = $true }
 Assert-Case $rejected 'Cache whitelist accepted an unexpected link.'
+$rejectedExtra = $false
+$invalidFiveLinks = $fakeLinks + @(Join-Path $fakeInstallation 'cache/games/unauthorized_cn/OptiRuntime/784CEF0274B47D8E/OptiScaler.dll')
+try { $null = Get-PairDllPaths $fakeInstallation $fakeDll $invalidFiveLinks } catch { $rejectedExtra = $true }
+Assert-Case $rejectedExtra 'Cache whitelist accepted an unexpected 5th link.'
 
 $realWrite = ${function:Write-PairBytes}
 $failPath = $null
