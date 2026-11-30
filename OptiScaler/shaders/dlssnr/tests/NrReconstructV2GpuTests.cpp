@@ -1,0 +1,1600 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Quantitative D3D12 GPU verification & hardware timing benchmark for ReconstructV2.
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <shaders/dlssnr/DlssNr_Reconstruct.h>
+
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+
+uint16_t FloatToHalf(float v)
+{
+    uint32_t f;
+    std::memcpy(&f, &v, sizeof(f));
+    const uint32_t sign = (f >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((f >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = f & 0x7FFFFFu;
+    if (exp <= 0) return static_cast<uint16_t>(sign);
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+float HalfToFloat(uint16_t h)
+{
+    const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    uint32_t f = 0;
+    if (exp == 0)
+    {
+        if (mant != 0)
+        {
+            float val = static_cast<float>(mant) / 1024.0f * std::ldexp(1.0f, -14);
+            return (h & 0x8000u) ? -val : val;
+        }
+        f = sign;
+    }
+    else if (exp == 31)
+    {
+        f = sign | 0x7F800000u | (mant << 13);
+    }
+    else
+    {
+        f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float out;
+    std::memcpy(&out, &f, sizeof(out));
+    return out;
+}
+
+struct Float4 { float r, g, b, a; };
+
+struct TestDevice
+{
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> cmd;
+    ComPtr<ID3D12Fence> fence;
+    HANDLE fenceEvent = nullptr;
+    UINT64 fenceVal = 0;
+    std::wstring adapterName;
+
+    bool Init(bool hardware)
+    {
+        ComPtr<IDXGIFactory4> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+        ComPtr<IDXGIAdapter1> adapter;
+        if (hardware)
+        {
+            for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i)
+            {
+                DXGI_ADAPTER_DESC1 desc {};
+                adapter->GetDesc1(&desc);
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) { adapter.Reset(); continue; }
+                if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))))
+                {
+                    adapterName = desc.Description;
+                    break;
+                }
+                adapter.Reset();
+            }
+        }
+        else
+        {
+            if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)))) return false;
+            if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) return false;
+            adapterName = L"WARP";
+        }
+        if (!device) return false;
+
+        D3D12_COMMAND_QUEUE_DESC qd {};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)))) return false;
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)))) return false;
+        if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmd)))) return false;
+        cmd->Close();
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
+        fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        return fenceEvent != nullptr;
+    }
+
+    ~TestDevice()
+    {
+        if (fenceEvent) CloseHandle(fenceEvent);
+    }
+
+    void Begin()
+    {
+        alloc->Reset();
+        cmd->Reset(alloc.Get(), nullptr);
+    }
+
+    void Flush()
+    {
+        cmd->Close();
+        ID3D12CommandList* lists[] = { cmd.Get() };
+        queue->ExecuteCommandLists(1, lists);
+        ++fenceVal;
+        queue->Signal(fence.Get(), fenceVal);
+        if (fence->GetCompletedValue() < fenceVal)
+        {
+            fence->SetEventOnCompletion(fenceVal, fenceEvent);
+            WaitForSingleObject(fenceEvent, INFINITE);
+        }
+    }
+
+    ComPtr<ID3D12Resource> CreateTex2D(uint32_t w, uint32_t h, DXGI_FORMAT fmt,
+                                       D3D12_RESOURCE_STATES initState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+    {
+        D3D12_HEAP_PROPERTIES hp {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC d {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = w; d.Height = h; d.DepthOrArraySize = 1; d.MipLevels = 1;
+        d.Format = fmt; d.SampleDesc = { 1, 0 };
+        ComPtr<ID3D12Resource> res;
+        device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, initState, nullptr, IID_PPV_ARGS(&res));
+        return res;
+    }
+
+    ComPtr<ID3D12Resource> CreateBuffer(UINT64 bytes, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES state)
+    {
+        D3D12_HEAP_PROPERTIES hp {}; hp.Type = heapType;
+        D3D12_RESOURCE_DESC d {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width = bytes; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_UNKNOWN; d.SampleDesc = { 1, 0 };
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> res;
+        device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&res));
+        return res;
+    }
+
+    void UploadTexture(ID3D12Resource* tex, const void* srcData, uint32_t bytesPerPixel, uint32_t w, uint32_t h)
+    {
+        const auto desc = tex->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp {};
+        UINT numRows = 0;
+        UINT64 rowSize = 0, totalBytes = 0;
+        device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, &numRows, &rowSize, &totalBytes);
+
+        auto up = CreateBuffer(totalBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        uint8_t* dst = nullptr;
+        D3D12_RANGE noRead {};
+        up->Map(0, &noRead, reinterpret_cast<void**>(&dst));
+        const auto* src = static_cast<const uint8_t*>(srcData);
+        for (uint32_t y = 0; y < h; ++y)
+            std::memcpy(dst + fp.Offset + y * fp.Footprint.RowPitch, src + y * w * bytesPerPixel, w * bytesPerPixel);
+        up->Unmap(0, nullptr);
+
+        Begin();
+        D3D12_RESOURCE_BARRIER b1 {};
+        b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b1.Transition = { tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST };
+        cmd->ResourceBarrier(1, &b1);
+
+        D3D12_TEXTURE_COPY_LOCATION dstLoc {}; dstLoc.pResource = tex; dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc {}; srcLoc.pResource = up.Get(); srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; srcLoc.PlacedFootprint = fp;
+        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+        D3D12_RESOURCE_BARRIER b2 = b1;
+        b2.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b2.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        cmd->ResourceBarrier(1, &b2);
+        Flush();
+    }
+
+    std::vector<Float4> ReadbackHalf4(ID3D12Resource* tex, uint32_t w, uint32_t h)
+    {
+        const auto desc = tex->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp {};
+        UINT numRows = 0;
+        UINT64 rowSize = 0, totalBytes = 0;
+        device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, &numRows, &rowSize, &totalBytes);
+
+        auto rb = CreateBuffer(totalBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        Begin();
+        D3D12_RESOURCE_BARRIER b1 {};
+        b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b1.Transition = { tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        cmd->ResourceBarrier(1, &b1);
+
+        D3D12_TEXTURE_COPY_LOCATION dstLoc {}; dstLoc.pResource = rb.Get(); dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dstLoc.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc {}; srcLoc.pResource = tex; srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+        D3D12_RESOURCE_BARRIER b2 = b1;
+        b2.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b2.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        cmd->ResourceBarrier(1, &b2);
+        Flush();
+
+        uint8_t* mapped = nullptr;
+        D3D12_RANGE full { 0, totalBytes };
+        rb->Map(0, &full, reinterpret_cast<void**>(&mapped));
+        std::vector<Float4> out(w * h);
+        for (uint32_t y = 0; y < h; ++y)
+        {
+            const auto* row = reinterpret_cast<const uint16_t*>(mapped + fp.Offset + y * fp.Footprint.RowPitch);
+            for (uint32_t x = 0; x < w; ++x)
+            {
+                out[y * w + x] = { HalfToFloat(row[x * 4 + 0]), HalfToFloat(row[x * 4 + 1]),
+                                   HalfToFloat(row[x * 4 + 2]), HalfToFloat(row[x * 4 + 3]) };
+            }
+        }
+        D3D12_RANGE noWrite {};
+        rb->Unmap(0, &noWrite);
+        return out;
+    }
+};
+
+std::vector<uint16_t> PackHalf4(const std::vector<Float4>& src)
+{
+    std::vector<uint16_t> out(src.size() * 4);
+    for (size_t i = 0; i < src.size(); ++i)
+    {
+        out[i * 4 + 0] = FloatToHalf(src[i].r);
+        out[i * 4 + 1] = FloatToHalf(src[i].g);
+        out[i * 4 + 2] = FloatToHalf(src[i].b);
+        out[i * 4 + 3] = FloatToHalf(src[i].a);
+    }
+    return out;
+}
+
+float HashNoise(uint32_t x, uint32_t y, uint32_t f, uint32_t c)
+{
+    uint32_t h = x * 374761393u + y * 668265263u + f * 1442695041u + c * 2246822519u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h = h ^ (h >> 16);
+    return (static_cast<float>(h & 0xFFFFu) / 32767.5f) - 1.0f; // [-1, 1]
+}
+
+int gFailures = 0;
+void Check(bool ok, const char* msg)
+{
+    if (!ok)
+    {
+        std::printf("  [FAIL] %s\n", msg);
+        ++gFailures;
+    }
+    else
+    {
+        std::printf("  [PASS] %s\n", msg);
+    }
+}
+
+void RunQualitySuite(TestDevice& dev)
+{
+    constexpr uint32_t W = 64, H = 64;
+    auto rawTex   = dev.CreateTex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    auto freshTex = dev.CreateTex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    auto depthTex = dev.CreateTex2D(W, H, DXGI_FORMAT_R32_FLOAT);
+    auto mvTex    = dev.CreateTex2D(W, H, DXGI_FORMAT_R32G32_FLOAT);
+
+    auto makeBaseInputs = [&](double t, bool reset = false)
+    {
+        DlssNr::ReconstructV2::Inputs in {};
+        in.device = dev.device.Get();
+        in.cmdList = dev.cmd.Get();
+        in.realCmdList = dev.cmd.Get();
+        in.expectedQueue = dev.queue.Get();
+        in.rawProxy = rawTex.Get();
+        in.freshAnswer = freshTex.Get();
+        in.depth = depthTex.Get();
+        in.motion = mvTex.Get();
+        in.workWidth = W; in.workHeight = H;
+        in.depthWidth = W; in.depthHeight = H;
+        in.motionWidth = W; in.motionHeight = H;
+        in.mvToUvX = 1.0f / W; in.mvToUvY = 1.0f / H;
+        in.depthInverted = true;
+        in.contractHash = 0x123456789ABCDEF0ull;
+        in.timestampSeconds = t;
+        in.reset = reset;
+        in.strength = 1.0f;
+        in.historySeconds = 0.16f;
+        in.spatialStrength = 0.50f;
+        in.response = 0.65f;
+        in.depthTolerance = 0.035f;
+        in.colorTolerance = 0.10f;
+        in.motionTolerance = 4.0f;
+        in.noiseFloor = 0.01f;
+        return in;
+    };
+
+    // --- Test 1: NR Boiling Generative Noise Reduction + Edge Preservation ---
+    {
+        std::printf("\n[Test 1] NR Boiling Noise Reduction & Raw Edge Preservation\n");
+        DlssNr::ReconstructV2::Engine engine;
+        std::vector<Float4> raw(W * H), fresh(W * H);
+        std::vector<float> depth(W * H, 0.5f);
+        std::vector<float> mv(W * H * 2, 0.0f);
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x)
+            {
+                float base = (x < W / 2) ? 0.25f : 0.75f; // sharp vertical edge at W/2
+                raw[y * W + x] = { base, base * 0.9f, base * 0.8f, 1.0f };
+            }
+        dev.UploadTexture(rawTex.Get(), PackHalf4(raw).data(), 8, W, H);
+        dev.UploadTexture(depthTex.Get(), depth.data(), 4, W, H);
+        dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+        ID3D12Resource* outTex = nullptr;
+        double freshErrSq = 0.0, reconErrSq = 0.0;
+        for (uint32_t f = 0; f < 16; ++f)
+        {
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x)
+                {
+                    float trueEdit = (x < W / 2) ? 0.08f : -0.06f;
+                    float nr = 0.10f * HashNoise(x, y, f, 0);
+                    float ng = 0.10f * HashNoise(x, y, f, 1);
+                    float nb = 0.10f * HashNoise(x, y, f, 2);
+                    const auto& b = raw[y * W + x];
+                    fresh[y * W + x] = { b.r + trueEdit + nr, b.g + trueEdit + ng, b.b + trueEdit + nb, 1.0f };
+                }
+            dev.UploadTexture(freshTex.Get(), PackHalf4(fresh).data(), 8, W, H);
+            dev.Begin();
+            auto in = makeBaseInputs(1.0 + f * (1.0 / 60.0), f == 0);
+            outTex = engine.Execute(in);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        }
+        Check(outTex != nullptr, "ReconstructV2 executed cleanly");
+        auto rb = dev.ReadbackHalf4(outTex, W, H);
+        int count = 0;
+        for (uint32_t y = 6; y < H - 6; ++y)
+            for (uint32_t x = 6; x < W - 6; ++x)
+            {
+                if (x == W / 2 - 1 || x == W / 2) continue;
+                float trueEdit = (x < W / 2) ? 0.08f : -0.06f;
+                const auto& b = raw[y * W + x];
+                const auto& fr = fresh[y * W + x];
+                const auto& rc = rb[y * W + x];
+                float fe = ((fr.r - (b.r + trueEdit)) * (fr.r - (b.r + trueEdit)) +
+                            (fr.g - (b.g + trueEdit)) * (fr.g - (b.g + trueEdit)) +
+                            (fr.b - (b.b + trueEdit)) * (fr.b - (b.b + trueEdit))) / 3.0f;
+                float re = ((rc.r - (b.r + trueEdit)) * (rc.r - (b.r + trueEdit)) +
+                            (rc.g - (b.g + trueEdit)) * (rc.g - (b.g + trueEdit)) +
+                            (rc.b - (b.b + trueEdit)) * (rc.b - (b.b + trueEdit))) / 3.0f;
+                freshErrSq += fe; reconErrSq += re; ++count;
+            }
+        double freshRms = std::sqrt(freshErrSq / count);
+        double reconRms = std::sqrt(reconErrSq / count);
+        double ratio = reconRms / freshRms;
+        // Check sharp edge preservation at x = W/2 - 1 vs x = W/2
+        float leftY = rb[32 * W + (W / 2 - 1)].r;
+        float rightY = rb[32 * W + (W / 2)].r;
+        float edgeGap = rightY - leftY; // expected ~ (0.75 - 0.06) - (0.25 + 0.08) = 0.36
+        std::printf("  Fresh noise RMS=%.5f -> Recon RMS=%.5f (%.1f%% reduction), edgeGap=%.4f (expected ~0.36)\n",
+                    freshRms, reconRms, (1.0 - ratio) * 100.0, edgeGap);
+        Check(ratio < 0.22, "Generative boiling noise reduced by >78%");
+        Check(edgeGap > 0.31f && edgeGap < 0.41f, "Sharp raw edge + edit boundary preserved with zero cross-edge bleed");
+    }
+
+    // --- Test 2: NR Detail-Jumping Suppression (1-Frame Glitch Drop) ---
+    {
+        std::printf("\n[Test 2] NR Detail-Jumping Suppression (1-frame Glitch)\n");
+        DlssNr::ReconstructV2::Engine engine;
+        std::vector<Float4> raw(W * H, { 0.4f, 0.4f, 0.4f, 1.0f }), fresh(W * H);
+        std::vector<float> depth(W * H, 0.5f), mv(W * H * 2, 0.0f);
+        dev.UploadTexture(rawTex.Get(), PackHalf4(raw).data(), 8, W, H);
+        dev.UploadTexture(depthTex.Get(), depth.data(), 4, W, H);
+        dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+        ID3D12Resource* outTex = nullptr;
+        for (uint32_t f = 0; f < 10; ++f)
+        {
+            bool glitchFrame = (f == 9);
+            float edit = glitchFrame ? 0.0f : 0.16f;
+            for (auto& px : fresh) px = { 0.4f + edit, 0.4f + edit, 0.4f + edit, 1.0f };
+            dev.UploadTexture(freshTex.Get(), PackHalf4(fresh).data(), 8, W, H);
+            dev.Begin();
+            auto in = makeBaseInputs(10.0 + f * (1.0 / 60.0), f == 0);
+            in.spatialStrength = 0.0f;
+            outTex = engine.Execute(in);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        }
+        auto rb = dev.ReadbackHalf4(outTex, W, H);
+        float retainedEdit = rb[32 * W + 32].r - 0.4f;
+        std::printf("  Glitch frame freshEdit=0.000 -> reconEdit=%.4f (retained %.1f%% of stable +0.160 detail)\n",
+                    retainedEdit, (retainedEdit / 0.16f) * 100.0f);
+        Check(retainedEdit > 0.12f, "Single-frame NR detail drop retains >75% of stable detail");
+    }
+
+    // --- Test 3: Dual-History Anti-Lag on Genuine Lighting Shift ---
+    {
+        std::printf("\n[Test 3] Dual-History Anti-Lag on Genuine Sustained Lighting Change\n");
+        DlssNr::ReconstructV2::Engine engine;
+        std::vector<Float4> raw(W * H, { 0.45f, 0.45f, 0.45f, 1.0f }), fresh(W * H);
+        std::vector<float> depth(W * H, 0.5f), mv(W * H * 2, 0.0f);
+        dev.UploadTexture(rawTex.Get(), PackHalf4(raw).data(), 8, W, H);
+        dev.UploadTexture(depthTex.Get(), depth.data(), 4, W, H);
+        dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+        ID3D12Resource* outTex = nullptr;
+        for (uint32_t f = 0; f < 18; ++f)
+        {
+            float edit = (f < 10) ? 0.18f : -0.12f;
+            for (auto& px : fresh) px = { 0.45f + edit, 0.45f + edit, 0.45f + edit, 1.0f };
+            dev.UploadTexture(freshTex.Get(), PackHalf4(fresh).data(), 8, W, H);
+            dev.Begin();
+            auto in = makeBaseInputs(20.0 + f * (1.0 / 60.0), f == 0);
+            in.spatialStrength = 0.0f;
+            in.response = 0.85f;
+            outTex = engine.Execute(in);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        }
+        auto rb = dev.ReadbackHalf4(outTex, W, H);
+        float adaptedEdit = rb[32 * W + 32].r - 0.45f;
+        std::printf("  8 frames after genuine shift (+0.18 -> -0.12): reconEdit=%.4f\n", adaptedEdit);
+        Check(std::fabs(adaptedEdit - (-0.12f)) < 0.035f, "Anti-lag converges rapidly on genuine sustained change");
+    }
+
+    // --- Test 4: Disocclusion Zero-Ghosting (Foreground Moves Away) ---
+    {
+        std::printf("\n[Test 4] Disocclusion Zero-Ghosting\n");
+        DlssNr::ReconstructV2::Engine engine;
+        std::vector<Float4> raw(W * H), fresh(W * H);
+        std::vector<float> depth(W * H), mv(W * H * 2, 0.0f);
+        ID3D12Resource* outTex = nullptr;
+        for (uint32_t f = 0; f < 6; ++f)
+        {
+            bool fgPresent = (f < 5);
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x)
+                {
+                    bool inBox = fgPresent && x >= 20 && x < 44 && y >= 20 && y < 44;
+                    depth[y * W + x] = inBox ? 0.90f : 0.20f;
+                    raw[y * W + x] = inBox ? Float4{ 0.8f, 0.2f, 0.2f, 1.0f } : Float4{ 0.3f, 0.5f, 0.3f, 1.0f };
+                    float edit = inBox ? 0.25f : -0.05f;
+                    fresh[y * W + x] = { raw[y * W + x].r + edit, raw[y * W + x].g + edit, raw[y * W + x].b + edit, 1.0f };
+                }
+            dev.UploadTexture(rawTex.Get(), PackHalf4(raw).data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), PackHalf4(fresh).data(), 8, W, H);
+            dev.UploadTexture(depthTex.Get(), depth.data(), 4, W, H);
+            dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+            dev.Begin();
+            auto in = makeBaseInputs(30.0 + f * (1.0 / 60.0), f == 0);
+            outTex = engine.Execute(in);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        }
+        auto rb = dev.ReadbackHalf4(outTex, W, H);
+        float disoccErr = std::fabs(rb[32 * W + 32].r - (0.3f - 0.05f));
+        std::printf("  Disoccluded background pixel error=%.5f (expected < 0.01)\n", disoccErr);
+        Check(disoccErr < 0.01f, "Zero foreground ghosting on disoccluded background");
+    }
+
+    // --- Test 5: Sloped Depth Plane Moving Camera + Noise Reduction ---
+    {
+        std::printf("\n[Test 5] Sloped Depth Plane Under Panning Motion\n");
+        DlssNr::ReconstructV2::Engine engine;
+        std::vector<Float4> raw(W * H), fresh(W * H);
+        std::vector<float> depth(W * H), mv(W * H * 2);
+        ID3D12Resource* outTex = nullptr;
+        const float shiftPerFrame = 1.5f; // subpixel panning!
+        for (uint32_t f = 0; f < 12; ++f)
+        {
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x)
+                {
+                    float worldX = static_cast<float>(x) + f * shiftPerFrame;
+                    float z = 0.25f + 0.35f * (static_cast<float>(x) / W); // sloped plane
+                    depth[y * W + x] = z;
+                    // Moving world texture
+                    float tex = 0.45f + 0.12f * std::sin(worldX * 0.35f);
+                    raw[y * W + x] = { tex, tex, tex, 1.0f };
+                    float trueEdit = 0.07f * std::cos(worldX * 0.35f);
+                    float noise = 0.09f * HashNoise(x, y, f, 0);
+                    fresh[y * W + x] = { tex + trueEdit + noise, tex + trueEdit + noise, tex + trueEdit + noise, 1.0f };
+                    // prev = curr + mv => prevX = x + shiftPerFrame? Wait: at frame f, worldX = x + f*shift.
+                    // At frame f-1, same worldX was at x_prev = worldX - (f-1)*shift = x + shiftPerFrame!
+                    mv[(y * W + x) * 2 + 0] = shiftPerFrame;
+                    mv[(y * W + x) * 2 + 1] = 0.0f;
+                }
+            dev.UploadTexture(rawTex.Get(), PackHalf4(raw).data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), PackHalf4(fresh).data(), 8, W, H);
+            dev.UploadTexture(depthTex.Get(), depth.data(), 4, W, H);
+            dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+            dev.Begin();
+            auto in = makeBaseInputs(40.0 + f * (1.0 / 60.0), f == 0);
+            outTex = engine.Execute(in);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        }
+        auto rb = dev.ReadbackHalf4(outTex, W, H);
+        double freshSq = 0.0, reconSq = 0.0;
+        int cnt = 0;
+        for (uint32_t y = 10; y < H - 10; ++y)
+            for (uint32_t x = 10; x < W - 24; ++x)
+            {
+                float worldX = static_cast<float>(x) + 11.0f * shiftPerFrame;
+                float tex = 0.45f + 0.12f * std::sin(worldX * 0.35f);
+                float trueVal = tex + 0.07f * std::cos(worldX * 0.35f);
+                float fe = fresh[y * W + x].r - trueVal;
+                float re = rb[y * W + x].r - trueVal;
+                freshSq += fe * fe; reconSq += re * re; ++cnt;
+            }
+        double fRms = std::sqrt(freshSq / cnt), rRms = std::sqrt(reconSq / cnt);
+        std::printf("  Moving sloped plane: freshRMS=%.5f -> reconRMS=%.5f (%.1f%% reduction)\n",
+                    fRms, rRms, (1.0 - rRms / fRms) * 100.0);
+        Check(rRms / fRms < 0.38, "Moving sloped depth plane maintains temporal lock & reduces noise >62%");
+    }
+
+    // --- Test 6: FinishedPicture Static 2D HUD Over Fast-Moving 3D Scene ---
+    {
+        std::printf("\n[Test 6] FinishedPicture Static HUD Protection Over Moving 3D Scene\n");
+        DlssNr::ReconstructV2::Engine engine;
+        std::vector<Float4> raw(W * H), fresh(W * H);
+        std::vector<float> depth(W * H, 0.5f), mv(W * H * 2);
+        ID3D12Resource* outTex = nullptr;
+        for (uint32_t f = 0; f < 8; ++f)
+        {
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x)
+                {
+                    bool hud = (x >= 24 && x < 40 && y >= 24 && y < 40);
+                    float bg = 0.25f;
+                    raw[y * W + x] = hud ? Float4{ 0.95f, 0.90f, 0.15f, 1.0f } : Float4{ bg, bg, bg, 1.0f };
+                    float edit = hud ? 0.0f : 0.20f; // NR edits background heavily, doesn't edit HUD
+                    fresh[y * W + x] = { raw[y * W + x].r + edit, raw[y * W + x].g + edit, raw[y * W + x].b + edit, 1.0f };
+                    // 3D scene motion moves 10 px/frame right underneath the static HUD!
+                    mv[(y * W + x) * 2 + 0] = 10.0f;
+                    mv[(y * W + x) * 2 + 1] = 0.0f;
+                }
+            dev.UploadTexture(rawTex.Get(), PackHalf4(raw).data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), PackHalf4(fresh).data(), 8, W, H);
+            dev.UploadTexture(depthTex.Get(), depth.data(), 4, W, H);
+            dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+            dev.Begin();
+            auto in = makeBaseInputs(50.0 + f * (1.0 / 60.0), f == 0);
+            in.isFinishedPicture = true;
+            outTex = engine.Execute(in);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        }
+        auto rb = dev.ReadbackHalf4(outTex, W, H);
+        float maxHudErr = 0.0f;
+        for (uint32_t y = 25; y < 39; ++y)
+            for (uint32_t x = 25; x < 39; ++x)
+                maxHudErr = std::max(maxHudErr, std::fabs(rb[y * W + x].r - 0.95f));
+        std::printf("  Max static HUD error under 10px/frame 3D motion=%.5f\n", maxHudErr);
+        Check(maxHudErr < 0.01f, "Zero HUD ghosting on FinishedPicture under rapid 3D motion");
+    }
+
+    // --- Test 7: Broad Illumination Flicker + No-Depth Fallback + Reset ---
+    {
+        std::printf("\n[Test 7] Broad Illumination Flicker Suppression & No-Depth / Reset\n");
+        DlssNr::ReconstructV2::Engine engine;
+        std::vector<Float4> raw(W * H, { 0.5f, 0.5f, 0.5f, 1.0f }), fresh(W * H);
+        std::vector<float> mv(W * H * 2, 0.0f);
+        dev.UploadTexture(rawTex.Get(), PackHalf4(raw).data(), 8, W, H);
+        dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+        ID3D12Resource* outTex = nullptr;
+        float prevVal = 0.0f;
+        double deltaSqSum = 0.0;
+        int samples = 0;
+        for (uint32_t f = 0; f < 20; ++f)
+        {
+            float pulse = (f & 1u) ? 0.08f : -0.08f; // 0.16 peak-to-peak alternating lighting flicker!
+            for (auto& px : fresh) px = { 0.5f + pulse, 0.5f + pulse, 0.5f + pulse, 1.0f };
+            dev.UploadTexture(freshTex.Get(), PackHalf4(fresh).data(), 8, W, H);
+            dev.Begin();
+            auto in = makeBaseInputs(60.0 + f * (1.0 / 60.0), f == 0);
+            in.depth = nullptr; // also exercises no-depth fallback!
+            in.depthWidth = in.depthHeight = 0;
+            outTex = engine.Execute(in);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            if (f >= 12)
+            {
+                auto rb = dev.ReadbackHalf4(outTex, W, H);
+                float cur = rb[32 * W + 32].r;
+                if (f > 12) { double d = cur - prevVal; deltaSqSum += d * d; ++samples; }
+                prevVal = cur;
+            }
+        }
+        double flickerRms = std::sqrt(deltaSqSum / samples);
+        std::printf("  Alternating 0.160 flicker -> recon frame-to-frame RMS=%.5f (%.1f%% reduction)\n",
+                    flickerRms, (1.0 - flickerRms / 0.16) * 100.0);
+        Check(flickerRms < 0.025, "Broad alternating illumination flicker reduced by >84% (with no-depth fallback)");
+
+        // Verify Reset immediately drops history
+        for (auto& px : fresh) px = { 0.5f + 0.25f, 0.5f + 0.25f, 0.5f + 0.25f, 1.0f };
+        dev.UploadTexture(freshTex.Get(), PackHalf4(fresh).data(), 8, W, H);
+        dev.Begin();
+        auto in = makeBaseInputs(61.0, true);
+        in.depth = nullptr; in.depthWidth = in.depthHeight = 0;
+        outTex = engine.Execute(in);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        auto rb = dev.ReadbackHalf4(outTex, W, H);
+        Check(std::fabs(rb[32 * W + 32].r - 0.75f) < 0.005f, "Reset flag cleanly discards stale history");
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 8: Recorded-but-discarded command list (OnReset) never becomes history
+    // ------------------------------------------------------------------------
+    {
+        DlssNr::ReconstructV2::Engine engine;
+        std::vector<Float4> steady(W * H, { 0.20f, 0.20f, 0.20f, 1.0f });
+        std::vector<Float4> bright(W * H, { 0.95f, 0.95f, 0.95f, 1.0f });
+        std::vector<float> d(W * H, 0.5f);
+        std::vector<float> mv(W * H * 2, 0.0f);
+        dev.UploadTexture(depthTex.Get(), d.data(), 4, W, H);
+        dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+        // Publish frame 0 with 0.20
+        dev.UploadTexture(rawTex.Get(), PackHalf4(steady).data(), 8, W, H);
+        dev.UploadTexture(freshTex.Get(), PackHalf4(steady).data(), 8, W, H);
+        dev.Begin();
+        auto in0 = makeBaseInputs(70.0, true);
+        in0.spatialStrength = 0.0f;
+        in0.historySeconds = 0.5f;
+        in0.response = 0.2f;
+        ID3D12Resource* out0 = engine.Execute(in0);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        Check(out0 != nullptr, "Test 8 initial frame executes and publishes");
+
+        // Record frame 1 with 0.95f, then discard the command list via OnReset WITHOUT queue submission
+        dev.UploadTexture(rawTex.Get(), PackHalf4(bright).data(), 8, W, H);
+        dev.UploadTexture(freshTex.Get(), PackHalf4(bright).data(), 8, W, H);
+        dev.Begin();
+        auto inDiscard = makeBaseInputs(70.0 + (1.0 / 60.0), false);
+        inDiscard.spatialStrength = 0.0f;
+        inDiscard.historySeconds = 0.5f;
+        inDiscard.response = 0.2f;
+        ID3D12Resource* outDiscard = engine.Execute(inDiscard);
+        dev.cmd->Close();
+        engine.OnReset(dev.cmd.Get());
+        Check(outDiscard != nullptr, "Discarded frame recorded before OnReset (not submitted)");
+
+        // Render frame 2 with 0.20f; if discarded 0.95f had leaked into history, output would lift far above 0.20f
+        dev.UploadTexture(rawTex.Get(), PackHalf4(steady).data(), 8, W, H);
+        dev.UploadTexture(freshTex.Get(), PackHalf4(steady).data(), 8, W, H);
+        dev.Begin();
+        auto in2 = makeBaseInputs(70.0 + (2.0 / 60.0), false);
+        in2.spatialStrength = 0.0f;
+        in2.historySeconds = 0.5f;
+        in2.response = 0.2f;
+        ID3D12Resource* out2 = engine.Execute(in2);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        auto rb2 = dev.ReadbackHalf4(out2, W, H);
+        Check(std::fabs(rb2[32 * W + 32].r - 0.20f) < 0.005f,
+              "Discarded command list via OnReset never pollutes published history");
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 9: Submitting on wrong command queue never publishes history
+    // ------------------------------------------------------------------------
+    {
+        DlssNr::ReconstructV2::Engine engine;
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> wrongQueue;
+        D3D12_COMMAND_QUEUE_DESC qd {};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (FAILED(dev.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&wrongQueue))))
+        {
+            Check(false, "Create secondary command queue for Test 9");
+        }
+        else
+        {
+            std::vector<Float4> steady(W * H, { 0.25f, 0.25f, 0.25f, 1.0f });
+            std::vector<Float4> spike(W * H, { 0.90f, 0.90f, 0.90f, 1.0f });
+            std::vector<float> d(W * H, 0.5f);
+            std::vector<float> mv(W * H * 2, 0.0f);
+            dev.UploadTexture(depthTex.Get(), d.data(), 4, W, H);
+            dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+            dev.UploadTexture(rawTex.Get(), PackHalf4(steady).data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), PackHalf4(steady).data(), 8, W, H);
+            dev.Begin();
+            auto in0 = makeBaseInputs(80.0, true);
+            in0.spatialStrength = 0.0f;
+            in0.historySeconds = 0.5f;
+            in0.response = 0.2f;
+            engine.Execute(in0);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+            // Execute spike with expectedQueue = dev.queue, but report OnSubmitted on wrongQueue
+            dev.UploadTexture(rawTex.Get(), PackHalf4(spike).data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), PackHalf4(spike).data(), 8, W, H);
+            dev.Begin();
+            auto inWrong = makeBaseInputs(80.0 + (1.0 / 60.0), false);
+            inWrong.spatialStrength = 0.0f;
+            inWrong.historySeconds = 0.5f;
+            inWrong.response = 0.2f;
+            engine.Execute(inWrong);
+            dev.Flush();
+            engine.OnSubmitted(wrongQueue.Get(), dev.cmd.Get());
+            engine.OnReset(dev.cmd.Get());
+
+            // Next frame with 0.25 must not contain 0.90
+            dev.UploadTexture(rawTex.Get(), PackHalf4(steady).data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), PackHalf4(steady).data(), 8, W, H);
+            dev.Begin();
+            auto in2 = makeBaseInputs(80.0 + (2.0 / 60.0), false);
+            in2.spatialStrength = 0.0f;
+            in2.historySeconds = 0.5f;
+            in2.response = 0.2f;
+            ID3D12Resource* out2 = engine.Execute(in2);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            auto rb2 = dev.ReadbackHalf4(out2, W, H);
+            Check(std::fabs(rb2[32 * W + 32].r - 0.25f) < 0.005f,
+                  "Wrong-queue OnSubmitted does not publish pending history");
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 10: Real V2 rejection reason map, live hudThreshold slider & focus
+    // ------------------------------------------------------------------------
+    {
+        DlssNr::ReconstructV2::Engine engine;
+        auto makeHudScene = [&](float hudVal)
+        {
+            std::vector<Float4> img(W * H, { 0.20f, 0.20f, 0.20f, 1.0f });
+            for (uint32_t y = 28; y <= 36; ++y)
+                for (uint32_t x = 28; x <= 36; ++x)
+                    img[y * W + x] = { hudVal, hudVal, hudVal, 1.0f };
+            return img;
+        };
+
+        std::vector<float> d(W * H, 0.5f);
+        std::vector<float> mv(W * H * 2, 0.0f);
+        for (uint32_t i = 0; i < W * H; ++i)
+            mv[i * 2 + 0] = -6.0f;
+
+        auto scene0 = PackHalf4(makeHudScene(0.85f));
+        dev.UploadTexture(rawTex.Get(), scene0.data(), 8, W, H);
+        dev.UploadTexture(freshTex.Get(), scene0.data(), 8, W, H);
+        dev.UploadTexture(depthTex.Get(), d.data(), 4, W, H);
+        dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+        for (int f = 0; f < 3; ++f)
+        {
+            dev.Begin();
+            auto in = makeBaseInputs(90.0 + f * (1.0 / 60.0), f == 0);
+            in.isFinishedPicture = true;
+            engine.Execute(in);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        }
+
+        // Frame 3: reasonMode = 2, hudThreshold = 0.025 -> HUD at (30,32) = WhyHud, bg at (16,32) = WhyCatmullRom/Accepted
+        dev.Begin();
+        auto inF3 = makeBaseInputs(90.0 + 3.0 / 60.0, false);
+        inF3.isFinishedPicture = true;
+        inF3.reasonMode = 2u;
+        inF3.reasonOpacity = 1.0f;
+        inF3.hudThreshold = 0.025f;
+        ID3D12Resource* outF3 = engine.Execute(inF3);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        auto rbF3 = dev.ReadbackHalf4(outF3, W, H);
+        Float4 hudF3 = rbF3[32 * W + 30];
+        Float4 bgF3  = rbF3[32 * W + 16];
+        Check(hudF3.r > 0.90f && hudF3.g > 0.70f && hudF3.b < 0.25f && bgF3.r < 0.20f && bgF3.g > 0.85f,
+              "V2 reason map classifies static HUD as WhyHud and moving bg as CatmullRom/Accepted");
+
+        // Frame 4: HUD raw shifts by 0.015 with hudThreshold = 0.005 -> switches to WhyRawColor
+        auto scene4 = PackHalf4(makeHudScene(0.865f));
+        dev.UploadTexture(rawTex.Get(), scene4.data(), 8, W, H);
+        dev.UploadTexture(freshTex.Get(), scene4.data(), 8, W, H);
+        dev.Begin();
+        auto inF4 = makeBaseInputs(90.0 + 4.0 / 60.0, false);
+        inF4.isFinishedPicture = true;
+        inF4.reasonMode = 2u;
+        inF4.reasonOpacity = 1.0f;
+        inF4.hudThreshold = 0.005f;
+        ID3D12Resource* outF4 = engine.Execute(inF4);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        auto rbF4 = dev.ReadbackHalf4(outF4, W, H);
+        Float4 hudF4 = rbF4[32 * W + 30];
+        Check(hudF4.r < 0.10f && hudF4.g > 0.80f && hudF4.b > 0.80f,
+              "Lowering live hudThreshold below raw delta switches HUD pixel to WhyRawColor");
+
+        // Frame 5: HUD raw shifts by 0.015 again with hudThreshold = 0.050 -> switches back to WhyHud
+        auto scene5 = PackHalf4(makeHudScene(0.880f));
+        dev.UploadTexture(rawTex.Get(), scene5.data(), 8, W, H);
+        dev.UploadTexture(freshTex.Get(), scene5.data(), 8, W, H);
+        dev.Begin();
+        auto inF5 = makeBaseInputs(90.0 + 5.0 / 60.0, false);
+        inF5.isFinishedPicture = true;
+        inF5.reasonMode = 2u;
+        inF5.reasonOpacity = 1.0f;
+        inF5.hudThreshold = 0.050f;
+        ID3D12Resource* outF5 = engine.Execute(inF5);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        auto rbF5 = dev.ReadbackHalf4(outF5, W, H);
+        Float4 hudF5 = rbF5[32 * W + 30];
+        Check(hudF5.r > 0.90f && hudF5.g > 0.70f && hudF5.b < 0.25f,
+              "Raising live hudThreshold slider restores WhyHud classification");
+
+        // Frame 6: reasonFocus = 6 isolates WhyHud and masks background to black
+        dev.Begin();
+        auto inF6 = makeBaseInputs(90.0 + 6.0 / 60.0, false);
+        inF6.isFinishedPicture = true;
+        inF6.reasonMode = 2u;
+        inF6.reasonFocus = 6u;
+        inF6.reasonOpacity = 1.0f;
+        inF6.hudThreshold = 0.050f;
+        ID3D12Resource* outF6 = engine.Execute(inF6);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        auto rbF6 = dev.ReadbackHalf4(outF6, W, H);
+        Float4 hudF6 = rbF6[32 * W + 30];
+        Float4 bgF6  = rbF6[32 * W + 16];
+        Check(hudF6.r > 0.90f && bgF6.r < 0.02f && bgF6.g < 0.02f && bgF6.b < 0.02f,
+              "reasonFocus isolates WhyHud and masks non-matching pixels");
+
+        // Frame 7: reasonMode = 0 returns normal scene radiance
+        dev.Begin();
+        auto inNormal = makeBaseInputs(90.0 + 7.0 / 60.0, false);
+        inNormal.isFinishedPicture = true;
+        inNormal.reasonMode = 0u;
+        ID3D12Resource* outNormal = engine.Execute(inNormal);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        auto rbNormal = dev.ReadbackHalf4(outNormal, W, H);
+        Check(std::fabs(rbNormal[32 * W + 16].r - 0.20f) < 0.01f && std::fabs(rbNormal[32 * W + 16].g - 0.20f) < 0.01f,
+              "Disabling reasonMode restores normal reconstructed color");
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 11: ReleaseTextures frees working VRAM on disable and lazy reasonMap
+    // ------------------------------------------------------------------------
+    {
+        DlssNr::ReconstructV2::Engine engine;
+        int parkCount = 0;
+        auto parkFn = [&](ID3D12Resource*& res)
+        {
+            if (res) { ++parkCount; res->Release(); res = nullptr; }
+        };
+
+        std::vector<Float4> steady(W * H, { 0.30f, 0.30f, 0.30f, 1.0f });
+        std::vector<float> d(W * H, 0.5f);
+        std::vector<float> mv(W * H * 2, 0.0f);
+        dev.UploadTexture(rawTex.Get(), PackHalf4(steady).data(), 8, W, H);
+        dev.UploadTexture(freshTex.Get(), PackHalf4(steady).data(), 8, W, H);
+        dev.UploadTexture(depthTex.Get(), d.data(), 4, W, H);
+        dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+        // Run normally (reasonMode = 0)
+        dev.Begin();
+        auto in0 = makeBaseInputs(100.0, true);
+        engine.Execute(in0, nullptr, parkFn);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        Check(engine.HasAllocatedTextures(), "Working textures allocated after active Execute");
+
+        // Enable reason overlay for 1 frame (allocates lazy reasonMap_), then turn off (lazy free)
+        dev.Begin();
+        auto inReason = makeBaseInputs(100.0 + 1.0 / 60.0, false);
+        inReason.reasonMode = 1u;
+        engine.Execute(inReason, nullptr, parkFn);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+        int parksBeforeLazyFree = parkCount;
+        dev.Begin();
+        auto inReasonOff = makeBaseInputs(100.0 + 2.0 / 60.0, false);
+        inReasonOff.reasonMode = 0u;
+        engine.Execute(inReasonOff, nullptr, parkFn);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        Check(parkCount > parksBeforeLazyFree, "Disabling reasonMode lazily frees reasonMap_");
+
+        // Disable V2 -> ReleaseTextures frees all working textures via ParkFn
+        int parksBeforeDisable = parkCount;
+        engine.ReleaseTextures(parkFn);
+        Check(!engine.HasAllocatedTextures() && !engine.Status().historyValid && parkCount >= parksBeforeDisable + 5,
+              "ReleaseTextures frees working textures and clears historyValid");
+
+        // Re-enable cleanly works
+        dev.Begin();
+        auto inReenable = makeBaseInputs(101.0, false);
+        ID3D12Resource* outRe = engine.Execute(inReenable, nullptr, parkFn);
+        dev.Flush();
+        engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+        auto rbRe = dev.ReadbackHalf4(outRe, W, H);
+        Check(engine.HasAllocatedTextures() && std::fabs(rbRe[32 * W + 32].r - 0.30f) < 0.01f,
+              "Re-enabling after ReleaseTextures allocates cleanly and outputs expected color");
+
+        engine.ReleaseTextures(parkFn);
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 12: Overlapping unsubmitted command lists A & B (B-then-A & B-then-Reset-A)
+    // ------------------------------------------------------------------------
+    {
+        DlssNr::ReconstructV2::Engine engine;
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocA, allocB;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdA, cmdB;
+        const bool okCmds =
+            SUCCEEDED(dev.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocA))) &&
+            SUCCEEDED(dev.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocB))) &&
+            SUCCEEDED(dev.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocA.Get(), nullptr, IID_PPV_ARGS(&cmdA))) &&
+            SUCCEEDED(dev.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocB.Get(), nullptr, IID_PPV_ARGS(&cmdB)));
+        if (!okCmds)
+        {
+            Check(false, "Create secondary command lists A/B for Test 12");
+        }
+        else
+        {
+            cmdA->Close();
+            cmdB->Close();
+
+            auto submitAndWait = [&](ID3D12GraphicsCommandList* list)
+            {
+                ID3D12CommandList* lists[] = { list };
+                dev.queue->ExecuteCommandLists(1, lists);
+                ++dev.fenceVal;
+                dev.queue->Signal(dev.fence.Get(), dev.fenceVal);
+                if (dev.fence->GetCompletedValue() < dev.fenceVal)
+                {
+                    dev.fence->SetEventOnCompletion(dev.fenceVal, dev.fenceEvent);
+                    WaitForSingleObject(dev.fenceEvent, INFINITE);
+                }
+            };
+
+            auto freshTexA = dev.CreateTex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            auto freshTexB = dev.CreateTex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            std::vector<Float4> steady(W * H, { 0.20f, 0.20f, 0.20f, 1.0f });
+            std::vector<Float4> brightA(W * H, { 0.90f, 0.90f, 0.90f, 1.0f });
+            std::vector<Float4> midB(W * H, { 0.50f, 0.50f, 0.50f, 1.0f });
+            std::vector<float> d(W * H, 0.5f);
+            std::vector<float> mv(W * H * 2, 0.0f);
+            dev.UploadTexture(rawTex.Get(), PackHalf4(steady).data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), PackHalf4(steady).data(), 8, W, H);
+            dev.UploadTexture(freshTexA.Get(), PackHalf4(brightA).data(), 8, W, H);
+            dev.UploadTexture(freshTexB.Get(), PackHalf4(midB).data(), 8, W, H);
+            dev.UploadTexture(depthTex.Get(), d.data(), 4, W, H);
+            dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+            // Subcase A: Seed 0.20, record A (0.90), record B (blocked), submit B then A
+            allocA->Reset();
+            cmdA->Reset(allocA.Get(), nullptr);
+            auto inSeed = makeBaseInputs(110.0, true);
+            inSeed.cmdList = cmdA.Get();
+            inSeed.realCmdList = cmdA.Get();
+            inSeed.spatialStrength = 0.0f;
+            inSeed.historySeconds = 0.5f;
+            inSeed.response = 0.0f;
+            engine.Execute(inSeed);
+            cmdA->Close();
+            submitAndWait(cmdA.Get());
+            engine.OnSubmitted(dev.queue.Get(), cmdA.Get());
+
+            allocA->Reset();
+            cmdA->Reset(allocA.Get(), nullptr);
+            auto inA = makeBaseInputs(110.0 + 1.0 / 60.0, true);
+            inA.cmdList = cmdA.Get();
+            inA.realCmdList = cmdA.Get();
+            inA.freshAnswer = freshTexA.Get();
+            inA.spatialStrength = 0.0f;
+            inA.historySeconds = 0.5f;
+            inA.response = 0.0f;
+            ID3D12Resource* outA = engine.Execute(inA);
+            cmdA->Close();
+
+            allocB->Reset();
+            cmdB->Reset(allocB.Get(), nullptr);
+            auto inB = makeBaseInputs(110.0 + 2.0 / 60.0, true);
+            inB.cmdList = cmdB.Get();
+            inB.realCmdList = cmdB.Get();
+            inB.freshAnswer = freshTexB.Get();
+            inB.spatialStrength = 0.0f;
+            ID3D12Resource* outB = engine.Execute(inB);
+            const auto statusB = engine.Status();
+            cmdB->Close();
+            Check(outA != nullptr && outB == nullptr && std::string(statusB.reason) == "pending-submission-active",
+                  "Second overlapping unsubmitted command list B preserves raw NR and leaves A pending");
+
+            // Submit B first (must not overwrite A), then submit A
+            submitAndWait(cmdB.Get());
+            engine.OnSubmitted(dev.queue.Get(), cmdB.Get());
+            submitAndWait(cmdA.Get());
+            engine.OnSubmitted(dev.queue.Get(), cmdA.Get());
+
+            allocA->Reset();
+            cmdA->Reset(allocA.Get(), nullptr);
+            auto inCheckA = makeBaseInputs(110.0 + 3.0 / 60.0, false);
+            inCheckA.cmdList = cmdA.Get();
+            inCheckA.realCmdList = cmdA.Get();
+            inCheckA.spatialStrength = 0.0f;
+            inCheckA.historySeconds = 0.5f;
+            inCheckA.response = 0.0f;
+            ID3D12Resource* outAfterBA = engine.Execute(inCheckA);
+            cmdA->Close();
+            submitAndWait(cmdA.Get());
+            engine.OnSubmitted(dev.queue.Get(), cmdA.Get());
+            auto rbBA = dev.ReadbackHalf4(outAfterBA, W, H);
+            Check(rbBA[32 * W + 32].r > 0.45f,
+                  "Submitting B then A still publishes A's intact 0.90 history without B contamination");
+
+            // Subcase B: Re-seed 0.20, record A (0.90), block B, submit B then OnReset(A)
+            allocA->Reset();
+            cmdA->Reset(allocA.Get(), nullptr);
+            auto inSeed2 = makeBaseInputs(111.0, true);
+            inSeed2.cmdList = cmdA.Get();
+            inSeed2.realCmdList = cmdA.Get();
+            inSeed2.spatialStrength = 0.0f;
+            inSeed2.historySeconds = 0.5f;
+            inSeed2.response = 0.0f;
+            engine.Execute(inSeed2);
+            cmdA->Close();
+            submitAndWait(cmdA.Get());
+            engine.OnSubmitted(dev.queue.Get(), cmdA.Get());
+
+            allocA->Reset();
+            cmdA->Reset(allocA.Get(), nullptr);
+            auto inA2 = makeBaseInputs(111.0 + 1.0 / 60.0, true);
+            inA2.cmdList = cmdA.Get();
+            inA2.realCmdList = cmdA.Get();
+            inA2.freshAnswer = freshTexA.Get();
+            inA2.spatialStrength = 0.0f;
+            ID3D12Resource* outA2 = engine.Execute(inA2);
+            cmdA->Close();
+
+            allocB->Reset();
+            cmdB->Reset(allocB.Get(), nullptr);
+            auto inB2 = makeBaseInputs(111.0 + 2.0 / 60.0, true);
+            inB2.cmdList = cmdB.Get();
+            inB2.realCmdList = cmdB.Get();
+            inB2.freshAnswer = freshTexB.Get();
+            ID3D12Resource* outB2 = engine.Execute(inB2);
+            cmdB->Close();
+            Check(outA2 != nullptr && outB2 == nullptr,
+                  "Subcase B holds A pending and refuses overlapping B");
+
+            submitAndWait(cmdB.Get());
+            engine.OnSubmitted(dev.queue.Get(), cmdB.Get());
+            engine.OnReset(cmdA.Get()); // A discarded without submission
+
+            allocA->Reset();
+            cmdA->Reset(allocA.Get(), nullptr);
+            auto inCheckClean = makeBaseInputs(111.0 + 3.0 / 60.0, false);
+            inCheckClean.cmdList = cmdA.Get();
+            inCheckClean.realCmdList = cmdA.Get();
+            inCheckClean.spatialStrength = 0.0f;
+            inCheckClean.historySeconds = 0.5f;
+            inCheckClean.response = 0.0f;
+            ID3D12Resource* outClean = engine.Execute(inCheckClean);
+            cmdA->Close();
+            submitAndWait(cmdA.Get());
+            engine.OnSubmitted(dev.queue.Get(), cmdA.Get());
+            auto rbClean = dev.ReadbackHalf4(outClean, W, H);
+            Check(std::fabs(rbClean[32 * W + 32].r - 0.20f) < 0.005f,
+                  "Submitting B then discarding A via OnReset leaks neither A nor B into history");
+
+            for (bool submitInvalidated : {false, true})
+            {
+                allocA->Reset();
+                cmdA->Reset(allocA.Get(), nullptr);
+                inA.timestampSeconds = submitInvalidated ? 113.0 : 112.0;
+                Check(engine.Execute(inA) != nullptr, "A records before an incomplete model frame");
+                cmdA->Close();
+                engine.ResetHistory();
+                allocB->Reset();
+                cmdB->Reset(allocB.Get(), nullptr);
+                inB.reset = false;
+                inB.timestampSeconds = inA.timestampSeconds + 1.0 / 60.0;
+                Check(!engine.Execute(inB) && std::string(engine.Status().reason) == "pending-submission-active",
+                      "invalidation preserves the pending writer's slot");
+                cmdB->Close();
+                submitAndWait(cmdB.Get());
+                engine.OnSubmitted(dev.queue.Get(), cmdB.Get());
+                if (submitInvalidated) {
+                    submitAndWait(cmdA.Get());
+                    engine.OnSubmitted(dev.queue.Get(), cmdA.Get());
+                } else {
+                    cmdA->Reset(allocA.Get(), nullptr);
+                    engine.OnReset(cmdA.Get());
+                    cmdA->Close();
+                }
+                allocB->Reset();
+                cmdB->Reset(allocB.Get(), nullptr);
+                Check(engine.Execute(inB) && !engine.Status().historyValid,
+                      "late submit or reset of invalidated A permits a fresh seed only");
+                cmdB->Close();
+                submitAndWait(cmdB.Get());
+                engine.OnSubmitted(dev.queue.Get(), cmdB.Get());
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 13: All remaining V2 threshold sliders measurably alter GPU behavior
+    // ------------------------------------------------------------------------
+    {
+        auto isDepthReason  = [](const Float4& c) { return c.r > 0.90f && c.g > 0.40f && c.g < 0.62f && c.b < 0.10f; };
+        auto isRawReason    = [](const Float4& c) { return c.r < 0.10f && c.g > 0.80f && c.b > 0.80f; };
+        auto isMotionJump   = [](const Float4& c) { return c.r > 0.85f && c.g < 0.10f && c.b > 0.65f; };
+        auto isAntiLag      = [](const Float4& c) { return c.r > 0.90f && c.g > 0.85f && c.b < 0.10f; };
+        auto isCatmullRom   = [](const Float4& c) { return c.r < 0.05f && c.g > 0.95f && c.b > 0.65f; };
+        auto isAccepted     = [](const Float4& c) { return c.r > 0.08f && c.r < 0.20f && c.g > 0.85f && c.b < 0.45f; };
+        auto isSettled      = [&](const Float4& c) { return isCatmullRom(c) || isAccepted(c); };
+
+        // 13a. depthSlopeScale: sloped depth plane triggers WhyDepth at 0.0, unlocks at 6.0
+        {
+            DlssNr::ReconstructV2::Engine engine;
+            std::vector<Float4> img(W * H, { 0.25f, 0.25f, 0.25f, 1.0f });
+            std::vector<float> d(W * H);
+            std::vector<float> mv(W * H * 2, 0.0f);
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x)
+                {
+                    d[y * W + x] = 0.30f + static_cast<float>(x) * 0.006f;
+                    mv[(y * W + x) * 2 + 0] = -2.0f;
+                }
+            dev.UploadTexture(rawTex.Get(), PackHalf4(img).data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), PackHalf4(img).data(), 8, W, H);
+            dev.UploadTexture(depthTex.Get(), d.data(), 4, W, H);
+            dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+            dev.Begin();
+            auto in0 = makeBaseInputs(120.0, true);
+            engine.Execute(in0);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+            dev.Begin();
+            auto inStrict = makeBaseInputs(120.0 + 1.0 / 60.0, false);
+            inStrict.depthTolerance = 0.006f;
+            inStrict.depthSlopeScale = 0.0f;
+            inStrict.reasonMode = 2u;
+            inStrict.reasonOpacity = 1.0f;
+            ID3D12Resource* outStrict = engine.Execute(inStrict);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            auto rbStrict = dev.ReadbackHalf4(outStrict, W, H);
+
+            dev.Begin();
+            auto inRelax = makeBaseInputs(120.0 + 2.0 / 60.0, false);
+            inRelax.depthTolerance = 0.006f;
+            inRelax.depthSlopeScale = 6.0f;
+            inRelax.reasonMode = 2u;
+            inRelax.reasonOpacity = 1.0f;
+            ID3D12Resource* outRelax = engine.Execute(inRelax);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            auto rbRelax = dev.ReadbackHalf4(outRelax, W, H);
+
+            Check(isDepthReason(rbStrict[32 * W + 32]) && isSettled(rbRelax[32 * W + 32]),
+                  "depthSlopeScale slider toggles sloped-plane WhyDepth vs settled lock");
+        }
+
+        // 13b. contrastScale: high-contrast raw edge accepts moderate shift when allowance is raised
+        {
+            DlssNr::ReconstructV2::Engine engine;
+            auto makeEdge = [&](float rightVal)
+            {
+                std::vector<Float4> img(W * H, { 0.10f, 0.10f, 0.10f, 1.0f });
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 32; x < W; ++x)
+                        img[y * W + x] = { rightVal, rightVal, rightVal, 1.0f };
+                return img;
+            };
+            std::vector<float> d(W * H, 0.5f);
+            std::vector<float> mv(W * H * 2, 0.0f);
+            dev.UploadTexture(depthTex.Get(), d.data(), 4, W, H);
+            dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+            auto img0 = PackHalf4(makeEdge(0.60f));
+            dev.UploadTexture(rawTex.Get(), img0.data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), img0.data(), 8, W, H);
+            dev.Begin();
+            auto in0 = makeBaseInputs(130.0, true);
+            engine.Execute(in0);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+            auto img1 = PackHalf4(makeEdge(0.69f));
+            dev.UploadTexture(rawTex.Get(), img1.data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), img1.data(), 8, W, H);
+            dev.Begin();
+            auto inLow = makeBaseInputs(130.0 + 1.0 / 60.0, false);
+            inLow.colorTolerance = 0.05f;
+            inLow.contrastScale = 0.0f;
+            inLow.reasonMode = 2u;
+            inLow.reasonOpacity = 1.0f;
+            ID3D12Resource* outLow = engine.Execute(inLow);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            auto rbLow = dev.ReadbackHalf4(outLow, W, H);
+
+            // Restore img1 so frame 2 sees raw shift relative to published img0? No, publish img0 again first
+            dev.UploadTexture(rawTex.Get(), img0.data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), img0.data(), 8, W, H);
+            dev.Begin();
+            auto inReset = makeBaseInputs(130.0 + 2.0 / 60.0, true);
+            engine.Execute(inReset);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+            dev.UploadTexture(rawTex.Get(), img1.data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), img1.data(), 8, W, H);
+            dev.Begin();
+            auto inHigh = makeBaseInputs(130.0 + 3.0 / 60.0, false);
+            inHigh.colorTolerance = 0.05f;
+            inHigh.contrastScale = 3.5f;
+            inHigh.reasonMode = 2u;
+            inHigh.reasonOpacity = 1.0f;
+            ID3D12Resource* outHigh = engine.Execute(inHigh);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            auto rbHigh = dev.ReadbackHalf4(outHigh, W, H);
+
+            Check(isRawReason(rbLow[32 * W + 32]) && isAccepted(rbHigh[32 * W + 32]),
+                  "contrastScale slider toggles edge-adjacent WhyRawColor vs WhyAccepted");
+        }
+
+        // 13c. motionJumpScale & depthEdgeFloor
+        {
+            DlssNr::ReconstructV2::Engine engine;
+            std::vector<Float4> img(W * H, { 0.30f, 0.30f, 0.30f, 1.0f });
+            std::vector<float> d(W * H, 0.50f);
+            std::vector<float> mvStatic(W * H * 2, 0.0f);
+            std::vector<float> mvJump(W * H * 2, 0.0f);
+            for (uint32_t i = 0; i < W * H; ++i)
+                mvJump[i * 2 + 0] = -8.0f;
+
+            dev.UploadTexture(rawTex.Get(), PackHalf4(img).data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), PackHalf4(img).data(), 8, W, H);
+            dev.UploadTexture(depthTex.Get(), d.data(), 4, W, H);
+            dev.UploadTexture(mvTex.Get(), mvStatic.data(), 8, W, H);
+            dev.Begin();
+            auto in0 = makeBaseInputs(140.0, true);
+            engine.Execute(in0);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+            dev.UploadTexture(mvTex.Get(), mvJump.data(), 8, W, H);
+            dev.Begin();
+            auto inJumpLow = makeBaseInputs(140.0 + 1.0 / 60.0, false);
+            inJumpLow.motionTolerance = 4.0f;
+            inJumpLow.motionJumpScale = 0.0f;
+            inJumpLow.reasonMode = 2u;
+            inJumpLow.reasonOpacity = 1.0f;
+            ID3D12Resource* outJumpLow = engine.Execute(inJumpLow);
+            dev.Flush();
+            auto rbJumpLow = dev.ReadbackHalf4(outJumpLow, W, H);
+            // Do NOT submit inJumpLow so next frame still reads static prevMv = 0 cleanly!
+            engine.OnReset(dev.cmd.Get());
+
+            dev.Begin();
+            auto inJumpHigh = makeBaseInputs(140.0 + 1.0 / 60.0, false);
+            inJumpHigh.motionTolerance = 4.0f;
+            inJumpHigh.motionJumpScale = 1.0f;
+            inJumpHigh.reasonMode = 2u;
+            inJumpHigh.reasonOpacity = 1.0f;
+            ID3D12Resource* outJumpHigh = engine.Execute(inJumpHigh);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            auto rbJumpHigh = dev.ReadbackHalf4(outJumpHigh, W, H);
+            Check(isMotionJump(rbJumpLow[32 * W + 32]) && isSettled(rbJumpHigh[32 * W + 32]),
+                  "motionJumpScale slider toggles WhyMotionJump vs settled lock");
+
+            // depthEdgeFloor: seed steady mv=(-2,0), place foreground step at x=33 with z=0.52 (relDiff=0.0385) and mv=-8
+            std::vector<float> mvBg(W * H * 2, 0.0f);
+            for (uint32_t i = 0; i < W * H; ++i)
+                mvBg[i * 2 + 0] = -2.0f;
+            dev.UploadTexture(depthTex.Get(), d.data(), 4, W, H);
+            dev.UploadTexture(mvTex.Get(), mvBg.data(), 8, W, H);
+            dev.Begin();
+            auto inSeedFg = makeBaseInputs(141.0, true);
+            engine.Execute(inSeedFg);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+            std::vector<float> dFg = d;
+            std::vector<float> mvFg = mvBg;
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 33; x < W; ++x)
+                {
+                    dFg[y * W + x] = 0.52f;
+                    mvFg[(y * W + x) * 2 + 0] = -8.0f;
+                }
+            dev.UploadTexture(depthTex.Get(), dFg.data(), 4, W, H);
+            dev.UploadTexture(mvTex.Get(), mvFg.data(), 8, W, H);
+
+            dev.Begin();
+            auto inDilate = makeBaseInputs(141.0 + 1.0 / 60.0, false);
+            inDilate.motionTolerance = 2.0f;
+            inDilate.motionJumpScale = 0.0f;
+            inDilate.depthEdgeFloor = 0.010f;
+            inDilate.reasonMode = 2u;
+            inDilate.reasonOpacity = 1.0f;
+            ID3D12Resource* outDilate = engine.Execute(inDilate);
+            dev.Flush();
+            auto rbDilate = dev.ReadbackHalf4(outDilate, W, H);
+            engine.OnReset(dev.cmd.Get());
+
+            dev.Begin();
+            auto inNoDilate = makeBaseInputs(141.0 + 1.0 / 60.0, false);
+            inNoDilate.motionTolerance = 2.0f;
+            inNoDilate.motionJumpScale = 0.0f;
+            inNoDilate.depthEdgeFloor = 0.10f;
+            inNoDilate.reasonMode = 2u;
+            inNoDilate.reasonOpacity = 1.0f;
+            ID3D12Resource* outNoDilate = engine.Execute(inNoDilate);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            auto rbNoDilate = dev.ReadbackHalf4(outNoDilate, W, H);
+            Check(isMotionJump(rbDilate[32 * W + 32]) && isSettled(rbNoDilate[32 * W + 32]),
+                  "depthEdgeFloor slider controls foreground MV dilation across silhouette boundary");
+        }
+
+        // 13d. catmullTrust, antiLagGain, and fireflyClamp
+        {
+            DlssNr::ReconstructV2::Engine engine;
+            std::vector<Float4> img(W * H, { 0.30f, 0.30f, 0.30f, 1.0f });
+            std::vector<float> d(W * H, 0.50f);
+            std::vector<float> mv(W * H * 2, 0.0f);
+            // Subpixel motion ensures 4 bilinear taps -> triggers 5-tap Catmull-Rom upgrade when crTrust < 1.0
+            for (uint32_t i = 0; i < W * H; ++i)
+            {
+                mv[i * 2 + 0] = -2.3f;
+                mv[i * 2 + 1] = -0.3f;
+            }
+            dev.UploadTexture(rawTex.Get(), PackHalf4(img).data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), PackHalf4(img).data(), 8, W, H);
+            dev.UploadTexture(depthTex.Get(), d.data(), 4, W, H);
+            dev.UploadTexture(mvTex.Get(), mv.data(), 8, W, H);
+
+            for (int f = 0; f < 4; ++f)
+            {
+                dev.Begin();
+                auto in = makeBaseInputs(150.0 + f * (1.0 / 60.0), f == 0);
+                engine.Execute(in);
+                dev.Flush();
+                engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            }
+
+            dev.Begin();
+            auto inCrOn = makeBaseInputs(150.0 + 4.0 / 60.0, false);
+            inCrOn.catmullTrust = 0.75f;
+            inCrOn.reasonMode = 2u;
+            inCrOn.reasonOpacity = 1.0f;
+            ID3D12Resource* outCrOn = engine.Execute(inCrOn);
+            dev.Flush();
+            auto rbCrOn = dev.ReadbackHalf4(outCrOn, W, H);
+            engine.OnReset(dev.cmd.Get());
+
+            dev.Begin();
+            auto inCrOff = makeBaseInputs(150.0 + 4.0 / 60.0, false);
+            inCrOff.catmullTrust = 1.00f;
+            inCrOff.reasonMode = 2u;
+            inCrOff.reasonOpacity = 1.0f;
+            ID3D12Resource* outCrOff = engine.Execute(inCrOff);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            auto rbCrOff = dev.ReadbackHalf4(outCrOff, W, H);
+            Check(isCatmullRom(rbCrOn[32 * W + 32]) && isAccepted(rbCrOff[32 * W + 32]),
+                  "catmullTrust slider toggles WhyCatmullRom vs WhyAccepted");
+
+            // antiLagGain: 2 frames of +0.25 residual shift under response=0.80, noiseFloor=0.05 (continuous timestamps!)
+            std::vector<Float4> shifted(W * H, { 0.55f, 0.55f, 0.55f, 1.0f });
+            dev.UploadTexture(freshTex.Get(), PackHalf4(shifted).data(), 8, W, H);
+            dev.Begin();
+            auto inShift1 = makeBaseInputs(150.0 + 5.0 / 60.0, false);
+            inShift1.spatialStrength = 0.0f;
+            inShift1.response = 0.80f;
+            inShift1.noiseFloor = 0.05f;
+            engine.Execute(inShift1);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+            dev.Begin();
+            auto inLagTight = makeBaseInputs(150.0 + 6.0 / 60.0, false);
+            inLagTight.spatialStrength = 0.0f;
+            inLagTight.response = 0.80f;
+            inLagTight.noiseFloor = 0.05f;
+            inLagTight.antiLagGain = 0.25f;
+            inLagTight.reasonMode = 2u;
+            inLagTight.reasonOpacity = 1.0f;
+            ID3D12Resource* outLagTight = engine.Execute(inLagTight);
+            dev.Flush();
+            auto rbLagTight = dev.ReadbackHalf4(outLagTight, W, H);
+            engine.OnReset(dev.cmd.Get());
+
+            dev.Begin();
+            auto inLagWide = makeBaseInputs(150.0 + 6.0 / 60.0, false);
+            inLagWide.spatialStrength = 0.0f;
+            inLagWide.response = 0.80f;
+            inLagWide.noiseFloor = 0.05f;
+            inLagWide.antiLagGain = 3.00f;
+            inLagWide.reasonMode = 2u;
+            inLagWide.reasonOpacity = 1.0f;
+            ID3D12Resource* outLagWide = engine.Execute(inLagWide);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            auto rbLagWide = dev.ReadbackHalf4(outLagWide, W, H);
+            Check(isAntiLag(rbLagTight[32 * W + 32]) && isSettled(rbLagWide[32 * W + 32]),
+                  "antiLagGain slider toggles WhyAntiLag vs settled history");
+
+            // fireflyClamp: isolated +2.00 spike on single frame with 1 light spatial pass (spatialStrength=0.35)
+            std::vector<Float4> rawBase(W * H, { 0.20f, 0.20f, 0.20f, 1.0f });
+            std::vector<Float4> freshSpike(W * H, { 0.20f, 0.20f, 0.20f, 1.0f });
+            freshSpike[32 * W + 32] = { 2.20f, 2.20f, 2.20f, 1.0f };
+            std::vector<float> mvZero(W * H * 2, 0.0f);
+            dev.UploadTexture(rawTex.Get(), PackHalf4(rawBase).data(), 8, W, H);
+            dev.UploadTexture(freshTex.Get(), PackHalf4(freshSpike).data(), 8, W, H);
+            dev.UploadTexture(mvTex.Get(), mvZero.data(), 8, W, H);
+
+            dev.Begin();
+            auto inFfTight = makeBaseInputs(152.0, true);
+            inFfTight.spatialStrength = 0.35f;
+            inFfTight.fireflyClamp = 1.0f;
+            ID3D12Resource* outFfTight = engine.Execute(inFfTight);
+            dev.Flush();
+            auto rbFfTight = dev.ReadbackHalf4(outFfTight, W, H);
+            engine.OnReset(dev.cmd.Get());
+
+            dev.Begin();
+            auto inFfLoose = makeBaseInputs(152.0, true);
+            inFfLoose.spatialStrength = 0.35f;
+            inFfLoose.fireflyClamp = 8.0f;
+            ID3D12Resource* outFfLoose = engine.Execute(inFfLoose);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            auto rbFfLoose = dev.ReadbackHalf4(outFfLoose, W, H);
+            Check(rbFfLoose[32 * W + 32].r - rbFfTight[32 * W + 32].r > 0.05f,
+                  "fireflyClamp slider controls isolated spike suppression magnitude");
+        }
+    }
+}
+
+void RunHardwareBenchmark(TestDevice& dev)
+{
+    std::printf("\n=== Hardware GPU Timing Benchmark (%ls) ===\n", dev.adapterName.c_str());
+    UINT64 freq = 0;
+    if (FAILED(dev.queue->GetTimestampFrequency(&freq)) || freq == 0)
+    {
+        std::printf("  Timestamp frequency unavailable\n");
+        return;
+    }
+
+    D3D12_QUERY_HEAP_DESC qhd {};
+    qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qhd.Count = 2;
+    ComPtr<ID3D12QueryHeap> queryHeap;
+    dev.device->CreateQueryHeap(&qhd, IID_PPV_ARGS(&queryHeap));
+    auto tsBuf = dev.CreateBuffer(16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    struct BenchCase { uint32_t w, h; float spatial; const char* label; };
+    const BenchCase cases[] = {
+        { 1280,  800, 0.30f, "1280x800  (50% of 1600p) 1-pass spatial" },
+        { 1280,  800, 0.65f, "1280x800  (50% of 1600p) 2-pass spatial" },
+        { 1920, 1200, 0.30f, "1920x1200 (75% of 1600p) 1-pass spatial" },
+        { 1920, 1200, 0.65f, "1920x1200 (75% of 1600p) 2-pass spatial" },
+        { 2560, 1600, 0.30f, "2560x1600 (100% 1600p)   1-pass spatial" },
+        { 2560, 1600, 0.65f, "2560x1600 (100% 1600p)   2-pass spatial" },
+    };
+
+    for (const auto& c : cases)
+    {
+        DlssNr::ReconstructV2::Engine engine;
+        auto rawTex   = dev.CreateTex2D(c.w, c.h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        auto freshTex = dev.CreateTex2D(c.w, c.h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        auto depthTex = dev.CreateTex2D(c.w, c.h, DXGI_FORMAT_R32_FLOAT);
+        auto mvTex    = dev.CreateTex2D(c.w, c.h, DXGI_FORMAT_R16G16_FLOAT);
+
+        std::vector<double> samples;
+        constexpr int kWarmup = 10, kMeasure = 40;
+        for (int i = 0; i < kWarmup + kMeasure; ++i)
+        {
+            DlssNr::ReconstructV2::Inputs in {};
+            in.device = dev.device.Get();
+            in.cmdList = dev.cmd.Get();
+            in.realCmdList = dev.cmd.Get();
+            in.expectedQueue = dev.queue.Get();
+            in.rawProxy = rawTex.Get();
+            in.freshAnswer = freshTex.Get();
+            in.depth = depthTex.Get();
+            in.motion = mvTex.Get();
+            in.workWidth = c.w; in.workHeight = c.h;
+            in.depthWidth = c.w; in.depthHeight = c.h;
+            in.motionWidth = c.w; in.motionHeight = c.h;
+            in.mvToUvX = 1.0f / c.w; in.mvToUvY = 1.0f / c.h;
+            in.depthInverted = true;
+            in.isFinishedPicture = true;
+            in.contractHash = 0xCAFEBABE00000001ull;
+            in.timestampSeconds = 1.0 + i * (1.0 / 60.0);
+            in.strength = 0.85f;
+            in.historySeconds = 0.12f;
+            in.spatialStrength = c.spatial;
+            in.response = 0.65f;
+
+            dev.Begin();
+            dev.cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            ID3D12Resource* out = engine.Execute(in);
+            dev.cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            dev.cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, tsBuf.Get(), 0);
+            dev.Flush();
+            engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            if (!out) { std::printf("  [FAIL] Benchmark dispatch failed for %s\n", c.label); ++gFailures; break; }
+
+            if (i >= kWarmup)
+            {
+                UINT64* ptr = nullptr;
+                D3D12_RANGE range { 0, 16 };
+                tsBuf->Map(0, &range, reinterpret_cast<void**>(&ptr));
+                double ms = static_cast<double>(ptr[1] - ptr[0]) * 1000.0 / static_cast<double>(freq);
+                D3D12_RANGE noWrite {};
+                tsBuf->Unmap(0, &noWrite);
+                samples.push_back(ms);
+            }
+        }
+        if (!samples.empty())
+        {
+            std::sort(samples.begin(), samples.end());
+            double sum = 0.0;
+            for (double v : samples) sum += v;
+            double mean = sum / samples.size();
+            double med = samples[samples.size() / 2];
+            double p95 = samples[(samples.size() * 95) / 100];
+            std::printf("  %-42s : median = %.3f ms, mean = %.3f ms, P95 = %.3f ms\n", c.label, med, mean, p95);
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    bool runHardware = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--hardware") == 0) runHardware = true;
+
+    TestDevice warp;
+    if (!warp.Init(false))
+    {
+        std::printf("Failed to initialize D3D12 WARP device\n");
+        return 1;
+    }
+    std::printf("=== ReconstructV2 Quality Suite (D3D12 WARP) ===\n");
+    RunQualitySuite(warp);
+
+    if (runHardware)
+    {
+        TestDevice hw;
+        if (hw.Init(true))
+            RunHardwareBenchmark(hw);
+        else
+            std::printf("Hardware D3D12 adapter unavailable; skipping hardware benchmark.\n");
+    }
+
+    if (gFailures > 0)
+    {
+        std::printf("\nFAILED: %d check(s) failed.\n", gFailures);
+        return 1;
+    }
+    std::printf("\nALL CHECKS PASSED!\n");
+    return 0;
+}

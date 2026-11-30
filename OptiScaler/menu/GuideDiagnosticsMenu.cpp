@@ -370,7 +370,6 @@ void Visibility(bool visible) noexcept {
 }
 void RenderHistoryThresholds(Config& config, bool reconstruction)
 {
-    if (reconstruction && FinishedRoute()) return;
     const float depthMax = reconstruction ? DlssNr::HistoryThresholds::ReconstructionDepthMax : .05f;
     const float motionMax = reconstruction ? DlssNr::HistoryThresholds::ReconstructionMotionMax : 32.f;
     const float colourMax = reconstruction ? DlssNr::HistoryThresholds::ReconstructionColourMax : .50f;

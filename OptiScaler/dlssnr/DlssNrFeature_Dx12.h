@@ -414,6 +414,18 @@ struct GpuTimingSample
 GpuTimingSample ReadGpuTiming(); // completed DX12 sample; empty after 5 seconds or reset
 GpuTimingSample ReadReconstructionGpuTiming();
 
+struct ReconstructV2StatusInfo
+{
+    bool active = false;
+    bool historyValid = false;
+    bool hasDepth = false;
+    unsigned int workWidth = 0;
+    unsigned int workHeight = 0;
+    unsigned int spatialPasses = 0;
+    const char* reason = "inactive";
+};
+ReconstructV2StatusInfo ReconstructV2Status();
+
 // What the white point meter last settled on, or 0 when it is not running. For the menu.
 
 

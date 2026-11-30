@@ -909,57 +909,50 @@ static GameRouting::Identity NrPlacementGame()
     return game;
 }
 
-static void RenderRejectionControls(GameRouting::Identity game)
+static void RenderV2RejectionControls()
 {
     const bool english = NextgenUi::English();
-    const bool genshin = game == GameRouting::Identity::Genshin;
-    const char* title = genshin ? (english ? "Finished FB16 rejection display" : "成片 FB16 拒绝原因图") :
-        (english ? "Rejection thresholds and reasons" : "拒绝条件与原因图（高级）");
-    if ((!genshin && !NrRejection::Section(game)) || !ImGui::TreeNode(title)) return;
-    auto profile = NrRejection::Read(game);
-    if (genshin && ImGui::Checkbox(english ? "B: stabilize moving low-contrast textures (session only)" : "B：稳定运动中的低对比纹理（仅本次运行）", &profile.textureHistory))
-        NrRejection::Update(game, [&](auto& active) { active.textureHistory = profile.textureHistory; });
-    for (size_t index=0; !genshin && index<profile.values.size(); ++index) {
-        const auto& spec=NrRejection::controls[index];
+    const char* title = english ? "Rejection thresholds and reasons" : "拒绝条件与原因图（高级）";
+    if (!ImGui::TreeNode(title)) return;
+    auto profile = NrRejection::V2::Read();
+    for (size_t index = 0; index < profile.values.size(); ++index)
+    {
+        const auto& spec = NrRejection::V2::controls[index];
         ImGui::PushID(spec.key);
-        float value=profile.values[index];
-        if (ImGui::SliderFloat(english ? spec.key : spec.label,&value,spec.low,spec.high,"%.4f"))
-            NrRejection::Update(game,[&](auto& active){active.Set(index,value);});
-        if (ImGui::IsItemHovered()) {
-            const bool stricter = index==2 || index==7 || index==8;
-            ImGui::SetTooltip("%s | %.4f",stricter ? (english ? "Higher rejects more; baseline" : "调高更容易拒绝；基线") :
-                (english ? "Higher rejects less; baseline" : "调高更容易接受；基线"),spec.baseline);
-        }
+        float value = profile.values[index];
+        if (ImGui::SliderFloat(english ? spec.labelEn : spec.label, &value, spec.low, spec.high, "%.3f"))
+            NrRejection::V2::Update([&](auto& active) { active.Set(index, value); });
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s | %.3f", english ? "Baseline" : "基线", spec.baseline);
         ImGui::SameLine();
-        if (ImGui::SmallButton(english ? "Reset" : "还原")) NrRejection::Update(game,[&](auto& active){active.Set(index,spec.baseline);});
+        if (ImGui::SmallButton(english ? "Reset" : "还原"))
+            NrRejection::V2::Update([&](auto& active) { active.Set(index, spec.baseline); });
         ImGui::PopID();
     }
-    if (!genshin && ImGui::Button(english ? "Reset thresholds for this game" : "恢复当前游戏的全部阈值"))
-        NrRejection::Update(game,[](auto& active){active.values=NrRejection::Snapshot{}.values;});
-    if (genshin)
-        MenuText::TextWrapped("%s", english
-            ? "Session-only. Displays reasons from the current SDR DX11-bridge Finished FB16 frame; no output if that frame cannot record FB16. Thresholds and Look are unchanged."
-            : "仅本次运行有效。显示当前 SDR DX11 桥接成片的 FB16 原因；当帧未录制 FB16 则不显示。不改变阈值与 Look。");
-    int mode=int(profile.mode);
-    if (ImGui::Combo(english ? "Rejection view" : "拒绝原因图",&mode,english ? "Off\0Overlay\0Colours only\0" : "关闭\0半透明叠色\0纯色原因图\0"))
-        NrRejection::Update(game,[&](auto& active){active.mode=unsigned(mode);});
-    if(mode) {
-        if(mode==1 && ImGui::SliderFloat(english ? "Opacity" : "叠色透明度",&profile.opacity,0,1))
-            NrRejection::Update(game,[&](auto& active){active.opacity=profile.opacity;});
-        struct Reason { unsigned id; ImVec4 colour; const char *cn,*en; };
-        static const Reason reasons[]={
-#define NR_REASON(id,name,r,g,b,cn,en) {id,ImVec4(r/255.f,g/255.f,b/255.f,1),cn,en},
-#include "NrRejectionReasons.inc"
-#undef NR_REASON
+    if (ImGui::Button(english ? "Reset thresholds" : "恢复全部阈值"))
+        NrRejection::V2::Update([](auto& active) { active.ResetThresholds(); });
+
+    int mode = static_cast<int>(profile.mode);
+    if (ImGui::Combo(english ? "Rejection view" : "拒绝原因图", &mode,
+                     english ? "Off\0Overlay\0Colours only\0" : "关闭\0半透明叠色\0纯色原因图\0"))
+        NrRejection::V2::Update([&](auto& active) { active.mode = static_cast<unsigned>(mode); });
+    if (mode != 0)
+    {
+        if (mode == 1 && ImGui::SliderFloat(english ? "Opacity" : "叠色透明度", &profile.opacity, 0.0f, 1.0f))
+            NrRejection::V2::Update([&](auto& active) { active.opacity = profile.opacity; });
+        struct Reason { unsigned id; ImVec4 colour; const char *cn, *en; };
+        static const Reason reasons[] = {
+#define NR_V2_REASON(id, name, r, g, b, cn, en) { id, ImVec4(r / 255.f, g / 255.f, b / 255.f, 1.f), cn, en },
+#include "NrReconstructV2Reasons.inc"
+#undef NR_V2_REASON
         };
-        if(ImGui::RadioButton(english ? "All reasons" : "显示全部原因",profile.focus==0))
-            NrRejection::Update(game,[](auto& active){active.focus=0;});
-        constexpr unsigned nativeVetoReason = 7;
-        for(const auto& reason:reasons) {
-            if (genshin && reason.id == nativeVetoReason) continue;
-            ImGui::PushStyleColor(ImGuiCol_Text,reason.colour);
-            if(ImGui::RadioButton(english ? reason.en : reason.cn,profile.focus==reason.id))
-                NrRejection::Update(game,[&](auto& active){active.focus=reason.id;});
+        if (ImGui::RadioButton(english ? "All reasons" : "显示全部原因", profile.focus == 0))
+            NrRejection::V2::Update([](auto& active) { active.focus = 0; });
+        for (const auto& reason : reasons)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, reason.colour);
+            if (ImGui::RadioButton(english ? reason.en : reason.cn, profile.focus == reason.id))
+                NrRejection::V2::Update([&](auto& active) { active.focus = reason.id; });
             ImGui::PopStyleColor();
         }
     }
@@ -2725,89 +2718,11 @@ static void RenderReusePage(Config* config, float menuResScale)
     bool reconstruction = config->DlssNrReconstruction.value_or_default();
     if (MenuText::Checkbox("NR重构(实验性)", &reconstruction))
         config->DlssNrReconstruction = reconstruction;
-    static const auto presentGame = GameRouting::IdentifyExecutable(Util::ExePath().native());
-    const auto placement = DlssNr::SelectedPlacement();
-    const bool presentFb16 = placement == GameRouting::NrPlacement::FinishedPicture &&
-        presentGame != GameRouting::Identity::Other;
-    if (presentFb16)
-        HelpMarker(NextgenUi::English()
-            ? "Present FB16 stabilizes SDR luminance edits on real source frames. It does not run legacy Mode 101 or alter the Look settings. Unsupported color formats keep the current NR result."
-            : "呈现 FB16 稳定真实源帧的 SDR 亮度修正，不运行旧版 Mode 101，也不改变 Look 设置。不支持的颜色格式保留当前帧 NR。");
-    else
-        HelpMarker(NextgenUi::English()
-            ? "Strength blends the current NR result with its temporal correction. Zero keeps the current NR result. Stable lighting edits are not limited by their difference from the source."
-            : "重构强度控制帧间修正量。0 保留当帧 NR；稳定的提亮或压暗不会因为与原画差得多而被削弱。");
-    if (reconstruction && presentGame == GameRouting::Identity::Genshin &&
-        placement == GameRouting::NrPlacement::SourceOutput)
-        MenuText::TextWrapped("%s", NextgenUi::English()
-            ? "Scene output does not run Finished FB16. FB16 rejection colours are not available on this route."
-            : "场景输出不运行成片 FB16，此路径不显示 FB16 拒绝原因图。");
-    if (presentFb16 && reconstruction)
-    {
-        const auto rejectionRoute = ZzzFinishedResidual::SelectedRoute();
-        if (presentGame == GameRouting::Identity::Genshin ? rejectionRoute == ZzzFinishedResidual::Route::Dx11Bridge :
-            rejectionRoute != ZzzFinishedResidual::Route::None)
-            RenderRejectionControls(presentGame);
-        float amount = config->DlssNrReconstructionStrength.value_or_default();
-        if (MenuText::SliderFloat("重构强度", &amount, 0.0f, 1.0f, "%.2f"))
-            config->DlssNrReconstructionStrength = amount;
-        int history = static_cast<int>(config->DlssNrReconstructionHistoryMs.value_or_default());
-        if (MenuText::SliderInt("重构历史（毫秒）", &history, 16, 250, "%d ms"))
-            config->DlssNrReconstructionHistoryMs = static_cast<uint32_t>(history);
-        HelpMarker(NextgenUi::English()
-            ? "Maximum accepted gap between adjacent source frames. This is not a GPU completion timer."
-            : "允许相邻源帧间隔的上限；不是 GPU 完成计时器。");
-        using namespace ZzzFinishedResidual;
-        const bool wantsHistory = !config->DlssNrHoldFrame.value_or_default() && WantsFilter(reconstruction,
-            config->DlssNrApplyModel.value_or_default(), config->DlssNrCompare.value_or_default() ||
-            config->DlssNrDebugView.value_or_default() || config->DlssNrShowSkinMask.value_or_default(),
-            amount, static_cast<uint32_t>(history));
-        if (!wantsHistory || SelectedRoute() == Route::None)
-            MenuText::TextWrapped("%s", NextgenUi::English()
-                ? "Present FB16: inactive with the current NR settings or presentation endpoint."
-                : "呈现 FB16：当前 NR 设置或呈现端点下未启用。");
-        else
-        {
-            const auto observed = ZzzFinishedResidual::status.load(std::memory_order_relaxed);
-            const bool english = NextgenUi::English();
-            const bool nativeZzz = presentGame == GameRouting::Identity::ZenlessZoneZero && SelectedRoute() == Route::NativeDx12;
-            const auto source = PresentObservation::Decode(nativePresentObservation.load(std::memory_order_relaxed));
-            if (nativeZzz)
-            {
-                MenuText::TextWrapped("%s", PresentFb16::PresentReasonText(source.reason, english));
-                if (source.packedCurrentModel)
-                    MenuText::TextWrapped("%s", english ? "The latest complete current-frame NR model used edge compression."
-                                                       : "最近源帧的完整 NR 模型使用了边缘压缩。");
-                if (source.lastSubmission != Status::Off && source.reason != PresentReason::SeedOnly &&
-                    source.reason != PresentReason::HistorySubmitted)
-                    MenuText::TextWrapped("%s %s", english ? "Previous submission:" : "上一次提交：",
-                                          PresentFb16::StatusText(source.lastSubmission, english));
-            }
-            else MenuText::TextWrapped("%s", PresentFb16::StatusText(observed, english));
-            if (nativeZzz ? source.reason != PresentReason::Format : observed != Status::UnsupportedFormat)
-            {
-                if (MenuText::Button("打开每帧细节保留调试"))
-                    GuideDiagnosticsMenu::OpenHistoryWindow();
-                GuideDiagnosticsMenu::RenderHistoryPreviewSelector(*config);
-            }
-        }
-        ImGui::PopItemWidth();
-        return;
-    }
+    HelpMarker(NextgenUi::English()
+        ? "Unified spatiotemporal NR residual reconstruction at NR model working resolution using NR's own depth and motion vectors (no optical flow). Suppresses NR generative noise, detail jumping, and broad lighting flicker while preserving sharp game edges and HUD."
+        : "在 NR 模型工作分辨率下直接复用 NR 自身的深度和运动矢量进行时空残差重构（不运行光流），抑制 NR 噪点式生成、细节跳变和大尺度光照闪烁，同时保持游戏原画锐度与界面清晰。");
     if (reconstruction)
     {
-        const auto& state = State::Instance();
-        static const auto game = GameRouting::IdentifyExecutable(Util::ExePath().native());
-        if (game == GameRouting::Identity::ZenlessZoneZero && state.swapchainApi == API::DX12 &&
-            state.swapchainInteropApi == SwapchainInteropApi::None && CurrentNativeApi() == NativeApi::Dx12)
-        {
-            bool flipGainY = config->DlssNrReconstructionFlipGainY.value_or_default();
-            if (MenuText::Checkbox("垂直翻转场景增益", &flipGainY))
-                config->DlssNrReconstructionFlipGainY = flipGainY;
-            HelpMarker(NextgenUi::English()
-                ? "Only flips the reconstruction lighting edit applied to the finished picture. Does not flip the picture, HUD, depth or motion. Has no effect when NR writes directly to the SR output."
-                : "仅翻转叠加到画面的重构明暗效果，不翻转画面、界面、深度或运动矢量。NR 直接写入超分输出时不生效。");
-        }
         float amount = config->DlssNrReconstructionStrength.value_or_default();
         if (MenuText::SliderFloat("重构强度", &amount, 0.0f, 1.0f, "%.2f"))
             config->DlssNrReconstructionStrength = amount;
@@ -2815,37 +2730,43 @@ static void RenderReusePage(Config* config, float menuResScale)
         if (MenuText::SliderInt("重构历史（毫秒）", &history, 16, 250, "%d ms"))
             config->DlssNrReconstructionHistoryMs = static_cast<uint32_t>(history);
         HelpMarker(NextgenUi::English()
-            ? "Scene lighting uses four times this window, up to one second. Shorten it if lighting lingers after a change."
-            : "场景光照使用此时长的 4 倍，最多 1 秒。光照变化后若仍有拖尾，可缩短历史。");
+            ? "Temporal stabilization window for NR detail edits; flat surfaces use up to 2.5x this window to suppress broad illumination flicker, with dual-history anti-lag."
+            : "NR 细节时域稳定窗口；大面积平坦光照自动扩展至 2.5 倍时长以消除大尺度闪烁，并通过双历史防拖影快速响应真实光照变化。");
         GuideDiagnosticsMenu::RenderHistoryThresholds(*config, true);
+        RenderV2RejectionControls();
         if (MenuText::TreeNode("重构高级参数"))
         {
             float spatial = config->DlssNrReconstructionSpatial.value_or_default();
             if (MenuText::SliderFloat("空间降噪", &spatial, 0.0f, 1.0f, "%.2f"))
                 config->DlssNrReconstructionSpatial = spatial;
             HelpMarker(NextgenUi::English()
-                ? "Above 0.50, scene reconstruction also smooths this frame's brightness changes on interleaved, co-moving foliage layers when depth rejects history. It does not relax the history threshold."
-                : "超过 0.50 时，场景重构遇到深度拒绝，还会对深度交错、运动一致的草叶平滑当帧亮度变化。不会放宽历史深度门限。");
+                ? "Variance-guided edge-aware A-Trous spatial residual filter strength. Suppresses NR generative speckles and disocclusion noise without blurring game edges or stable detail."
+                : "方差引导保边 A-Trous 空间残差降噪强度：重点消除 NR 噪点式生成与新露区域噪点，不模糊游戏原画边缘或已稳定的细节。");
             float response = config->DlssNrReconstructionResponse.value_or_default();
             if (MenuText::SliderFloat("变化响应", &response, 0.0f, 1.0f, "%.2f"))
                 config->DlssNrReconstructionResponse = response;
             HelpMarker(NextgenUi::English()
-                ? "Higher values release lighting history sooner when the source changes; on the model grid this controls detail response."
-                : "值越高，原画变化时越快释放光照历史；模型网格路线用它控制细节响应。");
-            float stabilityMix = config->DlssNrReconstructionFinalStabilityMix.value_or_default();
-            if (MenuText::SliderFloat("最终稳定混合", &stabilityMix, 0.0f, 1.0f, "%.2f"))
-                config->DlssNrReconstructionFinalStabilityMix = stabilityMix;
-            HelpMarker(NextgenUi::English()
-                ? "Legacy comparison. Set to zero for reconstruction alone. Does not turn on the old final stabilizer."
-                : "旧方案的对照项。0 为单独使用重构；不会开启旧的「最终稳定」。");
+                ? "Dual-history anti-lag sensitivity. Higher values adapt faster to genuine scene/lighting changes; lower values lock down detail jumping more aggressively."
+                : "双历史防拖影灵敏度：值越高，真实光影变化响应越快；值越低，对 NR 细节跳变的锁稳力度越强。");
             ImGui::TreePop();
         }
-        const auto status = DlssNr::DetailReuseStatus();
-        if (status.active)
-            MenuText::TextUnformatted(status.feedbackHistoryUsable
-                ? "NR重构：已记录重构处理" : "NR重构：已记录当前种子，等待相邻历史");
-        else MenuText::TextWrapped("NR重构：%s", status.why.empty()
-                ? "等待当前 NR 输入" : NrOptionsStatusChinese(status.why).c_str());
+        const auto v2 = DlssNr::ReconstructV2Status();
+        const auto gpu = DlssNr::ReadReconstructionGpuTiming();
+        if (v2.active)
+        {
+            if (gpu.publishedMs)
+                MenuText::Text("NR重构：%ux%u | %s | %u 步空间 | GPU %.2f ms",
+                    v2.workWidth, v2.workHeight,
+                    v2.hasDepth ? "NR 深度+运动" : "NR 运动",
+                    v2.spatialPasses, gpu.milliseconds);
+            else
+                MenuText::Text("NR重构：%ux%u | %s | %u 步空间（%s）",
+                    v2.workWidth, v2.workHeight,
+                    v2.hasDepth ? "NR 深度+运动" : "NR 运动",
+                    v2.spatialPasses, v2.historyValid ? "时域已锁稳" : "首帧种子");
+        }
+        else
+            MenuText::TextWrapped("NR重构：等待当前 NR 输入（%s）", v2.reason ? v2.reason : "inactive");
     }
     if (MenuText::Button("打开每帧细节保留调试"))
         GuideDiagnosticsMenu::OpenHistoryWindow();

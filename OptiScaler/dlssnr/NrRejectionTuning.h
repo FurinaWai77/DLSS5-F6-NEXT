@@ -67,4 +67,52 @@ template<class Fn> void Update(GameRouting::Identity game, Fn change)
     std::scoped_lock lock(guard);
     if (auto* settings = Settings(game)) change(*settings);
 }
+
+// Live tuning & rejection-overlay state for Unified ReconstructV2 (all games/routes).
+namespace V2
+{
+struct Control { const char *key, *label, *labelEn; float baseline, low, high; };
+inline constexpr Control controls[] = {
+    { "DepthSlopeScale", "深度斜率补偿",     "Depth slope allowance",      2.5f,   0.0f,   6.0f },
+    { "ContrastScale",   "原画对比度宽容",   "Raw contrast allowance",     1.4f,   0.0f,   4.0f },
+    { "HudThreshold",    "静态界面保护阈值", "Static HUD threshold",       0.025f, 0.0f,   0.10f },
+    { "MotionJumpScale", "运动突变宽容度",   "Motion jump allowance",      0.50f,  0.0f,   2.0f },
+    { "CatmullTrust",    "锐利重投影门槛",   "Sharp Catmull-Rom trust",    0.75f,  0.10f,  1.00f },
+    { "AntiLagGain",     "防拖影触发门限",   "Anti-lag trigger threshold", 1.00f,  0.25f,  3.00f },
+    { "DepthEdgeFloor",  "前景运动扩张阈值", "Foreground MV dilation",     0.015f, 0.002f, 0.10f },
+    { "FireflyClamp",    "孤立噪点抑制倍数", "Firefly spike clamp",        3.50f,  1.0f,   8.0f },
+};
+struct Snapshot
+{
+    std::array<float, std::size(controls)> values { 2.5f, 1.4f, 0.025f, 0.50f, 0.75f, 1.00f, 0.015f, 3.50f };
+    unsigned mode = 0;   // 0 = Off, 1 = Overlay, 2 = Colours only
+    unsigned focus = 0;  // 0 = All reasons, 1..10 = single V2 reason ID
+    float opacity = 0.5f;
+
+    void Set(size_t index, float value)
+    {
+        if (index >= values.size()) return;
+        const auto& spec = controls[index];
+        values[index] = std::isfinite(value) ? std::clamp(value, spec.low, spec.high) : spec.baseline;
+    }
+    void ResetThresholds()
+    {
+        for (size_t i = 0; i < values.size(); ++i) values[i] = controls[i].baseline;
+    }
+};
+inline std::mutex v2Guard;
+inline Snapshot v2Settings;
+
+inline Snapshot Read()
+{
+    std::scoped_lock lock(v2Guard);
+    return v2Settings;
+}
+
+template<class Fn> void Update(Fn change)
+{
+    std::scoped_lock lock(v2Guard);
+    change(v2Settings);
+}
+} // namespace V2
 }

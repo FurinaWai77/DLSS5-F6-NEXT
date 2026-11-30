@@ -1316,6 +1316,7 @@ void FinishedPictureResetCommandList(ID3D12CommandList* cmd)
     // Reuse's coverage readbacks: a recording thrown away frees its slot, since no fence will ever be signalled for it.
     DetailReuse::ResetRecording(cmd);
     DetailHistory::ResetRecording(cmd);
+    g_reconstructV2.OnReset(DetailReuse::RealSubmittedCommands(cmd));
     SceneCut::ResetRecording(cmd); // the scene-cut flag's readbacks, the same way
     if (!Late::tracking.load()) return;
     for (auto& slot : Late::slots)
@@ -1603,6 +1604,8 @@ static void FinishedPictureSubmittedReal(ID3D12CommandQueue* queue, UINT count, 
     // Reuse's coverage readbacks: a copy is safe to read once the list it was recorded on has been executed.
     DetailReuse::Submitted(queue, count, lists);
     DetailHistory::Submitted(queue, count, lists);
+    g_reconstructV2.OnSubmitted(Late::RealQueue(queue), count, lists,
+        [](ID3D12CommandList* l) { return DetailReuse::RealSubmittedCommands(l); });
     SceneCut::Submitted(queue, count, lists); // the scene-cut flag's readbacks, the same way
     if (!Late::tracking.load()) return;
     for (auto& slot : Late::slots)
@@ -1857,12 +1860,6 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     const auto endpointRoute = dx11Bridge ? ResidualRoute::Dx11Bridge : ResidualRoute::NativeDx12;
     const bool displayRoute = residualRoute == endpointRoute;
     const bool zzzReceiptRoute = !dx11Bridge && !residualOnly && Late::NativeDisplayReceiptSelected() && Late::zzzSource.routeActive;
-    if (displayRoute && !dx11Bridge && Config::Instance()->DlssNrReconstruction.value_or_default() && !zzzReceiptRoute)
-    {
-        fb16Observation.publish = observeKnownNativeEndpoint;
-        fb16Observation.reason = Fb16Reason::SourceUnavailable;
-        return;
-    }
     if (zzzReceiptRoute) Late::finishedPictureOutcome.sceneAttempt = Late::zzzSource.attempt;
     const auto captureEpoch = zzzReceiptRoute ? Late::zzzSource.ordinal :
         persistentBridge && !residualOnly ? Late::bridgeSourceEpoch : epoch;
@@ -2202,13 +2199,16 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
         displayDebug.reason = reconstructionConfig.DlssNrHoldFrame.value_or_default() ? "mode101-hold-frame" :
             zzzReconstruction ? "mode101-no-current-flow-or-model" : "mode101-off";
     }
-    const bool zzzFlowReuseRequested = nativeZzz && zzzExactPicture &&
+    const bool zzzFlowReuseRequested = nativeZzz && zzzExactPicture && !zzzReconstruction &&
         Config::Instance()->DlssNrDetailReuse.value_or_default() && zzzInterval > 1 && zzzInterval <= 8;
-    const bool zzzLegacyFlowRequested =
-        (reconstructionConfig.DlssNrPresentedTemporalDetail.value_or_default() && zzzInterval == 1) || zzzFlowReuseRequested;
+    const bool zzzLegacyFlowRequested = !zzzReconstruction &&
+        ((reconstructionConfig.DlssNrPresentedTemporalDetail.value_or_default() && zzzInterval == 1) || zzzFlowReuseRequested);
     const bool bucketFormat = screenChoice.choice.encoding == DlssNrColourEncoding::Encoding::Srgb &&
         PresentFb16::Pass::SupportedFormat(desc.Format) && !(desc.Width & 1) && !(desc.Height & 1);
-    const bool zzzDisplayRequest = zzzReconstruction && exactDisplayPicture && bucketFormat;
+    // Unified NR Reconstruction (ReconstructV2) runs inside g_compose->Dispatch() at model working
+    // resolution using NR's own captured depth and motion vectors (zero optical flow, zero full-res copies).
+    // Do not engage the legacy bidirectional-optical-flow Present FB16 bypass for NR reconstruction.
+    const bool zzzDisplayRequest = false;
     const bool measureReconstruction = observeNativeFb16 && zzzDisplayRequest;
     timingAttempt.invalidate |= measureReconstruction;
     static const auto rejectionGame = GameRouting::IdentifyExecutable(Util::ExePath().native());
@@ -2493,7 +2493,7 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
                 bool previous;
                 explicit PreviewDomain(bool finished) : previous(zzzFinishedHistoryPreview) { zzzFinishedHistoryPreview = finished; }
                 ~PreviewDomain() { zzzFinishedHistoryPreview = previous; }
-            } previewDomain(zzzReconstruction || (displayRoute && reconstructionConfig.DlssNrHoldFrame.value_or_default()));
+            } previewDomain(zzzDisplayRequest || (displayRoute && reconstructionConfig.DlssNrHoldFrame.value_or_default()));
             frame.FullModelRequired |= zzzReconstruction;
             DlssNrCurrentOutput::DeferEndpoint captureAtFinalEndpoint;
             g_compose->Dispatch(cmd, nrColor, modelDepth, modelMotion, nrColor, frame, queue,
