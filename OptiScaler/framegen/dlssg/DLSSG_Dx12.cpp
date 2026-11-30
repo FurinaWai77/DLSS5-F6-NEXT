@@ -3079,9 +3079,10 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
                     nativeSource.serial,nativeSource.frame,
                     nativeSource.sdkFrame,nativeSource.sdkFrame,nativeTagToken,static_cast<uint32_t>(resourceTag.type),
                     reinterpret_cast<uintptr_t>(fResource->cmdList),GetCurrentThreadId(),static_cast<int>(result));
-            LOG_DEBUG("SetTagForFrame, frameId: {}, type: {} result: {} ({})", frameId, magic_enum::enum_name(type),
-                          magic_enum::enum_name(result), (int32_t) result);if (result != sl::Result::eOk)
+            if (result != sl::Result::eOk)
             {
+                LOG_WARN("SetTagForFrame failed, frameId: {}, type: {} result: {} ({})", frameId, magic_enum::enum_name(type),
+                         magic_enum::enum_name(result), (int32_t) result);
                 // This optional colour join cannot revoke the independent
                 // accepted guide contract. Preserve normal failure handling
                 // for required guides and all other publication routes.
@@ -3094,6 +3095,7 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
 
                 return false;
             }
+            LOG_TRACE("SetTagForFrame, frameId: {}, type: {} result: eOk (0)", frameId, magic_enum::enum_name(type));
             if (!checkedGuide && WantsPassiveGuideToken(fIndex, type))
             {
                 acceptedToken = static_cast<uint32_t>(*frameToken);
