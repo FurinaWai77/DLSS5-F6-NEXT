@@ -281,14 +281,14 @@ void BeforeSrInputOwner(bool missingWait=false, bool filterAlreadyDone=false) {
     if (!filterAlreadyDone) Hr(w.client->Wait(w.gate.Get(),1));
     auto input=InputOwner(w);
     Check(input->Current()&&!input->CanOverwrite(),"new BeforeSR reader reserves shared input contents");
-    auto depth=HoYoShade::Depth::FromBridge(input,Width,Height,true);
+    auto depth=HoYoShade::Depth::FromBridge(input,w.shared.Get(),w.input.Get(),Width,Height,true);
     Check(depth.reader&&depth.reversed&&!depth.yFlipped&&depth.reader->Validate(depth),"bridge depth uses the exact queue/ready/resource/source identity");
     auto bad=depth;++bad.frame;
-    auto flipped=HoYoShade::Depth::FromBridge(input,Width,Height,true,true);
+    auto flipped=HoYoShade::Depth::FromBridge(input,w.shared.Get(),w.input.Get(),Width,Height,true,true);
     Check(flipped.reader && flipped.reversed && flipped.yFlipped && flipped.reader->Validate(flipped),
         "Star Rail raw depth carries reversed Z and inverted rows to the effect");
     Check(!depth.reader->Validate(bad),"old bridge frame cannot borrow depth");
-    Check(!HoYoShade::Depth::FromBridge(input,Width+1,Height,true).reader,"padded extent is not a full depth plane");
+    Check(!HoYoShade::Depth::FromBridge(input,w.shared.Get(),w.input.Get(),Width+1,Height,true).reader,"padded extent is not a full depth plane");
     Hr(w.list->Close());ID3D12CommandList* lists[]{w.list.Get()};w.client->ExecuteCommandLists(1,lists);
     Hr(w.client->Signal(w.uiDone.Get(),1));
     Check(depth.reader->BindCompletion(w.uiDone.Get(),1)&&input->BindCompletion(w.uiDone.Get(),1),"depth and color share the same actual owned completion");
@@ -324,7 +324,7 @@ void BeforeSrOwnerRefusals() {
     auto typed=InputOwner(w);auto desc=w.input->GetDesc();desc.Format=DXGI_FORMAT_R16_TYPELESS;
     D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
     Hr(w.device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&typed->depth)));
-    Check(!HoYoShade::Depth::FromBridge(typed,Width,Height,true).reader,"R16 typeless has no guessed UNORM/FLOAT interpretation");
+    Check(!HoYoShade::Depth::FromBridge(typed,w.shared.Get(),typed->depth.Get(),Width,Height,true).reader,"R16 typeless has no guessed UNORM/FLOAT interpretation");
 }
 void Failures() {
     for(unsigned fault=0;fault<9;++fault){Warp w;++scenarios;failUiSignal=fault==4;

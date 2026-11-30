@@ -543,6 +543,13 @@ struct State
     EffectPreparation::Key externalWarmup{};
     ExternalBatch::Use externalWarmupUse;
     PreviewCadence externalPreviewCadence;
+    PreviewCadence::Key externalProbeKey{};
+    ExternalBatch::Use externalPreviewProbe;
+    void ResetExternalPreview() noexcept
+    {
+        externalPreviewCadence.Reset();
+        externalPreviewProbe.reset();
+    }
     Depth::Semantics::State depthSemantics; // idle private-runtime projection only
     Registry registry;
     // Sticky observation loss, not a render gate. Never infer a unique source
@@ -1414,6 +1421,7 @@ bool EnsureNativeBinding(uint64_t owner, ID3D12Device *device, ID3D12CommandQueu
             owner, Key(effects.Get()), Key(queue));
     if (oldOwner) InvalidateDirect();
     Get().externalWarmupUse.reset(); Get().externalWarmup = {};
+    Get().ResetExternalPreview();
     Get().ResetExternalFilterOwners();
     Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
     OwnedRuntime::TryCollect();
@@ -2180,7 +2188,7 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
             depthRead = Depth::Prepare(depthInput, nativeDevice.Get(), sdkDevice, target->depth, runtime, depthSemantics.transform);
         if (depthRead && !transaction->lease.KeepAlive(depthRead)) depthRead.reset();
         const bool depthBound = PrivateGraphics::Invoke([&] {
-            if (depthRead && depthRead->Bind(runtime)) return true;
+            if (depthRead && depthRead->Bind(runtime, endpoint.stage == Stage::BeforeSr && requirements.mxaoDepthInput)) return true;
             if (!requirements.depth) Depth::Clear(runtime);
             return false;
         });

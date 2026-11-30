@@ -161,7 +161,7 @@ public:
     Prepared& operator=(const Prepared&) = delete;
     // The core may drain its queue to update descriptors. Bind before the
     // caller joins the producer or records any access to its resources.
-    bool Bind(reshade::api::effect_runtime*);
+    bool Bind(reshade::api::effect_runtime*, bool requireMxaoInput = false);
     bool Record(reshade::api::effect_runtime*, reshade::api::command_list*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, bool flipDepth = false);
     void End(reshade::api::effect_runtime*, reshade::api::command_list*, ID3D12GraphicsCommandList*);
     bool Complete(ID3D12Fence*, uint64_t) noexcept;

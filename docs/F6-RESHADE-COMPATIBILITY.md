@@ -129,4 +129,9 @@ LAUNCHPAD 也能估计图像光流。`OPTICAL_FLOW_Q=0` 表示 Low，并非关�
 
 当前磁盘 preset 已另外保存为 `preset-current-Mod-OFF.ini` 与 `preset-current.json`，选中 Launchpad、MXAO，SHA256 为 `4F78042CD69EF64835A6BC1B23B396DE50E32CAF99B3F04CD5090FE3E826EE3D`。这是读取时的磁盘快照，两局的会话归档没有保存 preset 正文，不能据此证明整局的技术选择。
 
+## 2026-11-30 绝区零与崩铁 BeforeSR
+
+- 绝区零 PID 58508：首 100 条外部 BeforeSR 状态交替出现 50 次 MXAO 仅预览和 50 次上批未完成。旧逻辑把正常的 GPU 等待当成重新预热。新逻辑只累计真正执行且已退休的同配置探测；第七次后，下一个就绪源帧才允许写回。忙帧仍不写，不复制上帧，也不在 CPU 上等。WARP 像素回读覆盖丢弃未执行的命令列表、交替忙帧及后续写回；不能据此宣称登录或大世界已经实机验收。
+- 崩铁 PID 2200：日志中的 `depth_bound=true` 和 `depth_transform=2` 表示绑定和 Y 翻转，不是最终 MXAO 深度正确的像素证据。桥接输入现在核对本次 NGX 的 DX11 原始深度与 SR 的 DX12 深度；BeforeSR 的 Marty MXAO 单独核对 `DepthInputTex`，不能由其他滤镜的绑定代替。定向夹具以 1280×800 输入读取真实 MXAO 的 `ZSrc`，WARP 与 RTX 4060 上四个方向组合分别逐像素符合预期。源深度本来倒置且着色器按倒置编译时，额外打开 `HoYoShade.DepthFlipY` 会镜像；新局可固定镜头只切换「上下翻转滤镜深度」，观察角色轮廓与地面遮蔽是否对齐。不自动改用户预设或全局宏。
+
 两局均有一次 shader observation Hook 拒绝，日志 `32` 为十六进制 `ERROR_NOT_SUPPORTED`；ReShade 局另有一次 bridge recording 清退 `E_INVALIDARG`。这些是旧候选证据；本轮重整了 Hook / loader 入口，尚无新局证明它们不再出现。真实 GPU 完成与 Reset 条件继续保留。

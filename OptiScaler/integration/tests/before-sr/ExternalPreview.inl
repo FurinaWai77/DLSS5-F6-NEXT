@@ -65,7 +65,7 @@ void CheckExternalPreview(Host &host, bool zenless)
     CheckIndirectSignatures(host, zenless);
     using HoYoShade::Reason;
     namespace State = HoYoShade::ExternalState;
-    enum class Interrupt { None, Pending, Binding };
+    enum class Interrupt { None, Pending, Binding, Abandon };
     ComPtr<ID3D12CommandAllocator> pendingAllocator;
     ComPtr<ID3D12GraphicsCommandList> pendingList;
     ComPtr<ID3D12Fence> pendingGate;
@@ -96,6 +96,13 @@ void CheckExternalPreview(Host &host, bool zenless)
         }
         const bool wroteBack = HoYoShade::RecordExternalBeforeSr(host.list.Get(), input);
         const auto status = HoYoShade::ReadStatus().latest;
+        if (interrupt == Interrupt::Abandon)
+        {
+            Hr(host.list->Close());
+            host.Begin();
+            Hr(host.list->Close());
+            return std::tuple{wroteBack, status};
+        }
         if (interrupt == Interrupt::Binding)
             host.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
         if (!knownColor)
@@ -131,6 +138,10 @@ void CheckExternalPreview(Host &host, bool zenless)
         }
         else
             host.Submit();
+        return std::tuple{wroteBack, status};
+    };
+    const auto readStep = [&](bool knownColor, Interrupt interrupt = Interrupt::None, uint64_t stream = 19) {
+        const auto [wroteBack, status] = step(knownColor, interrupt, stream);
         return std::tuple{wroteBack, status, host.ReadPixels()};
     };
     const auto checkProbe = [&](const auto &result) {
@@ -143,9 +154,19 @@ void CheckExternalPreview(Host &host, bool zenless)
     if (zenless)
     {
         const auto pendingDeadline = GetTickCount64() + 15000;
-        while (alternating < 10 && GetTickCount64() < pendingDeadline)
+        unsigned abandoned = 0;
+        while (abandoned < 8 && GetTickCount64() < pendingDeadline)
         {
-            const auto result = step(true, Interrupt::Pending);
+            const auto [wroteBack, status] = step(true, Interrupt::Abandon);
+            Check(!wroteBack, "an unsubmitted preview recording cannot earn writeback");
+            if (status.reason == Reason::ExternalPreviewProbe)
+                ++abandoned;
+            Sleep(5);
+        }
+        Check(abandoned == 8, "eight scratch recordings discarded before Execute");
+        while (alternating < 7 && GetTickCount64() < pendingDeadline)
+        {
+            const auto result = readStep(true, Interrupt::Pending);
             const auto &[wroteBack, status, red] = result;
             if (wroteBack || status.reason == Reason::ExternalPreviewProbe)
             {
@@ -156,15 +177,15 @@ void CheckExternalPreview(Host &host, bool zenless)
                 Check(red == host.red, "unready effects do not write back");
             Sleep(5);
         }
-        Check(alternating == 10, "ten successful preview recordings interleaved with ten real pending attempts");
+        Check(alternating == 7, "seven executed scratch probes interleaved with real pending attempts");
     }
-    unsigned probes = 0, writes = 0;
+    unsigned probes = alternating, writes = 0;
     bool sawRetiredTiming = false;
     auto previousReason = Reason::Count;
     const auto deadline = GetTickCount64() + 15000;
     while (writes < 3 && GetTickCount64() < deadline)
     {
-        const auto [wroteBack, status, red] = step(true);
+        const auto [wroteBack, status, red] = readStep(true);
         if (status.reason != previousReason)
         {
             std::printf("preview state=%s depth=%d techniques=%llu red=%u\n", HoYoShade::Text(status.reason),
@@ -180,7 +201,7 @@ void CheckExternalPreview(Host &host, bool zenless)
         else if (wroteBack)
         {
             Check(probes == (zenless ? 7u : 0u) && red == 191 && status.techniques == 1,
-                  "writeback starts on the eighth actual Zenless recording, or the first elsewhere");
+                  "writeback starts after seven retired Zenless probes, even with alternating pending, or immediately elsewhere");
             const auto timing = HoYoShade::Diagnostics::ReadFilterTiming();
             Check(timing.attempt == HoYoShade::Diagnostics::FilterAttempt::EffectsSubmitted,
                   "actual queue submission identifies external effects to the HUD");
@@ -201,20 +222,28 @@ void CheckExternalPreview(Host &host, bool zenless)
     }
     Check(writes == 3, "preview does not stay suppressed after successful recordings");
     Check(sawRetiredTiming, "successive external writebacks publish recent GPU timing");
-    const auto [wroteInvalid, invalid, invalidRed] = step(false);
+    if (zenless)
+    {
+        const auto [wrotePending, pendingStatus, pendingRed] = readStep(true, Interrupt::Pending);
+        const auto [wroteNext, nextStatus, nextRed] = readStep(true);
+        Check(wrotePending && pendingStatus.techniques == 1 && pendingRed == 191 &&
+              wroteNext && nextStatus.techniques == 1 && nextRed == 191,
+              "a later pending attempt neither rewrites the blocked frame nor restarts the preview warmup");
+    }
+    const auto [wroteInvalid, invalid, invalidRed] = readStep(false);
     Check(!wroteInvalid && invalid.reason == Reason::StateUnknown && !invalid.techniques && invalidRed == host.red,
           "ordinary missing color evidence never records or writes back");
     Check(!HoYoShade::Diagnostics::ReadFilterTiming().sample, "skipped external frame does not draw the prior sample");
-    const auto [resumed, resumedStatus, resumedRed] = step(true);
+    const auto [resumed, resumedStatus, resumedRed] = readStep(true);
     Check(resumed && resumedStatus.techniques == 1 && resumedRed == 191, "ordinary invalid input does not reset preview");
     if (zenless)
     {
-        const auto [blockedWrite, blocked, blockedRed] = step(true, Interrupt::Binding);
+        const auto [blockedWrite, blocked, blockedRed] = readStep(true, Interrupt::Binding);
         Check(!blockedWrite && blocked.reason == Reason::ExternalBindingsUnknown && !blocked.techniques &&
                   blockedRed == host.red, "a real unrestorable binding interrupts the preview streak");
         for (unsigned afterBlocked = 0; afterBlocked < 7; ++afterBlocked)
-            checkProbe(step(true));
-        const auto [bindingRecovery, bindingStatus, bindingRed] = step(true);
+            checkProbe(readStep(true));
+        const auto [bindingRecovery, bindingStatus, bindingRed] = readStep(true);
         Check(bindingRecovery && bindingStatus.techniques == 1 && bindingRed == 191,
               "writeback recovers after eight consecutive recordings following a blocked binding");
     }
@@ -226,14 +255,14 @@ void CheckExternalPreview(Host &host, bool zenless)
     const auto toggleDeadline = GetTickCount64() + 5000;
     while (!mixedWrite && GetTickCount64() < toggleDeadline)
     {
-        const auto [wroteBack, status, red] = step(true);
+        const auto [wroteBack, status, red] = readStep(true);
         Check(status.reason != Reason::ExternalPreviewProbe, "ordinary effects are not delayed by the preview policy");
         if (wroteBack) mixedWrite = red == 64;
         Sleep(5);
     }
     Check(mixedWrite, "normal writeback resumes with the debug switch off");
     Sleep(static_cast<DWORD>(HoYoShade::Diagnostics::FilterSampleIntervalMs));
-    const auto [lastWrite, lastStatus, lastRed] = step(true);
+    const auto [lastWrite, lastStatus, lastRed] = readStep(true);
     Check(lastWrite && lastStatus.techniques == 1 && lastRed == 64, "record a final measured frame before disable");
     HoYoShade::Testing::EnableHost(false);
     Check(!HoYoShade::Diagnostics::ReadFilterTiming().sample, "disable does not publish the pending executable sample");
@@ -242,7 +271,7 @@ void CheckExternalPreview(Host &host, bool zenless)
     unsigned replacementWrites = 0;
     const auto replacementDeadline = GetTickCount64() + 5000;
     while (replacementWrites < 2 && GetTickCount64() < replacementDeadline) {
-        const auto [wroteBack, status, red] = step(true, Interrupt::None, 20);
+        const auto [wroteBack, status, red] = readStep(true, Interrupt::None, 20);
         if (wroteBack) {
             const auto view = HoYoShade::Diagnostics::ReadFilterTiming();
             Check(!replacementWrites ? !view.sample : view.sample && view.sample->source.stream == status.stream &&

@@ -204,13 +204,12 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         unsigned blockingBindingSlot = 0;
         const auto blocked = ExternalState::Blocked(list, &blockingBindingSlot);
         if (blocked)
-            state.externalPreviewCadence.Reset();
+            state.ResetExternalPreview();
         const auto noteBackpressure = [&](OwnedRuntime::Status result) {
             if (result == OwnedRuntime::Status::Busy || result == OwnedRuntime::Status::GpuPending)
-            {
-                state.externalPreviewCadence.Reset();
                 status.reason = Reason::EffectBatchPending;
-            }
+            else
+                state.ResetExternalPreview();
         };
         OwnedRuntime::Lease lease;
         OwnedRuntime::TryCollect();
@@ -243,7 +242,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         const auto edit = state.editor.OnRender(runtime, state.api, gen);
         if (edit != Editor::RenderChange::None)
         {
-            state.externalPreviewCadence.Reset();
+            state.ResetExternalPreview();
             Selection::InvalidateNatural(selection, false);
         }
         if (edit == Editor::RenderChange::Reloading)
@@ -252,7 +251,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         if (selection.capture.reason == Selection::CaptureReason::GlobalDisabled ||
             selection.capture.reason == Selection::CaptureReason::NoEnabledTechniques)
         {
-            state.externalPreviewCadence.Reset();
+            state.ResetExternalPreview();
             status.reason = Reason::EffectsInactive;
             return false;
         }
@@ -380,9 +379,14 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         const PreviewCadence::Key previewKey{f.stream, gen, state.appliedSettings.load(std::memory_order_acquire),
                                              preview ? OwnedDepthReloadSerial(runtime) : 0};
         if (preview)
+        {
+            const auto prior = std::move(state.externalPreviewProbe);
+            if (prior && state.externalProbeKey == previewKey && prior->Complete() && prior->Executed())
+                state.externalPreviewCadence.Recorded(previewKey);
             effects.previewProbe = state.externalPreviewCadence.ProbeOnly(previewKey);
+        }
         else
-            state.externalPreviewCadence.Reset();
+            state.ResetExternalPreview();
         std::optional<Diagnostics::FilterProbe> probe;
         if (!warmup && !effects.previewProbe) {
             state.filterTiming.BindRuntime({Key(runtime), gen, 0, Selection::Watch(runtime).Read().revision});
@@ -421,10 +425,13 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             state.externalWarmupUse = call.use;
             state.externalWarmup = key;
         }
-        if (recorded && preview)
-            state.externalPreviewCadence.Recorded(previewKey);
+        if (recorded && effects.previewProbe)
+        {
+            state.externalProbeKey = previewKey;
+            state.externalPreviewProbe = call.use;
+        }
         else if (preview && !call.use)
-            state.externalPreviewCadence.Reset();
+            state.ResetExternalPreview();
         const bool applied = recorded && !effects.previewProbe;
         status.reason = warmup ? Reason::EffectInputsPending
                         : !recorded ? Reason::SelectionPending

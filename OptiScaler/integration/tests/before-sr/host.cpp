@@ -9,12 +9,14 @@
 #include <d3dcompiler.h>
 #include <integration/HoYoShadeNaturalAssociation.h>
 #include <integration/HoYoShadeApi.h>
+#include <integration/HoYoShadeBridgeDepth.h>
 #include <integration/HoYoShadeDepth.h>
 #include <integration/HoYoShadeEditor.h>
 #include <integration/HoYoShadeOwnedRuntime.h>
 #include <d3d11_4.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_6.h>
+#include <DirectXPackedVector.h>
 #include <wrl/client.h>
 #include <filesystem>
 #include <fstream>
@@ -28,7 +30,11 @@
 using Microsoft::WRL::ComPtr;
 namespace api = reshade::api;
 unsigned checks = 0;
+#ifdef F6_TEST_MXAO_GATHER
+constexpr unsigned Width = 1280, Height = 800;
+#else
 constexpr unsigned Width = 192, Height = 128;
+#endif
 class ListAlias final : public ID3D12CommandList
 {
     ComPtr<ID3D12GraphicsCommandList> native;
@@ -93,9 +99,9 @@ struct Host {
     ComPtr<ID3D12InfoQueue> info;
     ComPtr<ID3D12Device> device; ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator; ComPtr<ID3D12GraphicsCommandList> list;
-    ComPtr<ID3D12Resource> color, upload, readback, depth[2], depthUpload, observedNormals;
+    ComPtr<ID3D12Resource> color, upload, readback, depth[2], depthUpload, observedNormals, observedMxaoDepth;
     bool useDepth = false, typelessInput = false, partialInput = false, reversedInput = false;
-    bool directDepthProbe = false, shareDepthRead = false, inputDepthFlipped = false;
+    bool directDepthProbe = false, shareDepthRead = false, inputDepthFlipped = false, bottomUpUpload = false;
     unsigned char alpha = 255, red = 32;
     bool ownedFormatsTyped = true;
     unsigned ownedFormatObservations = 0;
@@ -204,7 +210,8 @@ struct Host {
         if (useDepth) {
             unsigned char* depthBytes = nullptr; Hr(depthUpload->Map(0, nullptr, reinterpret_cast<void**>(&depthBytes)));
             for (unsigned y = 0; y < Height; ++y) for (unsigned x = 0; x < Width; ++x) {
-                const float value = directDepthProbe ? DirectDepthValue(x, y, pattern) / 255.0f :
+                const auto sourceY = bottomUpUpload ? Height - 1 - y : y;
+                const float value = directDepthProbe ? DirectDepthValue(x, sourceY, pattern) / 255.0f :
                     (((x < Width/3) != (y < Height/2)) != bool(pattern & 1) ? 0.25f : 0.75f);
                 std::memcpy(depthBytes + y*footprint.Footprint.RowPitch + x*4, &value, 4);
             }
@@ -261,6 +268,14 @@ struct Host {
         runtime->enumerate_texture_variables(nullptr, [&](auto* r, auto variable) {
             char name[256]{}; r->get_texture_variable_name(variable,name);
             const std::string_view key(name);
+            if (key.ends_with("ZSrc")) {
+                char effect[256]{}; r->get_texture_variable_effect_name(variable,effect);
+                if (std::string_view(effect) == "MartysMods_MXAO.fx") {
+                    api::resource_view srv{}, srgb{}; r->get_texture_binding(variable,&srv,&srgb);
+                    const auto resource = r->get_device()->get_resource_from_view(srv);
+                    observedMxaoDepth = reinterpret_cast<ID3D12Resource*>(resource.handle);
+                }
+            }
             if (!key.ends_with("NormalsTexV4") || key.ends_with("GeoNormalsTexV4")) return;
             api::resource_view srv{}, srgb{}; r->get_texture_binding(variable,&srv,&srgb);
             const auto resource = r->get_device()->get_resource_from_view(srv);
@@ -298,6 +313,41 @@ struct Host {
     void CheckMxaoPixels() {
         QueueRead(true);
         Check(MxaoDarkenedPixels(red)>0,"actual MXAO darkens SR input pixels with supplied depth");
+    }
+    unsigned MxaoDepthMismatches(bool mirrored) {
+        Check(observedMxaoDepth != nullptr, "compiled MXAO ZSrc reflected");
+        const auto desc = observedMxaoDepth->GetDesc();
+        Check(desc.Format == DXGI_FORMAT_R16_FLOAT && desc.Width == Width && desc.Height == Height,
+            "MXAO depth uses current render extent");
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT depthFootprint{};
+        device->GetCopyableFootprints(&desc, 0, 1, 0, &depthFootprint, nullptr, nullptr, nullptr);
+        Begin();
+        D3D12_RESOURCE_BARRIER barrier{}; barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {observedMxaoDepth.Get(), 0, HoYoShade::Depth::ShaderRead, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1, &barrier);
+        D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+        src.pResource = observedMxaoDepth.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = readback.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint = depthFootprint;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        list->ResourceBarrier(1, &barrier); Submit();
+        unsigned char* mapped = nullptr; Hr(readback->Map(0, nullptr, reinterpret_cast<void**>(&mapped)));
+        unsigned mismatches = 0;
+        constexpr unsigned tiles = 4;
+        for (unsigned y = 0; y < Height; ++y) for (unsigned x = 0; x < Width; ++x) {
+            const unsigned tiledX = x % tiles * (Width / tiles) + x / tiles;
+            const unsigned tiledY = y % tiles * (Height / tiles) + y / tiles;
+            uint16_t bits = 0;
+            std::memcpy(&bits, mapped + tiledY * depthFootprint.Footprint.RowPitch + 2 * tiledX, sizeof(bits));
+            const auto sceneY = mirrored ? Height - 1 - y : y;
+            const float effective = 1.0f - DirectDepthValue(x, sceneY, pattern) / 255.0f;
+            const float expected = 1.0f + 1000.0f * effective / (1000.0f - 999.0f * effective);
+            const float actual = DirectX::PackedVector::XMConvertHalfToFloat(bits);
+            if (!(std::abs(actual - expected) < 0.02f) && ++mismatches == 1)
+                std::printf("MXAO ZSrc first mismatch at %u,%u expected=%f actual=%f\n", x, y, expected, actual);
+        }
+        readback->Unmap(0, nullptr);
+        return mismatches;
     }
     void CheckDepthPixels(bool reversed = false, bool flipped = false) {
         Begin(); D3D12_TEXTURE_COPY_LOCATION src{}, dst{}; src.pResource = color.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -427,6 +477,73 @@ void RuntimeDestroy(api::effect_runtime*) { --liveRuntimes; ++destroys; }
 void RuntimeReload(api::effect_runtime* r) { if (r == managedRuntime) ++managedReloads; }
 Host* observedHost = nullptr;
 void Finished(api::effect_runtime* runtime,api::command_list*,api::resource_view rtv,api::resource_view) { if(observedHost) observedHost->ObserveTextures(runtime,rtv); }
+
+void CheckMxaoDepth(Host& host) {
+    using HoYoShade::Depth::Transform;
+    host.directDepthProbe = host.reversedInput = host.shareDepthRead = true;
+    D3D11_TEXTURE2D_DESC sourceDesc{};
+    sourceDesc.Width = Width; sourceDesc.Height = Height; sourceDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    sourceDesc.MipLevels = sourceDesc.ArraySize = sourceDesc.SampleDesc.Count = 1;
+    ComPtr<ID3D11Texture2D> ngxDepth, differentNgxDepth;
+    Hr(host.device11->CreateTexture2D(&sourceDesc, nullptr, &ngxDepth));
+    Hr(host.device11->CreateTexture2D(&sourceDesc, nullptr, &differentNgxDepth));
+    auto bridge = std::make_shared<interop::SharedInputRead>(+[]() noexcept {});
+    bridge->sourceDepth11 = ngxDepth; bridge->depth = host.depth[0];
+    bridge->queue = host.queue; bridge->ready = host.done;
+    bridge->readyValue = bridge->stream = bridge->generation = bridge->frame = bridge->cacheFrame = 1;
+    const auto admit = [&](ID3D11Resource* original, ID3D12Resource* translated) {
+        return HoYoShade::Depth::FromBridge(bridge, original, translated, Width, Height, true, true);
+    };
+    Check(admit(ngxDepth.Get(), host.depth[0].Get()).resource == host.depth[0].Get(), "exact current NGX bridge depth admitted");
+    Check(!admit(differentNgxDepth.Get(), host.depth[0].Get()).resource, "same-sized unrelated original NGX depth rejected");
+    Check(!admit(ngxDepth.Get(), host.depth[1].Get()).resource, "same-sized unrelated translated NGX depth rejected");
+    uint64_t frame = 0;
+    const auto settle = [&](bool compiledFlip, bool mirrored, unsigned priorReloads = 0) {
+        const auto deadline = GetTickCount64() + 60000;
+        while (GetTickCount64() < deadline) {
+            host.observedMxaoDepth.Reset();
+            host.Upload();
+            const auto result = host.Filter(++frame);
+            Check(!result.Uncertain(), "MXAO depth runs on the owned queue");
+            if (result.EffectsExecuted() && managedReloads > priorReloads) {
+                Check(result.techniques == 1 && result.depthAvailable, "actual MXAO samples current depth");
+                const bool filterFlip = HoYoShade::Testing::filterDepthFlipY;
+                const bool transform = (host.inputDepthFlipped != filterFlip) != compiledFlip;
+                Check(result.depthTransform == (transform ? Transform::FlipY : Transform::None) &&
+                    result.depthSamplesSource == transform, "MXAO uses the expected direct or copied depth direction");
+                const unsigned mismatches = host.MxaoDepthMismatches(mirrored);
+                std::printf("MXAO ZSrc pattern=%u source_y=%d filter_y=%d shader_y=%d mirrored=%d mismatches=%u of %u\n",
+                    host.pattern, host.inputDepthFlipped, filterFlip, compiledFlip, mirrored, mismatches, Width * Height);
+                Check(mismatches == 0, "actual MXAO depth pixels match the expected scene orientation");
+                return;
+            }
+            Sleep(10);
+        }
+        throw std::runtime_error("MXAO did not compile and execute");
+    };
+    settle(true, false);
+    host.bottomUpUpload = host.inputDepthFlipped = true;
+    host.pattern = 1;
+    HoYoShade::Testing::filterDepthFlipY = true;
+    settle(true, true);
+    HoYoShade::Testing::filterDepthFlipY = false;
+    settle(true, false);
+    const auto priorReload = managedReloads;
+    managedRuntime->set_preprocessor_definition_for_effect("MartysMods_MXAO.fx", "RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN", "0");
+    managedRuntime->reload_effect_next_frame("MartysMods_MXAO.fx");
+    host.pattern = 0;
+    settle(false, false, priorReload);
+    if (host.info) for (UINT64 index = 0; index < host.info->GetNumStoredMessages(); ++index) {
+        SIZE_T size = 0; Hr(host.info->GetMessage(index, nullptr, &size));
+        std::vector<unsigned char> storage(size);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+        Hr(host.info->GetMessage(index, message, &size));
+        if (message->Severity <= D3D12_MESSAGE_SEVERITY_WARNING) std::fprintf(stderr, "D3D12 %s\n", message->pDescription);
+        Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, "MXAO depth D3D12 validation");
+    }
+    HoYoShade::RetirePhysicalOutput(1);
+    std::printf("PASS real MXAO ZSrc provenance: %u checks\n", checks);
+}
 
 void CheckDirectDepth(Host& host) {
     using HoYoShade::Depth::Transform;
@@ -865,6 +982,7 @@ int main(int argc, char** argv) {
         const bool externalPreview = external && std::string_view(argv[2]) == "single-external-preview";
         const bool singleDepth = single && std::string_view(argv[2]) == "single-depth";
         const bool directDepth = single && std::string_view(argv[2]) == "single-direct-depth";
+        const bool mxaoDepth = single && std::string_view(argv[2]) == "single-mxao-depth";
         const bool unassistedMxao = single && std::string_view(argv[2]) == "single-mxao-unassisted";
         const bool singleMxao = unassistedMxao || (single && std::string_view(argv[2]) == "single-mxao");
         const bool backlog = single && std::string_view(argv[2]) == "single-backlog";
@@ -877,7 +995,7 @@ int main(int argc, char** argv) {
         const bool partialInput = argc == 4 && std::string_view(argv[3]) == "typeless-partial";
         const bool reversedInput = argc == 4 && std::string_view(argv[3]) == "typeless-reversed";
         const bool typelessInput = reversedInput || partialInput || (argc == 4 && std::string_view(argv[3]) == "typeless");
-        const bool hardware = directDepth && argc == 4 && std::string_view(argv[3]) == "hardware";
+        const bool hardware = (directDepth || mxaoDepth) && argc == 4 && std::string_view(argv[3]) == "hardware";
         const auto root = std::filesystem::absolute(argv[1]);
         SetEnvironmentVariableW(L"RESHADE_DISABLE_GRAPHICS_HOOK", L"1");
         SetEnvironmentVariableW(L"RESHADE_DISABLE_LOADING_CHECK", L"1");
@@ -896,7 +1014,7 @@ int main(int argc, char** argv) {
             subscribe(reshade::addon_event::reshade_reloaded_effects, reinterpret_cast<void*>(RuntimeReload));
         }
         Host host(core, root / (single ? "ReShade.ini" : "natural.ini"),
-            external || depthMode || launchpadMode || singleDepth || directDepth || singleMxao || editor, typelessInput, !single, hardware);
+            external || depthMode || launchpadMode || singleDepth || directDepth || singleMxao || mxaoDepth || editor, typelessInput, !single, hardware);
         if (directDepth) { CheckDirectDepth(host); return 0; }
         if (externalPreview) {
             CheckExternalPreview(host, HoYoShade::ExternalIdentity::IsZenlessProcess());
@@ -1153,6 +1271,7 @@ int main(int argc, char** argv) {
         observedHost=&host;
         auto registerEvent=Export<HoYoShade::CoreApi::RegisterEvent>(core,"ReShadeRegisterEvent");
         registerEvent(reshade::addon_event::reshade_finish_effects,reinterpret_cast<void*>(Finished));
+        if (mxaoDepth) { CheckMxaoDepth(host); return 0; }
         if (cacheMode) registerEvent(reshade::addon_event::reshade_reorder_techniques,reinterpret_cast<void*>(ChangeOrder));
         if (editor) { CheckEditor(host, root, reopenEditor); return 0; }
         if (single) {

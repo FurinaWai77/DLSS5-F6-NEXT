@@ -3,7 +3,7 @@
 param(
     [string]$CorePath = 'D:/APPS/test/TEST/HoYoShadeHub_Portable_1.4.5.0_x64_Full/HoYoShade/ReShade64.dll',
     [string]$OutputDirectory = 'build/genshin-reshade-20261114/real-core-test',
-    [ValidateSet('color','depth','launchpad','single-external-depth','single-external-mxao','single-external-preview','single-color','single-depth','single-direct-depth','single-mxao','single-mxao-unassisted','single-editor','single-selection','single-backlog','selection-cache','nr-color','nr-depth','nr-launchpad','nr-uncertain')][string]$Mode = 'color',
+    [ValidateSet('color','depth','launchpad','single-external-depth','single-external-mxao','single-external-preview','single-color','single-depth','single-direct-depth','single-mxao','single-mxao-unassisted','single-mxao-depth','single-editor','single-selection','single-backlog','selection-cache','nr-color','nr-depth','nr-launchpad','nr-uncertain')][string]$Mode = 'color',
     [switch]$TypelessInput,
     [switch]$ReversedDepth,
     [switch]$Hardware,
@@ -15,8 +15,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($TypelessInput -and $Mode.StartsWith('nr-')) { throw 'Typeless input contract is BeforeSR only' }
-if ($Hardware -and ($Mode -ne 'single-direct-depth' -or $TypelessInput -or $ReversedDepth)) {
-    throw 'Hardware is supported only by the fixed-input single-direct-depth probe'
+if ($Hardware -and ($Mode -notin @('single-direct-depth','single-mxao-depth') -or $TypelessInput -or $ReversedDepth)) {
+    throw 'Hardware is supported only by the fixed-input depth probes'
 }
 if ([bool]$EditorConfig -ne [bool]$EditorPreset -or ($EditorConfig -and $Mode -ne 'single-editor')) {
     throw 'Pass both EditorConfig and EditorPreset for a single-editor profile replay'
@@ -47,7 +47,7 @@ if ($Mode -eq 'single-external-preview') {
 }
 $effects = $output
 $textures = $output
-if ($Mode -in @('launchpad','nr-launchpad','single-mxao','single-mxao-unassisted','single-editor','single-external-mxao')) {
+if ($Mode -in @('launchpad','nr-launchpad','single-mxao','single-mxao-unassisted','single-mxao-depth','single-editor','single-external-mxao')) {
     $shaderRoot = Join-Path $AssetRoot 'reshade-shaders/Shaders/iMMERSE'
     $effects = Join-Path $output 'shaders'
     $null = [IO.Directory]::CreateDirectory($effects)
@@ -57,7 +57,7 @@ if ($Mode -in @('launchpad','nr-launchpad','single-mxao','single-mxao-unassisted
     Copy-Item -LiteralPath (Join-Path $shaderRoot 'MartysMods') -Destination $effects -Recurse -Force
     $textures = Join-Path $AssetRoot 'reshade-shaders/Textures/**'
     $preset = "Techniques=MartysMods_Launchpad@MartysMods_LAUNCHPAD.fx,MartysMods_MXAO@MartysMods_MXAO.fx`nTechniqueSorting=MartysMods_Launchpad@MartysMods_LAUNCHPAD.fx,MartysMods_MXAO@MartysMods_MXAO.fx`nPreprocessorDefinitions=MXAO_USE_LAUNCHPAD_NORMALS=1`n[MartysMods_LAUNCHPAD.fx]`nNORMALS_MODE=1`nHOYO_NORMAL_RADIUS=1.19`n[MartysMods_MXAO.fx]`nHOYO_NORMAL_BLEND=1`n"
-    if ($Mode -eq 'single-mxao-unassisted') {
+    if ($Mode -in @('single-mxao-unassisted','single-mxao-depth')) {
         $preset = "Techniques=MartysMods_MXAO@MartysMods_MXAO.fx`nTechniqueSorting=MartysMods_MXAO@MartysMods_MXAO.fx`nPreprocessorDefinitions=MXAO_USE_LAUNCHPAD_NORMALS=0`n"
     }
 }
@@ -77,8 +77,9 @@ SkipLoadingDisabledEffects=0
 TutorialProgress=4
 "@
 if ($Mode.StartsWith('single-')) {
-    $reverse = if ($ReversedDepth -or $Mode -eq 'single-direct-depth') { 1 } else { 0 }
-    $defines = "RESHADE_DEPTH_INPUT_IS_REVERSED=$reverse,RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN=0"
+    $reverse = if ($ReversedDepth -or $Mode -in @('single-direct-depth','single-mxao-depth')) { 1 } else { 0 }
+    $flip = if ($Mode -eq 'single-mxao-depth') { 1 } else { 0 }
+    $defines = "RESHADE_DEPTH_INPUT_IS_REVERSED=$reverse,RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN=$flip"
     if ($Mode -eq 'single-color') { $defines += ',F6_EXPECT_UNTAGGED_WORK_TARGET=1' }
     $config = $config.Replace('[GENERAL]', "[GENERAL]`nPreprocessorDefinitions=$defines")
     if ($EditorConfig) {
@@ -106,11 +107,12 @@ if ($Mode.StartsWith('nr-')) {
 }
 $sources = @($hostSource, '../../HoYoShade.cpp', '../../HoYoShadeExternalState.cpp', '../../HoYoShadeOwnedRuntime.cpp', '../../HoYoShadeDepth.cpp', '../../HoYoShadeDepthSemantics.cpp') | ForEach-Object { '"' + [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $_)) + '"' }
 $include = @($PSScriptRoot, $output, "$root/OptiScaler", "$root/external/nvngx_dlss_sdk", "$root/OptiScaler/include", "$root/external/streamline/include", "$root/external/simpleini") | ForEach-Object { '/I"' + $_ + '"' }
+$fixtureDefines = if ($Mode -eq 'single-mxao-depth') { '/DF6_TEST_MXAO_GATHER' } else { '' }
 $batch = @"
 @echo off
 call "D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
 if errorlevel 1 exit /b %errorlevel%
-cl /nologo /utf-8 /std:c++20 /EHsc /MD /Od /MP4 /DNOMINMAX /DHOYOSHADE_STAGE_TEST /DHOYOSHADE_TEST_OWNED_STAGE /DHOYOSHADE_OWNED_RUNTIME_STANDALONE /DHOYOSHADE_OWNED_RUNTIME_TEST $($include -join ' ') $($sources -join ' ') /Fe:"$output/host.exe" /Fo:"$output/" /link "${root}/OptiScaler/library/detours/detours.lib" d3d11.lib d3d12.lib d3dcompiler.lib dxgi.lib bcrypt.lib user32.lib advapi32.lib
+cl /nologo /utf-8 /std:c++20 /EHsc /MD /Od /MP4 /DNOMINMAX /DHOYOSHADE_STAGE_TEST /DHOYOSHADE_TEST_OWNED_STAGE /DHOYOSHADE_OWNED_RUNTIME_STANDALONE /DHOYOSHADE_OWNED_RUNTIME_TEST $fixtureDefines $($include -join ' ') $($sources -join ' ') /Fe:"$output/host.exe" /Fo:"$output/" /link "${root}/OptiScaler/library/detours/detours.lib" d3d11.lib d3d12.lib d3dcompiler.lib dxgi.lib bcrypt.lib user32.lib advapi32.lib
 exit /b %errorlevel%
 "@
 [IO.File]::WriteAllText((Join-Path $output 'compile.cmd'), $batch.Replace("`r`n", "`n").Replace("`n", "`r`n"))

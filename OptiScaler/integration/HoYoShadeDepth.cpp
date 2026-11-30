@@ -271,13 +271,21 @@ void Prepared::Transition(ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES
     barrier.Transition.StateAfter = restore ? input_.entryState : readState;
     list->ResourceBarrier(1, &barrier);
 }
-bool Prepared::Bind(reshade::api::effect_runtime* runtime)
+bool Prepared::Bind(reshade::api::effect_runtime* runtime, bool requireMxaoInput)
 {
     const auto view = transform_ == Transform::None ? cache_->srv : cache_->transformedSrv;
     if (!runtime || runtime->get_device() != device_ || cache_->quarantined || !view.handle) return false;
     ResetReadiness(runtime);
     bool reflectedCatalog = false;
     const auto reflected = [&] {
+        if (requireMxaoInput) {
+            const auto input = runtime->find_texture_variable("MartysMods_MXAO.fx", "DepthInputTex");
+            if (!input.handle) return false;
+            reflectedCatalog = true;
+            reshade::api::resource_view linear{}, srgb{};
+            runtime->get_texture_binding(input, &linear, &srgb);
+            return linear.handle == view.handle && srgb.handle == view.handle;
+        }
         bool bound = false;
         runtime->enumerate_texture_variables(nullptr, [&](auto* r, auto variable) {
             reflectedCatalog = true;

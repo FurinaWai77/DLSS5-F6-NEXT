@@ -19,11 +19,13 @@ public:
     }
     void Quarantine() noexcept override { if (input) input->Quarantine(); }
 };
-inline Input FromBridge(const interop::SharedInputReadRef& input, uint32_t width, uint32_t height,
+inline Input FromBridge(const interop::SharedInputReadRef& input, ID3D11Resource* ngxDepth, ID3D12Resource* srDepth,
+                        uint32_t width, uint32_t height,
                         bool reversed, bool yFlipped = false) noexcept
 {
     try {
-        if (!input || !input->Current() || !input->depth) return {};
+        if (!input || !ngxDepth || !srDepth || !input->Current() ||
+            input->sourceDepth11.Get() != ngxDepth || input->depth.Get() != srDepth) return {};
         const auto desc = input->depth->GetDesc();
         // Shared simultaneous-access input decays to COMMON after the completed
         // DX11 upload batch. No state inference for an arbitrary game texture.

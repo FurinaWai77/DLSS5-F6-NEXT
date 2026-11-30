@@ -1156,6 +1156,18 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             const auto producerColor = HoYoShade::BindBeforeSrInput(endpoint, beforeSr, producerBinding,
                 HoYoShade::ManagedBeforeSrUnknownTransfer());
             const bool producerMatches = HoYoShade::MatchesBeforeSrInput(beforeSr, producerBinding);
+            const bool ngxInput = producerMatches && beforeSr->origin == interop::SrInputOrigin::Ngx;
+            const bool declaredDepth = producerMatches && !ngxInput;
+            const bool legacyDepth = (!beforeSr || !beforeSr->HasDeclaration()) &&
+                !endpoint.colorX && !endpoint.colorY && !depthX && !depthY;
+            if (declaredDepth || ((ngxInput || legacyDepth) && beforeSrFlagsKnown))
+            {
+                const bool reversed = declaredDepth ? (beforeSr->frame.flags & interop::k_sr_depth_inverted) != 0 :
+                    (beforeSrFlags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+                const bool yFlipped = ngxInput && StarRailF5Ds::Executable() && Config::Instance()->StarRailInputDepthFlipY();
+                endpoint.depth = HoYoShade::Depth::FromBridge(sharedRead, restoreParamDepth, dx11Depth.Dx12Resource,
+                    endpoint.width, endpoint.height, reversed, yFlipped);
+            }
             // Bounded evidence only. The NGX parameter is a resource, not the
             // producer's SRV or transfer declaration. Correlate it to the bridge
             // observation by PID/thread/parameters/resource and the QPC interval.
@@ -1190,19 +1202,16 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                          effectiveFlags.value_or(0), effectiveFlags.has_value(), static_cast<unsigned>(outputSpace.dxgiColorSpace),
                          outputSpace.valid, endpoint.sdr, endpoint.stream, endpoint.generation, endpoint.frame,
                          sharedRead->cacheFrame, endpoint.colorX, endpoint.colorY, endpoint.width, endpoint.height, depthX, depthY);
-            }
-            // Ordinary NGX describes current resources at Evaluate. Its Z convention
-            // is a creation flag, not a flag in that per-frame descriptor.
-            const bool ngxInput = producerMatches && beforeSr->origin == interop::SrInputOrigin::Ngx;
-            const bool declaredDepth = producerMatches && !ngxInput;
-            const bool legacyDepth = (!beforeSr || !beforeSr->HasDeclaration()) &&
-                !endpoint.colorX && !endpoint.colorY && !depthX && !depthY;
-            if (declaredDepth || ((ngxInput || legacyDepth) && beforeSrFlagsKnown))
-            {
-                const bool reversed = declaredDepth ? (beforeSr->frame.flags & interop::k_sr_depth_inverted) != 0 :
-                    (beforeSrFlags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
-                const bool yFlipped = ngxInput && StarRailF5Ds::Executable() && Config::Instance()->StarRailInputDepthFlipY();
-                endpoint.depth = HoYoShade::Depth::FromBridge(sharedRead, endpoint.width, endpoint.height, reversed, yFlipped);
+                LOG_INFO("HoYoShade BeforeSR depth producer stream={} generation={} frame={} cache_frame={} origin={} "
+                         "ngx_depth=0x{:x} retained_dx11=0x{:x} sr_depth_dx12=0x{:x} retained_dx12=0x{:x} "
+                         "dx11_format={} dx11_extent={}x{} dx12_view={} admitted={} source_reversed={} source_y={} filter_y={}",
+                         endpoint.stream, endpoint.generation, endpoint.frame, sharedRead->cacheFrame,
+                         ngxInput ? "ngx" : declaredDepth ? "declared" : legacyDepth ? "legacy" : "unverified",
+                         reinterpret_cast<uintptr_t>(restoreParamDepth), reinterpret_cast<uintptr_t>(sharedRead->sourceDepth11.Get()),
+                         reinterpret_cast<uintptr_t>(dx11Depth.Dx12Resource), reinterpret_cast<uintptr_t>(sharedRead->depth.Get()),
+                         static_cast<unsigned>(dx11Depth.SourceDesc.Format), dx11Depth.SourceDesc.Width, dx11Depth.SourceDesc.Height,
+                         static_cast<unsigned>(endpoint.depth.typedFormat), endpoint.depth.directionKnown,
+                         endpoint.depth.reversed, endpoint.depth.yFlipped, Config::Instance()->HoYoShadeDepthFlipY.ObservedValue());
             }
             beforeSrInvoked = true;
             const auto filtered = HoYoShade::RenderStage(endpoint);
