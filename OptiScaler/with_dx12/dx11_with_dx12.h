@@ -25,6 +25,7 @@ class Dx11WithDx12
   private:
     inline static ID3D11Device5* Dx11Device = nullptr;
     inline static ID3D11DeviceContext4* Dx11DeviceContext = nullptr;
+    inline static Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ContextOwner;
 
     inline static ID3D12Device* Dx12Device = nullptr;
     inline static ID3D12CommandQueue* Dx12CommandQueue = nullptr;
@@ -40,6 +41,7 @@ class Dx11WithDx12
     // All cache mutations and reader acquisition share this lock. Nested
     // prepare/copy/reset helpers use the same operation, before SyncMutex.
     inline static std::recursive_mutex InputReadMutex;
+    inline static bool UpscalerContextInUse = false;
     inline static interop::SharedInputReadRef InputRead;
     static bool CanWriteUpscalerInputs() noexcept;
 
@@ -57,8 +59,26 @@ class Dx11WithDx12
     static void ReleaseSyncResources();
     static void ReleaseSyncResourcesLocked();
     static bool EnsureSyncResourcesLocked();
+    static bool OrderContextChangeLocked(ID3D11DeviceContext4* nextContext);
 
   public:
+    class UpscalerContextUse
+    {
+        friend class Dx11WithDx12;
+        bool active = false;
+
+      public:
+        UpscalerContextUse() = default;
+        UpscalerContextUse(const UpscalerContextUse&) = delete;
+        UpscalerContextUse& operator=(const UpscalerContextUse&) = delete;
+        ~UpscalerContextUse();
+    };
+
+    static bool IsImmediateContextForDevice(ID3D11DeviceContext* context, ID3D11Device* device);
+    static bool BindUpscalerContext(ID3D11Device5* device, ID3D11DeviceContext4* context,
+                                    ID3D12Device* workDevice, ID3D12CommandQueue* queue, UpscalerContextUse& use,
+                                    ID3D12Fence* featureFence = nullptr, UINT64 featureTarget = 0);
+
     enum class ResourceMask : uint32_t
     {
         None = 0,
@@ -191,7 +211,8 @@ class Dx11WithDx12
     static PrepareResourcesResult PrepareUpscalerResources(const NVSDK_NGX_Parameter* parameters, ResourceMask mask,
                                                            UINT frameIndex, UINT64 frameId, bool dontUseNTShared,
                                                            bool reactiveRequired, bool syncAfterPrepare,
-                                                           bool taaInput = false, const taa::SharedInputsDx11* taaSlot = nullptr);
+                                                           bool taaInput = false, const taa::SharedInputsDx11* taaSlot = nullptr,
+                                                           const UpscalerContextUse* use = nullptr);
 
     static ID3D12Device* GetD3D12Device();
     static ID3D12CommandQueue* GetD3D12CommandQueue();

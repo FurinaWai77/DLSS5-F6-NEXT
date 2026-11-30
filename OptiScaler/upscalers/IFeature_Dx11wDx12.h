@@ -61,7 +61,7 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
 
     // D3D11
     ID3D11Device5* Dx11Device = nullptr;
-    ID3D11DeviceContext4* Dx11DeviceContext = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> Dx11DeviceContext;
 
     D3D12_COMMAND_LIST_TYPE Dx12CommandListType = D3D12_COMMAND_LIST_TYPE_DIRECT;
 
@@ -89,7 +89,9 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
 
     ID3D12Device* BridgeWorkDevice() const noexcept { return _dx11on12Device; }
     bool CreateD3D12Objects();
-    bool ProcessDx11Textures(const NVSDK_NGX_Parameter* InParameters, ID3D11DeviceContext* bridgeSrSource);
+    bool BindImmediateContext(ID3D11DeviceContext* context, Dx11WithDx12::UpscalerContextUse& use);
+    bool ProcessDx11Textures(const NVSDK_NGX_Parameter* InParameters, ID3D11DeviceContext* bridgeSrSource,
+                             const Dx11WithDx12::UpscalerContextUse& use);
     bool CopyBackOutput(const Dx11WithDx12::OutputCopy& expected, bool writeTarget);
 
     void ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,

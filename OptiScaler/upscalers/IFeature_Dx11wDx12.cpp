@@ -326,57 +326,57 @@ void IFeature_Dx11wDx12::RetainRuntime() noexcept
 bool IFeature_Dx11wDx12::CreateD3D12Objects()
 {
     CallerCpuTrace::Scope callerCpuScope(CallerCpuTrace::Op::CreateObjects, this, Handle() ? Handle()->Id : 0, _frameCount);
-    HRESULT result;
+    if (!BridgeWorkDevice() || Dx12Fence || Dx12FenceEvent) return false;
+    for (size_t slot = 0; slot < DX11WDX12_COMMAND_BUFFER_COUNT; ++slot)
+        if (Dx12CommandList[slot] || Dx12CommandAllocator[slot]) return false;
 
-    for (size_t i = 0; i < DX11WDX12_COMMAND_BUFFER_COUNT; i++)
+    using Microsoft::WRL::ComPtr;
+    std::array<ComPtr<ID3D12CommandAllocator>, DX11WDX12_COMMAND_BUFFER_COUNT> allocators;
+    std::array<ComPtr<ID3D12GraphicsCommandList>, DX11WDX12_COMMAND_BUFFER_COUNT> lists;
+    ComPtr<ID3D12Fence> fence;
+    for (size_t slot = 0; slot < lists.size(); ++slot)
     {
-        if (Dx12CommandAllocator[i] == nullptr)
+        HRESULT result = BridgeWorkDevice()->CreateCommandAllocator(Dx12CommandListType, IID_PPV_ARGS(&allocators[slot]));
+        if (FAILED(result) || !allocators[slot])
         {
-            result =
-                BridgeWorkDevice()->CreateCommandAllocator(Dx12CommandListType, IID_PPV_ARGS(&Dx12CommandAllocator[i]));
-
-            if (result != S_OK)
-            {
-                LOG_ERROR("CreateCommandAllocator error: {:X}", result);
-                return false;
-            }
-        }
-
-        if (Dx12CommandList[i] == nullptr && Dx12CommandAllocator[i] != nullptr)
-        {
-            // CreateCommandList
-            result = BridgeWorkDevice()->CreateCommandList(0, Dx12CommandListType, Dx12CommandAllocator[i], nullptr,
-                                                        IID_PPV_ARGS(&Dx12CommandList[i]));
-
-            if (result != S_OK)
-            {
-                LOG_ERROR("CreateCommandList error: {:X}", result);
-                return false;
-            }
-
-            Dx12CommandList[i]->Close();
-        }
-    }
-
-    if (Dx12Fence == nullptr)
-    {
-        result = BridgeWorkDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&Dx12Fence));
-
-        if (result != S_OK)
-        {
-            LOG_ERROR("CreateFence error: {0:X}", result);
+            LOG_ERROR("CreateCommandAllocator error: {:X}", result);
             return false;
         }
-
-        Dx12FenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-
-        if (Dx12FenceEvent == nullptr)
+        result = BridgeWorkDevice()->CreateCommandList(0, Dx12CommandListType, allocators[slot].Get(), nullptr,
+                                                       IID_PPV_ARGS(&lists[slot]));
+        if (FAILED(result) || !lists[slot])
         {
-            LOG_ERROR("CreateEvent error!");
+            LOG_ERROR("CreateCommandList error: {:X}", result);
+            return false;
+        }
+        result = lists[slot]->Close();
+        if (FAILED(result))
+        {
+            LOG_ERROR("Initial command-list Close failed: {:X}", result);
             return false;
         }
     }
 
+    const auto result = BridgeWorkDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    if (FAILED(result) || !fence)
+    {
+        LOG_ERROR("CreateFence error: {0:X}", result);
+        return false;
+    }
+    const HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    if (!event)
+    {
+        LOG_ERROR("CreateEvent error!");
+        return false;
+    }
+
+    for (size_t slot = 0; slot < lists.size(); ++slot)
+    {
+        Dx12CommandAllocator[slot] = allocators[slot].Detach();
+        Dx12CommandList[slot] = lists[slot].Detach();
+    }
+    Dx12Fence = fence.Detach();
+    Dx12FenceEvent = event;
     return true;
 }
 
@@ -452,7 +452,6 @@ bool IFeature_Dx11wDx12::ReleaseSharedResources(bool releaseProvider)
 
     // Final Genshin teardown must release the provider while its borrowed
     // device/queue and creation recordings are still owned by this wrapper.
-    // Context-only recreation keeps the provider and uses the default false.
     // All unproven-submission/fence exits above leave it available for retention.
     if (releaseProvider)
         dx12Feature.reset();
@@ -477,7 +476,8 @@ bool IFeature_Dx11wDx12::ReleaseSharedResources(bool releaseProvider)
     return true;
 }
 
-bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParameters, ID3D11DeviceContext* bridgeSrSource)
+bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParameters, ID3D11DeviceContext* bridgeSrSource,
+                                            const Dx11WithDx12::UpscalerContextUse& use)
 {
     HRESULT result;
 
@@ -521,7 +521,7 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
     const auto prepareResult = Dx11WithDx12::PrepareUpscalerResources(
         InParameters, mask, resourceFrame, cacheFrameKey, Config::Instance()->DontUseNTShared.value_or_default(),
         reactiveRequired, true, Handle() && taa::source_output::Authorized(Handle()->Id),
-        Handle() ? taa::source_output::BridgeInputs(Handle()->Id) : nullptr);
+        Handle() ? taa::source_output::BridgeInputs(Handle()->Id) : nullptr, &use);
     prepareCpu.Finish();
 
     if (!prepareResult.Success)
@@ -668,9 +668,6 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
         Config::Instance()->MVResourceBarrier.set_volatile_value(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
 
-    Device = InDevice;
-    DeviceContext = InContext;
-
     if (!bridgeInitState.Begin())
     {
         LOG_ERROR("DX11 bridge initialization cannot retry on the same failed/submitted generation");
@@ -683,7 +680,7 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
         LOG_ERROR("DX11 bridge init failure retention limit reached; restart required");
         return false;
     }
-    if (!BaseInit(Device, InContext, InParameters))
+    if (!BaseInit(InDevice, InContext, InParameters))
     {
         bridgeInitState.UnsubmittedFailure();
         ReleaseInitReservation(initRetention);
@@ -813,10 +810,33 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
     return IsInited();
 }
 
-// Called only after authenticating the Genshin producer. No new input handoff
-// has been queued yet. The previous invocation already flushed its input signal;
-// its feature fence precedes D3D11 output retirement and depends on no new frame.
+bool IFeature_Dx11wDx12::BindImmediateContext(ID3D11DeviceContext* context, Dx11WithDx12::UpscalerContextUse& use)
+{
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> nextContext;
+    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&nextContext))) || !nextContext) return false;
+    const bool changed = nextContext != Dx11DeviceContext;
+    if (changed || context != DeviceContext)
+    {
+        if (!Dx11WithDx12::IsImmediateContextForDevice(context, Dx11Device)) return false;
+    }
+    if (!Dx12Fence) return false;
+    UINT64 target = Dx12FenceValue;
+    for (const auto value : Dx12CommandAllocatorFenceValue) target = std::max(target, value);
+    if (changed)
+    {
+        const auto completed = HookCpuTiming::Call(HookCpuTiming::Stage::FenceQueryApi,
+            [&] { return Dx12Fence->GetCompletedValue(); }, HookCpuTiming::ResultKind::Fence);
+        if (FramePipeline::ObserveFence(completed, target) != FramePipeline::FenceCompletion::Complete) return false;
+    }
 
+    if (!Dx11WithDx12::BindUpscalerContext(Dx11Device, nextContext.Get(), BridgeWorkDevice(), Dx12CommandQueue, use,
+                                         changed ? nullptr : Dx12Fence, target))
+        return false;
+    if (changed) ClearBridgeSrTiming();
+    Dx11DeviceContext = std::move(nextContext);
+    DeviceContext = context;
+    return true;
+}
 
 bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Parameter* InParameters)
 {
@@ -840,6 +860,12 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     currentInputMetadata.reset();
     currentSourceNr = {};
     if (interopDeviceLost) return false;
+    const uint64_t nrSourceAttempt = nrSourceAttempts.fetch_add(1, std::memory_order_relaxed) + 1;
+
+    if (!IsInited() || submissionUnfenced || !InParameters || !InDeviceContext)
+        return false;
+    Dx11WithDx12::UpscalerContextUse contextUse;
+    if (!BindImmediateContext(InDeviceContext, contextUse)) return false;
 
     // Key BeforeSR runtime ownership on the persistent DX12 bridge queue (not
     // the ephemeral IFeature_Dx11wDx12* pointer) so games like StarRail that
@@ -848,7 +874,6 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     const uint64_t beforeSrStream = reinterpret_cast<uint64_t>(
         Dx12CommandQueue ? static_cast<void*>(Dx12CommandQueue) : static_cast<void*>(this));
     HoYoShade::BeginBeforeSrSource(InDeviceContext, beforeSrStream);
-    const uint64_t nrSourceAttempt = nrSourceAttempts.fetch_add(1, std::memory_order_relaxed) + 1;
     const bool preparedRasterGuides = Handle() && taa::source_output::PreparedRasterGuides(Handle()->Id);
     const bool sourceOutputNr = DlssNr::UsesSourceOutput() &&
         (!taa::source_output::Selected(taa::OwnsInput()) ||
@@ -857,9 +882,6 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
 
     CallerCpuTrace::Scope callerCpuScope(CallerCpuTrace::Op::Evaluate, this, Handle() ? Handle()->Id : 0, _frameCount, UINT64_MAX, 0, 0, true);
     LOG_FUNC();
-
-    if (!IsInited() || submissionUnfenced || !InParameters || !InDeviceContext)
-        return false;
 
     // Cached SR features may never receive another Evaluate or Release. Close
     // only idle private recordings with their actual completed owner fence.
@@ -885,41 +907,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     // recording reuse does not require a second D3D11 output Flush: the next
     // Lease input submit carries prior Wait/copy/retire commands as well.
 
-    ID3D11DeviceContext4* dc;
-    auto result = InDeviceContext->QueryInterface(IID_PPV_ARGS(&dc));
-
-    if (result != S_OK)
-    {
-        LOG_ERROR("QueryInterface error: {0:x}", result);
-        return false;
-    }
-
-    // Preserve the actual QI. The existing Context4 member is a borrowed
-    // pointer, so it must not become a persistent pointer-only QI cache.
-    const bool contextUnchanged = dc == Dx11DeviceContext;
-    if (dc != Dx11DeviceContext)
-    {
-        LOG_WARN("Dx11DeviceContext changed!");
-        if (!ReleaseSharedResources())
-        {
-            LOG_ERROR("Refusing Dx11 context switch while bridge GPU work is still unproven complete");
-            dc->Release();
-            return false;
-        }
-        Dx11DeviceContext = dc;
-
-        if (!CreateD3D12Objects())
-        {
-            LOG_ERROR("Failed to recreate Dx11wDx12 D3D12 objects after context change");
-            if (dc != nullptr)
-                dc->Release();
-            return false;
-        }
-    }
-
-    if (dc != nullptr)
-        dc->Release();
-
+    HRESULT result;
     const auto commandFrame = (UINT) (_frameCount % DX11WDX12_COMMAND_BUFFER_COUNT);
     const auto resourceFrame = (UINT) (_frameCount % DX11_WITH_DX12_CACHED_FRAMES);
     auto cmdList = Dx12CommandList[commandFrame];
@@ -1039,7 +1027,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     {
     do
     {
-        if (!ProcessDx11Textures(InParameters, bridgeSrSource))
+        if (!ProcessDx11Textures(InParameters, bridgeSrSource, contextUse))
         {
             if (!interopDeviceLost) LOG_ERROR("Can't process Dx11 textures!");
             break;
@@ -1051,7 +1039,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             break;
         }
 
-        outputCopy = { resourceFrame, Dx11WithDx12::GetLastPreparedUpscalerFrameId(), Dx11DeviceContext,
+        outputCopy = { resourceFrame, Dx11WithDx12::GetLastPreparedUpscalerFrameId(), Dx11DeviceContext.Get(),
                        Dx12CommandQueue, restoreParamOutput, dx11Out.SharedTexture, dx11Out.Dx12Resource };
         commandListRecording = true;
 
@@ -1523,31 +1511,17 @@ bool IFeature_Dx11wDx12::BaseInit(ID3D11Device* InDevice, ID3D11DeviceContext* I
         return false;
     }
 
-    auto contextResult = InContext->QueryInterface(IID_PPV_ARGS(&Dx11DeviceContext));
-    if (contextResult != S_OK)
-    {
-        LOG_ERROR("QueryInterface ID3D11DeviceContext4 result: {0:x}", contextResult);
-        return false;
-    }
-    else
-    {
-        Dx11DeviceContext->Release();
-    }
-
+    Microsoft::WRL::ComPtr<ID3D11Device> contextDevice;
     if (!InDevice)
-        Dx11DeviceContext->GetDevice(&InDevice);
-
-    auto dx11DeviceResult = InDevice->QueryInterface(IID_PPV_ARGS(&Dx11Device));
-
-    if (dx11DeviceResult != S_OK)
     {
-        LOG_ERROR("QueryInterface ID3D11Device5 result: {0:x}", dx11DeviceResult);
-        return false;
+        InContext->GetDevice(&contextDevice);
+        InDevice = contextDevice.Get();
     }
-    else
-    {
-        Dx11Device->Release();
-    }
+    if (!Dx11WithDx12::IsImmediateContextForDevice(InContext, InDevice)) return false;
+    Microsoft::WRL::ComPtr<ID3D11Device5> device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context;
+    if (FAILED(InDevice->QueryInterface(IID_PPV_ARGS(&device))) || !device ||
+        FAILED(InContext->QueryInterface(IID_PPV_ARGS(&context))) || !context) return false;
 
     if (!WithDx12::PrepareD3D12ForD3D11(InDevice, D3D_FEATURE_LEVEL_11_0))
     {
@@ -1588,7 +1562,11 @@ bool IFeature_Dx11wDx12::BaseInit(ID3D11Device* InDevice, ID3D11DeviceContext* I
         return false;
     }
 
-    if (!Dx11WithDx12::Init(Dx11Device, Dx11DeviceContext)) return false;
+    if (!Dx11WithDx12::Init(device.Get(), context.Get(), BridgeWorkDevice(), Dx12CommandQueue)) return false;
+    Dx11Device = device.Get();
+    Dx11DeviceContext = std::move(context);
+    Device = InDevice;
+    DeviceContext = InContext;
 
     return true;
 }

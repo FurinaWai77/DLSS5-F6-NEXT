@@ -6,6 +6,7 @@
 #include <framegen/dlssg/DLSSG_Dx12.h>
 #include <inputs/taa/TaaSharedInputsDx11.h>
 #include <runtime/GuideCapture.h>
+#include <runtime/FenceCompletion.h>
 
 #define ASSIGN_DESC(dest, src)                                                                                         \
     dest.Width = src.Width;                                                                                            \
@@ -157,12 +158,6 @@ bool Dx11WithDx12::EnsureSyncResourcesLocked()
     {
         LOG_ERROR("Dx11WithDx12 sync called without resolved D3D11 device/context");
         return false;
-    }
-
-    if (WithDx12::IsInited())
-    {
-        Dx12Device = WithDx12::GetD3D12Device();
-        Dx12CommandQueue = WithDx12::GetD3D12CommandQueue();
     }
 
     if (Dx12Device == nullptr || Dx12CommandQueue == nullptr)
@@ -324,7 +319,7 @@ bool Dx11WithDx12::SyncDx12ToDx11(ID3D12CommandQueue* completedReaderQueue)
 bool Dx11WithDx12::ResetUpscalerResourceCache(bool releaseSyncResources)
 {
     std::lock_guard cacheLock(InputReadMutex);
-    if (FgGuideWritesBlocked.load(std::memory_order_acquire) || !CanWriteUpscalerInputs()) return false;
+    if (UpscalerContextInUse || FgGuideWritesBlocked.load(std::memory_order_acquire) || !CanWriteUpscalerInputs()) return false;
     ReleaseSharedResource(&UpscalerResourceCache.Color);
     ReleaseSharedResource(&UpscalerResourceCache.Mv);
     ReleaseSharedResource(&UpscalerResourceCache.Depth);
@@ -350,29 +345,104 @@ bool Dx11WithDx12::ResetUpscalerResourceCache(bool releaseSyncResources)
     return true;
 }
 
-bool Dx11WithDx12::Init(ID3D11Device* dx11Device, ID3D11DeviceContext* dx11Context)
+Dx11WithDx12::UpscalerContextUse::~UpscalerContextUse()
 {
-    std::lock_guard cacheLock(InputReadMutex);
-    if (FgGuideWritesBlocked.load(std::memory_order_acquire) || !CanWriteUpscalerInputs()) return false;
-    if (!WithDx12::PrepareD3D12ForD3D11(dx11Device, D3D_FEATURE_LEVEL_11_0))
+    if (active)
     {
-        LOG_ERROR("Dx11WithDx12::Init failed to resolve D3D12 device/queue");
-        return false;
+        std::lock_guard cacheLock(InputReadMutex);
+        UpscalerContextInUse = false;
+    }
+}
+
+bool Dx11WithDx12::IsImmediateContextForDevice(ID3D11DeviceContext* context, ID3D11Device* device)
+{
+    if (!context || !device || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
+    Microsoft::WRL::ComPtr<ID3D11Device> owner;
+    context->GetDevice(&owner);
+    const auto expected = D3D12DeviceIdentity::ComIdentity(device);
+    return expected && expected == D3D12DeviceIdentity::ComIdentity(owner.Get());
+}
+
+bool Dx11WithDx12::OrderContextChangeLocked(ID3D11DeviceContext4* nextContext)
+{
+    std::lock_guard syncLock(SyncMutex);
+    if (!Dx11FenceTextureCopy && !Dx12FenceTextureCopy) return true;
+    if (!Dx11FenceTextureCopy || !Dx12FenceTextureCopy || SyncDx11Device != Dx11Device ||
+        SyncDx12Device != Dx12Device || SyncDx12CommandQueue != Dx12CommandQueue ||
+        !TextureCopyFenceValue || TextureCopyFenceValue >= UINT64_MAX - 1 ||
+        Dx12FenceTextureCopy->GetCompletedValue() == UINT64_MAX) return false;
+
+    const auto value = TextureCopyFenceValue;
+    if (Dx11DeviceContext->Signal(Dx11FenceTextureCopy, value) != S_OK) return false;
+    ++TextureCopyFenceValue;
+    Dx11DeviceContext->Flush();
+    return nextContext->Wait(Dx11FenceTextureCopy, value) == S_OK;
+}
+
+bool Dx11WithDx12::BindUpscalerContext(ID3D11Device5* device, ID3D11DeviceContext4* context,
+                                     ID3D12Device* workDevice, ID3D12CommandQueue* queue, UpscalerContextUse& use,
+                                     ID3D12Fence* featureFence, UINT64 featureTarget)
+{
+    const auto canBind = [&] {
+        return !UpscalerContextInUse && !FgGuideWritesBlocked.load(std::memory_order_acquire) &&
+            device && context && workDevice && queue && Dx11Device == device && Dx11DeviceContext &&
+            Dx12Device == workDevice && Dx12CommandQueue == queue && CanWriteUpscalerInputs();
+    };
+    const auto acquire = [&] {
+        UpscalerContextInUse = true;
+        use.active = true;
+        return true;
+    };
+    {
+        std::lock_guard cacheLock(InputReadMutex);
+        if (!canBind()) return false;
+        if (Dx11DeviceContext == context) return acquire();
     }
 
-    return Init(dx11Device, dx11Context, WithDx12::GetD3D12Device(), WithDx12::GetD3D12CommandQueue());
+    if (!IsImmediateContextForDevice(context, device)) return false;
+    auto* guideOwner = dynamic_cast<DLSSG_Dx12*>(State::Instance().currentFG);
+    if (guideOwner && !guideOwner->OwnsUpscalerDepthContract()) guideOwner = nullptr;
+    auto readerGuard = guideOwner ? guideOwner->GuardExecution(FGExecutionScope::Lifecycle) : FGExecutionGuard{};
+    std::lock_guard cacheLock(InputReadMutex);
+    if (!canBind()) return false;
+    if (Dx11DeviceContext != context)
+    {
+        if (featureFence && FramePipeline::ObserveFence(featureFence->GetCompletedValue(), featureTarget) !=
+            FramePipeline::FenceCompletion::Complete) return false;
+        if (guideOwner && !guideOwner->SealDx11GuideInputs(true, queue)) return false;
+        if (FgGuideWritesBlocked.load(std::memory_order_acquire)) return false;
+        if (!OrderContextChangeLocked(context)) return false;
+        ContextOwner = context;
+        Dx11DeviceContext = context;
+        ClearLastPreparedUpscalerFrameState();
+    }
+    return acquire();
+}
+
+bool Dx11WithDx12::Init(ID3D11Device* dx11Device, ID3D11DeviceContext* dx11Context)
+{
+    return Init(dx11Device, dx11Context, nullptr, nullptr);
 }
 
 bool Dx11WithDx12::Init(ID3D11Device* dx11Device, ID3D11DeviceContext* dx11Context, ID3D12Device* dx12Device,
                         ID3D12CommandQueue* dx12CommandQueue)
 {
-    std::lock_guard cacheLock(InputReadMutex);
-    if (FgGuideWritesBlocked.load(std::memory_order_acquire) || !CanWriteUpscalerInputs()) return false;
-    if (dx11Context == nullptr)
+    if (!dx11Context) return false;
+    Microsoft::WRL::ComPtr<ID3D11Device> owner;
+    if (!dx11Device)
     {
-        LOG_ERROR("Dx11WithDx12::Init called with null D3D11 context");
-        return false;
+        dx11Context->GetDevice(&owner);
+        dx11Device = owner.Get();
     }
+    if (!IsImmediateContextForDevice(dx11Context, dx11Device)) return false;
+
+    Microsoft::WRL::ComPtr<ID3D11Device5> newDx11Device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> newDx11Context;
+    if (FAILED(dx11Device->QueryInterface(IID_PPV_ARGS(&newDx11Device))) || !newDx11Device ||
+        FAILED(dx11Context->QueryInterface(IID_PPV_ARGS(&newDx11Context))) || !newDx11Context) return false;
+
+    std::unique_lock cacheLock(InputReadMutex);
+    if (UpscalerContextInUse || FgGuideWritesBlocked.load(std::memory_order_acquire) || !CanWriteUpscalerInputs()) return false;
 
     if (dx12Device == nullptr || dx12CommandQueue == nullptr)
     {
@@ -386,53 +456,29 @@ bool Dx11WithDx12::Init(ID3D11Device* dx11Device, ID3D11DeviceContext* dx11Conte
         dx12CommandQueue = WithDx12::GetD3D12CommandQueue();
     }
 
-    ID3D11Device5* newDx11Device = nullptr;
-    ID3D11DeviceContext4* newDx11Context = nullptr;
-
-    auto contextResult = dx11Context->QueryInterface(IID_PPV_ARGS(&newDx11Context));
-    if (contextResult != S_OK || newDx11Context == nullptr)
-    {
-        LOG_ERROR("QueryInterface ID3D11DeviceContext4 result: {0:x}", contextResult);
-        return false;
-    }
-
-    if (dx11Device == nullptr)
-    {
-        newDx11Context->GetDevice(&dx11Device);
-
-        if (!dx11Device) { newDx11Context->Release(); return false; }
-        dx11Device->Release();
-    }
-
-    auto dx11DeviceResult = dx11Device->QueryInterface(IID_PPV_ARGS(&newDx11Device));
-    if (dx11DeviceResult != S_OK || newDx11Device == nullptr)
-    {
-        LOG_ERROR("QueryInterface ID3D11Device5 result: {0:x}", dx11DeviceResult);
-        newDx11Context->Release();
-        return false;
-    }
-
-    newDx11Device->Release();
-    newDx11Context->Release();
-
-    const bool dx11Changed = newDx11Device != Dx11Device || newDx11Context != Dx11DeviceContext;
+    const bool dx11Changed = newDx11Device.Get() != Dx11Device;
     const bool dx12Changed = dx12Device != Dx12Device || dx12CommandQueue != Dx12CommandQueue;
 
-    if (dx11Changed || dx12Changed)
+    if (!dx11Changed && !dx12Changed)
     {
-        if (!ResetUpscalerResourceCache(true)) return false;
-
-        if (DT != nullptr || DT.get() != nullptr)
-            DT.reset();
-
-        DepthTransferSourceDesc = {};
-        DepthTransferSourceDescValid = false;
-
-        DT = std::make_unique<DepthTransfer_Dx11>("DT", newDx11Device);
+        if (newDx11Context.Get() == Dx11DeviceContext) return true;
+        cacheLock.unlock();
+        UpscalerContextUse use;
+        return BindUpscalerContext(newDx11Device.Get(), newDx11Context.Get(), dx12Device, dx12CommandQueue, use);
     }
 
-    Dx11DeviceContext = newDx11Context;
-    Dx11Device = newDx11Device;
+    Microsoft::WRL::ComPtr<ID3D12Device> queueDevice;
+    if (!dx12Device || !dx12CommandQueue || FAILED(dx12CommandQueue->GetDevice(IID_PPV_ARGS(&queueDevice))) ||
+        !D3D12DeviceIdentity::Same(dx12Device, queueDevice.Get())) return false;
+
+    auto depthTransfer = std::make_unique<DepthTransfer_Dx11>("DT", newDx11Device.Get());
+    if (!ResetUpscalerResourceCache(true)) return false;
+    DT = std::move(depthTransfer);
+    DepthTransferSourceDesc = {};
+    DepthTransferSourceDescValid = false;
+    ContextOwner = newDx11Context;
+    Dx11DeviceContext = ContextOwner.Get();
+    Dx11Device = newDx11Device.Get();
     Dx12Device = dx12Device;
     Dx12CommandQueue = dx12CommandQueue;
     return true;
@@ -920,7 +966,8 @@ Dx11WithDx12::PrepareResourcesResult Dx11WithDx12::PrepareUpscalerResources(cons
                                                                             UINT64 frameId, bool dontUseNTShared,
                                                                             bool reactiveRequired,
                                                                             bool syncAfterPrepare, bool taaInput,
-                                                                            const taa::SharedInputsDx11* taaSlot)
+                                                                            const taa::SharedInputsDx11* taaSlot,
+                                                                            const UpscalerContextUse* use)
 {
     PrepareResourcesResult result = {};
     // FG owns the outer execution interval everywhere it can call shared-input
@@ -930,17 +977,12 @@ Dx11WithDx12::PrepareResourcesResult Dx11WithDx12::PrepareUpscalerResources(cons
     auto readerGuard=guideOwner ? guideOwner->GuardExecution(FGExecutionScope::Lifecycle) : FGExecutionGuard{};
     std::lock_guard cacheLock(InputReadMutex);
 
-    if (FgGuideWritesBlocked.load(std::memory_order_acquire) || !CanWriteUpscalerInputs()) return result;
+    if (UpscalerContextInUse != (use && use->active) ||
+        FgGuideWritesBlocked.load(std::memory_order_acquire) || !CanWriteUpscalerInputs()) return result;
     if (parameters == nullptr)
     {
         LOG_ERROR("PrepareUpscalerResources called with null parameters");
         return result;
-    }
-
-    if (WithDx12::IsInited())
-    {
-        Dx12Device = WithDx12::GetD3D12Device();
-        Dx12CommandQueue = WithDx12::GetD3D12CommandQueue();
     }
 
     if (Dx12Device == nullptr || Dx12CommandQueue == nullptr)

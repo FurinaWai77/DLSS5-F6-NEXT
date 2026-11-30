@@ -71,6 +71,7 @@ $suites = @(
     @{ Name = 'FgHandoffWarp'; Source = 'OptiScaler/with_dx12/tests/fg-handoff/fixture.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d11.lib d3d12.lib dxgi.lib' },
     @{ Name = 'FgScAllocatorWarp'; Source = 'OptiScaler/framegen/dlssg/tests/ScAllocatorWarpTests.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'BridgeRetirementWarp'; Source = 'OptiScaler/upscalers/tests/bridge-retirement/fixture.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d12.lib dxgi.lib' },
+    @{ Name = 'Dx11ContextRebindWarp'; Source = 'OptiScaler/with_dx12/tests/context-rebind/fixture.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d11.lib d3d12.lib dxgi.lib' },
     @{ Name = 'ReflexQueueTiming'; Source = 'OptiScaler/runtime/tests/ReflexQueueTimingTests.cpp' },
     @{ Name = 'BeforeSrInput'; Source = 'OptiScaler/inputs/tests/BeforeSrInputTests.cpp'; Libraries = 'd3d11.lib' },
     @{ Name = 'ReflexReportPolicy'; Source = 'OptiScaler/runtime/tests/ReflexReportPolicyTests.cpp'; StubInclude = 'external/nvapi' },
@@ -242,6 +243,10 @@ if ('FgScAllocatorWarp' -in $suites.Name) {
 if ('BridgeRetirementWarp' -in $suites.Name) {
     & $Python -B (Join-Path $root 'OptiScaler/upscalers/tests/bridge-retirement/prepare.py')
     if ($LASTEXITCODE -ne 0) { throw 'Cannot extract bridge recording retirement implementation' }
+}
+if ('Dx11ContextRebindWarp' -in $suites.Name) {
+    & $Python -B (Join-Path $root 'OptiScaler/with_dx12/tests/context-rebind/prepare.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot verify and extract the DX11 context rebind' }
 }
 if ('Dx11OutputCopy' -in $suites.Name) {
     & $Python -B (Join-Path $root 'OptiScaler/with_dx12/tests/output-copy/prepare.py')
