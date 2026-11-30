@@ -2663,8 +2663,10 @@ static void RenderOverlayTimingBars(float maxWidth, double sourceFrameMs, const 
         hasFilter |= row.index == ReShade;
         hasNr |= row.index == Nr;
     }
-    if (driverReport && !display.first)
+    if (!display.first)
         plot.Measure(styles[BeforeGpu].label, std::nullopt);
+    if (!display.last)
+        plot.Measure(styles[GpuRender].label, std::nullopt);
     if (gpuActiveMs)
         plot.Measure(styles[GpuActive].label, gpuActiveMs);
 
@@ -2689,7 +2691,7 @@ static void RenderOverlayTimingBars(float maxWidth, double sourceFrameMs, const 
 
     if (display.first)
         drawInterval(*display.first);
-    else if (driverReport)
+    else
         plot.Draw(styles[BeforeGpu].label, styles[BeforeGpu].color, std::nullopt);
     for (size_t index = 0; index < display.middleCount; ++index)
         drawInterval(*display.middle[index]);
@@ -2710,6 +2712,8 @@ static void RenderOverlayTimingBars(float maxWidth, double sourceFrameMs, const 
         MenuText::TextDisabled("%s: %s", styles[Reconstruction].label, tr("无已完成的 FB16 采样", "No completed FB16 sample"));
     if (display.last)
         drawInterval(*display.last);
+    else
+        plot.Draw(styles[GpuRender].label, styles[GpuRender].color, std::nullopt);
 }
 
 void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
