@@ -37,7 +37,8 @@ enum class Phase { Free, Creating, Live, Collecting, Quarantined };
 struct Entry
 {
     Phase phase = Phase::Free;
-    bool active = false, retiring = false, exclusiveRuntime = false, headless = false, untaggedColor = false;
+    bool active = false, retiring = false, exclusiveRuntime = false, headless = false, untaggedColor = false, creationFailed = false;
+    unsigned lane = 0, externalLaneCount = 1;
     unsigned resourceReservations = 0; // skips runtime teardown while resize holds an exact pin
     uint64_t token = 0, owner = 0, generation = 0, fenceValue = 0;
     DWORD windowThread = 0;
@@ -46,10 +47,10 @@ struct Entry
     std::array<char, MaxPath> config{};
     std::shared_ptr<void> configLifetime;
     HWND window = nullptr;
-    HMODULE core = nullptr;
     DestroyRuntime destroy = nullptr;
     UpdateRuntime update = nullptr;
     ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> bindingQueue;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D11Device> device11;
     ComPtr<ID3D11DeviceContext> context11;
@@ -251,6 +252,8 @@ bool ValidBinding(const Binding& b)
     const bool dx11=b.device11 && b.context11 && !b.device && !b.queue;
     const bool dx12=b.device && b.queue && !b.device11 && !b.context11;
     if (!b.owner || !b.generation || (!dx11 && !dx12) || (b.headless && !dx12) || !b.factory ||
+        !b.externalLaneCount || b.externalLaneCount > MaxExternalLanes ||
+        (b.externalLaneCount > 1 && !b.headless) ||
         b.width < 160 || b.height < 120 || b.width > 16384 || b.height > 16384 ||
         !b.configPathUtf8 || !b.configPathUtf8[0] ||
         strnlen_s(b.configPathUtf8, MaxPath) >= MaxPath ||
@@ -298,13 +301,22 @@ bool ReadExports(HMODULE core, const CoreApi& apiBridge, CreateRuntime& create,
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
             reinterpret_cast<LPCWSTR>(create), &held) && held == core;
 }
-bool Matches(const Entry& e, const Binding& b, HMODULE core)
+bool SameBindingGroup(const Entry& e, const Binding& b) noexcept
 {
-    return e.device.Get() == b.device && e.queue.Get() == b.queue &&
+    return e.phase != Phase::Free && e.owner == b.owner && e.generation == b.generation;
+}
+bool MatchesGraphics(const Entry& e, const Binding& b) noexcept
+{
+    return e.device.Get() == b.device && e.bindingQueue.Get() == b.queue &&
         e.device11.Get()==b.device11 && e.context11.Get()==b.context11 && e.factory.Get() == b.factory &&
-        e.width == b.width && e.height == b.height && e.format == b.format && e.core == core &&
-        std::strcmp(e.config.data(), b.configPathUtf8) == 0 && e.exclusiveRuntime == b.exclusiveRuntime &&
-        e.headless == b.headless;
+        e.width == b.width && e.height == b.height && e.format == b.format &&
+        e.exclusiveRuntime == b.exclusiveRuntime && e.headless == b.headless && e.externalLaneCount == b.externalLaneCount;
+}
+bool Matches(const Entry& e, const Binding& b) noexcept
+{
+    return MatchesGraphics(e, b) && b.configPathUtf8 && std::strcmp(e.config.data(), b.configPathUtf8) == 0 &&
+        (e.externalLaneCount == 1 || (e.configLifetime.get() == b.configLifetime.get() &&
+            !e.configLifetime.owner_before(b.configLifetime) && !b.configLifetime.owner_before(e.configLifetime)));
 }
 void ObservePayloads(Entry& entry,PayloadEvent event) noexcept
 {
@@ -352,6 +364,18 @@ bool RuntimeMatches(Entry& e)
         (e.sdkDevice && e.sdkDevice != d) || (e.sdkQueue && e.sdkQueue != q)) return false;
     e.sdkDevice = d;
     e.sdkQueue = q;
+    return true;
+}
+bool LaneOwnsBackBuffers(const Entry& e)
+{
+    constexpr uint32_t count = 2;
+    if (e.runtime->get_back_buffer_count() != count) return false;
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        ComPtr<ID3D12Resource> buffer;
+        if (FAILED(e.swapchain->GetBuffer(index, IID_PPV_ARGS(&buffer))) || !buffer ||
+            e.runtime->get_back_buffer(index).handle != reinterpret_cast<uint64_t>(buffer.Get())) return false;
+    }
     return true;
 }
 bool GetList(Entry& e)
@@ -623,6 +647,12 @@ ExternalBatch::Use Lease::BeginExternal(ID3D12GraphicsCommandList* list) noexcep
     auto* e = Active(_slot, _token, _thread, _submitted);
     if (!e || !_updated || !list || !e->headless || e->external || e->lastArmedExternal) return {};
     try {
+        if (e->externalLaneCount > 1)
+        {
+            ComPtr<ID3D12Device> listOwner;
+            if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                FAILED(list->GetDevice(IID_PPV_ARGS(&listOwner))) || listOwner.Get() != e->device.Get()) return {};
+        }
         auto use = std::make_shared<ExternalBatch::Recording>(list, e->runtime);
         if (!ExternalBatch::Submissions().Arm(use)) return {};
         e->external = use;
@@ -705,6 +735,12 @@ Status Lease::Submit(Completion& completion, Detail* detail, const WarmupTrace* 
 Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acceptedApi, Lease& lease,
                         Detail* detail, WarmupTrace* trace) noexcept
 {
+    return AcquireForRenderLane(b, 0, loadedCore, acceptedApi, lease, detail, trace);
+}
+
+Status AcquireForRenderLane(const Binding& b, unsigned lane, HMODULE loadedCore, const CoreApi& acceptedApi,
+                            Lease& lease, Detail* detail, WarmupTrace* trace) noexcept
+{
     std::optional<WallScope> acquireWall;
     if (trace) acquireWall.emplace(WallOperation::Acquire, trace);
     Diagnostics report(detail, DiagnosticOperation::Acquire, acquireWall ? &*acquireWall : nullptr);
@@ -712,12 +748,12 @@ Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acc
     Operation operation;
     if (!operation.entered) return report.Result(Status::Busy);
     Entry* selected = nullptr;
-    uint32_t index = 0;
+    uint32_t index = Capacity;
     bool createNew = false;
     try
     {
         report.At(DiagnosticOperation::ValidateBinding);
-        if (!ValidBinding(b)) return report.Result(Status::InvalidBinding);
+        if (lane >= b.externalLaneCount || !ValidBinding(b)) return report.Result(Status::InvalidBinding);
         CreateRuntime create = nullptr;
         DestroyRuntime destroy = nullptr;
         UpdateRuntime update = nullptr;
@@ -732,42 +768,48 @@ Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acc
             if (pool.published.id != b.owner || pool.published.generation != b.generation || pool.published.retired)
                 return report.Result(Status::StaleGeneration);
             report.At(DiagnosticOperation::SelectEntry);
-            for (uint32_t n = 0; n < Capacity; ++n)
+            bool hasPrimary = false;
+            for (uint32_t slot = 0; slot < Capacity; ++slot)
             {
-                auto& e = pool.entries[n];
-                if (e.phase != Phase::Free && e.owner == b.owner && e.generation == b.generation)
-                {
-                    if (e.phase == Phase::Quarantined) return report.Result(Status::Quarantined);
-                    if (e.retiring) return report.Result(Status::Retired);
-                    if (e.phase != Phase::Live || e.active || e.resourceReservations) return report.Result(Status::Busy);
-                    if (!Matches(e, b, loadedCore)) return report.Result(Status::BindingChanged);
-                    selected = &e; index = n;
-                    e.phase = Phase::Collecting;
-                    break;
-                }
+                const auto& e = pool.entries[slot];
+                if (!SameBindingGroup(e, b)) continue;
+                if (!MatchesGraphics(e, b) || (e.lane == lane && !Matches(e, b))) return report.Result(Status::BindingChanged);
+                hasPrimary |= !e.lane && !e.creationFailed && !e.retiring && (e.phase == Phase::Live || e.phase == Phase::Collecting);
+                if (e.lane == lane) index = slot;
             }
-            if (!selected)
+            if (index < Capacity)
             {
-                // A self-managed core has one effects runtime across BOTH
-                // graphics devices. Retiring/unknown GPU owners still count.
+                auto& existing = pool.entries[index];
+                if (existing.phase == Phase::Quarantined) return report.Result(Status::Quarantined);
+                if (existing.retiring) return report.Result(Status::Retired);
+                if (existing.creationFailed) return report.Result(Status::CreateFailed);
+                if (existing.phase != Phase::Live || existing.active || existing.resourceReservations) return report.Result(Status::Busy);
+                selected = &existing;
+                existing.phase = Phase::Collecting;
+            }
+            else
+            {
+                if (lane && !hasPrimary) return report.Result(Status::Busy);
                 for (const auto& e : pool.entries)
-                    if (e.phase != Phase::Free && (b.exclusiveRuntime || e.exclusiveRuntime))
+                    if (e.phase != Phase::Free && !SameBindingGroup(e, b) && (b.exclusiveRuntime || e.exclusiveRuntime))
                         return report.Result(Status::GpuPending);
-                for (uint32_t n = 0; n < Capacity; ++n)
-                    if (pool.entries[n].phase == Phase::Free) { selected = &pool.entries[n]; index = n; break; }
-                if (!selected || pool.nextToken == MaxValue) return report.Result(Status::Capacity);
-                auto& e = *selected;
+                for (index = 0; index < Capacity && pool.entries[index].phase != Phase::Free; ++index) {}
+                if (index == Capacity || pool.nextToken == MaxValue) return report.Result(Status::Capacity);
+                auto& e = pool.entries[index];
+                selected = &e;
                 e.phase = Phase::Creating;
                 e.token = ++pool.nextToken;
                 e.owner = b.owner; e.generation = b.generation;
-                e.device = b.device; e.queue = b.queue; e.factory = b.factory;
+                e.device = b.device; e.bindingQueue = b.queue; e.factory = b.factory;
+                if (!lane) e.queue = b.queue;
                 e.device11=b.device11;e.context11=b.context11;
                 e.width = b.width; e.height = b.height; e.format = b.format;
                 std::memcpy(e.config.data(), b.configPathUtf8, std::strlen(b.configPathUtf8) + 1);
                 e.configLifetime = b.configLifetime;
                 e.exclusiveRuntime = b.exclusiveRuntime;
                 e.headless = b.headless;
-                e.core = loadedCore; e.destroy = destroy; e.update = update;
+                e.lane = lane; e.externalLaneCount = b.externalLaneCount;
+                e.destroy = destroy; e.update = update;
                 e.windowThread = GetCurrentThreadId();
                 createNew = true;
             }
@@ -781,6 +823,15 @@ Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acc
         if (acquireWall) acquireWall->Context(*trace);
         if (createNew)
         {
+            if (lane)
+            {
+                report.At(DiagnosticOperation::CreateLaneQueue);
+                const auto desc = e.bindingQueue->GetDesc();
+                const auto hr = PrivateGraphics::Invoke([&] { return e.device->CreateCommandQueue(&desc, IID_PPV_ARGS(&e.queue)); });
+                if (FAILED(hr) || !e.queue || e.queue == e.bindingQueue)
+                { if (FAILED(hr)) report.Code(CodeKind::HResult, static_cast<uint32_t>(hr));
+                  Quarantine(e); return report.Result(Status::CreateFailed); }
+            }
             if (!e.headless) {
                 report.At(DiagnosticOperation::CreateWindow);
                 e.window = MeasureWarmup(measured, WallOperation::CreateWindow, [&] { return CreateOwnedWindow(b); });
@@ -840,12 +891,17 @@ Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acc
                 if (e.runtime || !NativeObjectsCurrent(e,ownerHr) ||
                     FAILED(Signal(e, 1))) { Quarantine(e); return report.Result(Status::CreateFailed); }
                 std::lock_guard lock(pool.mutex);
-                e.fenceValue = 1; e.retiring = true; e.phase = Phase::Live;
-                if (pool.published.id == e.owner && pool.published.generation == e.generation) pool.published.retired = true;
+                e.fenceValue = 1; e.creationFailed = true; e.phase = Phase::Live;
+                if (e.externalLaneCount == 1)
+                {
+                    e.retiring = true;
+                    if (pool.published.id == e.owner && pool.published.generation == e.generation) pool.published.retired = true;
+                }
                 return report.Result(Status::CreateFailed);
             }
             report.At(DiagnosticOperation::RuntimeIdentity);
-            if (!RuntimeMatches(e)) { Quarantine(e); return report.Result(Status::IdentityMismatch); }
+            if (!RuntimeMatches(e) || (e.externalLaneCount > 1 && !LaneOwnsBackBuffers(e)))
+            { Quarantine(e); return report.Result(Status::IdentityMismatch); }
         }
         else
         {
@@ -911,10 +967,11 @@ Status ReserveResources(const EntryReceipt& receipt, ResourceCollection& pin) no
     if (!lock.owns_lock()) return Status::Busy;
     auto& e = Get().entries[receipt.slot_];
     if (e.token != receipt.token_ || e.owner != receipt.owner_ ||
-        e.generation != receipt.generation_ || e.runtime != receipt.runtime_ || e.phase == Phase::Free)
+        e.generation != receipt.generation_ || e.phase == Phase::Free)
         return Status::CompletionUnknown;
     if (e.phase == Phase::Quarantined) return Status::Quarantined;
     if (e.phase != Phase::Live || e.active) return Status::Busy;
+    if (e.runtime != receipt.runtime_) return Status::CompletionUnknown;
     if (e.resourceReservations == (std::numeric_limits<unsigned>::max)()) return Status::Capacity;
     ++e.resourceReservations;
     pin.entry_ = receipt;
@@ -931,10 +988,11 @@ Retirement ResourceCollection::Poll() noexcept
         std::unique_lock lock(pool.mutex, std::try_to_lock);
         if (!lock.owns_lock()) return Retirement::Pending;
         if (e.token != entry_.token_ || e.owner != entry_.owner_ ||
-            e.generation != entry_.generation_ || e.runtime != entry_.runtime_ ||
+            e.generation != entry_.generation_ ||
             !e.resourceReservations || e.phase == Phase::Free) return Retirement::Unknown;
         if (e.phase == Phase::Quarantined) return Retirement::Unknown;
         if (e.phase != Phase::Live || e.active) return Retirement::Pending;
+        if (e.runtime != entry_.runtime_) return Retirement::Unknown;
         e.phase = Phase::Collecting;
     }
     try {
@@ -983,55 +1041,71 @@ void Retire(uint64_t owner, uint64_t generation) noexcept
     for (auto& e : pool.entries)
         if (e.phase != Phase::Free && (!owner || e.owner == owner) && (!generation || e.generation == generation)) e.retiring = true;
 }
-bool TryObserveExternal(const Binding& b, ExternalBatch::Recording::Observation& observation) noexcept
+namespace
+{
+const Entry* FindExternalLane(const Pool& pool, const Binding& b, unsigned lane, bool exactBinding) noexcept
+{
+    if (lane >= b.externalLaneCount || pool.published.retired ||
+        pool.published.id != b.owner || pool.published.generation != b.generation) return nullptr;
+    for (const auto& e : pool.entries)
+        if (e.phase == Phase::Live && !e.active && !e.retiring && SameBindingGroup(e, b) && e.lane == lane &&
+            ((!exactBinding && e.externalLaneCount == 1) || Matches(e, b))) return &e;
+    return nullptr;
+}
+}
+bool TryObserveExternal(const Binding& b, ExternalBatch::Recording::Observation& observation, unsigned lane) noexcept
 {
     ExternalBatch::Use use;
     uintptr_t privateQueue = 0;
     {
         std::unique_lock lock(Get().mutex, std::try_to_lock);
         if (!lock.owns_lock()) return false;
-        for (const auto& e : Get().entries)
-            if (e.phase == Phase::Live && !e.active && e.owner == b.owner && e.generation == b.generation && e.external)
-            {
-                use = e.external;
-                privateQueue = reinterpret_cast<uintptr_t>(e.queue.Get());
-                break;
-            }
+        const auto* e = FindExternalLane(Get(), b, lane, true);
+        if (!e || !e->external) return false;
+        use = e->external;
+        privateQueue = reinterpret_cast<uintptr_t>(e->queue.Get());
     }
     if (!use || !use->TryObserve(observation)) return false;
     observation.preparation.queue = privateQueue;
     return true;
 }
-ExternalWaitResult WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs) noexcept
+namespace
 {
-    if (!b.owner || !b.generation || !timeoutMs) return ExternalWaitResult::NoPending;
-    ExternalBatch::Use pending;
+ExternalWaitResult WaitForLane(const Binding& b, DWORD timeoutMs, unsigned lane, bool exactBinding) noexcept
+{
+    if (!b.owner || !b.generation || (!exactBinding && !timeoutMs)) return ExternalWaitResult::NoPending;
+    ExternalBatch::Use external;
     ComPtr<ID3D12Fence> entryFence;
     uint64_t entryFenceValue = 0;
     {
         std::lock_guard lock(Get().mutex);
-        for (const auto& e : Get().entries)
-        {
-            if (e.phase != Phase::Live || e.active || e.retiring ||
-                e.owner != b.owner || e.generation != b.generation)
-                continue;
-            if (e.external && !e.external->Closed()) return ExternalWaitResult::Replayable;
-            if (e.external && e.external->Executed() && !e.external->GpuIdle()) pending = e.external;
-            if (e.fenceValue && e.fence && !e.context11)
-            {
-                const auto done = Completed(e.fence.Get());
-                if (done != MaxValue && done < e.fenceValue)
-                {
-                    entryFence = e.fence;
-                    entryFenceValue = e.fenceValue;
-                }
-            }
-            break;
-        }
+        const auto* e = FindExternalLane(Get(), b, lane, exactBinding);
+        if (!e) return ExternalWaitResult::NoPending;
+        external = e->external;
+        entryFence = e->fence;
+        entryFenceValue = e->fenceValue;
     }
+    if (external && !external->Closed())
+    {
+        if (!exactBinding) return ExternalWaitResult::Replayable;
+        const bool submitted = external->State() != ExternalBatch::Progress::Lost && external->Executed();
+        if (!external->Closed()) return submitted ? ExternalWaitResult::ReplayableSubmitted : ExternalWaitResult::Replayable;
+    }
+    bool sealed = false;
+    if (exactBinding && external && (external->State(&sealed) == ExternalBatch::Progress::Lost || !sealed))
+        return ExternalWaitResult::TimedOut;
+    const bool pending = external && external->Executed() && !external->GpuIdle();
+    if (entryFence && entryFenceValue)
+    {
+        const auto done = Completed(entryFence.Get());
+        if (exactBinding && done == MaxValue) return ExternalWaitResult::TimedOut;
+        if (done == MaxValue || done >= entryFenceValue) entryFence.Reset();
+    }
+    else entryFence.Reset();
     if (!pending && !entryFence) return ExternalWaitResult::NoPending;
+    if (!timeoutMs) return ExternalWaitResult::TimedOut;
     const auto start = GetTickCount64();
-    if (pending && !pending->WaitForGpuIdle(timeoutMs)) return ExternalWaitResult::TimedOut;
+    if (pending && !external->WaitForGpuIdle(timeoutMs)) return ExternalWaitResult::TimedOut;
     if (entryFence)
     {
         const auto done = Completed(entryFence.Get());
@@ -1049,6 +1123,15 @@ ExternalWaitResult WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs) noe
         }
     }
     return ExternalWaitResult::Idle;
+}
+}
+ExternalWaitResult WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs) noexcept
+{
+    return WaitForLane(b, timeoutMs, 0, false);
+}
+ExternalWaitResult WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs, unsigned lane) noexcept
+{
+    return WaitForLane(b, timeoutMs, lane, true);
 }
 Collection TryCollect() noexcept
 {
@@ -1110,14 +1193,11 @@ Collection TryCollect() noexcept
                                           [&] { return DestroyWindow(e.window); }))
             { Quarantine(e); ++result.quarantined; continue; }
             e.window = nullptr;
-            // Native Release may itself dispatch integration callbacks. Keep the
-            // collecting reservation, but never hold the pool mutex across it.
-            e.fence.Reset();
-            e.fenceOwner = {};
-            e.event11.Reset();e.context11.Reset();e.device11.Reset();
-            e.factory.Reset(); e.queue.Reset(); e.device.Reset();
-            std::lock_guard lock(pool.mutex);
-            e = Entry{};
+            Entry collected;
+            {
+                std::lock_guard lock(pool.mutex);
+                collected = std::exchange(e, Entry{});
+            }
             ++result.destroyed;
         }
         catch (...)

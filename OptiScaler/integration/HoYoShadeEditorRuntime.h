@@ -149,7 +149,7 @@ struct Workspace {
     bool sourceValues = false;
 
     static Workspace Prepare(const fs::path& config, const fs::path& base, const fs::path& saved,
-        AssetLayout layout = AssetLayout::ExistingCore, const fs::path& managedCoreDirectory = {})
+        AssetLayout layout = AssetLayout::ExistingCore, const fs::path& managedCoreDirectory = {}, bool isolateAddons = false)
     {
         CSimpleIniA settings(true);
         if (!ReadIni(settings, config) || !SetManagedDepthDefaults(settings)) return {};
@@ -189,13 +189,21 @@ struct Workspace {
             const auto exists = fs::is_regular_file(initialPreset, ec);
             if ((bundled && !exists) || (exists && !ReadIni(seed, initialPreset))) return {};
         }
-        auto files = std::make_shared<Selection::Files>();
+        if (!out.Materialize(settings, bundled || isolateAddons)) return {};
+        return out;
+    }
+
+    bool Materialize(CSimpleIniA& settings, bool isolateAddons)
+    {
+        auto owner = std::make_shared<Selection::Files>();
+        std::error_code ec;
         const auto temp = fs::temp_directory_path(ec);
-        if (ec || temp.empty()) return {};
-        files->directory = PrivateDirectory(temp, L"F6-HoYoShade-");
-        if (files->directory.empty()) return {};
-        out.config = files->directory / L"ReShade.ini";
-        const auto live = files->directory / L"Live.ini";
+        if (ec || temp.empty()) return false;
+        owner->directory = PrivateDirectory(temp, L"F6-HoYoShade-");
+        if (owner->directory.empty()) return false;
+        const auto configPath = owner->directory / L"ReShade.ini";
+        const auto live = owner->directory / L"Live.ini";
+        auto& seed = *draft;
         if (!seed.GetValue("", "Techniques")) seed.SetValue("", "Techniques", "");
         // Empty ReShade presets normally compile the full catalog on startup.
         settings.SetValue("GENERAL", "NoReloadOnInit", *seed.GetValue("", "Techniques", "") ? "0" : "1");
@@ -206,14 +214,15 @@ struct Workspace {
         settings.SetValue("GENERAL", "PresetShortcutPaths", "");
         const auto preset = Selection::Utf8(live);
         settings.SetValue("GENERAL", "PresetPath", preset.c_str());
-        if (bundled) {
-            const auto directory = Selection::Utf8(files->directory);
+        if (isolateAddons) {
+            const auto directory = Selection::Utf8(owner->directory);
             settings.SetValue("ADDON", "AddonPath", directory.c_str());
             settings.SetValue("ADDON", "LoadFromDllMain", "");
         }
-        if (!WriteIni(seed, live) || !WriteIni(settings, out.config)) return {};
-        out.files = std::move(files);
-        return out;
+        if (!WriteIni(seed, live) || !WriteIni(settings, configPath)) return false;
+        config = configPath;
+        files = std::move(owner);
+        return true;
     }
 };
 
@@ -283,6 +292,162 @@ inline std::string PresetPath(api::effect_runtime* runtime)
     runtime->get_current_preset_path(path.data(), &size);
     return size < path.size() - 1 && path.back() == '\0' ? path.data() : std::string{};
 }
+
+struct DraftSnapshot {
+    const CSimpleIniA* preset = nullptr;
+    uint64_t revision = 0;
+    explicit operator bool() const noexcept { return preset && revision; }
+};
+
+enum class SatellitePresetStatus { Ready, Pending, Unavailable };
+
+namespace Detail
+{
+class SatellitePreset {
+    using Status = SatellitePresetStatus;
+    fs::path target;
+    uint64_t requested = 0, beforeSwitch = 0, approvedPreset = 0;
+    bool initial = true, emptySeed = false, approved = false, failed = false;
+public:
+    SatellitePreset() = default;
+    SatellitePreset(fs::path path, uint64_t revision, bool empty)
+        : target(std::move(path)), requested(revision), emptySeed(empty) {}
+
+    template<class Runtime>
+    Status Advance(Runtime& runtime, DraftSnapshot latest)
+    {
+        if (latest.revision < requested) return Status::Pending;
+        auto events = runtime.Events();
+        if (!events.topology) return Status::Pending;
+        if (latest.revision > requested) {
+            const auto directory = target.parent_path();
+            if (runtime.Path().parent_path() != directory) return Status::Unavailable;
+            target = directory / (L"Live-" + std::to_wstring(latest.revision) + L".ini");
+            requested = latest.revision;
+            approved = initial = false;
+            failed = true;
+            if (!WriteIni(*latest.preset, target)) return Status::Unavailable;
+            beforeSwitch = events.revision;
+            runtime.Switch(Selection::Utf8(target));
+            events = runtime.Events();
+            if (runtime.Path() != target) return Status::Unavailable;
+            if (events.reloadRevision <= (std::max)(beforeSwitch, events.presetRevision)) runtime.Reload();
+            failed = false;
+            return Status::Pending;
+        }
+        if (failed) return Status::Unavailable;
+        if (approved) {
+            if (events.presetRevision == approvedPreset) return Status::Ready;
+            if (runtime.Path() != target) return Status::Unavailable;
+            if (events.reloadRevision <= events.presetRevision) return Status::Pending;
+            approvedPreset = events.presetRevision;
+            return Status::Ready;
+        }
+        const bool loaded = initial ? events.reloadObserved || emptySeed : events.reloadRevision > (std::max)(beforeSwitch, events.presetRevision);
+        if (!loaded || runtime.Path() != target) return Status::Pending;
+        approvedPreset = events.presetRevision;
+        approved = true;
+        return Status::Ready;
+    }
+};
+
+struct SatelliteRuntime {
+    OwnedRuntime::Lease& lease;
+    Selection::EventState Events() const noexcept { return Selection::Watch(lease.Runtime()).Read(); }
+    fs::path Path() const
+    {
+        auto* runtime = lease.Runtime();
+        const Selection::CallBoundary call;
+        std::string path;
+        if (!runtime || !call.Invoke([&] { path = PresetPath(runtime); })) return {};
+        return fs::u8path(path);
+    }
+    void Switch(const std::string& path) const
+    {
+        if (auto* runtime = lease.Runtime()) runtime->set_current_preset_path(path.c_str());
+    }
+    void Reload() const
+    {
+        if (auto* runtime = lease.Runtime()) runtime->reload_effect_next_frame(nullptr);
+    }
+};
+}
+
+class SatelliteMirror {
+    struct Config {
+        std::shared_ptr<Selection::Files> files;
+        std::string path;
+    };
+    std::shared_ptr<Config> config;
+    Detail::SatellitePreset preset;
+    OwnedRuntime::EntryReceipt entry;
+    bool editorBacked = false;
+
+    static SatelliteMirror FromWorkspace(Workspace settings, uint64_t revision, bool fromEditor)
+    {
+        if (!settings.files || !settings.draft) return {};
+        SatelliteMirror lane;
+        auto owner = std::make_shared<Config>();
+        owner->files = std::move(settings.files);
+        owner->path = Selection::Utf8(settings.config);
+        lane.preset = Detail::SatellitePreset(owner->files->directory / L"Live.ini", revision,
+            !*settings.draft->GetValue("", "Techniques", ""));
+        lane.config = std::move(owner);
+        lane.editorBacked = fromEditor;
+        return lane;
+    }
+public:
+    SatelliteMirror() = default;
+    SatelliteMirror(SatelliteMirror&&) noexcept = default;
+    SatelliteMirror& operator=(SatelliteMirror&&) noexcept = default;
+    SatelliteMirror(const SatelliteMirror&) = delete;
+    SatelliteMirror& operator=(const SatelliteMirror&) = delete;
+
+    static SatelliteMirror Prepare(const Workspace& source, DraftSnapshot latest) noexcept
+    {
+        try {
+            if (!source.files || !latest) return {};
+            CSimpleIniA settings(true);
+            Workspace lane;
+            lane.draft = CopyIni(*latest.preset);
+            if (!lane.draft || !ReadIni(settings, source.config) || !lane.Materialize(settings, true)) return {};
+            return FromWorkspace(std::move(lane), latest.revision, true);
+        } catch (...) { return {}; }
+    }
+
+    static SatelliteMirror Prepare(const fs::path& configPath, const fs::path& base,
+        AssetLayout layout = AssetLayout::ExistingCore) noexcept
+    {
+        try {
+            return FromWorkspace(Workspace::Prepare(configPath, base, {}, layout, {}, true), 0, false);
+        } catch (...) { return {}; }
+    }
+
+    explicit operator bool() const noexcept { return bool(config); }
+
+    bool Configure(OwnedRuntime::Binding& binding) const noexcept
+    {
+        if (!config) return false;
+        binding.configPathUtf8 = config->path.c_str();
+        binding.configLifetime = config;
+        return true;
+    }
+
+    [[nodiscard]] SatellitePresetStatus Advance(OwnedRuntime::Lease& lease, DraftSnapshot latest = {}) noexcept
+    {
+        try {
+            if (!config || (!editorBacked && (latest.preset || latest.revision))) return SatellitePresetStatus::Unavailable;
+            if (editorBacked && !latest) return SatellitePresetStatus::Pending;
+            const auto receipt = lease.Receipt();
+            if (!receipt || (entry && entry != receipt)) return SatellitePresetStatus::Unavailable;
+            entry = receipt;
+            PrivateGraphics::Scope privateGraphics;
+            Detail::SatelliteRuntime runtime{lease};
+            return preset.Advance(runtime, latest);
+        } catch (...) { return SatellitePresetStatus::Unavailable; }
+    }
+};
+
 inline std::string Annotation(api::effect_runtime* runtime, api::effect_uniform_variable uniform,
     const char* key, const Selection::CallBoundary& call, bool binary = false)
 {
@@ -421,7 +586,7 @@ class Controller {
     std::optional<bool> deferredSave, savedSourceValues;
     bool presetDirty = false;
     std::atomic<uint64_t> interestedUntil{0};
-    uint64_t nextRead = 0, reflectedTopology = 0, activeLifetime = 0, editSlot = 0;
+    uint64_t nextRead = 0, reflectedTopology = 0, activeLifetime = 0, editSlot = 0, draftRevision = 1;
     std::string effect;
     std::vector<Definition> sourceDefinitions;
     struct PresetConfirmation {
@@ -451,6 +616,11 @@ class Controller {
     }
 public:
     Workspace workspace; // published once by the managed core connection worker
+
+    DraftSnapshot ReadSatelliteDraft() const noexcept
+    {
+        return confirmation || !workspace.files || !workspace.draft ? DraftSnapshot{} : DraftSnapshot{workspace.draft.get(), draftRevision};
+    }
 
     Status Read(bool managed, bool available, bool sourceValues) noexcept
     {
@@ -553,7 +723,10 @@ public:
                     verdict = presetApplied && snapshot && snapshot->catalogReady ? Result::NoEffects : Result::LoadTimeout;
                 }
                 if (verdict != Result::None && verdict != Result::Loading) {
-                    if (verdict == Result::Applied) appliedDraft = std::move(preset->draft);
+                    if (verdict == Result::Applied) {
+                        appliedDraft = std::move(preset->draft);
+                        if (!appliedDraft) NoteDraftEdit();
+                    }
                     else if (preset->draft) snapshot = Snapshot(runtime, lifetime, *workspace.draft);
                 }
             } else if (confirmation) {
@@ -569,6 +742,7 @@ public:
                     else if (!StoreTechniques(*workspace.draft, snapshot->techniques)) verdict = Result::IoError;
                     else {
                         draftChanged = toggleApplied = true;
+                        NoteDraftEdit();
                         verdict = Result::Applied;
                     }
                 } else if (now >= confirmation->deadline) verdict = Result::LoadTimeout;
@@ -581,6 +755,7 @@ public:
                 workspace.draft = std::move(appliedDraft);
                 presetDirty = true;
                 draftChanged = true;
+                NoteDraftEdit();
             }
             if (edited) presetDirty = true;
             reflectedTopology = snapshot ? snapshot->topology : 0;
@@ -617,6 +792,11 @@ public:
         }
     }
 private:
+    void NoteDraftEdit() noexcept
+    {
+        if (draftRevision) ++draftRevision;
+    }
+
     static bool MxaoEnabled(const std::vector<Technique>& techniques)
     {
         bool launchpad = false;
@@ -892,6 +1072,7 @@ private:
             if (actualHandles != handles) return Result::Rejected;
             draftChanged = true;
             if (!StoreTechniques(*workspace.draft, actual)) return Result::IoError;
+            NoteDraftEdit();
             return Result::Applied;
         }
         case Action::Set: case Action::Reset: {
@@ -927,7 +1108,9 @@ private:
             std::visit([&](auto& values) { ReadValues(runtime, h, values, current.rows * current.columns, updated); }, current.value);
             if (!updated.Current()) return Result::Stale;
             draftChanged = true;
-            return StoreUniform(*workspace.draft, edit.effect, current) ? Result::Applied : Result::IoError;
+            if (!StoreUniform(*workspace.draft, edit.effect, current)) return Result::IoError;
+            NoteDraftEdit();
+            return Result::Applied;
         }
         }
         return Result::Rejected;

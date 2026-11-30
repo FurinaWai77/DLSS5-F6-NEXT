@@ -3,6 +3,124 @@ namespace
 {
 using NativeList = ID3D12GraphicsCommandList;
 namespace api = reshade::api;
+constexpr auto LaunchpadEffect = "MartysMods_LAUNCHPAD.fx";
+constexpr auto MxaoEffect = "MartysMods_MXAO.fx";
+
+bool ExternalDefinitionAllowed(api::effect_runtime *runtime, const char *effect, const char *name,
+                               const char *allowed, const Selection::CallBoundary &call)
+{
+    char value[32]{};
+    size_t size = sizeof(value);
+    bool found = false;
+    if (!call.Invoke([&] { found = runtime->get_preprocessor_definition_for_effect(effect, name, value, &size); }))
+        return false;
+    if (!found)
+    {
+        size = sizeof(value);
+        if (!call.Invoke([&] { found = runtime->get_preprocessor_definition(name, value, &size); }))
+            return false;
+    }
+    return !found || (allowed && size < sizeof(value) && std::memchr(value, 0, sizeof(value)) && !std::strcmp(value, allowed));
+}
+
+bool ExternalSpatialSelection(ExternalLane &lane)
+{
+    const auto &selection = lane.soleSelection;
+    const auto events = Selection::Watch(lane.identity).Read();
+    if (!selection.valid || !events.reloadObserved || !events.revision || selection.naturalRevision != events.revision)
+        return false;
+    if (lane.spatialRevision == events.revision)
+        return lane.spatialAllowed;
+    lane.spatialRevision = events.revision;
+    lane.spatialAllowed = false;
+    const Selection::Technique *launchpad = nullptr, *mxao = nullptr;
+    for (const auto &technique : selection.techniques)
+    {
+        if (!technique.enabled) continue;
+        if (!launchpad && !mxao && technique.name == "MartysMods_Launchpad" &&
+            EffectRequirements::Effect(technique.effect, LaunchpadEffect))
+            launchpad = &technique;
+        else if (!mxao && technique.name == "MartysMods_MXAO" && EffectRequirements::Effect(technique.effect, MxaoEffect))
+            mxao = &technique;
+#ifdef HOYOSHADE_STAGE_TEST
+        else if (!launchpad && !mxao && technique.name == "PreviewProbe" && EffectRequirements::Effect(technique.effect, MxaoEffect))
+        {
+            const auto enabledCount = std::count_if(selection.techniques.begin(), selection.techniques.end(), [](const auto &item) {
+                return item.enabled;
+            });
+            char mode[4]{};
+            size_t size = sizeof(mode);
+            const Selection::CallBoundary call;
+            bool found = false;
+            return lane.spatialAllowed = enabledCount == 1 && call.Invoke([&] {
+                found = lane.identity->get_preprocessor_definition("F6_PREVIEW_RING_COLOR", mode, &size);
+            }) && found && mode[0] == '1' && !mode[1];
+        }
+#endif
+        else return false;
+    }
+    if (!mxao) return false;
+    const auto fullRate = std::any_of(selection.uniforms.begin(), selection.uniforms.end(), [&](const auto &uniform) {
+        return uniform.effect == mxao->effect && uniform.name == "SHADING_RATE" && uniform.annotationSource.empty() &&
+            uniform.count == 1 && uniform.ints.size() == 1 && uniform.ints.front() == 0;
+    });
+    if (!fullRate) return false;
+    const auto requirements = EffectRequirements::Inspect(selection);
+    if (requirements.status != EffectRequirements::Status::Ready || (launchpad &&
+        (!requirements.launchpadNormals || requirements.normalsMode < 0 || requirements.normalsMode > 1)))
+        return false;
+    const Selection::CallBoundary call;
+    return lane.spatialAllowed = ExternalDefinitionAllowed(lane.identity, mxao->effect.c_str(), "_MARTYSMODS_TAAU_SCALE", nullptr, call) &&
+        (!launchpad || ExternalDefinitionAllowed(lane.identity, launchpad->effect.c_str(), "LAUNCHPAD_DEBUG_OUTPUT", "0", call));
+}
+
+bool ExternalSelectionMatches(const Selection::Source &primary, const Selection::Source &sibling) noexcept
+{
+    if (!primary.valid || !sibling.valid || primary.mxaoLaunchpadNormals != sibling.mxaoLaunchpadNormals ||
+        primary.uniforms.size() != sibling.uniforms.size())
+        return false;
+    auto primaryTechnique = primary.techniques.begin();
+    for (const auto &technique : sibling.techniques)
+    {
+        if (!technique.enabled) continue;
+        primaryTechnique = std::find_if(primaryTechnique, primary.techniques.end(), [](const auto &item) { return item.enabled; });
+        if (primaryTechnique == primary.techniques.end() || primaryTechnique->effect != technique.effect ||
+            primaryTechnique->name != technique.name) return false;
+        ++primaryTechnique;
+    }
+    if (std::any_of(primaryTechnique, primary.techniques.end(), [](const auto &item) { return item.enabled; }))
+        return false;
+    return std::equal(primary.uniforms.begin(), primary.uniforms.end(), sibling.uniforms.begin(),
+        [](const auto &left, const auto &right) {
+            if (left.effect != right.effect || left.name != right.name || left.annotationSource != right.annotationSource ||
+                left.type != right.type || left.count != right.count || bool(left.bools) != bool(right.bools))
+                return false;
+            if (!left.annotationSource.empty()) return true;
+            return left.floats == right.floats && left.ints == right.ints && left.uints == right.uints &&
+                (!left.bools || std::equal(left.bools.get(), left.bools.get() + left.count, right.bools.get()));
+        });
+}
+
+bool PrepareExternalMirror(State &state, ExternalLane &lane, Editor::DraftSnapshot draft)
+{
+    if (lane.unavailableDraft == draft.revision) return false;
+    if (lane.mirrorAttempted) return bool(lane.mirror);
+    if (state.editor.workspace.files && !draft) return false;
+    lane.mirrorAttempted = true;
+    if (state.editor.workspace.files)
+        lane.mirror = Editor::SatelliteMirror::Prepare(state.editor.workspace, draft);
+    else if (state.api.getBasePath)
+    {
+        char base[32768]{};
+        size_t size = sizeof(base);
+        state.api.getBasePath(base, &size);
+        if (*base && size < sizeof(base) && std::memchr(base, 0, sizeof(base)))
+            lane.mirror = Editor::SatelliteMirror::Prepare(std::filesystem::u8path(state.selectionConfigPath),
+                                                           std::filesystem::u8path(base));
+    }
+    return bool(lane.mirror);
+}
+
 struct ExternalInputs
 {
     Microsoft::WRL::ComPtr<ID3D12Resource> color, depth;
@@ -129,7 +247,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
 #endif
         auto &state = Get();
         std::unique_lock lock(state.executionMutex);
-        if (stageActive || inCallback || ownedOperation)
+        if (stageActive || inCallback || ownedOperation || !Selected(Stage::BeforeSr))
             return false;
         PrivateGraphics::Scope privateGraphics;
         OwnedOperation owned;
@@ -160,6 +278,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             const ExternalSrInput &input;
             unsigned blockingBindingSlot = 0;
             bool replayableOwner = false;
+            unsigned laneIndex = 0;
             ~Report()
             {
                 try
@@ -169,10 +288,10 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                     if (report.emit)
                     {
                         LOG_INFO("HoYoShade external BeforeSR status={} observation={} stream={} depth_bound={} "
-                                 "techniques={} color_format={} depth_format={} blocking_binding_slot={} replayable_owner={}",
+                                 "techniques={} color_format={} depth_format={} blocking_binding_slot={} replayable_owner={} external_lane={}",
                                  Text(status.reason), report.count, status.stream, status.depthBound,
                                  status.techniques, input.color ? unsigned(input.color->GetDesc().Format) : 0,
-                                 input.depth ? unsigned(input.depth->GetDesc().Format) : 0, blockingBindingSlot, replayableOwner);
+                                 input.depth ? unsigned(input.depth->GetDesc().Format) : 0, blockingBindingSlot, replayableOwner, laneIndex);
                         ExternalBatch::Recording::Observation ext;
                         if (status.reason == Reason::EffectBatchPending && Get().ownedBinding.generation == status.generation &&
                             OwnedRuntime::TryObserveExternal(Get().ownedBinding, ext))
@@ -217,18 +336,52 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         status.filterTimingTracked = true;
         unsigned blockingBindingSlot = 0;
         const auto blocked = ExternalState::Blocked(list, &blockingBindingSlot);
-        if (blocked)
-            state.ResetExternalPreview();
+        const bool multiLane = state.ownedBinding.externalLaneCount > 1;
+        auto *activeLane = static_cast<ExternalLane *>(&state);
         const auto noteBackpressure = [&](OwnedRuntime::Status result) {
             if (result == OwnedRuntime::Status::Busy || result == OwnedRuntime::Status::GpuPending)
                 status.reason = Reason::EffectBatchPending;
             else
-                state.ResetExternalPreview();
+                activeLane->ResetExternalPreview();
         };
         OwnedRuntime::Lease lease;
+        const auto acquire = [&](const OwnedRuntime::Binding &binding, unsigned index, ExternalLane &candidate) {
+            if (!multiLane) return OwnedRuntime::AcquireForRender(binding, state.coreModule, state.api, lease);
+            ExternalLaneAcquireScope scope(candidate);
+            return OwnedRuntime::AcquireForRenderLane(binding, index, state.coreModule, state.api, lease);
+        };
+        const auto primaryCanReplay = [&] {
+            return OwnedRuntime::WaitForExternalGpuIdle(state.ownedBinding, 0, 0) ==
+                OwnedRuntime::ExternalWaitResult::ReplayableSubmitted;
+        };
         OwnedRuntime::TryCollect();
-        auto acquired = OwnedRuntime::AcquireForRender(state.ownedBinding, state.coreModule, state.api, lease);
-        if (acquired == OwnedRuntime::Status::GpuPending)
+        auto acquired = acquire(state.ownedBinding, 0, state);
+        Editor::DraftSnapshot draft;
+        if (multiLane && acquired == OwnedRuntime::Status::GpuPending)
+        {
+            report.replayableOwner = primaryCanReplay();
+            if (report.replayableOwner && !blocked && state.spatialAllowed && state.soleSelection.valid &&
+                state.spatialRevision == Selection::Watch(state.identity).Read().revision)
+            {
+                draft = state.editor.ReadSatelliteDraft();
+                for (unsigned index = 1; index < state.ownedBinding.externalLaneCount; ++index)
+                {
+                    auto &candidate = state.externalSiblings[index - 1];
+                    if (!candidate.sameSelection && candidate.identity && candidate.comparedRevisions ==
+                        std::array<uint64_t, 3>{state.spatialRevision, Selection::Watch(candidate.identity).Read().revision, draft.revision}) continue;
+                    if (!PrepareExternalMirror(state, candidate, draft)) continue;
+                    if (!primaryCanReplay()) break;
+                    auto binding = state.ownedBinding;
+                    if (!candidate.mirror.Configure(binding)) continue;
+                    if (acquire(binding, index, candidate) != OwnedRuntime::Status::Ready) continue;
+                    activeLane = &candidate;
+                    report.laneIndex = index;
+                    acquired = OwnedRuntime::Status::Ready;
+                    break;
+                }
+            }
+        }
+        else if (acquired == OwnedRuntime::Status::GpuPending)
         {
             const auto bindingCopy = state.ownedBinding;
             const auto waitStart = std::chrono::steady_clock::now();
@@ -265,13 +418,15 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                 return false;
             }
             OwnedRuntime::TryCollect();
-            acquired = OwnedRuntime::AcquireForRender(state.ownedBinding, state.coreModule, state.api, lease);
+            acquired = acquire(state.ownedBinding, 0, state);
         }
         if (acquired != OwnedRuntime::Status::Ready)
         {
             noteBackpressure(acquired);
             return false;
         }
+        auto &lane = *activeLane;
+        if (blocked) lane.ResetExternalPreview();
         CollectExternalFilterTiming(state, GetTickCount64());
         struct Submit
         {
@@ -282,35 +437,65 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                 lease.Submit(privateTail);
             }
         } submit{lease};
+        auto *runtime = lease.Runtime();
+        const auto receipt = lease.Receipt();
+        if (!runtime || !receipt || (lane.identity && lane.identity != runtime) || (lane.receipt && lane.receipt != receipt))
+            return false;
+        lane.identity = runtime;
+        lane.receipt = receipt;
         if (const auto begun = lease.BeginFrame(); begun != OwnedRuntime::Status::Ready)
         {
             noteBackpressure(begun);
             return false;
         }
-        auto *runtime = lease.Runtime();
         auto *sdk = lease.Device();
+        if (!sdk || lane.identity != runtime) return false;
         const auto gen = lease.Generation();
-        auto &selection = state.soleSelection;
+        auto &selection = lane.soleSelection;
         status.reason = Reason::SelectionPending;
-        const auto edit = state.editor.OnRender(runtime, state.api, gen);
-        if (edit != Editor::RenderChange::None)
+        if (report.laneIndex)
         {
-            state.ResetExternalPreview();
-            Selection::InvalidateNatural(selection, false);
+            const auto mirrorStatus = lane.mirror.Advance(lease, draft);
+            if (mirrorStatus != Editor::SatellitePresetStatus::Ready)
+            {
+                if (mirrorStatus == Editor::SatellitePresetStatus::Unavailable) lane.unavailableDraft = draft.revision;
+                lane.ResetExternalPreview();
+                return false;
+            }
         }
-        if (edit == Editor::RenderChange::Reloading)
-            return false;
+        else
+        {
+            const auto edit = state.editor.OnRender(runtime, state.api, gen);
+            if (edit != Editor::RenderChange::None)
+            {
+                lane.ResetExternalPreview();
+                lane.spatialRevision = 0;
+                Selection::InvalidateNatural(selection, false);
+            }
+            if (edit == Editor::RenderChange::Reloading)
+                return false;
+        }
         Selection::Capture(runtime, state.api, selection, false, gen, Selection::CaptureAccess::SoleRuntime);
         if (selection.capture.reason == Selection::CaptureReason::GlobalDisabled ||
             selection.capture.reason == Selection::CaptureReason::NoEnabledTechniques)
         {
-            state.ResetExternalPreview();
+            lane.ResetExternalPreview();
             status.reason = Reason::EffectsInactive;
             return false;
         }
         if (!Selection::HasEnabledTechniques(selection) || selection.mappingDirty ||
             selection.boundRuntime != runtime || selection.boundGeneration != gen)
             return false;
+        const bool spatial = multiLane && ExternalSpatialSelection(lane);
+        if (report.laneIndex) {
+            if (!spatial || state.spatialRevision != Selection::Watch(state.identity).Read().revision) return false;
+            const std::array<uint64_t, 3> revisions{state.spatialRevision, selection.naturalRevision, draft.revision};
+            if (lane.comparedRevisions != revisions) {
+                lane.sameSelection = ExternalSelectionMatches(state.soleSelection, selection);
+                lane.comparedRevisions = revisions;
+            }
+            if (!lane.sameSelection) return false;
+        }
         if (blocked)
         {
             status.reason = *blocked;
@@ -326,20 +511,20 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             status.reason = Reason::EffectOrderInvalid;
             return false;
         }
-        if (state.scratchGeneration != gen || state.scratchRuntime != runtime ||
-            state.scratchFormat != formats.working || state.scratchSrgb != formats.srgb ||
-            !state.scratch)
+        if (lane.scratchGeneration != gen || lane.scratchRuntime != runtime ||
+            lane.scratchFormat != formats.working || lane.scratchSrgb != formats.srgb ||
+            !lane.scratch)
         {
-            if (state.scratch && state.scratchGeneration == gen && state.scratchRuntime == runtime)
+            if (lane.scratch && lane.scratchGeneration == gen && lane.scratchRuntime == runtime)
                 Depth::Clear(runtime);
-            state.scratch.reset();
-            state.ResetExternalDepth();
-            state.scratchGeneration = gen;
-            state.scratchRuntime = runtime;
-            state.scratchFormat = formats.working;
-            state.scratchSrgb = formats.srgb;
+            lane.scratch.reset();
+            lane.ResetExternalDepth();
+            lane.scratchGeneration = gen;
+            lane.scratchRuntime = runtime;
+            lane.scratchFormat = formats.working;
+            lane.scratchSrgb = formats.srgb;
         }
-        if (!state.scratch)
+        if (!lane.scratch)
         {
             auto target = std::make_unique<OwnedRtvBundle>();
             const auto usage = api::resource_usage::render_target | api::resource_usage::shader_resource |
@@ -356,13 +541,13 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                 return false;
             }
             std::unique_ptr<OwnedRuntime::Resource> resource(std::move(target));
-            if (!lease.AdoptResource(resource, state.scratch))
+            if (!lease.AdoptResource(resource, lane.scratch))
             {
                 resource->DestroyGpuObjects(sdk);
                 return false;
             }
         }
-        auto &target = *static_cast<OwnedRtvBundle *>(state.scratch.get());
+        auto &target = *static_cast<OwnedRtvBundle *>(lane.scratch.get());
         const bool flip = FilterDepthFlipY();
         Depth::Transform transform = Depth::Transform::None;
         std::shared_ptr<OwnedRuntime::Resource> depthOwner;
@@ -373,7 +558,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         {
             const auto desc = f.depth->GetDesc();
             const auto df = desc.Format;
-            const auto semantics = Depth::Semantics::InspectDirections(state.soleCompiledDepth, runtime, selection,
+            const auto semantics = Depth::Semantics::InspectDirections(lane.soleCompiledDepth, runtime, selection,
                                                                        f.reversed, flip, true, OwnedDepthReloadSerial);
             transform = semantics.transform;
             DXGI_FORMAT storage = df, view = df;
@@ -396,16 +581,16 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             {
                 const bool desiredReversed = f.reversed != Depth::ReversesZ(transform);
                 const bool desiredFlipped = flip != Depth::FlipsY(transform);
-                if (state.externalDepth && state.externalDepthGeneration == gen &&
-                    state.externalDepthRuntime == runtime)
+                if (lane.externalDepth && lane.externalDepthGeneration == gen &&
+                    lane.externalDepthRuntime == runtime)
                 {
-                    auto &existing = static_cast<OwnedDepthCacheBundle *>(state.externalDepth.get())->depth;
+                    auto &existing = static_cast<OwnedDepthCacheBundle *>(lane.externalDepth.get())->depth;
                     if (!existing.quarantined && existing.device == sdk && existing.srv.handle &&
                         existing.width == f.width && existing.height == f.height &&
                         existing.sourceFormat == storage && existing.typedFormat == view &&
                         (transform == Depth::Transform::None || existing.transformedSrv.handle))
                     {
-                        depthOwner = state.externalDepth;
+                        depthOwner = lane.externalDepth;
                         depthCache = &existing;
                     }
                 }
@@ -421,9 +606,9 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                             depthResource->DestroyGpuObjects(sdk);
                             return false;
                         }
-                        state.externalDepth = adoptedDepth;
-                        state.externalDepthGeneration = gen;
-                        state.externalDepthRuntime = runtime;
+                        lane.externalDepth = adoptedDepth;
+                        lane.externalDepthGeneration = gen;
+                        lane.externalDepthRuntime = runtime;
                         depthOwner = adoptedDepth;
                         depthCache = &static_cast<OwnedDepthCacheBundle *>(depthOwner.get())->depth;
                     }
@@ -459,35 +644,34 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                                          needs.launchpadNormals ? OwnedDepthReloadSerial(runtime) : 0,
                                          needs.normalsMode};
         const bool warmup =
-            needs.launchpadNormals && !(state.externalWarmup == key && state.externalWarmupUse &&
-                                        state.externalWarmupUse->GpuIdle() && state.externalWarmupUse->Executed());
+            needs.launchpadNormals && !(lane.externalWarmup == key && lane.externalWarmupUse &&
+                                        lane.externalWarmupUse->GpuIdle() && lane.externalWarmupUse->Executed());
         ExternalEffects effects{f, list, runtime, target, depthCache, selection, gen, transform, *colorState,
                                 depthState.value_or(D3D12_RESOURCE_STATE_COMMON), depth, warmup};
         const bool preview = ExternalIdentity::IsZenlessProcess() &&
             std::any_of(selection.techniques.begin(), selection.techniques.end(), [](const auto &technique) {
-                return technique.enabled && EffectRequirements::Effect(technique.effect, "MartysMods_MXAO.fx");
+                return technique.enabled && EffectRequirements::Effect(technique.effect, MxaoEffect);
             }) && std::any_of(selection.uniforms.begin(), selection.uniforms.end(), [](const auto &uniform) {
                 return uniform.name == "MXAO_DEBUG_VIEW_ENABLE" &&
-                       EffectRequirements::Effect(uniform.effect, "MartysMods_MXAO.fx") &&
+                       EffectRequirements::Effect(uniform.effect, MxaoEffect) &&
                        uniform.count == 1 && uniform.bools && uniform.bools[0];
             });
         const PreviewCadence::Key previewKey{f.stream, gen, state.appliedSettings.load(std::memory_order_acquire),
                                              preview ? OwnedDepthReloadSerial(runtime) : 0};
         if (preview)
         {
-            const auto prior = std::move(state.externalPreviewProbe);
-            if (prior && state.externalProbeKey == previewKey && prior->GpuIdle() && prior->Executed())
-                state.externalPreviewCadence.Recorded(previewKey);
-            effects.previewProbe = state.externalPreviewCadence.ProbeOnly(previewKey);
+            const auto prior = std::move(lane.externalPreviewProbe);
+            if (prior && lane.externalProbeKey == previewKey && prior->GpuIdle() && prior->Executed())
+                lane.externalPreviewCadence.Recorded(previewKey);
+            effects.previewProbe = lane.externalPreviewCadence.ProbeOnly(previewKey);
         }
         else
-            state.ResetExternalPreview();
+            lane.ResetExternalPreview();
         std::optional<Diagnostics::FilterProbe> probe;
-        if (!warmup && !effects.previewProbe) {
+        if (!warmup && !effects.previewProbe && !state.externalFilterSample) {
             state.filterTiming.BindRuntime({Key(runtime), gen, 0, Selection::Watch(runtime).Read().revision});
-            if (!state.externalFilterSample)
-                probe = state.filterTiming.Probe(GetTickCount64(), state.externalSourceSequence + 1,
-                    Diagnostics::FilterTiming::QueueBinding::CallerAtSubmit);
+            probe = state.filterTiming.Probe(GetTickCount64(), state.externalSourceSequence + 1,
+                Diagnostics::FilterTiming::QueueBinding::CallerAtSubmit);
             effects.sampleTiming = probe && target.gpuTiming.Init(*device.Get());
         }
         struct Call
@@ -499,7 +683,13 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             std::shared_ptr<OwnedRuntime::Resource> depth;
             std::shared_ptr<ExternalInputs> inputs;
             ExternalBatch::Use use;
-        } call{state.api, lease, effects, state.scratch, depthOwner, inputs};
+        } call{state.api, lease, effects, lane.scratch, depthOwner, inputs};
+        if (report.laneIndex && (!Selected(Stage::BeforeSr) || !primaryCanReplay() ||
+            state.spatialRevision != Selection::Watch(state.identity).Read().revision))
+        {
+            status.reason = Reason::EffectBatchPending;
+            return false;
+        }
         const bool recorded = ExternalState::WithRestoredState(
             list,
             [](NativeList *native, void *data) {
@@ -525,16 +715,16 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             &call);
         if (call.use && warmup && effects.techniques)
         {
-            state.externalWarmupUse = call.use;
-            state.externalWarmup = key;
+            lane.externalWarmupUse = call.use;
+            lane.externalWarmup = key;
         }
         if (recorded && effects.previewProbe)
         {
-            state.externalProbeKey = previewKey;
-            state.externalPreviewProbe = call.use;
+            lane.externalProbeKey = previewKey;
+            lane.externalPreviewProbe = call.use;
         }
         else if (preview && !call.use)
-            state.ResetExternalPreview();
+            lane.ResetExternalPreview();
         const bool applied = recorded && !effects.previewProbe;
         status.reason = warmup ? Reason::EffectInputsPending
                         : !recorded ? Reason::SelectionPending
@@ -548,14 +738,14 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             status.frame = ++state.externalSourceSequence;
             state.latestExternalFilterUse = call.use;
             if (effects.sampleTiming)
-                state.externalFilterSample = State::ExternalFilterSample{*probe, call.use, state.scratch};
+                state.externalFilterSample = State::ExternalFilterSample{*probe, call.use, lane.scratch};
             static std::atomic<uint64_t> count{};
             const auto n = ++count;
             if (OwnedRuntime::ShouldReportDiagnosticCount(n))
                 LOG_INFO("HoYoShade external BeforeSR recorded count={} stream={} extent={}x{} color_format={} "
-                         "depth_bound={} depth_transform={} techniques={}",
+                         "depth_bound={} depth_transform={} techniques={} external_lane={}",
                          n, f.stream, f.width, f.height, unsigned(d.Format), depth, unsigned(transform),
-                         effects.techniques);
+                         effects.techniques, report.laneIndex);
         }
         return applied;
     }

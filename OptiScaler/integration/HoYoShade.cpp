@@ -11,6 +11,7 @@
 #endif
 #include "HoYoShade.h"
 #include "HoYoShadeExternalState.h"
+#include "HoYoShadeExternalIdentity.h"
 #include "HoYoShadePreviewCadence.h"
 #include "HoYoShadeApi.h"
 #include "HoYoShadeColorContract.h"
@@ -493,7 +494,46 @@ struct BridgeSourceEntry
 // from another wrapper's enrollment or a potentially missed resize sample.
 constexpr GUID DirectChainMarkerGuid{0x3ddf1899,0x8812,0x4d7b,{0x92,0x86,0x35,0x68,0x6a,0x8c,0x72,0xc1}};
 struct DirectChainMarker { uint64_t wrapper = 0, lifetime = 0; };
-struct State
+struct ExternalLane
+{
+    std::shared_ptr<OwnedRuntime::Resource> scratch, externalDepth;
+    uint64_t externalDepthGeneration = 0, scratchGeneration = 0;
+    reshade::api::effect_runtime *externalDepthRuntime = nullptr, *scratchRuntime = nullptr, *identity = nullptr;
+    reshade::api::format scratchFormat = reshade::api::format::unknown, scratchSrgb = reshade::api::format::unknown;
+    EffectPreparation::Key externalWarmup{};
+    ExternalBatch::Use externalWarmupUse;
+    PreviewCadence externalPreviewCadence;
+    PreviewCadence::Key externalProbeKey{};
+    ExternalBatch::Use externalPreviewProbe;
+    Selection::Source soleSelection;
+    Depth::Semantics::CompiledDefinitions soleCompiledDepth;
+    OwnedRuntime::EntryReceipt receipt;
+    Editor::SatelliteMirror mirror;
+    uint64_t spatialRevision = 0;
+    bool spatialAllowed = false, mirrorAttempted = false;
+    std::optional<uint64_t> unavailableDraft;
+    std::array<uint64_t, 3> comparedRevisions{};
+    bool sameSelection = false;
+    void ResetExternalDepth() noexcept
+    {
+        externalDepth.reset(); externalDepthRuntime = nullptr; externalDepthGeneration = 0;
+    }
+    void ResetExternalPreview() noexcept
+    {
+        externalPreviewCadence.Reset(); externalPreviewProbe.reset();
+    }
+    void DropEntry() noexcept
+    {
+        scratch.reset(); scratchRuntime = nullptr; scratchGeneration = 0;
+        ResetExternalDepth(); ResetExternalPreview();
+        externalWarmupUse.reset(); externalWarmup = {};
+        soleCompiledDepth = {};
+        identity = nullptr; receipt = {};
+        spatialRevision = 0; spatialAllowed = false;
+        unavailableDraft.reset(); comparedRevisions = {}; sameSelection = false;
+    }
+};
+struct State : ExternalLane
 {
     std::mutex mutex;
     std::recursive_mutex executionMutex; // callbacks/destruction and stage calls serialize
@@ -528,37 +568,27 @@ struct State
         uint64_t idleSelectionMutation = 0, idleSelectionRevision = 0; // Complete live zero-selection Capture only.
         Diagnostics::ChangeReports<SelectionObservation> selectionReports;
     } natural[32]{};
-    std::shared_ptr<OwnedRuntime::Resource> scratch;
-    std::shared_ptr<OwnedRuntime::Resource> externalDepth;
-    uint64_t externalDepthGeneration = 0;
-    reshade::api::effect_runtime* externalDepthRuntime = nullptr;
-    void ResetExternalDepth() noexcept
+    std::array<ExternalLane, 2> externalSiblings{};
+    ExternalLane* FindExternalLane(reshade::api::effect_runtime* runtime) noexcept
     {
-        externalDepth.reset();
-        externalDepthRuntime = nullptr;
-        externalDepthGeneration = 0;
+        if (!runtime) return nullptr;
+        if (identity == runtime) return this;
+        for (auto& lane : externalSiblings)
+            if (lane.identity == runtime) return &lane;
+        return nullptr;
     }
-    uint64_t scratchGeneration = 0;
-    reshade::api::format scratchFormat = reshade::api::format::unknown;
-    reshade::api::format scratchSrgb = reshade::api::format::unknown;
+    void ResetExternalLanes() noexcept
+    {
+        DropEntry();
+        for (auto& lane : externalSiblings) lane = {};
+    }
     Microsoft::WRL::ComPtr<ID3D11Device> workDevice11;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext1> workContext11;
     Microsoft::WRL::ComPtr<ID3DDeviceContextState> workState11;
-    reshade::api::effect_runtime* scratchRuntime = nullptr;
     std::array<DirectEntry, OwnedRuntime::Capacity> directEntries;
     std::array<DirectChain, 32> directChains;
     uint64_t nextDirectLifetime = 0;
     EffectPreparation effectPreparation;
-    EffectPreparation::Key externalWarmup{};
-    ExternalBatch::Use externalWarmupUse;
-    PreviewCadence externalPreviewCadence;
-    PreviewCadence::Key externalProbeKey{};
-    ExternalBatch::Use externalPreviewProbe;
-    void ResetExternalPreview() noexcept
-    {
-        externalPreviewCadence.Reset();
-        externalPreviewProbe.reset();
-    }
     Depth::Semantics::State depthSemantics; // idle private-runtime projection only
     Registry registry;
     // Sticky observation loss, not a render gate. Never infer a unique source
@@ -606,8 +636,6 @@ struct State
     std::atomic<bool> soleRuntime{false}; // F6 loaded the core without graphics hooks
     std::atomic<uint64_t> unknownTransfer{0}; // Low bit is the mode; upper bits are its revision.
     Editor::Controller editor;
-    Selection::Source soleSelection; // same runtime supplies selection and records effects
-    Depth::Semantics::CompiledDefinitions soleCompiledDepth;
     std::string selectionConfigPath;
     reshade::api::effect_runtime* ownedNatural = nullptr;
     uint64_t ownedBindingOwner = 0, ownedBindingGeneration = 0;
@@ -763,6 +791,14 @@ void ClearTransaction(State::Transaction& transaction) noexcept
 thread_local bool stageActive = false;
 thread_local bool inCallback = false;
 thread_local bool ownedOperation = false;
+thread_local ExternalLane* acquiringExternalLane = nullptr;
+struct ExternalLaneAcquireScope
+{
+    ExternalLane* previous;
+    explicit ExternalLaneAcquireScope(ExternalLane& lane) noexcept
+        : previous(std::exchange(acquiringExternalLane, &lane)) {}
+    ~ExternalLaneAcquireScope() { acquiringExternalLane = previous; }
+};
 struct OwnedOperation
 {
     bool previous = ownedOperation;
@@ -783,7 +819,10 @@ bool FilterRuntimeCurrent(const State& state) noexcept
     const auto& runtime = state.filterTiming.Runtime();
     const auto desired = state.desiredSettings.load(std::memory_order_acquire);
     const bool queueMatches = source.consumerQueue ? Key(state.ownedBinding.queue) == runtime.effectsQueue :
-        !runtime.effectsQueue && state.ownedBinding.queue && Key(state.scratchRuntime) == runtime.identity;
+        !runtime.effectsQueue && state.ownedBinding.queue && (Key(state.scratchRuntime) == runtime.identity ||
+            std::any_of(state.externalSiblings.begin(), state.externalSiblings.end(), [&](const auto& lane) {
+                return Key(lane.scratchRuntime) == runtime.identity;
+            }));
     return runtime.identity && desired == source.settings &&
         state.appliedSettings.load(std::memory_order_acquire) == source.settings &&
         state.ownedBinding.owner == source.stream && state.ownedBinding.generation == runtime.generation &&
@@ -1331,6 +1370,16 @@ bool ToResourceUsage(D3D12_RESOURCE_STATES state, reshade::api::resource_usage &
     }
 }
 
+unsigned ExternalLaneCount() noexcept
+{
+    if (!ExternalIdentity::IsZenlessProcess()) return 1;
+#ifdef HOYOSHADE_STAGE_TEST
+    wchar_t testSlots[2]{};
+    if (GetEnvironmentVariableW(L"F6_TEST_EXTERNAL_LANE_COUNT", testSlots, DWORD(std::size(testSlots))) == 1 &&
+        (testSlots[0] == L'1' || testSlots[0] == L'2')) return unsigned(testSlots[0] - L'0');
+#endif
+    return 1 + unsigned(std::size(Get().externalSiblings));
+}
 // Only the authenticated source callsite supplies queue authority. A swapchain callback publishes
 // observation metadata with a null queue; it cannot authorize AcquireForRender.
 // Reuse is exact stream owner + device + DIRECT queue + SDR extent/format.
@@ -1430,6 +1479,7 @@ bool EnsureNativeBinding(uint64_t owner, ID3D12Device *device, ID3D12CommandQueu
         Get().ownedBinding.configLifetime = isolateEffects ? Get().editor.workspace.files : configLifetime;
         Get().ownedBinding.exclusiveRuntime = Get().soleRuntime.load();
         Get().ownedBinding.headless = isolateEffects;
+        if (externalFormats) Get().ownedBinding.externalLaneCount = ExternalLaneCount();
         Get().ownedSelectionDonor = donor ? *donor : NaturalAssociation::SelectionDonor{};
     }
     OwnedRuntime::PublishBinding(owner, publishedGeneration);
@@ -1437,11 +1487,8 @@ bool EnsureNativeBinding(uint64_t owner, ID3D12Device *device, ID3D12CommandQueu
         LOG_INFO("HoYoShade managed D3D12 binding stream={} effects_queue=0x{:x} consumer_queue=0x{:x} headless=true",
             owner, Key(effects.Get()), Key(queue));
     if (oldOwner) InvalidateDirect();
-    Get().externalWarmupUse.reset(); Get().externalWarmup = {};
-    Get().ResetExternalPreview();
+    Get().ResetExternalLanes();
     Get().ResetExternalFilterOwners();
-    Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
-    Get().ResetExternalDepth();
     OwnedRuntime::TryCollect();
     LOG_INFO("HoYoShade runtime binding old_stream={} stream={} device={} queue={} size={}x{} format={} setup_and_retire_ms={:.3f}",
         oldOwner, owner, Key(device), Key(queue), width, height, unsigned(format),
@@ -2588,6 +2635,7 @@ void OnDestroyQueue(reshade::api::command_queue* queue) noexcept
             }
         }
         if (owner) {
+            Get().ResetExternalLanes();
             Get().ResetExternalFilterOwners();
             OwnedRuntime::Retire(owner, 0);
         }
@@ -2621,6 +2669,7 @@ void OnDestroyDevice(reshade::api::device* device) noexcept
             }
         }
         if (owner) {
+            Get().ResetExternalLanes();
             Get().ResetExternalFilterOwners();
             OwnedRuntime::Retire(owner, 0);
         }
@@ -3012,6 +3061,15 @@ void ObserveRuntime(reshade::api::effect_runtime* runtime, RuntimeEvent event)
 // Requests are BEFORE notifications, never an acknowledgement or author ID.
 // No uniform payload, getters, allocations, waits or per-draw reporting here.
 
+ExternalLane* ExternalCallbackLane(reshade::api::effect_runtime* runtime, bool enrollment = false) noexcept
+{
+    if (auto* lane = Get().FindExternalLane(runtime)) return lane;
+    if (enrollment && runtime && acquiringExternalLane && !acquiringExternalLane->identity) {
+        acquiringExternalLane->identity = runtime;
+        return acquiringExternalLane;
+    }
+    return nullptr;
+}
 void SelectionEvent(reshade::api::effect_runtime* runtime, Selection::CacheEvent event) noexcept
 {
     ObservationSelectionRequested(); // Existing executionMutex, before lifecycle/preset/order mutation.
@@ -3032,7 +3090,9 @@ void SelectionEvent(reshade::api::effect_runtime* runtime, Selection::CacheEvent
     // owned work, before invalidating any borrowed reflection handles.
     Selection::Observe(runtime, event);
     for (auto& entry : Get().natural) Selection::Invalidate(entry.selection, runtime, event);
-    Selection::Invalidate(Get().soleSelection, runtime, event);
+    auto* lane = ExternalCallbackLane(runtime, event == Selection::CacheEvent::Init ||
+        event == Selection::CacheEvent::Reload);
+    Selection::Invalidate(lane ? lane->soleSelection : Get().soleSelection, runtime, event);
 }
 void OnInit(reshade::api::effect_runtime* runtime) noexcept
 { try { CallbackGuard guard; SelectionEvent(runtime, Selection::CacheEvent::Init); if (guard.entered) ObserveRuntime(runtime, RuntimeEvent::Init); } catch (...) { ++Get().overflow; } }
@@ -3045,12 +3105,15 @@ void OnReload(reshade::api::effect_runtime* runtime) noexcept
     try {
         CallbackGuard guard; SelectionEvent(runtime, Selection::CacheEvent::Reload);
         if (guard.entered) ObserveRuntime(runtime, RuntimeEvent::Reload);
-        if (Get().soleRuntime.load() && OwnedDepthReloadSerial(runtime))
-            Depth::Semantics::ObserveCompiled(Get().soleCompiledDepth, runtime, OwnedDepthReloadSerial(runtime));
+        auto* lane = ExternalCallbackLane(runtime);
+        auto& compiled = lane ? lane->soleCompiledDepth : Get().soleCompiledDepth;
+        const auto reload = OwnedDepthReloadSerial(runtime);
+        if (Get().soleRuntime.load() && reload && (lane || Get().ownedBinding.externalLaneCount == 1))
+            Depth::Semantics::ObserveCompiled(compiled, runtime, reload);
 #ifdef HOYOSHADE_STAGE_TEST
         if (Get().editor.workspace.files) {
-            std::printf("editor reload serial=%llu compiled effects=%zu\n", OwnedDepthReloadSerial(runtime), Get().soleCompiledDepth.effects.size());
-            for (const auto& effect : Get().soleCompiledDepth.effects)
+            std::printf("editor reload serial=%llu compiled effects=%zu\n", reload, compiled.effects.size());
+            for (const auto& effect : compiled.effects)
                 std::printf("editor reload effect=%s depth direction known=%d reversed=%d flipped=%d\n",
                     effect.name.c_str(), effect.known, effect.reversed, effect.flipped);
         }
@@ -3072,8 +3135,11 @@ void OnDestroy(reshade::api::effect_runtime* runtime) noexcept
 {
     RevokeObservationDemand();
     try {
-        CallbackGuard guard; SelectionEvent(runtime, Selection::CacheEvent::Destroy); if (!guard.entered) return;
-        if (runtime && Get().scratchRuntime == runtime) Get().ResetExternalFilterOwners();
+        CallbackGuard guard; SelectionEvent(runtime, Selection::CacheEvent::Destroy);
+        if (runtime && (Get().scratchRuntime == runtime || Get().filterTiming.Runtime().identity == Key(runtime)))
+            Get().ResetExternalFilterOwners();
+        if (auto* lane = ExternalCallbackLane(runtime)) lane->DropEntry();
+        if (!guard.entered) return;
         NaturalCallbackReportScope delivery{runtime, RuntimeEvent::Destroy};
         uint64_t naturalLifetime = 0;
         // Destruction diagnostics reuse cached identity, never query a dying SDK object.
@@ -3085,8 +3151,7 @@ void OnDestroy(reshade::api::effect_runtime* runtime) noexcept
                 InvalidateDirect(0, Key(runtime));
                 OwnedRuntime::Retire(Get().ownedBinding.owner, Get().ownedBinding.generation);
                 Get().ownedBinding = {}; Get().ownedNatural = nullptr;
-                Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
-                Get().ResetExternalDepth();
+                Get().ResetExternalLanes();
             }
             entry.selection = {};
         }
@@ -3136,9 +3201,11 @@ bool OnOwnedStageEffects(reshade::api::effect_runtime* runtime, bool enabled) no
         std::lock_guard lock(Get().executionMutex);
         ObservationSelectionRequested(); // BEFORE request, not acknowledgement of the new state.
 
-        if (Get().soleRuntime.load() && Get().soleSelection.naturalRuntime == runtime) {
+        auto* lane = ExternalCallbackLane(runtime);
+        auto& selection = lane ? lane->soleSelection : Get().soleSelection;
+        if (Get().soleRuntime.load() && selection.naturalRuntime == runtime) {
             Selection::Observe(runtime, Selection::CacheEvent::Order);
-            Selection::Invalidate(Get().soleSelection, runtime, Selection::CacheEvent::Order);
+            Selection::Invalidate(selection, runtime, Selection::CacheEvent::Order);
         }
         Selection::RenderScope::SelectionRequested(runtime);
         return false;
@@ -3151,9 +3218,11 @@ bool OnOwnedStageTechnique(reshade::api::effect_runtime* runtime, reshade::api::
         std::lock_guard lock(Get().executionMutex);
         ObservationSelectionRequested(); // Old zero-selection Capture cannot be claimed again.
 
-        if (Get().soleRuntime.load() && Get().soleSelection.naturalRuntime == runtime) {
+        auto* lane = ExternalCallbackLane(runtime);
+        auto& selection = lane ? lane->soleSelection : Get().soleSelection;
+        if (Get().soleRuntime.load() && selection.naturalRuntime == runtime) {
             Selection::Observe(runtime, Selection::CacheEvent::Order);
-            Selection::Invalidate(Get().soleSelection, runtime, Selection::CacheEvent::Order);
+            Selection::Invalidate(selection, runtime, Selection::CacheEvent::Order);
         }
         Selection::RenderScope::SelectionRequested(runtime);
 
@@ -3166,11 +3235,13 @@ bool OnOwnedStageUniform(reshade::api::effect_runtime* runtime, reshade::api::ef
     try {
         std::lock_guard lock(Get().executionMutex);
         RevokeEnabledObservationDemand();
-        if (Get().soleRuntime.load() && Get().soleSelection.naturalRuntime == runtime) {
-            for (const auto& uniform : Get().soleSelection.uniforms) {
+        auto* lane = ExternalCallbackLane(runtime);
+        auto& selection = lane ? lane->soleSelection : Get().soleSelection;
+        if (Get().soleRuntime.load() && selection.naturalRuntime == runtime) {
+            for (const auto& uniform : selection.uniforms) {
                 if (uniform.natural.handle != variable.handle || !uniform.annotationSource.empty()) continue;
                 Selection::Observe(runtime, Selection::CacheEvent::Order);
-                Selection::Invalidate(Get().soleSelection, runtime, Selection::CacheEvent::Order);
+                Selection::Invalidate(selection, runtime, Selection::CacheEvent::Order);
                 break;
             }
         }
@@ -4588,8 +4659,7 @@ bool EnsureDx11Binding(uint64_t owner,ID3D11Device* device,ID3D11DeviceContext* 
     if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))return false;
     const auto oldOwner=Get().ownedBindingOwner;
     Get().ResetExternalFilterOwners();
-    Get().scratch.reset();Get().scratchRuntime=nullptr;Get().scratchGeneration=0;
-    Get().ResetExternalDepth();
+    Get().ResetExternalLanes();
     Get().effectPreparation = {};
     Get().ownedFactory=factory;Get().ownedDevice.Reset();
     Get().ownedConsumerQueue.Reset();Get().ownedEffectQueue.Reset();
@@ -5151,8 +5221,7 @@ void RetirePhysicalOutput(uint64_t stream) noexcept
     RetireCompletedTransactions();
     if (Get().ownedBindingOwner == stream) {
         Get().ResetExternalFilterOwners();
-        Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
-        Get().ResetExternalDepth();
+        Get().ResetExternalLanes();
         Get().ownedBinding = {}; Get().ownedBindingOwner = 0; Get().ownedNatural = nullptr;
     }
     OwnedRuntime::Retire(stream);

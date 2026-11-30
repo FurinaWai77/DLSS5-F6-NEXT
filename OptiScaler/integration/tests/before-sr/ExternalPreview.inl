@@ -556,3 +556,287 @@ void CheckExternalPreview(Host &host, bool zenless)
     std::printf("PASS real-core preview zenless=%d alternating_pending=%u recovery_scratch=%u writes=%u checks=%u\n",
                 zenless, alternating, probes, writes, checks);
 }
+
+void CheckZenlessExternalRing(Host &host, unsigned slots, bool realMxao)
+{
+    using HoYoShade::Reason;
+    namespace State = HoYoShade::ExternalState;
+    Check(HoYoShade::ExternalIdentity::IsZenlessProcess() && (slots == 2 || slots == 3),
+          "ring fixture requires Zenless and an explicit two- or three-slot capacity");
+    struct Lane
+    {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        ComPtr<ID3D12Resource> color, depth;
+        float value;
+        unsigned green;
+        unsigned char sourceRed;
+        bool zeroAmount = false;
+    };
+    std::array<Lane, 4> lanes{{{ {}, {}, {}, {}, 0.25f, 64, 80 }, { {}, {}, {}, {}, 0.75f, 191, 112 },
+                               { {}, {}, {}, {}, 0.50f, 128, 144 }, { {}, {}, {}, {}, 1.00f, 255, 176 }}};
+    if (realMxao) lanes[3].value = 0.625f;
+    const auto makeTexture = [&](DXGI_FORMAT format) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        auto desc = host.color->GetDesc();
+        desc.Format = format;
+        ComPtr<ID3D12Resource> result;
+        Hr(host.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&result)));
+        return result;
+    };
+    for (auto &lane : lanes)
+    {
+        lane.color = makeTexture(DXGI_FORMAT_R8G8B8A8_UNORM);
+        lane.depth = makeTexture(DXGI_FORMAT_R32_FLOAT);
+        Hr(host.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&lane.allocator)));
+        Hr(host.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, lane.allocator.Get(), nullptr,
+                                          IID_PPV_ARGS(&lane.list)));
+        Hr(lane.list->Close());
+        Check(State::Blocked(lane.list.Get()) == Reason::ExternalResetPending, "enroll the real caller list before Reset");
+    }
+    const auto fill = [&](ID3D12Resource *destination, ID3D12Resource *upload, DXGI_FORMAT format, const void *pixel) {
+        unsigned char *mapped = nullptr;
+        const D3D12_RANGE noCpuRead{0, 0};
+        Hr(upload->Map(0, &noCpuRead, reinterpret_cast<void **>(&mapped)));
+        for (unsigned row = 0; row < Height; ++row)
+            for (unsigned column = 0; column < Width; ++column)
+            {
+                const float contrast = 0.125f;
+                const bool opposite = realMxao && format == DXGI_FORMAT_R32_FLOAT && ((column < Width/3) != (row < Height/2));
+                std::memcpy(mapped + row * host.footprint.Footprint.RowPitch + column * 4, opposite ? &contrast : pixel, 4);
+            }
+        upload->Unmap(0, nullptr);
+        host.Begin();
+        D3D12_TEXTURE_COPY_LOCATION source{upload, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        source.PlacedFootprint = host.footprint;
+        source.PlacedFootprint.Footprint.Format = format;
+        D3D12_TEXTURE_COPY_LOCATION dest{destination, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        host.list->CopyTextureRegion(&dest, 0, 0, 0, &source, nullptr);
+        host.Submit();
+    };
+    const auto seedColor = [&](const Lane &lane) {
+        const std::array<unsigned char, 4> color{lane.sourceRed, 32, 32, 255};
+        fill(lane.color.Get(), host.upload.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, color.data());
+    };
+    for (const auto &lane : lanes)
+    {
+        seedColor(lane);
+        fill(lane.depth.Get(), host.depthUpload.Get(), DXGI_FORMAT_R32_FLOAT, &lane.value);
+    }
+    const auto pixels = [&](const Lane &lane, bool filtered, const char *message) {
+        host.Begin();
+        D3D12_TEXTURE_COPY_LOCATION source{lane.color.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION dest{host.readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        dest.PlacedFootprint = host.footprint;
+        host.list->CopyTextureRegion(&dest, 0, 0, 0, &source, nullptr);
+        host.Submit();
+        if (filtered && realMxao)
+        {
+            const auto count = host.MxaoDarkenedPixels(lane.sourceRed);
+            Check(lane.zeroAmount ? count == 0 : count > 0, message);
+            return;
+        }
+        unsigned char *mapped = nullptr;
+        Hr(host.readback->Map(0, nullptr, reinterpret_cast<void **>(&mapped)));
+        const std::array<unsigned char, 4> expected{filtered ? static_cast<unsigned char>(64) : lane.sourceRed,
+            static_cast<unsigned char>(filtered ? lane.green : 32), filtered ? lane.sourceRed : static_cast<unsigned char>(32), 255};
+        bool matches = true;
+        for (unsigned row = 0; row < Height && matches; ++row)
+            for (unsigned column = 0; column < Width && matches; ++column)
+            {
+                const auto *pixel = mapped + row * host.footprint.Footprint.RowPitch + column * 4;
+                if (!(matches = std::memcmp(pixel, expected.data(), expected.size()) == 0))
+                    std::printf("%s: (%u,%u,%u,%u) != (%u,%u,%u,%u)\n", message, pixel[0], pixel[1], pixel[2],
+                                pixel[3], expected[0], expected[1], expected[2], expected[3]);
+            }
+        host.readback->Unmap(0, nullptr);
+        Check(matches, message);
+    };
+    const auto record = [&](Lane &lane) {
+        if (realMxao) (void)HoYoShade::Editor::Read();
+        Hr(lane.allocator->Reset());
+        Hr(lane.list->Reset(lane.allocator.Get(), nullptr));
+        State::ResetNative(lane.list.Get(), nullptr);
+        for (auto *input : {lane.color.Get(), lane.depth.Get()})
+            Downstream::Transition(lane.list.Get(), input, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Check(!State::Blocked(lane.list.Get()) && State::InputReadState(lane.list.Get(), lane.color.Get()) &&
+                  State::InputReadState(lane.list.Get(), lane.depth.Get()), "ring list supplies valid input and binding state");
+        const bool wrote = HoYoShade::RecordExternalBeforeSr(lane.list.Get(),
+            {lane.color.Get(), lane.depth.Get(), 0, 0, 0, 0, Width, Height, true, false, 31});
+        const auto status = HoYoShade::ReadStatus().latest;
+        for (auto *input : {lane.color.Get(), lane.depth.Get()})
+            Downstream::Transition(lane.list.Get(), input, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        Hr(lane.list->Close());
+        return std::pair{wrote, status};
+    };
+    const auto submit = [&](Lane &lane, ID3D12CommandQueue *queue, ID3D12Fence *done, UINT64 value, bool tracked) {
+        ID3D12CommandList *commands[]{lane.list.Get()};
+        auto submission = HoYoShade::ExternalBatch::Submissions().Begin(queue, 1, commands);
+        Check(submission.Count() == (tracked ? 1u : 0u), "only recorded effects have a submission receipt");
+        queue->ExecuteCommandLists(1, commands);
+        if (submission) submission.Submitted(queue);
+        Hr(queue->Signal(done, value));
+        return submission;
+    };
+    const auto execute = [&](Lane &lane, bool tracked) {
+        submit(lane, host.queue.Get(), host.done.Get(), ++host.serial, tracked);
+        Wait(host.done.Get(), host.serial);
+    };
+    const auto write = [&](Lane &lane, const char *message, bool allowWarmup) {
+        const auto deadline = GetTickCount64() + 10000;
+        do
+        {
+            const auto [wrote, status] = record(lane);
+            if (wrote)
+            {
+                Check(status.techniques == (realMxao ? 2 : 1) && status.depthBound &&
+                          status.submission == HoYoShade::SubmissionState::RecordedOrUncertain, message);
+                execute(lane, true);
+                pixels(lane, true, message);
+                return;
+            }
+            if (allowWarmup && realMxao && status.reason == Reason::EffectInputsPending &&
+                status.submission == HoYoShade::SubmissionState::RecordedOrUncertain)
+            {
+                execute(lane, true);
+                continue;
+            }
+            if (!allowWarmup || (status.reason != Reason::SelectionPending && status.reason != Reason::NoRuntime) ||
+                status.submission != HoYoShade::SubmissionState::Untouched)
+            {
+                std::printf("%s: reason=%s techniques=%llu depth=%d\n", message, HoYoShade::Text(status.reason),
+                            status.techniques, status.depthBound);
+                Check(false, message);
+            }
+            execute(lane, false);
+            Sleep(5);
+        } while (GetTickCount64() < deadline);
+        Check(false, message);
+    };
+    const auto refused = [](const auto &result) {
+        return !result.first && result.second.reason == Reason::EffectBatchPending && !result.second.techniques &&
+               result.second.submission == HoYoShade::SubmissionState::Untouched;
+    };
+
+    write(lanes[0], "A produces current-frame pixels", true);
+    write(lanes[1], "B produces current-frame pixels while A remains replayable", true);
+    if (slots == 3)
+        write(lanes[2], "C produces current-frame pixels while A and B remain replayable", true);
+    Check(dx12Inits == slots && liveRuntimes == slots, "all requested D3D12 runtimes coexist in the pinned core");
+    auto &fallback = lanes[slots];
+    Check(refused(record(fallback)), "all slots replayable: filter declines without recording even after GPU completion");
+    execute(fallback, false);
+    pixels(fallback, false, "full ring leaves all caller input pixels intact");
+    for (unsigned index = 0; index < slots; ++index)
+        seedColor(lanes[index]);
+    for (unsigned index = slots; index-- > 0;)
+    {
+        execute(lanes[index], true);
+        pixels(lanes[index], true, "replay after later recordings reads its original depth, not another slot's pixels");
+    }
+
+    ComPtr<ID3D12CommandQueue> replayQueue;
+    ComPtr<ID3D12Fence> replayGate, replayDone;
+    ComPtr<ID3D12CommandAllocator> freshAllocator;
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    Hr(host.device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&replayQueue)));
+    Hr(host.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&replayGate)));
+    Hr(host.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&replayDone)));
+    Hr(host.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&freshAllocator)));
+    seedColor(lanes[0]);
+    Hr(replayQueue->Wait(replayGate.Get(), 1));
+    try
+    {
+        auto replay = submit(lanes[0], replayQueue.Get(), replayDone.Get(), 1, true);
+        Hr(lanes[0].list->Reset(freshAllocator.Get(), nullptr));
+        State::ResetNative(lanes[0].list.Get(), nullptr);
+        Hr(lanes[0].list->Close());
+        Check(refused(record(fallback)) && !replay.Complete(),
+              "Reset does not free a ring slot while its replay on another queue is still in flight");
+        execute(fallback, false);
+        pixels(fallback, false, "fallback caller queue makes independent progress while the replay queue is gated");
+        Check(replayDone->GetCompletedValue() == 0, "fallback progress does not depend on opening the replay gate");
+        Hr(replayGate->Signal(1));
+        Wait(replayDone.Get(), 1);
+        Check(replay.Complete(), "Reset plus actual replay-queue tail retires exactly that recording");
+    }
+    catch (...)
+    {
+        replayGate->Signal(1);
+        throw;
+    }
+    pixels(lanes[0], true, "gated cross-queue replay still writes A's original pixels");
+    write(fallback, "first retired slot is recovered while the other recordings remain replayable", false);
+    for (unsigned index = 1; index < slots; ++index)
+    {
+        seedColor(lanes[index]);
+        execute(lanes[index], true);
+        pixels(lanes[index], true, "reusing A's slot did not overwrite a still replayable recording");
+    }
+    constexpr unsigned rounds = 3;
+    for (unsigned frame = 0; frame < rounds * slots; ++frame)
+    {
+        auto &lane = lanes[1 + frame % slots];
+        lane.value = lane.value <= 0.5f ? 0.75f : 0.25f;
+        lane.green = lane.value <= 0.5f ? 64 : 191;
+        ++lane.sourceRed;
+        seedColor(lane);
+        fill(lane.depth.Get(), host.depthUpload.Get(), DXGI_FORMAT_R32_FLOAT, &lane.value);
+        write(lane, "each alternating frame writes its new color and depth while the other lists remain replayable", false);
+    }
+    Check(dx12Inits == slots && liveRuntimes == slots, "steady-state rotation reuses the original runtime set");
+    if (realMxao)
+    {
+        namespace Editor = HoYoShade::Editor;
+        const auto edit = [&](const char* name, Editor::Value value) {
+            const auto status = Editor::Read();
+            Check(status.view && Editor::Request({Editor::Action::Set, status.view->lifetime, status.view->topology,
+                "MartysMods_MXAO.fx", name, {}, std::move(value)}), "queue a real primary editor change");
+        };
+        edit("SHADING_RATE", std::vector<int32_t>{1});
+        seedColor(fallback);
+        write(fallback, "half-rate remains available on primary", true);
+        Check(Editor::Read().result == Editor::Result::Applied && refused(record(lanes[1])), "half-rate history never rotates onto a sibling");
+        execute(lanes[1], false);
+        edit("SHADING_RATE", std::vector<int32_t>{0});
+        seedColor(fallback);
+        write(fallback, "resume spatial MXAO on primary", true);
+        edit("MXAO_SSAO_AMOUNT", std::vector<float>{0.0f});
+        fallback.zeroAmount = true;
+        seedColor(fallback);
+        write(fallback, "confirmed zero AO on primary", true);
+        if (slots == 3) {
+            seedColor(lanes[2]);
+            execute(lanes[2], true);
+            pixels(lanes[2], true, "still-executable pre-edit sibling retains its old AO amount");
+        }
+        lanes[1].zeroAmount = true;
+        seedColor(lanes[1]);
+        write(lanes[1], "retired sibling renders confirmed editor revision with zero AO", true);
+    }
+    for (unsigned index = 1; index <= slots; ++index)
+    {
+        auto &lane = lanes[index];
+        Hr(lane.allocator->Reset());
+        Hr(lane.list->Reset(lane.allocator.Get(), nullptr));
+        State::ResetNative(lane.list.Get(), nullptr);
+        Hr(lane.list->Close());
+    }
+    HoYoShade::RetirePhysicalOutput(31);
+    Hr(host.device->GetDeviceRemovedReason());
+    if (host.info)
+        for (UINT64 index = 0; index < host.info->GetNumStoredMessages(); ++index)
+        {
+            SIZE_T bytes = 0;
+            Hr(host.info->GetMessage(index, nullptr, &bytes));
+            std::vector<unsigned char> data(bytes);
+            auto *message = reinterpret_cast<D3D12_MESSAGE *>(data.data());
+            Hr(host.info->GetMessage(index, message, &bytes));
+            if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR)
+                std::fprintf(stderr, "D3D12 validation: %s\n", message->pDescription);
+            Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, "no D3D12 validation error during ring execution");
+        }
+    std::printf("PASS Zenless real-core ring slots=%u consecutive=%u checks=%u\n", slots, rounds * slots, checks);
+}

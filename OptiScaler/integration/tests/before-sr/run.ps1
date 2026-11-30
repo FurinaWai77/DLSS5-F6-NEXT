@@ -7,6 +7,8 @@ param(
     [switch]$TypelessInput,
     [switch]$ReversedDepth,
     [switch]$Hardware,
+    [ValidateSet(0, 2, 3)][int]$ZenlessRingSlots = 0,
+    [string]$RingPreset,
     [string]$EditorConfig,
     [string]$EditorPreset,
     [string]$AssetRoot = (Split-Path $CorePath -Parent)
@@ -14,6 +16,10 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+if ($ZenlessRingSlots -and ($Mode -notin @('single-external-preview','single-external-mxao') -or $TypelessInput -or $ReversedDepth)) {
+    throw 'Zenless ring coverage requires external preview or MXAO with the default typed input'
+}
+if ($RingPreset -and (!$ZenlessRingSlots -or $Mode -ne 'single-external-mxao')) { throw 'A ring preset requires a real MXAO ring test' }
 if ($Mode -eq 'external-batch') {
     if ($TypelessInput -or $ReversedDepth -or $Hardware -or $EditorConfig -or $EditorPreset) {
         throw 'External-batch mode uses an independent WARP fixture without input or editor overrides'
@@ -72,6 +78,8 @@ if ($Mode -in @('launchpad','nr-launchpad','single-mxao','single-mxao-unassisted
     if ($Mode -in @('single-mxao-unassisted','single-mxao-depth')) {
         $preset = "Techniques=MartysMods_MXAO@MartysMods_MXAO.fx`nTechniqueSorting=MartysMods_MXAO@MartysMods_MXAO.fx`nPreprocessorDefinitions=MXAO_USE_LAUNCHPAD_NORMALS=0`n"
     }
+    if ($ZenlessRingSlots) { $preset += "SHADING_RATE=0`nMXAO_DEBUG_VIEW_ENABLE=0`n" }
+    if ($RingPreset) { $preset = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $RingPreset).Path) }
 }
 if ($Mode -eq 'single-editor') {
     $preset = if ($EditorPreset) { [IO.File]::ReadAllText((Resolve-Path -LiteralPath $EditorPreset).Path) } else { "Techniques=`n" }
@@ -144,12 +152,34 @@ try {
     $hostResult = $LASTEXITCODE
     Get-Content (Join-Path $output 'result.log') -Tail 15
     if ($hostResult -ne 0) { throw "Real-core test failed: $hostResult" }
-    if ($Mode -eq 'single-external-preview') {
-        [IO.File]::WriteAllText((Join-Path $output 'preset.ini'), $preset)
+    if ($Mode -eq 'single-external-preview' -or $ZenlessRingSlots) {
+        $zenlessPreset = if ($ZenlessRingSlots -and $Mode -eq 'single-external-preview') { $preset.Replace('MXAO_DEBUG_VIEW_ENABLE=1', 'MXAO_DEBUG_VIEW_ENABLE=0') } else { $preset }
+        [IO.File]::WriteAllText((Join-Path $output 'preset.ini'), $zenlessPreset)
         Copy-Item -LiteralPath (Join-Path $output 'host.exe') -Destination (Join-Path $output 'ZenlessZoneZero.exe') -Force
-        & (Join-Path $output 'ZenlessZoneZero.exe') @hostArguments *> (Join-Path $output 'zzz-result.log')
-        $hostResult = $LASTEXITCODE
-        Get-Content (Join-Path $output 'zzz-result.log') -Tail 15
+        $stdout = Join-Path $output 'zzz-result.log'
+        if ($ZenlessRingSlots) {
+            $ringConfig = if ($Mode -eq 'single-external-preview') { $config.Replace('PreprocessorDefinitions=', 'PreprocessorDefinitions=F6_PREVIEW_RING_COLOR=1,') } else { $config }
+            [IO.File]::WriteAllText((Join-Path $output 'ReShade.ini'), $ringConfig)
+            $stderr = Join-Path $output 'zzz-result.err.log'
+            $process = Start-Process -FilePath (Join-Path $output 'ZenlessZoneZero.exe') `
+                -ArgumentList ('"{0}" {1} ring-{2}' -f $output, $Mode, $ZenlessRingSlots) `
+                -WorkingDirectory $output -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            try {
+                if (!$process.WaitForExit(60000)) {
+                    $process.Kill()
+                    $process.WaitForExit()
+                    throw 'Zenless ring fixture timed out (possible GPU queue cycle)'
+                }
+                $hostResult = $process.ExitCode
+            } finally {
+                $process.Dispose()
+                Get-Content -LiteralPath $stdout, $stderr -Tail 15
+            }
+        } else {
+            & (Join-Path $output 'ZenlessZoneZero.exe') @hostArguments *> $stdout
+            $hostResult = $LASTEXITCODE
+            Get-Content -LiteralPath $stdout -Tail 15
+        }
         if ($hostResult -ne 0) { throw "Zenless real-core test failed: $hostResult" }
     }
     if ($Mode -eq 'single-editor') {

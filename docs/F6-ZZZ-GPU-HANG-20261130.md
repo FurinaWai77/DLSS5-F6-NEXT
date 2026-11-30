@@ -33,3 +33,11 @@
 - 当前生产路径的 scratch、效果堆和 DEPTH 是一套共享可写资源。在旧列表 Reset（或销毁）、未结束的提交完成登记、所有相关 fence 实际完成前，不借出这套 runtime，不执行编辑器更新，也不录入新效果。不同资源域的列表仍支持合批提交。已经完成过的同一 DIRECT 列表由宿主按 D3D12 契约合法重放。
 - 这是以保真和安全优先的修复，不是逐帧滤镜保证。环形命令列表延迟 Reset 时，冲突帧保持当帧原图，可能出现滤镜间歇。`replayable_owner=true` 与限频的 `BeforeSR pending`、`BeforeSR retirement` 可区分未封口的列表、私有准备和宿主队列尾 fence。日志不是 DRED，也不提供挂起指令的地址。
 - 可复现回归：在项目根运行 `./OptiScaler/integration/tests/before-sr/run.ps1 -Mode external-batch` 检查同域准入、重放不成环、异域合批、准备/退休；`-Mode single-external-preview` 用实际 ReShade core 校验拒绝帧保持原像素、重放读旧深度、退休后新列表能写回。均不需要启动游戏或修改预设。
+
+## 后续：绝区零滤镜闪烁（PID 80316）
+
+`d15a878b` 的 17:50:18 会话既记录过 `depth_bound=true techniques=2`，也反复记录 `replayable_owner=true techniques=0`。当局编辑器的 `Live-1.ini` 选择 Launchpad + MXAO，`NORMALS_MODE=1`、`SHADING_RATE=0`、预览关闭。这里处理的是滤镜有无交替，不是证明上一局设备挂起的成因。
+
+绝区零的外部 BeforeSR 在主列表已实际提交且仍可重放时，允许已核对的空间 MXAO 使用最多两个辅助 runtime。每个 runtime 有自己的准备队列、效果资源、颜色/深度副本和私有预设；设置由主编辑器维护，辅助槽确认新预设和重载后再出图。未提交的列表、满槽、半速/四分之一速 MXAO、时域组合及未知滤镜均不放宽复用条件。首次编译或切换预设期间不保证每帧写回。
+
+运行 `OptiScaler/integration/tests/before-sr/run.ps1 -Mode single-external-mxao -ZenlessRingSlots 3 -OutputDirectory build/zzz-real3` 测实际 shader；可用 `-RingPreset` 指定当局只读预设。二槽/三槽分别要求预热后连续 6/9 帧写回、满槽保留原图、跨队列真实退休及恢复；编辑器测试要求旧录制仍有 AO、新录制的零强度不再压暗像素，并拒绝半速历史跨槽。`single-external-preview` 同参数逐像素检查换帧和重放时的颜色、深度。以上均为离线 WARP 结果，游戏画面和性能另验。

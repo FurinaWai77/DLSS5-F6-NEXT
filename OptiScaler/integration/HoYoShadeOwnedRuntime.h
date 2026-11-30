@@ -43,7 +43,7 @@ enum class DiagnosticOperation : uint8_t
     CreateWindow, CreateSwapchain, CreateFence, SwapchainDevice, CreateRuntime,
     RuntimeIdentity, CompletionDevice, CompletionFence, ReleasePayloads,
     ImmediateList, RetireCheck, Submit, FlushImmediateList, UpdateRuntime,
-    FenceValue, SignalDevice, Signal, Count
+    FenceValue, SignalDevice, Signal, CreateLaneQueue, Count
 };
 struct Detail
 {
@@ -82,7 +82,8 @@ constexpr const char* Text(DiagnosticOperation op) noexcept
     F5_OWNED_OPERATION(CompletionDevice, "CompletionDevice"); F5_OWNED_OPERATION(CompletionFence, "CompletionFence"); F5_OWNED_OPERATION(ReleasePayloads, "ReleasePayloads");
     F5_OWNED_OPERATION(ImmediateList, "ImmediateList"); F5_OWNED_OPERATION(RetireCheck, "RetireCheck"); F5_OWNED_OPERATION(Submit, "Submit");
     F5_OWNED_OPERATION(FlushImmediateList, "FlushImmediateList"); F5_OWNED_OPERATION(UpdateRuntime, "UpdateRuntime"); F5_OWNED_OPERATION(FenceValue, "FenceValue");
-    F5_OWNED_OPERATION(SignalDevice, "SignalDevice"); F5_OWNED_OPERATION(Signal, "Signal"); F5_OWNED_OPERATION(Count, "Count");
+    F5_OWNED_OPERATION(SignalDevice, "SignalDevice"); F5_OWNED_OPERATION(Signal, "Signal");
+    F5_OWNED_OPERATION(CreateLaneQueue, "CreateLaneQueue"); F5_OWNED_OPERATION(Count, "Count");
 #undef F5_OWNED_OPERATION
     }
     return "UnknownOperation";
@@ -143,12 +144,15 @@ struct Binding
     // Optional private config/preset owner; retained through core destruction,
     // not released with per-submit payloads. Quarantined entries keep it.
     std::shared_ptr<void> configLifetime;
-    bool exclusiveRuntime = false; // managed main INI: drain/destroy old runtime before creating another
+    bool exclusiveRuntime = false; // drain/destroy other bindings before creating this binding's runtime(s)
     bool headless = false; // private D3D12 runtime: never register a window or present to DXGI
     // Exactly one native backend per binding. D3D11 uses the actual immediate
     // context; it never aliases these pointers as a D3D12 queue/device.
     ID3D11Device* device11 = nullptr;
     ID3D11DeviceContext* context11 = nullptr;
+    // Opt in before first acquire; only headless D3D12 supports siblings.
+    // The caller's config/preset must support independent runtime instances.
+    unsigned externalLaneCount = 1;
 };
 
 struct Completion
@@ -308,7 +312,7 @@ public:
                   const WarmupTrace* trace = nullptr) noexcept;
 
 private:
-    friend Status AcquireForRender(const Binding&, HMODULE, const CoreApi&, Lease&, Detail*, WarmupTrace*) noexcept;
+    friend Status AcquireForRenderLane(const Binding&, unsigned, HMODULE, const CoreApi&, Lease&, Detail*, WarmupTrace*) noexcept;
     uint32_t _slot = 0;
     uint64_t _token = 0;
     DWORD _thread = 0;
@@ -318,20 +322,32 @@ private:
 };
 
 inline constexpr unsigned Capacity = 4;
+inline constexpr unsigned MaxExternalLanes = Capacity;
 // Optional trace is diagnostic in/out: only scalars from the actual reserved
 // entry are returned. No receipt/SDK pointer lifetime is granted by this value.
 Status AcquireForRender(const Binding& binding, HMODULE loadedCore,
                         const CoreApi& acceptedApi, Lease& lease, Detail* detail = nullptr,
                         WarmupTrace* trace = nullptr) noexcept;
+// Acquire only the requested lane (0 = primary). A sibling requires an existing
+// primary for the same binding. No implicit fallback or GPU wait. Cache writable
+// resources by Lease::Receipt(), not by the index or generation alone.
+Status AcquireForRenderLane(const Binding& binding, unsigned lane, HMODULE loadedCore,
+                            const CoreApi& acceptedApi, Lease& lease, Detail* detail = nullptr,
+                            WarmupTrace* trace = nullptr) noexcept;
 void PublishBinding(uint64_t owner, uint64_t generation) noexcept;
 // Stop new calls immediately; an existing active lease may finish/submit safely.
 // generation==0 retires every generation of owner, owner==0 retires the pool.
 void Retire(uint64_t owner = 0, uint64_t generation = 0) noexcept;
 // Wait up to timeoutMs only when the matching live entry has submitted-but-unfinished
 // external command-list GPU work. Never waits on unsubmitted lists.
-enum class ExternalWaitResult { NoPending, Replayable, Idle, TimedOut };
-bool TryObserveExternal(const Binding& binding, ExternalBatch::Recording::Observation& observation) noexcept;
+enum class ExternalWaitResult { NoPending, Replayable, Idle, TimedOut, ReplayableSubmitted };
+bool TryObserveExternal(const Binding& binding, ExternalBatch::Recording::Observation& observation,
+                        unsigned lane = 0) noexcept;
 ExternalWaitResult WaitForExternalGpuIdle(const Binding& binding, DWORD timeoutMs) noexcept;
+// Zero timeout polls only. Keep the binding's config path alive during the call.
+// ReplayableSubmitted requires a tracked Execute with a valid tail on an open
+// list; Replayable alone does not establish execution.
+ExternalWaitResult WaitForExternalGpuIdle(const Binding& binding, DWORD timeoutMs, unsigned lane) noexcept;
 struct Collection
 {
     unsigned destroyed = 0, pending = 0, active = 0, quarantined = 0, wrongThread = 0, resourceOwners = 0;

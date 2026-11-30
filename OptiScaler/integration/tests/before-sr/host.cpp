@@ -1009,6 +1009,10 @@ int main(int argc, char** argv) {
         const bool external = single && std::string_view(argv[2]).starts_with("single-external-");
         const bool externalMxao = external && std::string_view(argv[2])=="single-external-mxao";
         const bool externalPreview = external && std::string_view(argv[2]) == "single-external-preview";
+        const auto variant = argc == 4 ? std::string_view(argv[3]) : std::string_view{};
+        const bool ring = variant == "ring-2" || variant == "ring-3";
+        if (externalPreview || (externalMxao && ring))
+            Check(SetEnvironmentVariableW(L"F6_TEST_EXTERNAL_LANE_COUNT", ring ? (variant == "ring-2" ? L"2" : L"3") : L"1"), "set fixture lane capacity");
         const bool singleDepth = single && std::string_view(argv[2]) == "single-depth";
         const bool directDepth = single && std::string_view(argv[2]) == "single-direct-depth";
         const bool mxaoDepth = single && std::string_view(argv[2]) == "single-mxao-depth";
@@ -1027,7 +1031,7 @@ int main(int argc, char** argv) {
         const bool hardware = (directDepth || mxaoDepth) && argc == 4 && std::string_view(argv[3]) == "hardware";
         const auto root = std::filesystem::absolute(argv[1]);
         const auto core = LoadPinnedCore(root);
-        if (editor || backlog || (external && !externalMxao && !externalPreview)) Check(HoYoShade::Testing::PrepareHostEditor((root / "ReShade.ini").string().c_str(), root.string().c_str(),
+        if (editor || backlog || (externalMxao && ring) || (external && !externalMxao && !externalPreview)) Check(HoYoShade::Testing::PrepareHostEditor((root / "ReShade.ini").string().c_str(), root.string().c_str(),
             EditorSavePath(root).string().c_str()), "prepare the normal managed editor with a sandbox save path");
         Check(HoYoShade::Testing::ConnectHost(GetModuleHandleW(nullptr), (root / (single ? "ReShade.ini" : "natural.ini")).string().c_str(), HoYoShade::Stage::BeforeSr, single), "real API20 identity handshake");
         auto subscribe = Export<HoYoShade::CoreApi::RegisterEvent>(core, "ReShadeRegisterEvent");
@@ -1039,8 +1043,11 @@ int main(int argc, char** argv) {
         Host host(core, root / (single ? "ReShade.ini" : "natural.ini"),
             external || depthMode || launchpadMode || singleDepth || directDepth || singleMxao || mxaoDepth || editor, typelessInput, !single, hardware);
         if (directDepth) { CheckDirectDepth(host); return 0; }
-        if (externalPreview) {
-            CheckExternalPreview(host, HoYoShade::ExternalIdentity::IsZenlessProcess());
+        if (externalPreview || (externalMxao && ring)) {
+            if (ring)
+                CheckZenlessExternalRing(host, variant == "ring-2" ? 2 : 3, externalMxao);
+            else
+                CheckExternalPreview(host, HoYoShade::ExternalIdentity::IsZenlessProcess());
             return 0;
         }
         if(external) {
