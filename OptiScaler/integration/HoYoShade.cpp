@@ -2273,6 +2273,10 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
         if (depthBound && !depthRead->Record(runtime, sdkList, transaction->lease.NativeList(), effectsQueue, flipDepth))
             return retainRevokedRecording("depth-record");
         result.depthAvailable = depthBound;
+#ifdef HOYOSHADE_STAGE_TEST
+        result.depthSamplesSource = depthBound && depthRead->SamplesSource();
+        if (depthBound) result.depthTransform = depthSemantics.transform;
+#endif
         if (recordingRevoked()) return retainRevokedRecording("before-effects");
         const auto topology = managedFrame && !direct ? Selection::Watch(runtime).Read().topology : 0;
         const auto canDiscardManagedEffects = [&] {

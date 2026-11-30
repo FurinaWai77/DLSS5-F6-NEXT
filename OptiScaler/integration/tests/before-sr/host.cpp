@@ -14,7 +14,7 @@
 #include <integration/HoYoShadeOwnedRuntime.h>
 #include <d3d11_4.h>
 #include <d3d12sdklayers.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <filesystem>
 #include <fstream>
@@ -81,6 +81,9 @@ struct TestDepthReader final : HoYoShade::Depth::Reader {
     }
     void Quarantine() noexcept override { quarantined = true; }
 };
+unsigned DirectDepthValue(unsigned x, unsigned y, unsigned pattern) {
+    return 16 + (4 * y / Height) * 24 + (x >= Width / 2 ? 12 : 0) + (pattern & 1) * 8;
+}
 struct Host {
     ComPtr<IDXGIFactory4> factory; ComPtr<IDXGIAdapter1> adapter;
     ComPtr<ID3D11Device> device11; ComPtr<ID3D11DeviceContext> context;
@@ -92,6 +95,7 @@ struct Host {
     ComPtr<ID3D12CommandAllocator> allocator; ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Resource> color, upload, readback, depth[2], depthUpload, observedNormals;
     bool useDepth = false, typelessInput = false, partialInput = false, reversedInput = false;
+    bool directDepthProbe = false, shareDepthRead = false, inputDepthFlipped = false;
     unsigned char alpha = 255, red = 32;
     bool ownedFormatsTyped = true;
     unsigned ownedFormatObservations = 0;
@@ -101,9 +105,18 @@ struct Host {
     api::effect_runtime* natural = nullptr;
     using Update = void (*)(api::effect_runtime*); Update update = nullptr;
     using Destroy = void (*)(api::effect_runtime*); Destroy destroy = nullptr;
-    explicit Host(HMODULE core, const std::filesystem::path& config, bool depthEnabled = false, bool typeless = false, bool createNatural = true)
+    explicit Host(HMODULE core, const std::filesystem::path& config, bool depthEnabled = false, bool typeless = false,
+        bool createNatural = true, bool hardware = false)
         : useDepth(depthEnabled), typelessInput(typeless) {
-        Hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory))); Hr(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
+        Hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+        if (hardware) {
+            ComPtr<IDXGIFactory6> preferences;
+            Hr(factory.As(&preferences));
+            Hr(preferences->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)));
+            DXGI_ADAPTER_DESC1 identity{}; Hr(adapter->GetDesc1(&identity));
+            Check(!(identity.Flags & DXGI_ADAPTER_FLAG_SOFTWARE), "real hardware adapter");
+            std::printf("depth probe adapter=%ls vendor=%04x device=%04x\n", identity.Description, identity.VendorId, identity.DeviceId);
+        } else Hr(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
         constexpr D3D_FEATURE_LEVEL levels[]{D3D_FEATURE_LEVEL_11_0};
         Hr(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 1, D3D11_SDK_VERSION, &device11, nullptr, &context));
         if (typelessInput) {
@@ -191,7 +204,8 @@ struct Host {
         if (useDepth) {
             unsigned char* depthBytes = nullptr; Hr(depthUpload->Map(0, nullptr, reinterpret_cast<void**>(&depthBytes)));
             for (unsigned y = 0; y < Height; ++y) for (unsigned x = 0; x < Width; ++x) {
-                const float value = ((x < Width/3) != (y < Height/2)) != bool(pattern & 1) ? 0.25f : 0.75f;
+                const float value = directDepthProbe ? DirectDepthValue(x, y, pattern) / 255.0f :
+                    (((x < Width/3) != (y < Height/2)) != bool(pattern & 1) ? 0.25f : 0.75f);
                 std::memcpy(depthBytes + y*footprint.Footprint.RowPitch + x*4, &value, 4);
             }
             depthUpload->Unmap(0, nullptr);
@@ -297,6 +311,19 @@ struct Host {
         }
         readback->Unmap(0, nullptr);
     }
+    void CheckDirectDepthPixels(bool compiledFlip, bool missing = false) {
+        QueueRead(true);
+        unsigned char* mapped = nullptr; Hr(readback->Map(0, nullptr, reinterpret_cast<void**>(&mapped)));
+        for (unsigned y = 0; y < Height; ++y) for (unsigned x = 0; x < Width; ++x) {
+            const auto* pixel = mapped + y * footprint.Footprint.RowPitch + x * 4;
+            const auto raw = DirectDepthValue(x, Height - 1 - y, pattern);
+            const auto scene = 255 - DirectDepthValue(x, compiledFlip ? y : Height - 1 - y, pattern);
+            Check(pixel[0] == (missing ? 0 : raw), "ReShade reads the physically flipped current depth texture");
+            Check(pixel[1] == (missing ? 0 : scene), "compiled Y and reversed-Z macros address current scene depth");
+            Check(pixel[2] == (missing ? 0 : 255), "depth uniforms are valid during effect draw and clear when depth is absent");
+        }
+        readback->Unmap(0, nullptr);
+    }
     void NaturalPixels(bool suppress, bool expectedSuppression, bool worker = false) {
         // The exported update invokes the real runtime draw. Event facts are
         // supplied explicitly because this host disables backend interception.
@@ -370,6 +397,8 @@ struct Host {
             auto& input = endpoint.depth; input.resource = depth[pattern & 1].Get(); input.typedFormat = DXGI_FORMAT_R32_FLOAT;
             input.width = Width; input.height = Height; input.stateKnown = input.directionKnown = true;
             input.reversed = reversedInput || fixture == Input::ReverseZ;
+            input.sharedShaderRead = shareDepthRead;
+            input.yFlipped = inputDepthFlipped;
             if (fixture == Input::WrongFormat) input.typedFormat = DXGI_FORMAT_R16_UNORM;
             input.queue = queue.Get(); input.readyFence = done.Get(); input.readyValue = serial;
             input.owner = endpoint.stream; input.generation = endpoint.generation; input.frame = endpoint.frame; input.epoch = 1;
@@ -398,6 +427,51 @@ void RuntimeDestroy(api::effect_runtime*) { --liveRuntimes; ++destroys; }
 void RuntimeReload(api::effect_runtime* r) { if (r == managedRuntime) ++managedReloads; }
 Host* observedHost = nullptr;
 void Finished(api::effect_runtime* runtime,api::command_list*,api::resource_view rtv,api::resource_view) { if(observedHost) observedHost->ObserveTextures(runtime,rtv); }
+
+void CheckDirectDepth(Host& host) {
+    using HoYoShade::Depth::Transform;
+    host.directDepthProbe = host.reversedInput = true;
+    uint64_t frame = 0;
+    const auto settle = [&](bool compiledFlip) {
+        host.inputDepthFlipped = !compiledFlip;
+        for (const bool direct : {true, false}) {
+            host.shareDepthRead = direct;
+            host.pattern = direct ? 0 : 1;
+            const auto deadline = GetTickCount64() + 60000;
+            for (;;) {
+                host.Upload();
+                const auto result = host.Filter(++frame, Host::Input::Normal, false);
+                Check(!result.Uncertain() && !result.attempt.naturalSuppressed && GetTickCount64() < deadline,
+                    "owned current-frame depth reaches the SR input without suppressing a donor");
+                if (!result.EffectsExecuted()) { Sleep(10); continue; }
+                Check(result.depthAvailable && result.depthSamplesSource == direct && result.depthTransform == Transform::FlipY,
+                    "production records exact FlipY through the selected direct or copy path");
+                host.CheckDirectDepthPixels(compiledFlip);
+                break;
+            }
+        }
+    };
+    settle(false);
+    const auto priorReload = managedReloads;
+    managedRuntime->set_preprocessor_definition("RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN", "1");
+    managedRuntime->reload_effect_next_frame(nullptr);
+    settle(true);
+    Check(managedReloads > priorReload, "opposite shader convention used a real reload");
+    host.Upload();
+    const auto missing = host.Filter(++frame, Host::Input::MissingDepth, false);
+    Check(missing.EffectsExecuted() && !missing.depthAvailable, "missing current depth cannot reuse the previous binding");
+    host.CheckDirectDepthPixels(true, true);
+    if (host.info) for (UINT64 index = 0; index < host.info->GetNumStoredMessages(); ++index) {
+        SIZE_T size = 0; Hr(host.info->GetMessage(index, nullptr, &size)); std::vector<unsigned char> storage(size);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+        Hr(host.info->GetMessage(index, message, &size));
+        if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) std::fprintf(stderr, "D3D12 %s\n", message->pDescription);
+        Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, "direct depth D3D12 validation");
+    }
+    HoYoShade::RetirePhysicalOutput(1);
+    Check(dx12Inits == 1 && destroys == 1 && liveRuntimes == 0, "depth resources retire with one owned runtime");
+    std::printf("PASS BeforeSR direct and copied FlipY depth pixels: %u checks\n", checks);
+}
 
 ID3D12Fence* nextBatchGate = nullptr;
 HRESULT SignalBehindGate(ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t value) {
@@ -790,6 +864,7 @@ int main(int argc, char** argv) {
         const bool externalMxao = external && std::string_view(argv[2])=="single-external-mxao";
         const bool externalPreview = external && std::string_view(argv[2]) == "single-external-preview";
         const bool singleDepth = single && std::string_view(argv[2]) == "single-depth";
+        const bool directDepth = single && std::string_view(argv[2]) == "single-direct-depth";
         const bool unassistedMxao = single && std::string_view(argv[2]) == "single-mxao-unassisted";
         const bool singleMxao = unassistedMxao || (single && std::string_view(argv[2]) == "single-mxao");
         const bool backlog = single && std::string_view(argv[2]) == "single-backlog";
@@ -802,6 +877,7 @@ int main(int argc, char** argv) {
         const bool partialInput = argc == 4 && std::string_view(argv[3]) == "typeless-partial";
         const bool reversedInput = argc == 4 && std::string_view(argv[3]) == "typeless-reversed";
         const bool typelessInput = reversedInput || partialInput || (argc == 4 && std::string_view(argv[3]) == "typeless");
+        const bool hardware = directDepth && argc == 4 && std::string_view(argv[3]) == "hardware";
         const auto root = std::filesystem::absolute(argv[1]);
         SetEnvironmentVariableW(L"RESHADE_DISABLE_GRAPHICS_HOOK", L"1");
         SetEnvironmentVariableW(L"RESHADE_DISABLE_LOADING_CHECK", L"1");
@@ -819,7 +895,9 @@ int main(int argc, char** argv) {
             subscribe(reshade::addon_event::destroy_effect_runtime, reinterpret_cast<void*>(RuntimeDestroy));
             subscribe(reshade::addon_event::reshade_reloaded_effects, reinterpret_cast<void*>(RuntimeReload));
         }
-        Host host(core, root / (single ? "ReShade.ini" : "natural.ini"), external || depthMode || launchpadMode || singleDepth || singleMxao || editor, typelessInput, !single);
+        Host host(core, root / (single ? "ReShade.ini" : "natural.ini"),
+            external || depthMode || launchpadMode || singleDepth || directDepth || singleMxao || editor, typelessInput, !single, hardware);
+        if (directDepth) { CheckDirectDepth(host); return 0; }
         if (externalPreview) {
             CheckExternalPreview(host, HoYoShade::ExternalIdentity::IsZenlessProcess());
             return 0;
@@ -1103,6 +1181,15 @@ int main(int argc, char** argv) {
                 ++executed;
             }
             Check(executed == 2, "two filtered source pictures without a DX11 donor");
+            if (unassistedMxao) {
+                host.shareDepthRead = host.inputDepthFlipped = true;
+                host.Upload();
+                const auto direct = host.Filter(150, Host::Input::Normal, false);
+                Check(direct.EffectsExecuted() && direct.techniques == 1 && direct.depthSamplesSource &&
+                    direct.depthTransform == HoYoShade::Depth::Transform::FlipY, "actual MXAO uses current direct FlipY depth");
+                host.CheckMxaoPixels();
+                host.shareDepthRead = host.inputDepthFlipped = false;
+            }
             if (backlog) {
                 CheckBacklog(host, 100, false);
                 CheckBacklog(host, 200, false, BacklogCase::Timeout);

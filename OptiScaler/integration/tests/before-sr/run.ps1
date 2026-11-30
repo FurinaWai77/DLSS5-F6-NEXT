@@ -3,9 +3,10 @@
 param(
     [string]$CorePath = 'D:/APPS/test/TEST/HoYoShadeHub_Portable_1.4.5.0_x64_Full/HoYoShade/ReShade64.dll',
     [string]$OutputDirectory = 'build/genshin-reshade-20261114/real-core-test',
-    [ValidateSet('color','depth','launchpad','single-external-depth','single-external-mxao','single-external-preview','single-color','single-depth','single-mxao','single-mxao-unassisted','single-editor','single-selection','single-backlog','selection-cache','nr-color','nr-depth','nr-launchpad','nr-uncertain')][string]$Mode = 'color',
+    [ValidateSet('color','depth','launchpad','single-external-depth','single-external-mxao','single-external-preview','single-color','single-depth','single-direct-depth','single-mxao','single-mxao-unassisted','single-editor','single-selection','single-backlog','selection-cache','nr-color','nr-depth','nr-launchpad','nr-uncertain')][string]$Mode = 'color',
     [switch]$TypelessInput,
     [switch]$ReversedDepth,
+    [switch]$Hardware,
     [string]$EditorConfig,
     [string]$EditorPreset,
     [string]$AssetRoot = (Split-Path $CorePath -Parent)
@@ -14,6 +15,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($TypelessInput -and $Mode.StartsWith('nr-')) { throw 'Typeless input contract is BeforeSR only' }
+if ($Hardware -and ($Mode -ne 'single-direct-depth' -or $TypelessInput -or $ReversedDepth)) {
+    throw 'Hardware is supported only by the fixed-input single-direct-depth probe'
+}
 if ([bool]$EditorConfig -ne [bool]$EditorPreset -or ($EditorConfig -and $Mode -ne 'single-editor')) {
     throw 'Pass both EditorConfig and EditorPreset for a single-editor profile replay'
 }
@@ -32,6 +36,10 @@ if ($Mode -in @('selection-cache','single-selection')) {
 if ($Mode -in @('depth','nr-depth','single-depth','single-external-depth')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'DepthProbe.fx') -Destination (Join-Path $output 'DepthProbe.fx') -Force
     $preset = "Techniques=DepthProbe@DepthProbe.fx`nTechniqueSorting=DepthProbe@DepthProbe.fx`n"
+}
+if ($Mode -eq 'single-direct-depth') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'DirectDepthProbe.fx') -Destination (Join-Path $output 'DirectDepthProbe.fx') -Force
+    $preset = "Techniques=DirectDepthProbe@DirectDepthProbe.fx`nTechniqueSorting=DirectDepthProbe@DirectDepthProbe.fx`n"
 }
 if ($Mode -eq 'single-external-preview') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PreviewProbe.fx') -Destination (Join-Path $output 'MartysMods_MXAO.fx') -Force
@@ -69,7 +77,7 @@ SkipLoadingDisabledEffects=0
 TutorialProgress=4
 "@
 if ($Mode.StartsWith('single-')) {
-    $reverse = if ($ReversedDepth) { 1 } else { 0 }
+    $reverse = if ($ReversedDepth -or $Mode -eq 'single-direct-depth') { 1 } else { 0 }
     $defines = "RESHADE_DEPTH_INPUT_IS_REVERSED=$reverse,RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN=0"
     if ($Mode -eq 'single-color') { $defines += ',F6_EXPECT_UNTAGGED_WORK_TARGET=1' }
     $config = $config.Replace('[GENERAL]', "[GENERAL]`nPreprocessorDefinitions=$defines")
@@ -115,7 +123,8 @@ try {
     & cmd.exe /d /c (Join-Path $output 'compile.cmd') *> (Join-Path $output 'compile.log')
     if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $output 'compile.log') -Tail 24; throw 'Host compilation failed' }
     $hostArguments = @($output, $Mode)
-    if ($ReversedDepth) { $hostArguments += 'typeless-reversed' }
+    if ($Hardware) { $hostArguments += 'hardware' }
+    elseif ($ReversedDepth) { $hostArguments += 'typeless-reversed' }
     elseif ($TypelessInput) { $hostArguments += 'typeless' }
     & (Join-Path $output 'host.exe') @hostArguments *> (Join-Path $output 'result.log')
     $hostResult = $LASTEXITCODE

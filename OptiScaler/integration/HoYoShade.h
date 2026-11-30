@@ -280,6 +280,10 @@ struct StageResult
     uint64_t recordedTechniques = 0; // includes a private IPC warmup, never implies copyback
     bool inputWarmup = false;
     bool depthAvailable = false; // actual owned DEPTH binding reflected by the core
+#ifdef HOYOSHADE_STAGE_TEST
+    bool depthSamplesSource = false;
+    Depth::Transform depthTransform = Depth::Transform::None;
+#endif
     bool Submitted() const noexcept { return attempt.state == SubmissionState::Submitted; }
     // Execution evidence only. Identity/pass-through techniques need not change pixels.
     bool EffectsExecuted() const noexcept { return Submitted() && techniques != 0; }
