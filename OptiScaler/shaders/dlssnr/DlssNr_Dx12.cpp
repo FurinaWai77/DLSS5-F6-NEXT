@@ -74,6 +74,9 @@
 #include "DlssNr_BridgeOrdering.h"
 #include "DlssNr_PresentSubmission.h"
 #include <dlssnr/DlssNr_GameDefaults.h>
+#include <dlssnr/NrCaptureTrigger.h>
+#include <dlssnr/NrCpuJob.h>
+#include <runtime/ModuleLifetime.h>
 
 #include <Config.h>
 #include <State.h>
@@ -737,17 +740,18 @@ unsigned long long g_captureWriteAtFrame = 0;
 
 // Dropping a file named dlssnr-capture.trigger beside OptiScaler requests a capture, so a session can
 // be asked for one from outside the game -- no alt-tab, no menu. Checked once a second, effectively.
+DlssNr::CaptureTrigger captureTrigger;
+
 void CheckCaptureTrigger()
 {
-    if ((g_frames % 60) != 0)
-        return;
-
-    std::error_code ec;
-    const auto trigger = Util::DllPath().remove_filename() / "dlssnr-capture.trigger";
-
-    if (std::filesystem::exists(trigger, ec))
+    if (captureTrigger.Tick(g_frames, [](auto run) {
+        if (!ModuleLifetime::CleanupAllowed()) return false;
+        static const auto path = Util::DllPath().parent_path() / L"dlssnr-capture.trigger";
+        return DlssNr::CpuJobs::Submit([run, trigger = path]() noexcept {
+            run([&] { return DeleteFileW(trigger.c_str()) != FALSE; });
+        });
+    }))
     {
-        std::filesystem::remove(trigger, ec);
         DlssNr::RequestCapture(capture::kMaxFrames);
         LOG_INFO("DLSS-NR capture requested by trigger file");
     }
@@ -8440,6 +8444,7 @@ bool CaptureInProgress() { return g_capture.isActive(); }
 void Shutdown()
 {
     std::lock_guard<std::recursive_mutex> nrLock(g_nrMutex);
+    captureTrigger.Reset();
     Late::reconstructionTiming.Clear();
     DlssNrCurrentOutput::Capture::Instance().Shutdown();
     DlssNr::ModelScalars::Invalidate(DlssNr::ModelScalars::Consumer::Dx12);
