@@ -220,10 +220,12 @@ inline void Publish(Consumer consumer,Snapshot snapshot) noexcept {
            snapshot.epoch==measured.epoch && snapshot.feature==measured.feature && snapshot.configuration==measured.configuration){
             snapshot.contributionKnown=true;snapshot.contribution=measured.contribution;snapshot.coverage=measured.coverage;
         }
+        const bool sameCompletedDomain=snapshot.feature==lane.completed.feature &&
+            snapshot.configuration==lane.completed.configuration;
         if(snapshot.stage==Stage::Completed && (!lane.completed.tick ||
-           (snapshot.feature==lane.completed.feature && snapshot.configuration==lane.completed.configuration &&
-            snapshot.source>=lane.completed.source) ||
-           (!older&&same&&snapshot.tick>=lane.completed.tick)))lane.completed=snapshot;
+           (sameCompletedDomain && snapshot.source>=lane.completed.source) ||
+           (!sameCompletedDomain && (sameDomain || !lane.latest.tick) &&
+            snapshot.tick>=lane.completed.tick)))lane.completed=snapshot;
         const bool transition=!same || snapshot.stage!=lane.latest.stage || snapshot.reason!=lane.latest.reason;
         const bool regresses=same && lane.latest.stage==Stage::Completed && snapshot.stage!=Stage::Completed;
         if(!older&&!regresses&&snapshot.tick>=lane.latest.tick &&

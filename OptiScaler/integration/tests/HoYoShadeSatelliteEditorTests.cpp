@@ -1,3 +1,4 @@
+#include "../HoYoShadeCorePaths.h"
 #include "../HoYoShadeEditorRuntime.h"
 #include <cstdio>
 #include <stdexcept>
@@ -169,6 +170,49 @@ void TestPrivateFiles()
     Check(fs::exists(first) && fs::exists(first.parent_path() / L"Live-6.ini"), "runtime lifetime retains all private preset versions");
     runtimeLifetime.reset();
     Check(!fs::exists(first.parent_path()) && fs::exists(second), "last runtime owner removes only its lane directory");
+
+    // LauncherConfig & ExistingCore relative path resolution tests.
+    const auto gameDir = fixture.directory / L"game";
+    const auto coreDir = fixture.directory / L"hub_core";
+    fs::create_directory(gameDir);
+    fs::create_directory(coreDir);
+    const auto coreDll = coreDir / L"ReShade64.dll";
+    const auto gameIni = gameDir / L"ReShade.ini";
+    const auto coreIni = coreDir / L"ReShade.ini";
+    Write(coreDll, "core-stub");
+    Check(HoYoShade::CorePaths::LauncherConfig(gameDir, coreDll).config.empty(),
+        "LauncherConfig returns empty when neither game nor core ini exists");
+
+    const char* relIni =
+        "[GENERAL]\n"
+        "EffectSearchPaths=.\\reshade-shaders\\Shaders\\**,Shaders\n"
+        "TextureSearchPaths=.\\reshade-shaders\\Textures\\**\n";
+    Write(coreIni, relIni);
+    const auto fallbackMatch = HoYoShade::CorePaths::LauncherConfig(gameDir, coreDll);
+    Check(fallbackMatch.coreFallback && fallbackMatch.config == coreIni,
+        "LauncherConfig falls back to core directory ini when game ini is absent");
+
+    Write(gameIni, "[GENERAL]\n");
+    const auto gameMatch = HoYoShade::CorePaths::LauncherConfig(gameDir, coreDll);
+    Check(!gameMatch.coreFallback && gameMatch.config == gameIni,
+        "LauncherConfig prefers game ini when both game and core ini exist");
+
+    auto existingWorkspace = Editor::Workspace::Prepare(
+        coreIni, coreDir, fixture.directory / L"unused_saved.ini", Editor::AssetLayout::ExistingCore, coreDir);
+    Check(bool(existingWorkspace.files), "ExistingCore workspace prepares cleanly");
+    CSimpleIniA materializedIni(true);
+    Check(Editor::ReadIni(materializedIni, existingWorkspace.config), "read materialized ExistingCore ini");
+    const auto effPaths = Editor::SplitList(materializedIni.GetValue("GENERAL", "EffectSearchPaths", ""));
+    const auto texPaths = Editor::SplitList(materializedIni.GetValue("GENERAL", "TextureSearchPaths", ""));
+    Check(effPaths.size() == 2 && fs::u8path(effPaths[0]).is_absolute() && fs::u8path(effPaths[1]).is_absolute(),
+        "ExistingCore rewrites relative EffectSearchPaths to absolute paths");
+    Check(effPaths[0] == HoYoShade::Selection::Utf8((coreDir / L"reshade-shaders" / L"Shaders" / L"**").lexically_normal()),
+        "ExistingCore EffectSearchPaths first entry resolved against base");
+    Check(effPaths[1] == HoYoShade::Selection::Utf8((coreDir / L"Shaders").lexically_normal()),
+        "ExistingCore EffectSearchPaths second entry resolved against base");
+    Check(texPaths.size() == 1 && texPaths[0] == HoYoShade::Selection::Utf8((coreDir / L"reshade-shaders" / L"Textures" / L"**").lexically_normal()),
+        "ExistingCore rewrites relative TextureSearchPaths against base");
+    Check(Read(coreIni) == relIni, "original launcher core ReShade.ini remains untouched");
 }
 }
 

@@ -3381,7 +3381,7 @@ Reason LoadManagedBeforeSrCore(HMODULE self, uint64_t settings) noexcept
         const fs::path module(modulePath), executable(executablePath);
         const auto game = executable.parent_path();
         const auto bundle = CorePaths::AdjacentBundle(module);
-        auto config = (bundle.empty() ? game : bundle) / L"ReShade.ini";
+        fs::path config;
         constexpr auto configVariable = L"F6_BEFORE_SR_CONFIG";
         const auto configLength = GetEnvironmentVariableW(configVariable, nullptr, 0);
         bool configOverride = false;
@@ -3397,22 +3397,40 @@ Reason LoadManagedBeforeSrCore(HMODULE self, uint64_t settings) noexcept
         }
         const bool bundled = !bundle.empty() && !configOverride;
         std::error_code error;
-        if (!config.is_absolute() || !fs::is_regular_file(config, error)) {
-            if (configOverride) LOG_WARN("HoYoShade F6_BEFORE_SR_CONFIG must name an absolute config file: {}", Selection::Utf8(config));
-            if (bundled) LOG_WARN("HoYoShade bundled configuration missing: {}", Selection::Utf8(config));
-            return bundled ? Reason::CoreBundleInvalid : Reason::CoreMissing;
-        }
         fs::path core;
-        if (!bundle.empty()) {
+        bool coreConfigFallback = false;
+        if (bundled) {
+            config = bundle / L"ReShade.ini";
+            if (!config.is_absolute() || !fs::is_regular_file(config, error)) {
+                LOG_WARN("HoYoShade bundled configuration missing: {}", Selection::Utf8(config));
+                return Reason::CoreBundleInvalid;
+            }
             core = bundle / L"ReShade64.dll";
             if (!fs::is_regular_file(core, error)) {
                 LOG_WARN("HoYoShade bundled core missing: {}", Selection::Utf8(core));
                 return Reason::CoreBundleInvalid;
             }
         } else {
-            std::vector<fs::path> directories {module.parent_path(), game};
-            if (Config::Instance()->MainDllPath.has_value()) directories.emplace_back(Config::Instance()->MainDllPath.value());
-            core = CorePaths::Unique(directories);
+            if (!bundle.empty()) {
+                core = bundle / L"ReShade64.dll";
+                if (!fs::is_regular_file(core, error)) core.clear();
+            } else {
+                std::vector<fs::path> directories {module.parent_path(), game};
+                if (Config::Instance()->MainDllPath.has_value()) directories.emplace_back(Config::Instance()->MainDllPath.value());
+                core = CorePaths::Unique(directories);
+            }
+            if (configOverride) {
+                error.clear();
+                if (!config.is_absolute() || !fs::is_regular_file(config, error)) {
+                    LOG_WARN("HoYoShade F6_BEFORE_SR_CONFIG must name an absolute config file: {}", Selection::Utf8(config));
+                    return Reason::CoreMissing;
+                }
+            } else {
+                const auto matched = CorePaths::LauncherConfig(game, core);
+                if (matched.config.empty()) return Reason::CoreMissing;
+                config = matched.config;
+                coreConfigFallback = matched.coreFallback;
+            }
         }
         if (core.empty() || !KnownDiskIdentity(core.c_str())) return Reason::IdentityRejected;
         // A concurrent external connection always remains externally owned.
@@ -3425,14 +3443,22 @@ Reason LoadManagedBeforeSrCore(HMODULE self, uint64_t settings) noexcept
                 LOG_WARN("HoYoShade bundled configuration or assets invalid: {}", Selection::Utf8(config));
                 return Reason::CoreBundleInvalid;
             }
+        } else if (coreConfigFallback) {
+            workspace = Editor::Workspace::Prepare(config, core.parent_path(), Editor::UserPreset(executable),
+                Editor::AssetLayout::ExistingCore, core.parent_path());
+            if (!workspace.files) {
+                LOG_WARN("HoYoShade launcher core configuration invalid: {}", Selection::Utf8(config));
+                return Reason::CoreMissing;
+            }
         }
         if (state.desiredSettings.load(std::memory_order_acquire) != settings) return Reason::CoreMissing;
         CoreLoad::LoadEnvironment graphics, base, loading;
         if (!graphics.Set(L"RESHADE_DISABLE_GRAPHICS_HOOK", L"1")) return Reason::InternalFailure;
-        // The explicit runtime INI holds absolute bundle asset paths. The
+        // The explicit runtime INI holds absolute asset paths. The
         // private base also lets the core initialize without any game INI.
-        if (bundled && (!base.Set(L"RESHADE_BASE_PATH_OVERRIDE", workspace.files->directory.c_str()) ||
-                        !loading.Set(L"RESHADE_DISABLE_LOADING_CHECK", L"1"))) return Reason::InternalFailure;
+        if ((bundled || coreConfigFallback) &&
+            (!base.Set(L"RESHADE_BASE_PATH_OVERRIDE", workspace.files->directory.c_str()) ||
+             !loading.Set(L"RESHADE_DISABLE_LOADING_CHECK", L"1"))) return Reason::InternalFailure;
         CoreLoad::Witness witness;
         const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> moduleRef(witness.Load(core.c_str()), FreeLibrary);
         const auto loaded = moduleRef.get();
@@ -3455,7 +3481,7 @@ Reason LoadManagedBeforeSrCore(HMODULE self, uint64_t settings) noexcept
             bool sourceValues = std::wstring_view(value, length) == L"SourceValues";
             // Isolated overrides retain the fixture's exact config and never
             // read or write the ordinary game's saved editor preset.
-            if (bundled) {
+            if (bundled || coreConfigFallback) {
                 state.ownedConfigPath = Selection::Utf8(workspace.config);
                 sourceValues = workspace.sourceValues;
                 state.editor.workspace = std::move(workspace);
@@ -3482,7 +3508,7 @@ Reason LoadManagedBeforeSrCore(HMODULE self, uint64_t settings) noexcept
             Selection::Utf8(core), Selection::Utf8(config), state.soleRuntime.load() ? "f6" : "external-or-rejected",
             managed ? "disabled-by-loader" : "unverified", restored,
             ManagedBeforeSrUnknownTransfer() == BeforeSrUnknownTransfer::NeoRgba8SourceValues ? "source-values" : "reject",
-            bundled ? "dll-relative" : configOverride ? "explicit-override" : "legacy-launcher");
+            bundled ? "dll-relative" : configOverride ? "explicit-override" : coreConfigFallback ? "launcher-core-ini" : "legacy-launcher");
         if (state.soleRuntime.load() && state.editor.workspace.files)
             LOG_INFO("HoYoShade F6 filter editor runtime_ini={} saved_preset={}", state.ownedConfigPath,
                 Selection::Utf8(state.editor.workspace.saved));

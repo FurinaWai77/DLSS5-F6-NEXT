@@ -141,6 +141,27 @@ inline bool SetLauncherSearchDefault(CSimpleIniA& settings, const fs::path& core
     return settings.SetValue("GENERAL", key, value.c_str()) >= 0;
 }
 
+inline bool ResolveExistingSearch(CSimpleIniA& settings, const fs::path& base, const char* key,
+    std::vector<fs::path>* paths = nullptr)
+{
+    const auto items = SplitList(settings.GetValue("GENERAL", key, "."));
+    std::vector<std::string> resolved;
+    resolved.reserve(items.size());
+    bool rewritten = false;
+    for (const auto& item : items) {
+        auto search = fs::u8path(item);
+        if (search.empty()) continue;
+        if (!search.is_absolute() && base.is_absolute()) {
+            search = (base / search).lexically_normal();
+            rewritten = true;
+        }
+        resolved.push_back(Selection::Utf8(search));
+        if (paths) paths->push_back(std::move(search));
+    }
+    if (!rewritten || resolved.empty()) return true;
+    return settings.SetValue("GENERAL", key, JoinList(resolved).c_str()) >= 0;
+}
+
 struct Workspace {
     std::shared_ptr<Selection::Files> files;
     fs::path config, saved;
@@ -166,10 +187,8 @@ struct Workspace {
             // Give the private runtime INI and the editor the same library.
             if (!SetLauncherSearchDefault(settings, managedCoreDirectory, "EffectSearchPaths", L"Shaders") ||
                 !SetLauncherSearchDefault(settings, managedCoreDirectory, "TextureSearchPaths", L"Textures")) return {};
-            for (const auto& path : SplitList(settings.GetValue("GENERAL", "EffectSearchPaths", "."))) {
-                auto search = fs::u8path(path);
-                if (!search.empty()) out.effectSearchPaths.push_back(search.is_absolute() ? std::move(search) : base / search);
-            }
+            if (!ResolveExistingSearch(settings, base, "EffectSearchPaths", &out.effectSearchPaths) ||
+                !ResolveExistingSearch(settings, base, "TextureSearchPaths")) return {};
         }
         fs::path initialPreset;
         if (const auto* initial = settings.GetValue("GENERAL", "PresetPath"); initial && *initial) {

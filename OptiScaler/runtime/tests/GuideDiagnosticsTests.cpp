@@ -314,5 +314,81 @@ int main(){try{
         check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12617, 4, ownA));
     }
 
+    // Completed domain transitions while pipelined (configuration/feature changes).
+    {
+        Snapshot oldDone;
+        oldDone.source = 2236;
+        oldDone.epoch = 2236;
+        oldDone.feature = 1;
+        oldDone.configuration = 1;
+        oldDone.tick = 1000;
+        oldDone.stage = Stage::Completed;
+        Publish(Consumer::NrModel, oldDone);
+
+        Snapshot newPipe = oldDone;
+        newPipe.source = 2237;
+        newPipe.epoch = 2237;
+        newPipe.configuration = 2;
+        newPipe.tick = 1015;
+        newPipe.stage = Stage::Submitted;
+        Publish(Consumer::NrModel, newPipe);
+
+        Snapshot newAhead = newPipe;
+        newAhead.source = 2238;
+        newAhead.epoch = 2238;
+        newAhead.tick = 1030;
+        newAhead.stage = Stage::Submitted;
+        Publish(Consumer::NrModel, newAhead);
+
+        // Pipelined completion of source 2237 after latest moved to 2238 in config 2 must update completed.
+        auto newDone = newPipe;
+        newDone.stage = Stage::Completed;
+        Publish(Consumer::NrModel, newDone);
+
+        View v;
+        check(Read(v));
+        check(v.lanes[0].completed.configuration == 2 && v.lanes[0].completed.source == 2237);
+        check(v.lanes[0].latest.source == 2238 && v.lanes[0].latest.stage == Stage::Submitted);
+
+        // Stale completion from obsolete domain must not overwrite the new domain's completed snapshot.
+        auto staleOldDone = oldDone;
+        staleOldDone.source = 2239;
+        staleOldDone.epoch = 2239;
+        staleOldDone.tick = 1050;
+        Publish(Consumer::NrModel, staleOldDone);
+        check(Read(v));
+        check(v.lanes[0].completed.configuration == 2 && v.lanes[0].completed.source == 2237);
+
+        // Same across a feature switch while pipelined.
+        Snapshot featPipe = newAhead;
+        featPipe.feature = 2;
+        featPipe.source = 19;
+        featPipe.epoch = 19;
+        featPipe.tick = 1060;
+        featPipe.stage = Stage::Submitted;
+        Publish(Consumer::NrModel, featPipe);
+
+        Snapshot featAhead = featPipe;
+        featAhead.source = 20;
+        featAhead.epoch = 20;
+        featAhead.tick = 1070;
+        Publish(Consumer::NrModel, featAhead);
+
+        auto featDone = featPipe;
+        featDone.stage = Stage::Completed;
+        Publish(Consumer::NrModel, featDone);
+        check(Read(v));
+        check(v.lanes[0].completed.feature == 2 && v.lanes[0].completed.source == 19);
+
+        // Out-of-order older source within the new feature must be rejected.
+        auto olderFeatDone = featDone;
+        olderFeatDone.source = 18;
+        olderFeatDone.epoch = 18;
+        olderFeatDone.tick = 1080;
+        Publish(Consumer::NrModel, olderFeatDone);
+        check(Read(v));
+        check(v.lanes[0].completed.feature == 2 && v.lanes[0].completed.source == 19);
+    }
+
     std::printf("GuideDiagnostics: %u checks passed\n",checks);return 0;
 }catch(const std::exception& e){std::fprintf(stderr,"GuideDiagnostics: %s\n",e.what());return 1;}}

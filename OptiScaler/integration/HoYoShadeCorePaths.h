@@ -55,4 +55,25 @@ inline std::filesystem::path Unique(const std::vector<std::filesystem::path>& di
     }
     return found;
 }
+
+struct LauncherConfigMatch {
+    std::filesystem::path config;
+    bool coreFallback = false;
+};
+
+inline LauncherConfigMatch LauncherConfig(const std::filesystem::path& game, const std::filesystem::path& core)
+{
+    namespace fs = std::filesystem;
+    std::error_code error;
+    const auto gameConfig = game / L"ReShade.ini";
+    if (!game.empty() && gameConfig.is_absolute() && fs::is_regular_file(gameConfig, error))
+        return {gameConfig, false};
+    error.clear();
+    if (!core.empty()) {
+        const auto coreConfig = core.parent_path() / L"ReShade.ini";
+        if (coreConfig.is_absolute() && fs::is_regular_file(coreConfig, error))
+            return {coreConfig, true};
+    }
+    return {};
+}
 }
