@@ -119,6 +119,7 @@ $suites = @(
     @{ Name = 'GuidePreviewWarp'; Source = 'OptiScaler/runtime/tests/GuidePreviewWarpTests.cpp'; Libraries = 'd3d12.lib dxgi.lib d3dcompiler.lib'; StubInclude = 'build/common-core-tests' },
     @{ Name = 'MenuPreviewOutput'; Source = 'OptiScaler/menu/tests/PreviewOutputCacheWarpTests.cpp'; Libraries = 'd3d12.lib dxgi.lib d3dcompiler.lib'; StubInclude = 'build/common-core-tests' },
     @{ Name = 'GuideOrientation'; Source = 'OptiScaler/framegen/tests/GuideOrientationTests.cpp'; StubInclude = 'build/common-core-tests' },
+    @{ Name = 'FgRetiredCopyQueue'; Source = 'OptiScaler/framegen/tests/FgRetiredCopyQueueTests.cpp' },
     @{ Name = 'ResourceFlipWarp'; Source = 'OptiScaler/shaders/resource_flip/tests/RFWarp.cpp'; Libraries = 'd3d12.lib dxgi.lib d3dcompiler.lib' },
     @{ Name = 'F6InputPolicy'; Source = 'OptiScaler/runtime/tests/F6InputPolicyTests.cpp' },
     @{ Name = 'PrivateGraphicsScope'; Source = 'OptiScaler/runtime/tests/PrivateGraphicsScopeTests.cpp'; AdditionalSource = 'OptiScaler/runtime/tests/PrivateGraphicsScopeOther.cpp' },

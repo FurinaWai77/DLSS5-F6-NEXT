@@ -101,6 +101,7 @@ struct IFGFeature_Dx12 {
     ID3D12Fence* _uiFence=nullptr;
     ID3D12GraphicsCommandList* _uiCommandList[BUFFER_COUNT]{};
     UINT64 _uiFenceValue=0,_uiAllocatorFenceValues[BUFFER_COUNT]{};
+    void ObserveRetiredCopySubmission(UINT,UINT64) noexcept {}
     bool SubmitUICommandList(UINT);
 };
 struct DLSSG_Dx12 : IFGFeature_Dx12 {

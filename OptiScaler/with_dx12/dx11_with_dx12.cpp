@@ -143,7 +143,18 @@ void Dx11WithDx12::RetireAllocationLocked(ID3D12Resource* dx12Resource, ID3D11Te
     if (!dx12Resource && !dx11SharedTexture && ntHandle == NULL && !dt)
         return;
 
-    RetiredSharedAllocation entry;
+    try
+    {
+        // Reserve the vector slot before taking ownership so OOM retains raw resources untouched.
+        RetiredAllocations.reserve(RetiredAllocations.size() + 1);
+    }
+    catch (...)
+    {
+        (void)dt.release();
+        return;
+    }
+
+    auto& entry = RetiredAllocations.emplace_back();
     entry.dx12Resource.Attach(dx12Resource);
     entry.dx11SharedTexture.Attach(dx11SharedTexture);
     entry.dx11NtHandle = ntHandle;
@@ -231,16 +242,10 @@ void Dx11WithDx12::RetireAllocationLocked(ID3D12Resource* dx12Resource, ID3D11Te
                 }
             }
         }
-
-        RetiredAllocations.push_back(std::move(entry));
     }
     catch (...)
     {
-        // Retain leaked objects rather than freeing unretired GPU resources under OOM.
-        entry.dx12Resource.Detach();
-        entry.dx11SharedTexture.Detach();
-        entry.dx11NtHandle = HANDLE{nullptr};
-        (void)entry.depthTransfer.release();
+        // Slot is already in RetiredAllocations with primaryValue=0, so entry remains retained forever without leaking ComPtr.
     }
 }
 

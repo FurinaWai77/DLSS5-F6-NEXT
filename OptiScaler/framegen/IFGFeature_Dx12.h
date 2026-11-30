@@ -2,6 +2,7 @@
 #include "SysUtils.h"
 #include "IFGFeature.h"
 #include "FGHookRetirement.h"
+#include "FgRetiredCopyQueue.h"
 #include "FgPacingLease.h"
 #include "DlssgPacingLifetime.h"
 #include "FgRuntimeStatus.h"
@@ -132,6 +133,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     ID3D12CommandAllocator* _uiCommandAllocator[BUFFER_COUNT] {};
     bool _uiCommandListResetted[BUFFER_COUNT] { false, false, false, false };
     UINT64 _uiAllocatorFenceValues[BUFFER_COUNT] {};
+    UINT64 _uiLastSignaledFenceValues[BUFFER_COUNT] {};
     UINT64 _uiFenceValue = 0;
     ID3D12Fence* _uiFence = nullptr;
     HANDLE _uiFenceEvent = nullptr;
@@ -140,13 +142,9 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     std::unordered_map<FG_ResourceType, ID3D12Resource*> _resourceCopy[BUFFER_COUNT] {};
     std::shared_mutex _resourceMutex[BUFFER_COUNT];
 
-    struct RetiredCopy
-    {
-        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-        UINT64 fenceValue = 0;
-    };
-    std::vector<RetiredCopy> _retiredCopies;
-    void RetireBufferResource(ID3D12Resource* oldResource) noexcept;
+    framegen::RetiredCopyQueue<ID3D12Resource, BUFFER_COUNT> _retiredCopies;
+    void RetireBufferResource(ID3D12Resource* oldResource, UINT ownerSlot = UINT_MAX) noexcept;
+    void ObserveRetiredCopySubmission(UINT slot, UINT64 signaledFenceValue) noexcept;
     void CollectRetiredCopies() noexcept;
 
     std::unique_ptr<RF_Dx12> _mvFlip;
@@ -155,9 +153,11 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     std::unique_ptr<RUI_Dx12> _renderUI;
 
     bool CreateBufferResource(ID3D12Device* InDevice, ID3D12Resource* InSource, D3D12_RESOURCE_STATES InState,
-                              ID3D12Resource** OutResource, bool UAV = false, bool depth = false);
+                              ID3D12Resource** OutResource, bool UAV = false, bool depth = false,
+                              UINT ownerSlot = UINT_MAX);
     bool CreateBufferResourceWithSize(ID3D12Device* device, ID3D12Resource* source, D3D12_RESOURCE_STATES state,
-                                      ID3D12Resource** target, UINT width, UINT height, bool UAV, bool depth);
+                                      ID3D12Resource** target, UINT width, UINT height, bool UAV, bool depth,
+                                      UINT ownerSlot = UINT_MAX);
     void ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
                          D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState);
     bool CopyResource(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* source, ID3D12Resource** target,

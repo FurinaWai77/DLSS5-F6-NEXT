@@ -158,6 +158,7 @@ prehook = ui_submit.index("DlssNr::FinishedPictureSubmitting(_gameCommandQueue,1
 assert reservation < prehook < execute
 assert "if (FAILED(" in ui_submit[execute:signal]
 assert "return false;" in ui_submit[signal:receipt]
+assert "ObserveRetiredCopySubmission(index,_uiAllocatorFenceValues[index])" in ui_submit[signal:receipt]
 assert execute < ui_submit.index("_uiCommandListResetted[index]=false") < signal
 
 # Real successful Evaluate precedes every explicit HUDless capture. The same

@@ -116,6 +116,7 @@ struct Inputs
     bool isPreSrRaster = false;
     bool reset = false;
 
+    uint64_t sourceSerial = 0; // Monotonic source ordinal; when nonzero, requires prev + 1.
     uint64_t contractHash = 0; // Changes in queue/feature/look/encoding/route reset history cleanly.
     double timestampSeconds = 0.0;
 
@@ -211,6 +212,7 @@ class Engine
         hasPublishedHistory_ = false;
         publishedIdx_ = 0;
         publishedContract_ = 0;
+        publishedSourceSerial_ = 0;
         publishedTimestamp_ = 0.0;
         publishedJitterUvX_ = 0.0f;
         publishedJitterUvY_ = 0.0f;
@@ -230,6 +232,7 @@ class Engine
         publishedIdx_ = pending_.writeIdx;
         hasPublishedHistory_ = true;
         publishedContract_ = pending_.contractHash;
+        publishedSourceSerial_ = pending_.sourceSerial;
         publishedTimestamp_ = pending_.timestampSeconds;
         publishedJitterUvX_ = pending_.jitterUvX;
         publishedJitterUvY_ = pending_.jitterUvY;
@@ -384,8 +387,12 @@ class Engine
             }
         }
 
+        const bool serialContinuous = (in.sourceSerial == 0)
+            ? (publishedSourceSerial_ == 0)
+            : (in.sourceSerial != UINT64_MAX && publishedSourceSerial_ != 0 &&
+               in.sourceSerial == publishedSourceSerial_ + 1);
         const bool sameContract = hasPublishedHistory_ && !in.reset && in.contractHash != 0 &&
-                                  in.contractHash == publishedContract_;
+                                  in.contractHash == publishedContract_ && serialContinuous;
         double dt = 1.0 / 60.0;
         bool historyUsable = false;
         if (sameContract && std::isfinite(in.timestampSeconds) && in.timestampSeconds > publishedTimestamp_)
@@ -531,6 +538,7 @@ class Engine
         pending_.expectedQueue = in.expectedQueue;
         pending_.writeIdx = currIdx;
         pending_.contractHash = in.contractHash;
+        pending_.sourceSerial = (in.sourceSerial != UINT64_MAX) ? in.sourceSerial : 0;
         pending_.timestampSeconds = in.timestampSeconds;
         pending_.jitterUvX = in.jitterUvX;
         pending_.jitterUvY = in.jitterUvY;
@@ -833,6 +841,7 @@ class Engine
     uint32_t publishedIdx_ = 0;
     bool hasPublishedHistory_ = false;
     uint64_t publishedContract_ = 0;
+    uint64_t publishedSourceSerial_ = 0;
     double publishedTimestamp_ = 0.0;
     float publishedJitterUvX_ = 0.0f;
     float publishedJitterUvY_ = 0.0f;
@@ -843,6 +852,7 @@ class Engine
         ID3D12CommandQueue* expectedQueue = nullptr;
         uint32_t writeIdx = 0;
         uint64_t contractHash = 0;
+        uint64_t sourceSerial = 0;
         double timestampSeconds = 0.0;
         float jitterUvX = 0.0f;
         float jitterUvY = 0.0f;

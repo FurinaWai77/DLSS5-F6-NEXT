@@ -3347,14 +3347,14 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         g_nr.mvJitterState, frame.NativeMotionJitterKnown, frame.NativeMotionVectorsJittered,
         frame.MotionIsPictureFlow || frame.MotionIsPictureAligned,
         frame.NativeCurrentJitterKnown, frame.NativeJitterX, frame.NativeJitterY,
-        jitterReset, g_nr.guideMvScaleX, g_nr.guideMvScaleY,
+        jitterReset, frame.MvScaleX, frame.MvScaleY,
         jitterIdentity);
 
     if (mvJitterCancel.active != g_nr.mvJitterCancelLogged)
     {
         g_nr.mvJitterCancelLogged = mvJitterCancel.active;
-        LOG_INFO("DLSS-NR jittered MV cancellation: active={} mvScale={},{} jitter={},{} rawOffset={},{}",
-                 mvJitterCancel.active, g_nr.guideMvScaleX, g_nr.guideMvScaleY,
+        LOG_INFO("DLSS-NR jittered MV cancellation: active={} rawMvScale={},{} guideMvScale={},{} jitter={},{} rawOffset={},{}",
+                 mvJitterCancel.active, frame.MvScaleX, frame.MvScaleY, g_nr.guideMvScaleX, g_nr.guideMvScaleY,
                  frame.NativeJitterX, frame.NativeJitterY,
                  mvJitterCancel.rawOffsetX, mvJitterCancel.rawOffsetY);
     }
@@ -5136,6 +5136,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     phaseFacts.jitterKnown = frame.NativeCurrentJitterKnown;
     phaseFacts.motionJitterKnown = frame.NativeMotionJitterKnown;
     phaseFacts.motionJittered = frame.NativeMotionVectorsJittered;
+    phaseFacts.motionJitterCancelled = mvJitterCancel.active;
     phaseFacts.motionLowResolution = frame.MotionVectorsLowResolution;
     phaseFacts.depthRowsFlip = depthTextureFlipY;
     phaseFacts.motionRowsFlip = motionTextureFlipY;
@@ -6459,6 +6460,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             mix(spatial ? 8ull : 0ull);
             mix(reconDepth != nullptr ? 16ull : 0ull);
             mix(g_nr.guideDepthInverted ? 32ull : 0ull);
+            reconIn.sourceSerial = frame.SourceAttemptSerial ? frame.SourceAttemptSerial : frame.SourceCaptureSerial;
             reconIn.contractHash = contract ? contract : 1ull;
             reconIn.timestampSeconds = frame.GuideObservationTick
                 ? (static_cast<double>(frame.GuideObservationTick) / 1000.0)

@@ -1,12 +1,14 @@
 // CPU contract checks only. These do not identify native texture orientation or validate GPU pixels.
 #include "../../shaders/dlssnr/DlssNr_GuideCoordinates.h"
 #include "../../shaders/dlssnr/DlssNr_MotionJitterCancellation.h"
+#include "../../shaders/dlssnr/DlssNr_NativeGuidePhase.h"
 #include "../../shaders/dlssnr/DlssNr_Spatial.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <string_view>
 
 namespace
 {
@@ -96,12 +98,26 @@ int main()
         const float residualY = f1.rawOffsetY * (-800.0f) - (0.25f - (-0.375f));
         Require(std::abs(residualX) < 1e-6f && std::abs(residualY) < 1e-6f, "low-res MV cancellation matches delta jitter / scale");
 
-        // MotionYInverted sign flip swaps decodedScaleY sign cleanly
+        // MotionTextureFlipY + MotionYInverted regression guard:
+        // NormalizeGuides adds rawOffset to raw MV BEFORE guideMvScaleY reflects vector Y,
+        // so cancellation MUST divide by NGX's unnegated frame.MvScaleY (-800), NOT guideMvScaleY (+800).
         State sInv;
-        const auto inv0 = Compute(sInv, true, true, false, true, 0.25f, -0.375f, false, -1280.0f, 800.0f, nextId(lowResId, 100));
-        const auto inv1 = Compute(sInv, true, true, false, true, -0.375f, 0.25f, false, -1280.0f, 800.0f, nextId(lowResId, 101));
-        Require(!inv0.active && inv1.active && std::abs(inv1.rawOffsetY * 800.0f - (0.25f - (-0.375f))) < 1e-6f,
-                "MotionYInverted keeps cancellation sign aligned with decoded scale");
+        const float rawScaleY = -800.0f;
+        const float guideScaleY = 800.0f; // MotionYInverted reflected scale applied after NormalizeGuides
+        const float prevJY = -0.375f, currJY = 0.25f;
+        // Simulated static-pixel raw MV from Unity DX11 when DLSS SR receives MVScaleY=-800:
+        const float staticRawMvY = (prevJY - currJY) / rawScaleY;
+        const auto inv0 = Compute(sInv, true, true, false, true, 0.25f, prevJY, false, -1280.0f, rawScaleY, nextId(lowResId, 100));
+        const auto inv1 = Compute(sInv, true, true, false, true, -0.375f, currJY, false, -1280.0f, rawScaleY, nextId(lowResId, 101));
+        Require(!inv0.active && inv1.active &&
+                std::abs((staticRawMvY + inv1.rawOffsetY) * guideScaleY) < 1e-5f,
+                "raw-scale cancellation eliminates static-pixel vertical jitter after MotionYInverted reflection");
+        // Verify that mistakenly passing reflected guideScaleY would double jitter (~2*(currJ-prevJ)) instead of zeroing it.
+        State sWrong;
+        (void)Compute(sWrong, true, true, false, true, 0.25f, prevJY, false, -1280.0f, guideScaleY, nextId(lowResId, 100));
+        const auto wrong1 = Compute(sWrong, true, true, false, true, -0.375f, currJY, false, -1280.0f, guideScaleY, nextId(lowResId, 101));
+        Require(wrong1.active && std::abs((staticRawMvY + wrong1.rawOffsetY) * guideScaleY - 2.0f * (currJY - prevJY)) < 1e-5f,
+                "regression guard: using reflected guideScaleY would double vertical jitter instead of cancelling");
 
         // Full-res MV (MVLowRes=false) must scale render-pixel jitter delta by output/render (e.g. 2x for 1280->2560)
         const Identity fullResId { 200, { 1, 2, 3 }, 1280, 800, 2560, 1600, 2560, 1600, false };
@@ -176,6 +192,44 @@ int main()
         Require(!zeroScale.active, "zero MV scale suppresses cancellation");
         const auto nanJitter = Compute(s, true, true, false, true, std::numeric_limits<float>::quiet_NaN(), 0.0f, false, -1920.0f, -1080.0f, nextId(resized, 112));
         Require(!nanJitter.active && !s.prevValid, "NaN jitter resets prior jitter state");
+    }
+
+    // NativeGuidePhase with cancelled MVJittered
+    {
+        DlssNr::NativeGuidePhase::Inputs phase;
+        phase.nativeRoute = phase.baseIdentity = phase.currentDepth = phase.routeConvention = true;
+        phase.metadataKnown = phase.flagsKnown = phase.jitterKnown = phase.motionJitterKnown = true;
+        phase.motionJittered = true;
+        phase.motionLowResolution = true;
+        phase.depthRowsFlip = phase.motionRowsFlip = phase.vectorYNegated = true;
+        phase.normalizedTexturesReady = true;
+        phase.renderWidth = phase.depthWidth = phase.motionWidth = 1280;
+        phase.renderHeight = phase.depthHeight = phase.motionHeight = 800;
+        phase.scaleX = phase.decodedScaleX = -1280.0f;
+        phase.scaleY = -800.0f;
+        phase.decodedScaleY = 800.0f;
+        phase.jitterX = 0.125f;
+        phase.jitterY = 0.2777778f;
+
+        phase.motionJitterCancelled = false;
+        const auto uncancelled = DlssNr::NativeGuidePhase::Resolve(phase);
+        Require(!uncancelled.verified && std::string_view(uncancelled.reason) == "jittered-motion-unsupported",
+                "uncancelled MVJittered still rejects NativeGuidePhase");
+
+        phase.motionJitterCancelled = true;
+        phase.normalizedTexturesReady = false;
+        const auto unrecorded = DlssNr::NativeGuidePhase::Resolve(phase);
+        Require(!unrecorded.verified && std::string_view(unrecorded.reason) == "jittered-motion-unsupported",
+                "cancelled MVJittered without NormalizeGuides recording still rejects");
+
+        phase.normalizedTexturesReady = true;
+        const auto verified = DlssNr::NativeGuidePhase::Resolve(phase);
+        Require(verified.verified &&
+                std::string_view(verified.reason) == "canonical-ngx-after-jitter-cancellation" &&
+                std::abs(verified.depthX - 0.125f / 1280.0f) < 1e-7f &&
+                std::abs(verified.depthY - 0.2777778f / 800.0f) < 1e-7f &&
+                verified.motionX == verified.depthX && verified.motionY == verified.depthY,
+                "cancelled MVJittered with normalizedTexturesReady yields canonical guide phase");
     }
     std::printf("NR depth orientation CPU PASS checks=%u; native rows/GPU/pixels remain UNKNOWN\n", checks);
 }

@@ -47,14 +47,15 @@ struct Result
 };
 
 // Removes NGX MVJittered frame-to-frame jitter delta (J_prev - J_curr) in raw MV units
-// before nvngx_dlssnr.dll evaluates:
-//   (rawMV + rawOffset) * decodedScale = rawMV * decodedScale + (J_curr - J_prev) * unitRatio
-// where NGX JitterOffset is in render pixels, so full-res output-pixel MV (motionLowRes=false)
-// must scale jitter delta by output/render before dividing by decodedScale.
+// before row/sign normalization or nvngx_dlssnr.dll evaluates:
+//   (rawMV + rawOffset) * rawScale = rawMV * rawScale + (J_curr - J_prev) * unitRatio
+// Because NormalizeGuides adds rawOffset to the raw MV texture BEFORE guideMvScaleY reflection,
+// callers must pass NGX's unnegated raw scale (frame.MvScaleX/Y), not the reflected guideMvScaleY.
+// When MotionVectorsLowResolution=false (output-pixel MV), jitter delta scales by output/render.
 // Only active for strictly consecutive, non-reset frames sharing complete source identity.
 inline Result Compute(State& state, bool mvJitterKnown, bool mvJittered, bool pictureMotion,
                       bool currJitterKnown, float currJitterX, float currJitterY,
-                      bool reset, float decodedScaleX, float decodedScaleY,
+                      bool reset, float rawScaleX, float rawScaleY,
                       const Identity& identity) noexcept
 {
     const bool currValid = currJitterKnown && std::isfinite(currJitterX) && std::isfinite(currJitterY) &&
@@ -66,15 +67,15 @@ inline Result Compute(State& state, bool mvJitterKnown, bool mvJittered, bool pi
 
     Result out {};
     if (mvJitterKnown && mvJittered && !pictureMotion && currValid && continuous &&
-        std::isfinite(decodedScaleX) && std::isfinite(decodedScaleY) &&
-        decodedScaleX != 0.0f && decodedScaleY != 0.0f)
+        std::isfinite(rawScaleX) && std::isfinite(rawScaleY) &&
+        rawScaleX != 0.0f && rawScaleY != 0.0f)
     {
         const float unitRatioX = identity.motionLowRes
             ? 1.0f : static_cast<float>(identity.outputW) / static_cast<float>(identity.renderW);
         const float unitRatioY = identity.motionLowRes
             ? 1.0f : static_cast<float>(identity.outputH) / static_cast<float>(identity.renderH);
-        const float dx = ((currJitterX - state.prevX) * unitRatioX) / decodedScaleX;
-        const float dy = ((currJitterY - state.prevY) * unitRatioY) / decodedScaleY;
+        const float dx = ((currJitterX - state.prevX) * unitRatioX) / rawScaleX;
+        const float dy = ((currJitterY - state.prevY) * unitRatioY) / rawScaleY;
         if (std::isfinite(dx) && std::isfinite(dy))
         {
             out.active = true;

@@ -135,6 +135,8 @@ bool IFGFeature_Dx12::SubmitUICommandList(UINT index)
         return false;
     }
 
+    ObserveRetiredCopySubmission(index, _uiAllocatorFenceValues[index]);
+
     return true;
 }
 
@@ -306,9 +308,12 @@ bool IFGFeature_Dx12::FlipResource(Dx12Resource* resource)
     // Keep the slot owner current even if buffer recreation fails.
     auto& flipOutput = _resourceCopy[fIndex][type];
     std::unique_ptr<RF_Dx12>* flip = nullptr;
+    const UINT ownerSlot = (resource->cmdList == nullptr || resource->cmdList == _uiCommandList[fIndex])
+        ? static_cast<UINT>(fIndex)
+        : UINT_MAX;
 
     if (!CreateBufferResource(_device, resource->resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &flipOutput, true,
-                              resource->type == FG_ResourceType::Depth))
+                              resource->type == FG_ResourceType::Depth, ownerSlot))
     {
         LOG_ERROR("{}, CreateBufferResource for flip is failed!", magic_enum::enum_name(type));
         return false;
@@ -363,46 +368,36 @@ bool IFGFeature_Dx12::FlipResource(Dx12Resource* resource)
     return false;
 }
 
-void IFGFeature_Dx12::RetireBufferResource(ID3D12Resource* oldResource) noexcept
+void IFGFeature_Dx12::ObserveRetiredCopySubmission(UINT slot, UINT64 signaledFenceValue) noexcept
 {
-    if (oldResource == nullptr)
+    if (slot >= BUFFER_COUNT || signaledFenceValue == 0 || signaledFenceValue == UINT64_MAX)
         return;
 
-    Microsoft::WRL::ComPtr<ID3D12Resource> held;
-    held.Attach(oldResource);
+    _uiLastSignaledFenceValues[slot] = signaledFenceValue;
+    _retiredCopies.ObserveSlotSubmitted(slot, signaledFenceValue);
+}
 
-    try
-    {
-        const UINT64 target = (_uiFenceValue < UINT64_MAX - 1) ? (_uiFenceValue + 1) : 0;
-        _retiredCopies.push_back({ std::move(held), target });
-    }
-    catch (...)
-    {
-        held.Detach(); // On OOM, retain rather than releasing unretired GPU resource.
-    }
+void IFGFeature_Dx12::RetireBufferResource(ID3D12Resource* oldResource, UINT ownerSlot) noexcept
+{
+    const bool validSlot = ownerSlot < BUFFER_COUNT;
+    _retiredCopies.Retire(
+        oldResource, ownerSlot,
+        validSlot ? _uiCommandListResetted[ownerSlot] : false,
+        validSlot ? _uiLastSignaledFenceValues[ownerSlot] : 0,
+        validSlot ? _uiAllocatorFenceValues[ownerSlot] : 0);
 }
 
 void IFGFeature_Dx12::CollectRetiredCopies() noexcept
 {
-    if (_retiredCopies.empty() || _uiFence == nullptr)
+    if (_retiredCopies.Empty() || _uiFence == nullptr)
         return;
 
-    const UINT64 completed = _uiFence->GetCompletedValue();
-    if (completed == UINT64_MAX)
-        return;
-
-    for (auto it = _retiredCopies.begin(); it != _retiredCopies.end();)
-    {
-        if (it->fenceValue != 0 && completed >= it->fenceValue)
-            it = _retiredCopies.erase(it);
-        else
-            ++it;
-    }
+    _retiredCopies.Collect(_uiFence->GetCompletedValue());
 }
 
 bool IFGFeature_Dx12::CreateBufferResourceWithSize(ID3D12Device* device, ID3D12Resource* source,
                                                    D3D12_RESOURCE_STATES state, ID3D12Resource** target, UINT width,
-                                                   UINT height, bool UAV, bool depth)
+                                                   UINT height, bool UAV, bool depth, UINT ownerSlot)
 {
     if (device == nullptr || source == nullptr)
         return false;
@@ -422,7 +417,7 @@ bool IFGFeature_Dx12::CreateBufferResourceWithSize(ID3D12Device* device, ID3D12R
         if (bufDesc.Width != width || bufDesc.Height != height || bufDesc.Format != inDesc.Format ||
             bufDesc.Flags != inDesc.Flags)
         {
-            RetireBufferResource(*target);
+            RetireBufferResource(*target, ownerSlot);
             (*target) = nullptr;
         }
         else
@@ -460,7 +455,7 @@ bool IFGFeature_Dx12::CreateBufferResourceWithSize(ID3D12Device* device, ID3D12R
 
 bool IFGFeature_Dx12::CreateBufferResource(ID3D12Device* device, ID3D12Resource* source,
                                            D3D12_RESOURCE_STATES initialState, ID3D12Resource** target, bool UAV,
-                                           bool depth)
+                                           bool depth, UINT ownerSlot)
 {
     if (device == nullptr || source == nullptr)
         return false;
@@ -483,7 +478,7 @@ bool IFGFeature_Dx12::CreateBufferResource(ID3D12Device* device, ID3D12Resource*
         if (bufDesc.Width != inDesc.Width || bufDesc.Height != inDesc.Height || bufDesc.Format != inDesc.Format ||
             bufDesc.Flags != inDesc.Flags)
         {
-            RetireBufferResource(*target);
+            RetireBufferResource(*target, ownerSlot);
             (*target) = nullptr;
         }
         else
@@ -529,10 +524,19 @@ bool IFGFeature_Dx12::CopyResource(ID3D12GraphicsCommandList* cmdList, ID3D12Res
                                    D3D12_RESOURCE_STATES sourceState)
 {
     auto result = true;
+    UINT ownerSlot = UINT_MAX;
+    for (UINT i = 0; i < BUFFER_COUNT; ++i)
+    {
+        if (cmdList != nullptr && cmdList == _uiCommandList[i])
+        {
+            ownerSlot = i;
+            break;
+        }
+    }
 
     ResourceBarrier(cmdList, source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
-    if (CreateBufferResource(_device, source, D3D12_RESOURCE_STATE_COPY_DEST, target))
+    if (CreateBufferResource(_device, source, D3D12_RESOURCE_STATE_COPY_DEST, target, false, false, ownerSlot))
         cmdList->CopyResource(*target, source);
     else
         result = false;

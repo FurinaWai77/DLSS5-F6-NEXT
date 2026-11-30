@@ -1523,6 +1523,42 @@ void RunQualitySuite(TestDevice& dev)
             auto rbFfLoose = dev.ReadbackHalf4(outFfLoose, W, H);
             Check(rbFfLoose[32 * W + 32].r - rbFfTight[32 * W + 32].r > 0.05f,
                   "fireflyClamp slider controls isolated spike suppression magnitude");
+
+            // sourceSerial continuity: consecutive sourceSerial=100->101 reuses history;
+            // skipped sourceSerial=103 MUST reset history even within temporal maxGap.
+            {
+                dev.Begin();
+                auto inS1 = makeBaseInputs(200.0, true);
+                inS1.sourceSerial = 100;
+                Check(engine.Execute(inS1) != nullptr, "serial 100 seed executes");
+                Check(!engine.Status().historyValid, "serial 100 initial seed has historyValid=false");
+                dev.Flush();
+                engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+                dev.Begin();
+                auto inS2 = makeBaseInputs(200.0 + 1.0 / 60.0, false);
+                inS2.sourceSerial = 101;
+                Check(engine.Execute(inS2) != nullptr, "serial 101 consecutive frame executes");
+                Check(engine.Status().historyValid, "serial 100->101 consecutive frame locks V2 history");
+                dev.Flush();
+                engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+                dev.Begin();
+                auto inGap = makeBaseInputs(200.0 + 2.0 / 60.0, false);
+                inGap.sourceSerial = 103; // skipped 102
+                Check(engine.Execute(inGap) != nullptr, "serial 103 skipped frame executes");
+                Check(!engine.Status().historyValid, "skipped sourceSerial (101->103) rejects stale V2 history");
+                dev.Flush();
+                engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+                dev.Begin();
+                auto inS4 = makeBaseInputs(200.0 + 3.0 / 60.0, false);
+                inS4.sourceSerial = 104;
+                Check(engine.Execute(inS4) != nullptr, "serial 104 consecutive frame executes");
+                Check(engine.Status().historyValid, "consecutive sourceSerial after gap (103->104) re-establishes V2 history");
+                dev.Flush();
+                engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+            }
         }
     }
 }

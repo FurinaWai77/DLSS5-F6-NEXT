@@ -1368,6 +1368,7 @@ bool DLSSG_Dx12::SubmitUICommandList(UINT index)
                 (ID3D12CommandList**)&_uiCommandList[index],previewReceipt);
         _uiCommandListResetted[index]=false; // Execute cannot be replayed after a failed Signal.
         if (FAILED(_gameCommandQueue->Signal(_uiFence,_uiAllocatorFenceValues[index]))) return false;
+        ObserveRetiredCopySubmission(index,_uiAllocatorFenceValues[index]);
         RecordDx11GuideSubmission(index);
         ObserveGuideSubmission(index,_uiFence,_uiAllocatorFenceValues[index]);
         ObservePassiveGuideSubmission(index,_uiFence,_uiAllocatorFenceValues[index]);

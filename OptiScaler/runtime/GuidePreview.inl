@@ -361,7 +361,7 @@ bool TryRecord(SampleToken& token,ID3D12GraphicsCommandList* list,const Inputs& 
         if(mode==4&&(!std::isfinite(in.motionToUvX)||!std::isfinite(in.motionToUvY)))return fail("Unavailable: SDK motion scale unknown");
         ComPtr<ID3D12Device> device,owner;if(list->GetDevice(IID_PPV_ARGS(&device))!=S_OK||resource->GetDevice(IID_PPV_ARGS(&owner))!=S_OK||!D3D12DeviceIdentity::Same(device.Get(),owner.Get()))return fail("Unavailable: source/list device mismatch");
         const auto storage=resource->GetDesc().Format;
-        const auto format=resource==in.colour ? ColourViewFormat(storage,in.colourView) : ViewFormat(storage,mode==3?1:0);
+        const auto format=resource==in.colour ? ColourViewFormat(storage,in.colourView) : ViewFormat(storage,mode==3?1:mode==4?2:0);
         const auto otherFormat=other?ViewFormat(other->GetDesc().Format,0):DXGI_FORMAT_R32G32B32A32_FLOAT;
         if(format==DXGI_FORMAT_UNKNOWN||otherFormat==DXGI_FORMAT_UNKNOWN)return fail("Unavailable: unsupported input view format");
         if(other){owner.Reset();if(other->GetDevice(IID_PPV_ARGS(&owner))!=S_OK||!D3D12DeviceIdentity::Same(owner.Get(),device.Get()))return fail("Unavailable: comparison device mismatch");}

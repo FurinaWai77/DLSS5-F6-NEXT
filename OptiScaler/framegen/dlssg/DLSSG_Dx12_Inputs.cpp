@@ -918,8 +918,10 @@ bool DLSSG_Dx12::FlipOwnedUpscalerGuide(Dx12Resource* input,const framegen::Guid
     else
     {
         auto& copy=_resourceCopy[slot][input->type];
+        const UINT ownerSlot = (input->cmdList == nullptr || input->cmdList == _uiCommandList[slot])
+            ? static_cast<UINT>(slot) : UINT_MAX;
         if (!CreateBufferResource(_device,input->resource,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            &copy,true,depth)) return false;
+            &copy,true,depth,ownerSlot)) return false;
         output=copy;
     }
     if (!shader->Dispatch(input->cmdList,input->resource,output,input->width,input->height,!depth,
@@ -1403,7 +1405,8 @@ bool DLSSG_Dx12::CaptureGameHudless(const UpscalerColourSourcePtr& source, ID3D1
     auto& copy=_resourceCopy[slot][FG_ResourceType::HudlessColor];
     _teardownBorrowedInputs=true; // retain the real UI/copy and SDK-use retirement gates
     if(flip&&!dlssg::hudless::RowColour(d.Format))return false;
-    if(!CreateBufferResource(_device,resource,D3D12_RESOURCE_STATE_COPY_DEST,&copy))return false;
+    const UINT ownerSlot = (list == _uiCommandList[slot]) ? static_cast<UINT>(slot) : UINT_MAX;
+    if(!CreateBufferResource(_device,resource,D3D12_RESOURCE_STATE_COPY_DEST,&copy,false,false,ownerSlot))return false;
     if (!source->bridge)
     {
         // Stage may be replaced by a later Evaluate. This independent reference

@@ -629,8 +629,7 @@ void DLSSG_Dx12::QuarantineFailedTeardown()
     _nativeGuideRecordings.clear(); // Intentional self-owners preserve the complete GPU graph.
     for (auto& frame:_nativeGuideFrames) frame=nullptr;
     _renderUI.release(); _hudlessCompare.release(); _mvFlip.release(); _depthFlip.release();
-    for (auto& entry : _retiredCopies)
-        entry.resource.Detach();
+    _retiredCopies.QuarantineDetachAll();
     _uiFence = nullptr; _scFence = nullptr;
     _teardownFence = nullptr; _teardownEvent = nullptr;
     LOG_ERROR("F5 FG terminal teardown quarantined; provider references kept until process exit; restart required");
@@ -687,7 +686,7 @@ bool DLSSG_Dx12::ReleaseObjectsChecked()
     if (!CompletePendingTeardown()) return false;
     if (!PollSCWork()) return false;
     CollectRetiredCopies();
-    _retiredCopies.clear();
+    _retiredCopies.Clear();
     SAFE_RELEASE(_scFence);
     _scFenceValue = 0;
     // Outstanding frame receipts keep their own actual owners, including a
