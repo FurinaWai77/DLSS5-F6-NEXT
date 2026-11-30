@@ -70,12 +70,18 @@ std::vector<Usage> CollectResourceUsage(const Plan& plan)
                 if (id >= usage.size()) Fail(command.source, "Invalid compiled resource reference", DiagnosticCode::InvalidSyntax);
                 switch (command.destination.kind)
                 {
-                case TargetKind::Resource: edges.emplace_back(id, command.destination.index); break;
+                case TargetKind::Resource:
+                    if (plan.Resources()[id].kind == ResourceKind::WritableTypedBuffer)
+                        Fail(command.source, "Typed RWBuffer aliases need a typed consumer contract");
+                    edges.emplace_back(id, command.destination.index); break;
                 case TargetKind::VertexBuffer: usage[id].vertex = true; break;
                 case TargetKind::IndexBuffer: usage[id].index = true; break;
                 case TargetKind::PixelTexture: case TargetKind::VertexTexture: case TargetKind::ComputeTexture:
                     usage[id].texture = true; break;
                 case TargetKind::ComputeOutput:
+                    if (plan.Resources()[id].kind == ResourceKind::WritableTypedBuffer &&
+                        ((command.destination.index == 1 && plan.Resources()[id].format == "r32_float") ||
+                         (command.destination.index == 2 && plan.Resources()[id].format == "r32g32b32a32_float"))) break;
                     if (plan.Resources()[id].kind != ResourceKind::Alias &&
                         plan.Resources()[id].kind != ResourceKind::WritableStructuredBuffer && plan.Resources()[id].kind != ResourceKind::PositionsBuffer)
                         Fail(command.source, "Compute output needs a writable structured resource or alias");
@@ -172,7 +178,7 @@ struct ResourceFileLoader
         {
             const auto& spec = plan->Resources()[id];
             auto& item = files->resources_[id]; item.kind = spec.kind;
-            if (spec.kind == ResourceKind::Alias) continue; // known null at initialization
+            if (spec.kind == ResourceKind::Alias || IsBufferCopyDestination(spec.kind)) continue;
             if (usage[id].output)
                 Fail(spec.source, "Immutable static resource cannot supply an owning RTV/DSV, including through aliases");
             const auto source = FieldSource(*plan, spec, "filename");
@@ -180,8 +186,14 @@ struct ResourceFileLoader
             {
                 if (!spec.absentFile) item.bytes = ReadFile(spec, source, limits, total);
             }
-            else if (spec.kind == ResourceKind::PositionsBuffer || spec.kind == ResourceKind::WritableStructuredBuffer)
-                item.bytes.resize(std::size_t(spec.stride) * spec.array);
+            else if (spec.kind == ResourceKind::PositionsBuffer || spec.kind == ResourceKind::WritableStructuredBuffer ||
+                     spec.kind == ResourceKind::WritableTypedBuffer)
+            {
+                const auto bytes = std::uint64_t(spec.stride) * spec.array;
+                if (bytes > limits.perFileBytes || bytes > limits.totalBytes - total)
+                    Fail(spec.source, "Writable resource exceeds preload budget", DiagnosticCode::Limit);
+                item.bytes.resize(static_cast<std::size_t>(bytes));
+            }
             else if (!spec.data.empty())
             {
                 const auto data = Trim(spec.data);
@@ -239,6 +251,17 @@ struct ResourceFileLoader
                     Fail(FieldSource(*plan, spec, "format"), "Unsupported texture format reinterpretation/conversion");
                 item.texture = image.descriptor; item.viewFormat = image.descriptor.Format;
                 for (const auto mip : image.mips) item.mips.push_back({mip.offset, mip.rowPitch, mip.slicePitch});
+                continue;
+            }
+            if (spec.kind == ResourceKind::WritableTypedBuffer)
+            {
+                if (use.index || use.vertex || use.dynamic || (format != DXGI_FORMAT_R32G32B32A32_FLOAT && format != DXGI_FORMAT_R32_FLOAT))
+                    Fail(spec.source, "Typed RWBuffer cannot provide index, vertex or untyped caller bindings");
+                item.stride = FormatElementBytes(format);
+                const bool srv = use.texture || format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+                item.buffer = {static_cast<UINT>(item.bytes.size()), D3D11_USAGE_DEFAULT,
+                               UINT(D3D11_BIND_UNORDERED_ACCESS | (srv ? D3D11_BIND_SHADER_RESOURCE : 0)), 0, 0, 0};
+                item.viewFormat = format;
                 continue;
             }
             if (spec.kind == ResourceKind::StructuredBuffer || spec.kind == ResourceKind::PositionsBuffer || spec.kind == ResourceKind::WritableStructuredBuffer)
@@ -369,10 +392,12 @@ struct Dx11ResourceLoader
                 if (input.buffer.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
                 {
                     D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
-                    view.Format = DXGI_FORMAT_UNKNOWN; view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-                    view.Buffer.NumElements = input.buffer.ByteWidth / input.buffer.StructureByteStride;
+                    view.Format = input.viewFormat; view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+                    const auto element = view.Format == DXGI_FORMAT_UNKNOWN ? input.buffer.StructureByteStride : FormatElementBytes(view.Format);
+                    if (!element || input.buffer.ByteWidth % element) Fail(source, "Invalid writable buffer element size");
+                    view.Buffer.NumElements = input.buffer.ByteWidth / element;
                     hr = device->CreateUnorderedAccessView(lease.resource.Get(), &view, lease.uav.GetAddressOf());
-                    if (FAILED(hr)) Fail(source, "DX11 declared structured output UAV creation failed", DiagnosticCode::Unsupported, hr);
+                    if (FAILED(hr)) Fail(source, "DX11 declared buffer UAV creation failed", DiagnosticCode::Unsupported, hr);
                 }
                 if (!identity.CreateBuffer(object, generation, input.buffer, {input.bytes.data(), input.bytes.size(), 0}))
                     Fail(source, "Unsupported buffer identity descriptor/CPU image");
@@ -427,7 +452,9 @@ struct Dx11ResourceLoader
                 files->Resources()[initial.destination].kind != ResourceKind::Alias ||
                 (initial.resource != InvalidId && (initial.resource >= set->leases_.size() ||
                  files->Resources()[initial.resource].kind == ResourceKind::Alias ||
-                 files->Resources()[initial.resource].kind == ResourceKind::PositionsBuffer)))
+                 IsBufferCopyDestination(files->Resources()[initial.resource].kind) ||
+                 files->Resources()[initial.resource].kind == ResourceKind::PositionsBuffer ||
+                 files->Resources()[initial.resource].kind == ResourceKind::WritableTypedBuffer)))
                 Fail(initial.source, "Invalid immutable startup resource binding", DiagnosticCode::InvalidSyntax);
             auto& destination = set->leases_[initial.destination];
             if (initial.resource != InvalidId) destination = set->leases_[initial.resource];
@@ -436,6 +463,107 @@ struct Dx11ResourceLoader
         return set;
     }
 };
+namespace
+{
+bool SameApmiDevice(ID3D11Device* expected, ID3D11DeviceChild* child) noexcept
+{
+    if (!expected || !child) return false;
+    Microsoft::WRL::ComPtr<ID3D11Device> actual;
+    child->GetDevice(actual.GetAddressOf());
+    return actual.Get() == expected;
+}
+}
+
+Dx11ApmiCopySource Dx11ApmiCopySource::Raw(ID3D11Device* device, ID3D11ShaderResourceView* source) noexcept
+{
+    if (!SameApmiDevice(device, source)) return {};
+    Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+    source->GetResource(resource.GetAddressOf());
+    Dx11ApmiCopySource window;
+    if (!resource || FAILED(resource.As(&window.buffer_))) return {};
+    D3D11_BUFFER_DESC buffer{};
+    window.buffer_->GetDesc(&buffer);
+    if (!(buffer.BindFlags & D3D11_BIND_SHADER_RESOURCE) || buffer.CPUAccessFlags ||
+        (buffer.MiscFlags & ~(D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS | D3D11_RESOURCE_MISC_BUFFER_STRUCTURED)) ||
+        (buffer.Usage != D3D11_USAGE_DEFAULT && buffer.Usage != D3D11_USAGE_IMMUTABLE)) return {};
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    source->GetDesc(&view);
+    UINT first = 0, count = 0, element = 0;
+    if (view.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX && view.Format == DXGI_FORMAT_R32_TYPELESS &&
+        view.BufferEx.Flags == D3D11_BUFFEREX_SRV_FLAG_RAW && (buffer.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS) && !buffer.StructureByteStride)
+    {
+        first = view.BufferEx.FirstElement; count = view.BufferEx.NumElements; element = 4;
+    }
+    else if (view.ViewDimension == D3D11_SRV_DIMENSION_BUFFER)
+    {
+        first = view.Buffer.FirstElement; count = view.Buffer.NumElements;
+        if (view.Format == DXGI_FORMAT_UNKNOWN && (buffer.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED))
+            element = buffer.StructureByteStride;
+        else if (!buffer.StructureByteStride) element = FormatElementBytes(view.Format);
+    }
+    const auto begin = std::uint64_t(first) * element, bytes = std::uint64_t(count) * element;
+    if (!bytes || bytes > ApmiCopyByteLimit || begin % 4 || bytes % 4 ||
+        begin >= buffer.ByteWidth || bytes > buffer.ByteWidth - begin) return {};
+    window.firstByte_ = static_cast<UINT>(begin);
+    window.bytes_ = static_cast<UINT>(bytes);
+    window.destination_ = ResourceKind::RawCopyBuffer;
+    return window;
+}
+
+Dx11ApmiCopySource Dx11ApmiCopySource::Vertex(ID3D11Device* device, ID3D11Buffer* source,
+                                             ID3D11UnorderedAccessView* output, UINT producedBytes) noexcept
+{
+    if (!SameApmiDevice(device, source) || !producedBytes || producedBytes > ApmiCopyByteLimit || producedBytes % ApmiVertexStride) return {};
+    D3D11_BUFFER_DESC buffer{};
+    source->GetDesc(&buffer);
+    if (buffer.ByteWidth != producedBytes || buffer.Usage != D3D11_USAGE_DEFAULT || buffer.MiscFlags || buffer.StructureByteStride || buffer.CPUAccessFlags)
+        return {};
+    if (output)
+    {
+        Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+        output->GetResource(resource.GetAddressOf());
+        output->GetDesc(&view);
+        if (resource.Get() != source || !(buffer.BindFlags & D3D11_BIND_UNORDERED_ACCESS) || view.ViewDimension != D3D11_UAV_DIMENSION_BUFFER ||
+            view.Format != DXGI_FORMAT_R32_FLOAT || view.Buffer.Flags || view.Buffer.FirstElement || view.Buffer.NumElements != producedBytes / 4)
+            return {};
+    }
+    else if (buffer.BindFlags != D3D11_BIND_VERTEX_BUFFER) return {};
+    Dx11ApmiCopySource window;
+    window.buffer_ = source;
+    window.bytes_ = producedBytes;
+    window.destination_ = ResourceKind::VertexCopyBuffer;
+    return window;
+}
+
+bool Dx11ApmiCopySource::Allocate(ID3D11Device* device, Dx11ApmiCopyTarget& destination) const noexcept
+{
+    destination = {};
+    if (!*this || !SameApmiDevice(device, buffer_.Get())) return false;
+    const bool raw = destination_ == ResourceKind::RawCopyBuffer;
+    const D3D11_BUFFER_DESC description{bytes_, D3D11_USAGE_DEFAULT, UINT(raw ? D3D11_BIND_SHADER_RESOURCE : D3D11_BIND_VERTEX_BUFFER), 0,
+        raw ? D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS : 0u, 0};
+    Dx11ApmiCopyTarget target;
+    if (FAILED(device->CreateBuffer(&description, nullptr, target.buffer.GetAddressOf())) || !target.buffer) return false;
+    if (raw)
+    {
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = DXGI_FORMAT_R32_TYPELESS;
+        view.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+        view.BufferEx.NumElements = bytes_ / 4;
+        view.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+        if (FAILED(device->CreateShaderResourceView(target.buffer.Get(), &view, target.srv.GetAddressOf())) || !target.srv) return false;
+    }
+    destination = std::move(target);
+    return true;
+}
+
+void Dx11ApmiCopySource::Submit(ID3D11DeviceContext* context, const Dx11ApmiCopyTarget& destination) const noexcept
+{
+    const D3D11_BOX window{firstByte_, 0, 0, firstByte_ + bytes_, 1, 1};
+    context->CopySubresourceRegion(destination.buffer.Get(), 0, 0, 0, 0, buffer_.Get(), 0, &window);
+}
+
 Dx11PreloadResult CreateDx11Resources(std::shared_ptr<const ResourceFiles> files, ID3D11Device* device,
     std::uint64_t generation, std::uint64_t firstLease, HashPolicy policy)
 {

@@ -145,7 +145,7 @@ const char* ShaderSourceStatusName(ShaderSourceStatus status) noexcept
 ShaderReceiptFailure CheckShaderReceipt(const ShaderSource* source, ShaderIdentity original, ShaderModel model,
     bool vertex, bool hasShaderAndDevice, std::uint64_t planGeneration, std::uint64_t replacementLease) noexcept
 {
-    if (!(vertex ? model == ShaderModel::VS50 : model == ShaderModel::PS50 || model == ShaderModel::PS40))
+    if (!(vertex ? model == ShaderModel::VS50 : model == ShaderModel::PS50 || model == ShaderModel::PS40 || model == ShaderModel::PS41))
         return ShaderReceiptFailure::UnsupportedStageModel;
     if (!source) return ShaderReceiptFailure::MissingSource;
     if (source->Model() != model) return ShaderReceiptFailure::SourceModelMismatch;

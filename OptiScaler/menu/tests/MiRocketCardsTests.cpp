@@ -296,6 +296,33 @@ int wmain(int argc, wchar_t** argv)
 {
     try
     {
+        if ((argc == 3 || argc == 4) && std::wstring_view(argv[1]) == L"--assess-apmi")
+        {
+            const auto backing = fs::canonical(argv[2]);
+            const auto config = backing / "config.ini";
+            Check(fs::is_regular_file(config) && SetEnvironmentVariableW(L"HYSX_ROCKET_CONFIG", config.c_str()), "explicit Rocket backing");
+            const auto cards = gimi::DiscoverRocketPackages(Game::AzurPromilia, HostGraphicsApi::Dx11);
+            Check(!cards.empty(), "no admitted AP packages under this backing");
+            gimi::runtime::Selection combined;
+            bool compiled = true;
+            const auto assess = [&](const std::string& label, auto selection) {
+                if (argc == 4)
+                {
+                    selection.scanRoot = gimi::PathUtf8(backing / L"Mods" / L"AP");
+                    selection.bundledHost = gimi::PathUtf8(fs::canonical(argv[3]));
+                }
+                const auto result = gimi::AssessModSelection(Game::AzurPromilia, HostGraphicsApi::Dx11, selection);
+                std::cout << label << ": " << (result.error.empty() ? "plan compiled (not rendered)" : result.error) << '\n';
+                compiled &= result.error.empty();
+            };
+            for (const auto& card : cards)
+            {
+                assess(card.name, card.selection);
+                if (const auto error = gimi::ToggleCatalogPackage(combined, card)) throw std::runtime_error(error);
+            }
+            if (cards.size() > 1) assess("combined", combined);
+            return compiled ? 0 : 3;
+        }
 #ifdef F6_MI_HOST
         if (argc == 2 && std::wstring_view(argv[1]) == L"--missing-mod-asi")
         {
@@ -316,9 +343,10 @@ int wmain(int argc, wchar_t** argv)
             constexpr auto size = sizeof(mi::AsiApi);
             constexpr auto fingerprint = mi::AsiBuildFingerprint;
             Check(api && api(mi::AsiRevision, size, fingerprint) &&
-                  !api(mi::AsiRevision + 1, size, fingerprint) && !api(mi::AsiRevision, size - 1, fingerprint) &&
+                  !api(mi::AsiRevision + 1, size, fingerprint) && !api(mi::AsiRevision - 1, size, fingerprint) &&
+                  !api(mi::AsiRevision, size - 1, fingerprint) &&
                   !api(mi::AsiRevision, size, fingerprint ^ 4), "reject incompatible ASI version, layout and build");
-            Check(!GetProcAddress(module, "F6ModGetApi"), "legacy ASI signature is not exported");
+            Check(!GetProcAddress(module, "F6ModGetApi") && !GetProcAddress(module, "F6ModGetApiV6"), "legacy ASI signatures are not exported");
             Check(!gimi::IsMiAsiAvailable() && !gimi::IsMiAsiStartupComplete() &&
                   gimi::MiAuthorizationStatus() == mi::auth::Status::Unavailable,
                   "polling availability and authorization does not initialize the ASI");
@@ -375,6 +403,19 @@ int wmain(int argc, wchar_t** argv)
         Write(mods / "Metadata/desktop.ini", "");
         const auto config = backing / "config.ini";
         Check(SetEnvironmentVariableW(L"HYSX_ROCKET_CONFIG", config.c_str()) != 0, "set test-process Rocket location");
+        const auto apMods = backing / "Mods/AP";
+        Write(backing / "Config/AP/d3dx.ini", "[Loader]\ntarget=AzurPromilia.exe\nmodule=d3d11.dll\n[Include]\ninclude_recursive=../../Mods/AP\nexclude_recursive=DISABLED*\nexclude_recursive=desktop.ini\n");
+        Write(apMods / "Character/Outfit/nested/mod.ini", "[ShaderOverrideEntry]\nhash=0123456789abcdef\nchecktextureoverride=ib\n[TextureOverrideMesh]\nhash=12345678\ndrawindexed=3,0,0\n");
+        Write(apMods / "Character/Other/nested/mod.ini", "[Constants]\nglobal $other=1\n");
+        Write(apMods / "Character/DISABLED Third/mod.ini", "[Constants]\n");
+        Write(apMods / "Character/desktop.ini", "[ignored]\n");
+        const auto apCards = gimi::DiscoverRocketPackages(Game::AzurPromilia, HostGraphicsApi::Dx11);
+        Check(apCards.size() == 2 && apCards.back().name == "Outfit", "AP category is not one combined package");
+        const auto& outfit = apCards.back().selection;
+        const auto apPlan = gimi::AssessModSelection(Game::AzurPromilia, HostGraphicsApi::Dx11, outfit);
+        Check(apPlan.error.empty() && apPlan.drawCommands == 1, "selected AP indexed override compiles through native MI");
+        Check(!gimi::AssessModSelection(Game::StarRail, HostGraphicsApi::Dx11, outfit).error.empty() &&
+              !gimi::AssessModSelection(Game::AzurPromilia, HostGraphicsApi::Dx12, outfit).error.empty(), "AP refuses wrong game or backend");
         Write(backing / L"Config/ZZZ/d3dx.ini",
               "[Loader]\ntarget=ZenlessZoneZero.exe\nmodule=d3d11.dll\n[Include]\ninclude_recursive=../../Mods/ZZZ\n");
         Write(backing / L"Mods/ZZZ/example/mod.ini", "[Constants]\nglobal $appearance=1\n");
@@ -420,7 +461,7 @@ int wmain(int argc, wchar_t** argv)
         Write(mixed / "Folder/mod.ini", testRule);
         Write(mixed / "data.buf", "data");
         Write(mixed / "Folder/data.buf", "binary");
-        for (auto game : {Game::Genshin, Game::StarRail, Game::ZenlessZoneZero})
+        for (auto game : {Game::Genshin, Game::StarRail, Game::ZenlessZoneZero, Game::AzurPromilia})
         {
             auto api = game == Game::ZenlessZoneZero ? HostGraphicsApi::Dx12 : HostGraphicsApi::Dx11;
             auto one = Scan(game, api, mods);
@@ -431,7 +472,8 @@ int wmain(int argc, wchar_t** argv)
             Check(Scan(game, api, backing / "absent")->Failed(), "missing explicit source is a failed scan");
             auto choice = two->Packages()->front().selection;
             const auto bundled = backing / "MiCore" / std::to_string(int(game)) / "d3dx.ini";
-            std::string target = game == Game::Genshin ? "YuanShen.exe" : game == Game::StarRail ? "StarRail.exe" : "ZenlessZoneZero.exe";
+            std::string target = game == Game::Genshin ? "YuanShen.exe" : game == Game::StarRail ? "StarRail.exe" :
+                game == Game::AzurPromilia ? "AzurPromilia.exe" : "ZenlessZoneZero.exe";
             Write(bundled, "[Loader]\ntarget=" + target + "\nmodule=" + (api == HostGraphicsApi::Dx12 ? "d3d12.dll" : "d3d11.dll") +
                   "\n[Include]\ninclude=Core/main.ini\ninclude_recursive=Mods\n");
             Write(bundled.parent_path() / "Core/main.ini", "namespace=fixture\n[Constants]\nglobal $core=1\n");
@@ -513,7 +555,7 @@ int wmain(int argc, wchar_t** argv)
         const auto rocket = Scan(Game::StarRail, HostGraphicsApi::Dx11, alternate, gimi::ModCatalogSource::Rocket);
         Check(rocket->Packages()->size() == 3 && rocket->Packages()->front().name == "A",
               "Rocket categories show each Mod's own card");
-        std::cout << "PASS three games: bundled core inputs, source switching, grouped mods and own previews\n";
+        std::cout << "PASS four games: bundled core inputs, source switching, grouped mods and own previews\n";
         Check(gimi::DiscoverRocketPackages(Game::Genshin, HostGraphicsApi::Dx11).empty(), "no packages from a different game");
         Check(gimi::DiscoverRocketPackages(Game::StarRail, HostGraphicsApi::Dx12).empty(), "no cards for a mismatched host API");
         const auto scan = gimi::RocketCatalogScan::Start(Game::StarRail, HostGraphicsApi::Dx11, {});

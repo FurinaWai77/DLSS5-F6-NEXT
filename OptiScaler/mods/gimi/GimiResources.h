@@ -129,4 +129,25 @@ struct Dx11PreloadResult
 Dx11PreloadResult CreateDx11Resources(std::shared_ptr<const ResourceFiles> files,
                                     ID3D11Device* device, std::uint64_t deviceGeneration,
                                     std::uint64_t firstLease, HashPolicy policy = {});
+
+struct Dx11ApmiCopyTarget
+{
+    Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+};
+
+class Dx11ApmiCopySource final
+{
+    Microsoft::WRL::ComPtr<ID3D11Buffer> buffer_;
+    UINT firstByte_ = 0, bytes_ = 0;
+    ResourceKind destination_ = ResourceKind::Alias;
+public:
+    static Dx11ApmiCopySource Raw(ID3D11Device*, ID3D11ShaderResourceView*) noexcept;
+    static Dx11ApmiCopySource Vertex(ID3D11Device*, ID3D11Buffer*, ID3D11UnorderedAccessView*, UINT producedBytes) noexcept;
+    explicit operator bool() const noexcept { return bytes_ != 0; }
+    UINT Bytes() const noexcept { return bytes_; }
+    ID3D11Buffer* Buffer() const noexcept { return buffer_.Get(); }
+    bool Allocate(ID3D11Device*, Dx11ApmiCopyTarget&) const noexcept;
+    void Submit(ID3D11DeviceContext*, const Dx11ApmiCopyTarget&) const noexcept;
+};
 } // namespace gimi

@@ -162,6 +162,11 @@ bool ValidatePresentVariables(const Plan& plan, Id program, Diagnostic& failure,
                     if (!targetPost || c.sourceTarget.kind != TargetKind::Resource)
                         return Reject(c.source, "Native clear requires the actual POST and a private target alias");
                     native = true; break;
+                case CommandOp::ReferenceConstantIdentity:
+                    if (physical != Phase::Post || phase != Phase::Post || (c.sourceTarget.kind != TargetKind::Resource &&
+                        c.sourceTarget.kind != TargetKind::Null))
+                        return Reject(c.source, "APMI constant identity rollover requires native Present POST");
+                    break;
                 case CommandOp::Reference:
                 {
                     const auto mouseSlot = [](Target t) { return (t.kind == TargetKind::VertexTexture || t.kind == TargetKind::PixelTexture) &&
@@ -246,12 +251,15 @@ struct CommandState::Storage
     Id requiredDrawProgram = InvalidId;
     std::array<OverrideRequirement, MaxOverrideRequirements> drawRequirements{};
 
+    enum class JournalSlot : std::uint8_t { Variable, Resource, ConstantIdentity };
     struct Journal
     {
         Id index = 0;
-        bool resource = false, known = false;
+        JournalSlot slot = JournalSlot::Variable;
+        bool known = false;
         float value = 0;
         Binding binding;
+        std::uint64_t identity = 0;
     };
     std::shared_ptr<const Plan> plan;
     std::vector<float> variables;
@@ -263,6 +271,9 @@ struct CommandState::Storage
     const NativePresentValues* nativeValues = nullptr;
     std::uint32_t presentPreInstructions = 0;
     std::vector<Binding> resources;
+    std::vector<std::uint64_t> constantIdentities;
+    struct CachedConstantIdentity { std::uint64_t object = 0, epoch = 0; };
+    std::vector<CachedConstantIdentity> constantBindings;
     std::vector<std::uint8_t> resourceKnown;
     std::vector<std::uint64_t> variableEpoch, resourceEpoch, programEpoch;
     std::array<CachedBinding, PipelineSlots> pipeline{};
@@ -309,6 +320,11 @@ struct CommandState::Storage
             heldVariables.resize(variables.size()); heldScratch.resize(variables.size());
         }
         resources.resize(plan->Resources().size()); resourceKnown.resize(resources.size());
+        if (plan->Touches().apmiConstantIdentity)
+        {
+            constantIdentities.resize(resources.size());
+            constantBindings.resize(2 * ConstantBufferSlots);
+        }
         for (std::size_t i = 0; i < resources.size(); ++i)
             resourceKnown[i] = plan->Resources()[i].InitiallyNull();
         variableEpoch.resize(variables.size()); resourceEpoch.resize(resources.size());
@@ -353,13 +369,36 @@ struct CommandState::Storage
     {
         return target.kind == TargetKind::This ? draw.thisTarget : target;
     }
+    bool ConstantIdentityAlias(Id index) const noexcept
+    { return index < constantIdentities.size() && plan->Resources()[index].constantIdentity; }
+    bool ApmiConstantDraw() const noexcept
+    {
+        return drawActive && !drawOrdered && requirePackageCheck && packageCheckReached && callbackQuery &&
+            physicalPhase == Phase::Pre && result.phase == Phase::Pre && ApmiSkinIndexed(draw);
+    }
+    bool ConstantIdentityOf(Target target, std::uint64_t& value) noexcept
+    {
+        if (target.kind == TargetKind::Null) { value = 0; return true; }
+        if (target.kind == TargetKind::Resource && ConstantIdentityAlias(target.index))
+        { value = constantIdentities[target.index]; return true; }
+        if (!IsRasterConstant(target) || target.index >= ConstantBufferSlots || constantBindings.empty() || !ApmiConstantDraw())
+            return UnknownBinding(target);
+        auto& cached = constantBindings[(target.kind == TargetKind::PixelConstant ? ConstantBufferSlots : 0) + target.index];
+        if (cached.epoch != epoch)
+        {
+            if (!queries->readConstantIdentity || !queries->readConstantIdentity(queries->context, target, cached.object) || cached.object == UINT64_MAX)
+                return UnknownBinding(target);
+            cached.epoch = epoch;
+        }
+        value = cached.object; return true;
+    }
     bool BindingOf(Target target, Binding& binding) noexcept
     {
         target = ResolveThis(target);
         if (target.kind == TargetKind::Null) { binding = {}; return true; }
         if (target.kind == TargetKind::Resource)
         {
-            if (target.index >= resources.size() || !resourceKnown[target.index]) return UnknownBinding(target);
+            if (target.index >= resources.size() || !resourceKnown[target.index] || ConstantIdentityAlias(target.index)) return UnknownBinding(target);
             binding = resources[target.index]; return true;
         }
         const auto index = PipelineSlot(target);
@@ -378,22 +417,36 @@ struct CommandState::Storage
         if (variableEpoch[index] == epoch) return;
         variableEpoch[index] = epoch;
         auto& saved = journal[journalCount++];
-        saved.index = index; saved.resource = false; saved.value = variables[index];
+        saved.index = index; saved.slot = JournalSlot::Variable; saved.value = variables[index];
     }
     void SaveResource(Id index) noexcept
     {
         if (resourceEpoch[index] == epoch) return;
         resourceEpoch[index] = epoch;
         auto& saved = journal[journalCount++];
-        saved.index = index; saved.resource = true; saved.binding = resources[index]; saved.known = resourceKnown[index] != 0;
+        saved.index = index; saved.slot = JournalSlot::Resource; saved.binding = resources[index]; saved.known = resourceKnown[index] != 0;
+    }
+    void SetConstantIdentity(Id index, std::uint64_t object) noexcept
+    {
+        if (resourceEpoch[index] != epoch)
+        {
+            resourceEpoch[index] = epoch;
+            auto& saved = journal[journalCount++];
+            saved.index = index; saved.slot = JournalSlot::ConstantIdentity; saved.identity = constantIdentities[index];
+        }
+        constantIdentities[index] = object;
     }
     void Rollback() noexcept
     {
         while (journalCount)
         {
             const auto& saved = journal[--journalCount];
-            if (saved.resource) { resources[saved.index] = saved.binding; resourceKnown[saved.index] = saved.known; }
-            else variables[saved.index] = saved.value;
+            switch (saved.slot)
+            {
+            case JournalSlot::Variable: variables[saved.index] = saved.value; break;
+            case JournalSlot::Resource: resources[saved.index] = saved.binding; resourceKnown[saved.index] = saved.known; break;
+            case JournalSlot::ConstantIdentity: constantIdentities[saved.index] = saved.identity; break;
+            }
         }
     }
     bool ActionOf(Action action) noexcept
@@ -403,23 +456,31 @@ struct CommandState::Storage
         actions[actionCount++] = action;
         switch (action.op)
         {
-        case ActionOp::CopyDepth: case ActionOp::ClearTarget:
+        case ActionOp::CopyDepth: case ActionOp::CopyBuffer: case ActionOp::ClearTarget:
         case ActionOp::Draw: case ActionOp::DrawIndexed: case ActionOp::DrawIndexedInstanced:
         case ActionOp::OriginalDrawBoundary: case ActionOp::DebugOverlay:
         case ActionOp::FormatText: case ActionOp::RenderText: case ActionOp::MouseDraw: case ActionOp::BackbufferDraw:
         case ActionOp::Compute: case ActionOp::ClearBuffer:
+        case ActionOp::ApmiMaterialCapture: case ActionOp::ApmiMaterialBegin: case ActionOp::ApmiMaterialEnd:
             effectBoundary = true; break;
         default: break;
         }
         return true;
     }
+    bool ApmiSkinDraw() const noexcept
+    {
+        return plan->Touches().apmiSkin && ApmiSkinIndexed(draw) &&
+            !purePresent && !drawOrdered && physicalPhase == Phase::Pre;
+    }
     bool SetBinding(Target target, Binding binding) noexcept
     {
         target = ResolveThis(target);
-        if (IsComputeBinding(target) && draw.physicalCall != PhysicalDrawCall::Dispatch) return UnknownBinding(target);
+        if (IsComputeBinding(target) && draw.physicalCall != PhysicalDrawCall::Dispatch &&
+            (!ApmiSkinDraw() || ApmiSkinSlot(target) == ApmiSkinSlots || result.program >= plan->Programs().size() ||
+             plan->Programs()[result.program].kind != ProgramKind::Compute)) return UnknownBinding(target);
         if (target.kind == TargetKind::Resource)
         {
-            if (target.index >= resources.size()) return UnknownBinding(target);
+            if (target.index >= resources.size() || ConstantIdentityAlias(target.index)) return UnknownBinding(target);
             Action action; action.op = ActionOp::SetResource; action.destination = target;
             // The persistent owner never receives the draw-local capability.
             action.binding = binding.IsOriginalPixel() ? Binding{} : binding;
@@ -537,7 +598,8 @@ struct CommandState::Storage
                     // getter for that query; executable operations keep the
                     // stricter BindingOf ownership contract.
                     const bool metadata = queries->readMetadataBinding &&
-                        (target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture);
+                        (target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture ||
+                         (plan->Touches().apmiAttach && IsComputeBinding(target)));
                     bool noCandidates = false;
                     if (!(metadata ? MetadataBinding(target, binding, &noCandidates) : BindingOf(target, binding))) return false;
                     if (noCandidates) v = 0.0f;
@@ -557,6 +619,14 @@ struct CommandState::Storage
                         !queries->resourceProperty(queries->context,ResolveThis(token.target),binding,static_cast<ResourceProperty>(token.index),v))
                         return Error(ExecutionError::QueryUnavailable);
                     break;
+                }
+                case ExprOp::ConstantIdentityTest:
+                {
+                    if (!ApmiConstantDraw() || token.index >= plan->ConstantIdentityTests().size()) return Error(ExecutionError::InvalidExpression);
+                    const auto& test = plan->ConstantIdentityTests()[token.index];
+                    std::uint64_t left = 0, right = 0;
+                    if (!ConstantIdentityOf(test.left, left) || !ConstantIdentityOf(test.right, right)) return false;
+                    v = (left == right) == test.equal ? 1.0f : 0.0f; break;
                 }
                 case ExprOp::FirstIndex: v = static_cast<float>(draw.firstIndex); break;
                 case ExprOp::IndexCount: v = static_cast<float>(draw.indexCount); break;
@@ -623,12 +693,18 @@ struct CommandState::Storage
         if (size != 1) return Error(ExecutionError::InvalidExpression);
         value = expressionStack[0]; return true;
     }
-    bool SelectedCallback(Id id, Phase phase, bool fromCheck) noexcept
+    bool SelectedCallback(Id id, Phase phase, unsigned depth, bool fromCheck) noexcept
     {
         if (!selectionPrograms || (selectionPrograms[id] & (SelectDependency | SelectPassive))) return true;
         const auto flags = selectionPrograms[id];
         const auto* spec = plan->OverrideForProgram(id);
         if (!spec) return false; // e.g. an unselected package ShaderRegex
+        if (flags & SelectPackageDispatch)
+            return drawActive && !depth && !fromCheck && draw.physicalCall == PhysicalDrawCall::Dispatch &&
+                spec->shader && spec->matchKind == OverrideMatchKind::Hash;
+        if (flags & SelectPackageRasterCheck)
+            return drawActive && requirePackageCheck && !depth && !fromCheck && ApmiSkinIndexed(draw) &&
+                spec->shader && spec->matchKind == OverrideMatchKind::Hash;
         if (flags & SelectPackageCheck)
         {
             // The real Check query authenticated the current resource and draw
@@ -683,7 +759,7 @@ struct CommandState::Storage
     {
         if (depth >= plan->Limits().callDepth) return Error(ExecutionError::RecursionLimit);
         if (id >= plan->Programs().size()) return Error(ExecutionError::InvalidProgram);
-        if (!SelectedCallback(id, phase, fromCheck))
+        if (!SelectedCallback(id, phase, depth, fromCheck))
         {
             result.program = id; result.command = 0; result.phase = phase;
             return Error(ExecutionError::UnselectedOverride);
@@ -775,8 +851,11 @@ struct CommandState::Storage
             result.program = frame.program; result.command = pc; result.phase = phase;
             if (!Tick()) return false;
             const auto& command = commands[pc++];
+            if (draw.physicalCall == PhysicalDrawCall::Dispatch && plan->Touches().apmiAttach &&
+                (physicalPhase != Phase::Pre || phase != Phase::Pre)) return Error(ExecutionError::InvalidPhase);
             if (purePresent && command.op != CommandOp::Assign && command.op != CommandOp::BranchFalse &&
                 command.op != CommandOp::Jump && command.op != CommandOp::Run &&
+                !(physicalPhase == Phase::Post && phase == Phase::Post && command.op == CommandOp::ReferenceConstantIdentity) &&
                 !(nativeCompute && ((physicalPhase == Phase::Pre && (command.op == CommandOp::SetParameter ||
                     command.op == CommandOp::Reference || command.op == CommandOp::FormatText || command.op == CommandOp::RenderText ||
                     command.op == CommandOp::BackbufferDraw || command.op == CommandOp::DebugOverlay || command.op == CommandOp::BackbufferViewport || command.op == CommandOp::MouseDraw || command.op == CommandOp::StoreBuffer)) ||
@@ -786,6 +865,36 @@ struct CommandState::Storage
             float a = 0, b = 0, c = 0;
             switch (command.op)
             {
+            case CommandOp::ApmiMaterialCapture:
+            case CommandOp::ApmiMaterialBegin:
+            case CommandOp::ApmiMaterialEnd:
+            {
+                if (!plan->Touches().apmiMaterial || !ApmiSkinDraw() || phase != Phase::Pre)
+                    return Error(ExecutionError::InvalidPhase);
+                const bool capture = command.op == CommandOp::ApmiMaterialCapture;
+                Action action;
+                action.apmiMaterial = command.index;
+                if (capture)
+                {
+                    if (command.index >= plan->ApmiMaterialSnapshots().size()) return Error(ExecutionError::InvalidProgram);
+                    action.op = ActionOp::ApmiMaterialCapture;
+                }
+                else
+                {
+                    if (command.index >= plan->ApmiMaterials().size()) return Error(ExecutionError::InvalidProgram);
+                    action.op = command.op == CommandOp::ApmiMaterialBegin ? ActionOp::ApmiMaterialBegin : ActionOp::ApmiMaterialEnd;
+                    action.constantSlot = plan->ApmiMaterials()[command.index].pixelSlot;
+                    if (command.expressions[0] != InvalidId)
+                    {
+                        if (!Evaluate(command.expressions[0], a)) return false;
+                        if (a == 0) break;
+                        if (!Evaluate(command.expressions[1], b)) return false;
+                        action.constantSlot = b != 0 ? 3 : 2;
+                    }
+                }
+                if (!ActionOf(action)) return false;
+                break;
+            }
             case CommandOp::Assign:
                 if (command.index >= variables.size()) return Error(ExecutionError::InvalidProgram);
                 if (!Evaluate(command.expressions[0], a)) return false;
@@ -796,9 +905,11 @@ struct CommandState::Storage
                 if (purePresent || command.index>=plan->Computes().size()) return Error(ExecutionError::UnsupportedPresent);
                 const auto& spec=plan->Computes()[command.index];
                 const bool nativeDispatch = draw.physicalCall == PhysicalDrawCall::Dispatch;
-                if (spec.inheritsCompute != nativeDispatch || (!nativeDispatch && !drawOrdered)) return Error(ExecutionError::UnsupportedPresent);
+                const bool skin = spec.mode == ComputeMode::ApmiSkin;
+                if (skin ? !ApmiSkinDraw() : ((spec.mode != ComputeMode::VertexFromIa) != nativeDispatch || (!nativeDispatch && !drawOrdered)))
+                    return Error(ExecutionError::UnsupportedPresent);
                 Action action; action.op=ActionOp::Compute; action.compute=command.index;
-                if ((!nativeDispatch && (!BindingOf({TargetKind::Resource,spec.output},action.binding) ||
+                if ((!nativeDispatch && !skin && (!BindingOf({TargetKind::Resource,spec.output},action.binding) ||
                     !MetadataBinding({TargetKind::VertexBuffer,spec.vertexSlot},action.previous))) ||
                     !Evaluate(command.expressions[0],a) || !Evaluate(command.expressions[1],b) || !Evaluate(command.expressions[2],c)) return false;
                 if (!UnsignedDraw(a,action.count) || !UnsignedDraw(b,action.first) || !UnsignedDraw(c,action.instances) ||
@@ -956,6 +1067,33 @@ struct CommandState::Storage
                 if (!ActionOf(action) || !SetBinding(alias, destination)) return false;
                 break;
             }
+            case CommandOp::CopyBuffer:
+            {
+                const auto target = command.destination;
+                if (purePresent || physicalPhase != Phase::Pre || target.kind != TargetKind::Resource || target.index >= resources.size())
+                    return Error(ExecutionError::InvalidPhase);
+                const auto kind = plan->Resources()[target.index].kind;
+                const bool raw = kind == ResourceKind::RawCopyBuffer;
+                const auto call = draw.physicalCall;
+                if (raw ? call != PhysicalDrawCall::Dispatch : (kind != ResourceKind::VertexCopyBuffer ||
+                    (call != PhysicalDrawCall::DrawIndexed && call != PhysicalDrawCall::DrawIndexedInstanced)))
+                    return Error(ExecutionError::InvalidPhase);
+                Binding source, destination;
+                if (!BindingOf(command.sourceTarget, source)) return false;
+                if (!source.object || !source.generation || !source.byteSize || !queries->prepareBufferCopy ||
+                    !queries->prepareBufferCopy(queries->context, command.sourceTarget, source, target.index, destination))
+                    return UnknownBinding(command.sourceTarget);
+                const auto stride = raw ? 4u : ApmiVertexStride;
+                if (!destination.object || destination.object == source.object || destination.object == resources[target.index].object ||
+                    destination.generation != source.generation || destination.stride != stride || destination.offset ||
+                    !destination.byteSize || destination.byteSize > ApmiCopyByteLimit || destination.byteSize % stride ||
+                    (raw ? (!destination.view || destination.byteSize > source.byteSize) : (destination.view || destination.byteSize != source.byteSize)))
+                    return UnknownBinding(target);
+                Action action; action.op = ActionOp::CopyBuffer; action.copySource = command.sourceTarget;
+                action.destination = target; action.binding = destination; action.previous = source;
+                if (!ActionOf(action) || !SetBinding(target, destination)) return false;
+                break;
+            }
             case CommandOp::CopyDepth:
             {
                 const auto sourceTarget = ResolveThis(command.sourceTarget);
@@ -1005,6 +1143,17 @@ struct CommandState::Storage
                 }
                 if (command.sourceTarget.kind == TargetKind::Null || !command.unlessNull || binding.object)
                     if (!SetBinding(command.destination, binding)) return false;
+                break;
+            }
+
+            case CommandOp::ReferenceConstantIdentity:
+            {
+                const auto destination = command.destination;
+                if (destination.kind != TargetKind::Resource || !ConstantIdentityAlias(destination.index) ||
+                    (!purePresent && !ApmiConstantDraw())) return Error(ExecutionError::InvalidPhase);
+                std::uint64_t object = 0;
+                if (!ConstantIdentityOf(command.sourceTarget, object)) return false;
+                SetConstantIdentity(destination.index, object);
                 break;
             }
 
@@ -1195,7 +1344,7 @@ struct CommandState::Storage
         for (unsigned i = 0; i < journalCount; ++i)
         {
             const auto& saved = journal[i];
-            if (saved.resource) resourceEpoch[saved.index] = 0;
+            if (saved.slot != JournalSlot::Variable) resourceEpoch[saved.index] = 0;
             else variableEpoch[saved.index] = 0;
         }
         journalCount = 0;
@@ -1229,8 +1378,16 @@ bool CommandState::InitializeResource(Id id, Binding binding) noexcept
 {
     auto& s = *state_;
     if (s.pending || s.open || s.presentOpen || id >= s.resources.size() ||
-        (!binding.object && !s.plan->Resources()[id].InitiallyNull())) return false;
+        (!binding.object && !s.plan->Resources()[id].InitiallyNull()) || (binding.object && s.ConstantIdentityAlias(id))) return false;
     s.resources[id] = binding; s.resourceKnown[id] = true; return true;
+}
+bool CommandState::InvalidateConstantIdentities() noexcept
+{
+    auto& s = *state_;
+    if (s.constantIdentities.empty()) return true;
+    if (s.pending || s.open || s.drawActive) return false;
+    std::fill(s.constantIdentities.begin(), s.constantIdentities.end(), 0);
+    return true;
 }
 bool CommandState::InitializeVariable(Id id, float value) noexcept
 {
@@ -1362,14 +1519,14 @@ void CommandState::PrimeKeyEdges(const std::array<bool, 256>& keyboard) noexcept
 bool CommandState::ReadResource(Id id, Binding& value) const noexcept
 {
     const auto& s = *state_;
-    if (s.pending || id >= s.resources.size() || !s.resourceKnown[id]) return false;
+    if (s.pending || id >= s.resources.size() || !s.resourceKnown[id] || s.ConstantIdentityAlias(id)) return false;
     value = s.resources[id]; return true;
 }
 
 bool CommandState::PendingResource(Id id, Binding& value) const noexcept
 {
     const auto& state = *state_;
-    if (!state.pending || id >= state.resources.size() || !state.resourceKnown[id]) return false;
+    if (!state.pending || id >= state.resources.size() || !state.resourceKnown[id] || state.ConstantIdentityAlias(id)) return false;
     value = state.resources[id]; return true;
 }
 

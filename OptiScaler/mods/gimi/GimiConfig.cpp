@@ -166,7 +166,7 @@ std::string SectionName(std::string_view name, std::string_view ns)
     const auto n = LowerAscii(name);
     // These prefixes are language categories, not heuristics for MOD identity.
     constexpr std::string_view prefixes[] = {"textureoverride", "shaderoverride", "shaderregex",
-        "commandlist", "customshader", "resource", "include", "key", "preset"};
+        "commandlist", "customshader", "resource", "include", "key", "preset", "filter"};
     if (!ns.empty())
         for (auto prefix : prefixes)
             if (n.compare(0, prefix.size(), prefix) == 0)
@@ -324,6 +324,27 @@ class Loader
                 it.disable_recursion_pending();
         }
         return false;
+    }
+
+    void CollectRocketCategory(const std::filesystem::path& category, std::vector<std::filesystem::path>& packages) const
+    {
+        namespace fs = std::filesystem;
+        std::vector<fs::path> folders;
+        std::uint32_t visited = 0;
+        for (const auto& child : fs::directory_iterator(category))
+        {
+            if (++visited > request_.limits.directoryEntries) return;
+            const auto& path = child.path();
+            if (HostExcludes(path.filename()) || !IsPlainModPath(path)) continue;
+            if (child.is_regular_file() && LowerAscii(PathUtf8(path.extension())) == ".ini")
+            {
+                packages.push_back(category);
+                return;
+            }
+            if (child.is_directory()) folders.push_back(path);
+        }
+        for (const auto& folder : folders)
+            if (HasDiscoverableIni(folder)) packages.push_back(folder);
     }
 
     std::filesystem::path Resolve(const std::filesystem::path& p, const SourceLocation& at)
@@ -663,8 +684,12 @@ public:
              !ec && it != end; it.increment(ec))
         {
             std::error_code statusError;
-            if (fs::is_directory(it->symlink_status(statusError)) && !HostExcludes(it->path().filename()) &&
-                HasDiscoverableIni(it->path()))
+            if (!fs::is_directory(it->symlink_status(statusError)) || HostExcludes(it->path().filename())) continue;
+            if (game == runtime::Game::AzurPromilia)
+            {
+                if (IsPlainModPath(it->path())) CollectRocketCategory(it->path(), packages);
+            }
+            else if (HasDiscoverableIni(it->path()))
                 packages.push_back(it->path());
         }
         std::sort(packages.begin(), packages.end(), [](const auto& left, const auto& right) {

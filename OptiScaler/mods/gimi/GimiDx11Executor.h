@@ -168,6 +168,8 @@ struct Dx11ExecutionRequest
     const std::uint8_t* selectionPrograms = nullptr; // Plan-sized, selected tape only
     bool requirePackageCheck = false;
     std::shared_ptr<Dx11BufferCompute> bufferCompute;
+    std::shared_ptr<const BufferComputeLibrary> apmiShaders;
+    Dx11ApmiDrawSource* apmi = nullptr;
     bool privateComputeObservation = false;
     bool isolatePackageStream = false;
     bool skipOnlyUnderPressure = false;
@@ -179,6 +181,12 @@ struct Dx11ExecutionRequest
 // allocated at executor construction. Runtime Reserve receives the shared owner
 // BEFORE the first GPU effect. It must retain it even if the executor dies.
 // Alias data is available during Reserve for its persistent ownership journal.
+struct Dx11ApmiMaterialPublication
+{
+    Id slot = InvalidId;
+    std::shared_ptr<const Dx11ApmiMaterialSnapshot> snapshot;
+};
+
 class Dx11ExecutionLease final
 {
     friend class Dx11Executor;
@@ -205,6 +213,7 @@ public:
     Dx11PhysicalPackageTail PhysicalPackageTailPlanned() const noexcept;
     Dx11PhysicalPackageTail PhysicalPackageTailIssued() const noexcept;
     bool UsesRasterBatch() const noexcept;
+    std::span<const Dx11ApmiMaterialPublication> ApmiMaterials() const noexcept;
     bool KeepRasterOwners(Dx11RasterOwners&) const noexcept;
     // The serial retirement owner calls this only after the packet fence.
     void Retire() const noexcept;

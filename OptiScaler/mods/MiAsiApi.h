@@ -8,7 +8,7 @@ namespace mi
 {
 // Private interface for a co-built x64 pair using the same MSVC runtime.
 // Change the revision when changing any type passed through this table.
-inline constexpr std::uint32_t AsiRevision = 5;
+inline constexpr std::uint32_t AsiRevision = 7;
 inline constexpr std::uint64_t AsiBuildFingerprint = (std::uint64_t{_MSC_FULL_VER} << 32) |
     (std::uint64_t{_MSVC_STL_UPDATE} << 8) | (std::uint64_t{_ITERATOR_DEBUG_LEVEL} << 4)
 #ifdef _CPPRTTI
@@ -38,7 +38,7 @@ struct AsiApi
     decltype(&auth::Restore) restoreAuthorization;
     decltype(&auth::Request) authorize;
 };
-inline constexpr char AsiEntryPoint[] = "F6ModGetApiV5";
+inline constexpr char AsiEntryPoint[] = "F6ModGetApiV7";
 using GetAsiApi = const AsiApi* (*)(std::uint32_t revision, std::uint32_t tableSize, std::uint64_t fingerprint) noexcept;
 }
 

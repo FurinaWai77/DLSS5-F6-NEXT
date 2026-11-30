@@ -24,7 +24,7 @@ struct ResourceInitializer
     Id destination = InvalidId, resource = InvalidId;
 };
 enum class Phase : std::uint8_t { Pre, Post };
-enum class TargetKind : std::uint8_t { Null, Resource, VertexBuffer, IndexBuffer, PixelTexture, This, VertexShader, PixelShader, RenderTarget, DepthTarget, VertexTexture, ComputeTexture, ComputeOutput };
+enum class TargetKind : std::uint8_t { Null, Resource, VertexBuffer, IndexBuffer, PixelTexture, This, VertexShader, PixelShader, RenderTarget, DepthTarget, VertexTexture, ComputeTexture, ComputeOutput, VertexConstant, PixelConstant };
 struct Target
 {
     TargetKind kind = TargetKind::Null;
@@ -33,6 +33,20 @@ struct Target
 inline bool operator==(Target a, Target b) noexcept { return a.kind == b.kind && a.index == b.index; }
 inline bool IsComputeBinding(Target target) noexcept
 { return target.kind == TargetKind::ComputeTexture || target.kind == TargetKind::ComputeOutput; }
+inline bool IsRasterConstant(Target target) noexcept
+{ return target.kind == TargetKind::VertexConstant || target.kind == TargetKind::PixelConstant; }
+inline constexpr unsigned ApmiSkinInputs = 6, ApmiSkinSlots = ApmiSkinInputs + 1;
+inline constexpr unsigned ApmiSkinInputCount(bool morph) noexcept { return morph ? ApmiSkinInputs : 3; }
+inline constexpr unsigned ApmiSkinBindingMask(bool morph) noexcept
+{
+    return ((1u << ApmiSkinInputCount(morph)) - 1) | (1u << ApmiSkinInputs);
+}
+inline constexpr unsigned ApmiSkinSlot(Target target) noexcept
+{
+    if (target.kind == TargetKind::ComputeTexture && target.index >= 8 && target.index < 8 + ApmiSkinInputs)
+        return target.index - 8;
+    return target.kind == TargetKind::ComputeOutput && target.index == 1 ? ApmiSkinInputs : ApmiSkinSlots;
+}
 
 // Fixed private-target contract: both TexFx faces (7 color + depth each),
 // one replacement generation per alias, and the existing eight depth-copy seats.
@@ -58,10 +72,18 @@ struct TouchMask
     bool rasterCustom = false; // exact scoped cull/front CustomShader
     bool outputReferences = false, outputSetters = false; // owning RTV/DSV only, never SRV permission
     std::uint32_t vertexConstantNulls = 0; // explicit null-only setters, no CB alias/read permission
-    bool nativeDispatch = false;
+    bool nativeDispatch = false, apmiAttach = false, apmiSkin = false;
+    bool apmiConstantIdentity = false;
+    bool apmiMaterial = false;
 };
 
-enum class ResourceKind : std::uint8_t { Alias, FileBuffer, FileTexture, InlineBuffer, StructuredBuffer, PositionsBuffer, WritableStructuredBuffer };
+inline constexpr std::uint32_t ApmiCopyByteLimit = 8u * 1024u * 1024u;
+inline constexpr std::uint32_t ApmiVertexStride = 40;
+
+enum class ResourceKind : std::uint8_t { Alias, FileBuffer, FileTexture, InlineBuffer, StructuredBuffer, PositionsBuffer, WritableStructuredBuffer, WritableTypedBuffer, RawCopyBuffer, VertexCopyBuffer };
+constexpr bool IsBufferCopyDestination(ResourceKind kind) noexcept
+{ return kind == ResourceKind::RawCopyBuffer || kind == ResourceKind::VertexCopyBuffer; }
+
 struct ResourceSpec
 {
     SourceLocation source;
@@ -76,7 +98,8 @@ struct ResourceSpec
     std::uint32_t array = 0;
     Id outputSlot = InvalidId; // immutable copy_desc destination seat, assigned at compilation
     bool absentFile = false;
-    bool InitiallyNull() const noexcept { return kind == ResourceKind::Alias || absentFile; }
+    bool constantIdentity = false;
+    bool InitiallyNull() const noexcept { return kind == ResourceKind::Alias || IsBufferCopyDestination(kind) || absentFile; }
 };
 
 struct VariableSpec
@@ -127,12 +150,15 @@ enum class ExprOp : std::uint8_t
     DrawType, // original physical DrawCallInfo type, not a replacement action
     Identical, NotIdentical, // float32 bit identity; existing IDs stay stable
     ShiftLeft, ShiftRight, BitAnd, BitXor, BitOr,
-    ResourceProperty // descriptor query only, never content/read authority
+    ResourceProperty, // descriptor query only, never content/read authority
+    ConstantIdentity, ConstantIdentityTest
 };
 constexpr bool ExpressionOperand(ExprOp op) noexcept
-{ return op <= ExprOp::FirstInstance || op == ExprOp::NativeValue || op == ExprOp::DrawType || op == ExprOp::ResourceProperty; }
+{ return op <= ExprOp::FirstInstance || op == ExprOp::NativeValue || op == ExprOp::DrawType || op == ExprOp::ResourceProperty ||
+    op == ExprOp::ConstantIdentity || op == ExprOp::ConstantIdentityTest; }
 constexpr bool DrawExpressionOperand(ExprOp op) noexcept
-{ return (op >= ExprOp::Parameter && op <= ExprOp::FirstInstance) || op == ExprOp::DrawType || op == ExprOp::ResourceProperty; }
+{ return (op >= ExprOp::Parameter && op <= ExprOp::FirstInstance) || op == ExprOp::DrawType || op == ExprOp::ResourceProperty ||
+    op == ExprOp::ConstantIdentity || op == ExprOp::ConstantIdentityTest; }
 // Authentic native Present operands; not draw defaults or immutable IniParams.
 enum class NativeValue : std::uint8_t
 {
@@ -157,8 +183,13 @@ struct Expression
     std::vector<ExprToken> code;
     std::uint32_t stack = 0;
 };
+struct ConstantIdentityTest
+{
+    Target left, right;
+    bool equal = true;
+};
 
-enum class CommandOp : std::uint8_t { Assign, SetParameter, CopyDepth, Reference, Run, Check, Skip, DrawIndexed, Draw, BranchFalse, Jump, FormatText, RenderText, CopyDescription, ClearTarget, DrawIndexedInstanced, DrawIndexedAuto, DrawIndexedInstancedAuto, DrawFromCaller, DebugOverlay, BackbufferViewport, MouseDraw, UnbindVertexConstant, StorePixelConstant, Compute, StoreBuffer, ClearBuffer, BackbufferDraw };
+enum class CommandOp : std::uint8_t { Assign, SetParameter, CopyDepth, Reference, Run, Check, Skip, DrawIndexed, Draw, BranchFalse, Jump, FormatText, RenderText, CopyDescription, ClearTarget, DrawIndexedInstanced, DrawIndexedAuto, DrawIndexedInstancedAuto, DrawFromCaller, DebugOverlay, BackbufferViewport, MouseDraw, UnbindVertexConstant, StorePixelConstant, Compute, StoreBuffer, ClearBuffer, BackbufferDraw, CopyBuffer, ReferenceConstantIdentity, ApmiMaterialCapture, ApmiMaterialBegin, ApmiMaterialEnd };
 struct Command
 {
     SourceLocation source;
@@ -173,7 +204,7 @@ struct Command
 
 // An entirely empty CustomShader is a retained declaration, not a compute
 // contract. It has no state overrides, commands, GPU actions or resource uses.
-enum class ProgramKind : std::uint8_t { CommandList, TextureOverride, ShaderOverride, Present, ShaderRegex, FormatText, RenderText, RasterCustom, DebugOverlay, EmptyCustomShader, SoftwareMouse, SoftwareMouseBW, Compute, BackbufferShader };
+enum class ProgramKind : std::uint8_t { CommandList, TextureOverride, ShaderOverride, Present, ShaderRegex, FormatText, RenderText, RasterCustom, DebugOverlay, EmptyCustomShader, SoftwareMouse, SoftwareMouseBW, Compute, BackbufferShader, ApmiMaterialHelper };
 // Exact reflected models, never guessed from a shader name/hash. Unknown models
 // cannot link a model-only group. Pattern/bytecode transformation is separate.
 enum class ShaderModel : std::uint8_t { Unknown, VS40, VS41, VS50, VS51, PS40, PS41, PS50, PS51 };
@@ -202,17 +233,21 @@ struct ShaderRegexGroup
     bool hasFilterIndex = false;
     float filterIndex = 0;
     Id coverageTexture = InvalidId;
+    bool cameraFade = false;
     bool RequiresBytecode() const noexcept { return !patterns.empty() || !declarations.empty(); }
 };
 // A reflected compute reader contract. Each Dispatch snapshots the lexical
 // bindings; commands/locals/parameters still use the ordinary interpreter.
 // t0 is a float view of an actual IA VB, u0 a declared private structured UAV.
+enum class ComputeMode : std::uint8_t { VertexFromIa, AfterCaller, ApmiAttach, ApmiSkin };
 struct ComputeSpec
 {
     SourceLocation source;
     std::filesystem::path shader;
     Id vertexSlot = InvalidId, output = InvalidId;
-    bool inheritsCompute = false;
+    Id apmiPosition = InvalidId, apmiPrevious = InvalidId;
+    ComputeMode mode = ComputeMode::VertexFromIa;
+    bool apmiMorph = false;
     std::array<Id, 14> pixelConstants{}; // destination bN -> original PS bN
     ComputeSpec() { pixelConstants.fill(InvalidId); }
 };
@@ -244,6 +279,18 @@ struct BackbufferShaderSpec
     SourceLocation source;
     std::filesystem::path vertex, pixel;
     std::uint32_t count = 0, first = 0;
+};
+struct ApmiMaterialSpec
+{
+    SourceLocation source;
+    std::filesystem::path compute, pixel, defaults;
+    Id snapshot = InvalidId;
+    unsigned pixelSlot = 0;
+};
+struct ApmiMaterialSnapshotSpec
+{
+    SourceLocation source;
+    std::string viewOwner, objectOwner;
 };
 struct SoftwareMouseSpec
 {
@@ -336,6 +383,7 @@ struct CompileRequest
     std::uint32_t maxExpressionTokens = 1048576;
     bool package = false; // require all loaded declarations, without a manual entry
     HostGraphicsApi hostApi = HostGraphicsApi::Dx11;
+    bool apmiConstantIdentity = false;
 };
 
 namespace detail { class Compiler; }
@@ -349,6 +397,7 @@ class Plan final
     ExecutionLimits limits_;
     std::vector<Program> programs_;
     std::vector<Expression> expressions_;
+    std::vector<ConstantIdentityTest> constantIdentityTests_;
     std::vector<VariableSpec> variables_;
     std::vector<KeyCycleSpec> keyCycles_;
     std::vector<IniParameterInitializer> initialParameters_; // ordered Constants writes
@@ -364,8 +413,11 @@ class Plan final
     std::vector<RenderTextSpec> renderText_;
     std::vector<DebugOverlaySpec> debugOverlays_;
     std::vector<BackbufferShaderSpec> backbufferShaders_;
+    std::vector<ApmiMaterialSpec> apmiMaterials_;
+    std::vector<ApmiMaterialSnapshotSpec> apmiMaterialSnapshots_;
     std::vector<SoftwareMouseSpec> softwareMouse_;
     bool hideCursor_ = false;
+    bool cameraFadeOnly_ = false;
     std::vector<std::uint8_t> nativeOnly_; // never reachable from any raster root
     TouchMask touches_;
 public:
@@ -373,6 +425,7 @@ public:
     Plan& operator=(const Plan&) = delete;
     const auto& Programs() const noexcept { return programs_; }
     const auto& Expressions() const noexcept { return expressions_; }
+    const auto& ConstantIdentityTests() const noexcept { return constantIdentityTests_; }
     const auto& Variables() const noexcept { return variables_; }
     const auto& KeyCycles() const noexcept { return keyCycles_; }
     const auto& InitialParameters() const noexcept { return initialParameters_; }
@@ -380,12 +433,15 @@ public:
     const auto& Resources() const noexcept { return resources_; }
     const auto& Overrides() const noexcept { return overrides_; }
     const auto& ShaderRegexGroups() const noexcept { return shaderRegex_; }
+    bool CameraFadeOnly() const noexcept { return cameraFadeOnly_; }
     const auto& Entries() const noexcept { return entries_; }
     const auto& Computes() const noexcept { return computes_; }
     const auto& FormatTexts() const noexcept { return formatText_; }
     const auto& RenderTexts() const noexcept { return renderText_; }
     const auto& DebugOverlays() const noexcept { return debugOverlays_; }
     const auto& BackbufferShaders() const noexcept { return backbufferShaders_; }
+    const auto& ApmiMaterials() const noexcept { return apmiMaterials_; }
+    const auto& ApmiMaterialSnapshots() const noexcept { return apmiMaterialSnapshots_; }
     const auto& SoftwareMouse() const noexcept { return softwareMouse_; }
     bool HideCursor() const noexcept { return hideCursor_; }
     bool NativeOnly(Id program) const noexcept { return program < nativeOnly_.size() && nativeOnly_[program]; }
@@ -412,6 +468,8 @@ struct CompileResult
     explicit operator bool() const noexcept { return plan != nullptr; }
 };
 CompileResult CompilePlan(const CompileRequest& request);
+bool QualifyApmiDispatch(const Plan&, std::vector<bool>& roots, Diagnostic&);
+bool QualifyApmiRaster(const Plan&, std::vector<bool>& rasterChecks, Diagnostic&);
 struct BufferResizeResult
 {
     std::vector<BufferResizeRule> rules;

@@ -1,13 +1,18 @@
 #include "GimiBufferCompute.h"
 #include <runtime/PipelineTiming.h>
+#include <bcrypt.h>
 #include <d3dcompiler.h>
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <utility>
+
+#pragma comment(lib, "bcrypt.lib")
 
 namespace gimi
 {
@@ -29,6 +34,20 @@ bool NoPredicate(ID3D11DeviceContext* context) noexcept
     ComPtr<ID3D11Predicate> predicate; BOOL value=FALSE;
     context->GetPredication(&predicate,&value); return !predicate;
 }
+bool NoUavConflict(ID3D11DeviceContext* context, ID3D11Resource* output) noexcept
+{
+    ComPtr<ID3D11Device> device; context->GetDevice(&device);
+    const UINT slots=device->GetFeatureLevel()>=D3D_FEATURE_LEVEL_11_1 ? 64u : 8u;
+    std::array<ID3D11UnorderedAccessView*,64> views{};
+    context->CSGetUnorderedAccessViews(0,slots,views.data()); bool conflict=false;
+    for (auto* view:views) if (view)
+    { ComPtr<ID3D11Resource> resource; view->GetResource(&resource); conflict|=resource.Get()==output; view->Release(); }
+    if (conflict) return false;
+    views={}; context->OMGetRenderTargetsAndUnorderedAccessViews(0,nullptr,nullptr,0,slots,views.data());
+    for (auto* view:views) if (view)
+    { ComPtr<ID3D11Resource> resource; view->GetResource(&resource); conflict|=resource.Get()==output; view->Release(); }
+    return !conflict;
+}
 bool NoOutputConflict(ID3D11DeviceContext* context, ID3D11Resource* output) noexcept
 {
     // A UAV setter can implicitly null inputs in OTHER shader stages. Reject
@@ -45,17 +64,96 @@ bool NoOutputConflict(ID3D11DeviceContext* context, ID3D11Resource* output) noex
         { ComPtr<ID3D11Resource> resource; view->GetResource(&resource); conflict|=resource.Get()==output; view->Release(); }
         if (conflict) return false;
     }
-    ComPtr<ID3D11Device> device; context->GetDevice(&device);
-    const UINT slots=device->GetFeatureLevel()>=D3D_FEATURE_LEVEL_11_1 ? 64u : 8u;
-    std::array<ID3D11UnorderedAccessView*,64> views{};
-    context->CSGetUnorderedAccessViews(0,slots,views.data()); bool conflict=false;
-    for (auto* view:views) if (view)
-    { ComPtr<ID3D11Resource> resource; view->GetResource(&resource); conflict|=resource.Get()==output; view->Release(); }
-    if (conflict) return false;
-    views={}; context->OMGetRenderTargetsAndUnorderedAccessViews(0,nullptr,nullptr,0,slots,views.data());
-    for (auto* view:views) if (view)
-    { ComPtr<ID3D11Resource> resource; view->GetResource(&resource); conflict|=resource.Get()==output; view->Release(); }
-    return !conflict;
+    return NoUavConflict(context, output);
+}
+
+std::array<char, 64> ComputeSourceDigest(std::vector<char>& source) noexcept
+{
+    std::array<UCHAR, 32> hash{};
+    std::array<char, 64> result{};
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(source.data()),
+        static_cast<ULONG>(source.size()), hash.data(), static_cast<ULONG>(hash.size())) < 0) return result;
+    constexpr std::string_view digits = "0123456789ABCDEF";
+    for (std::size_t index = 0; index < hash.size(); ++index)
+    {
+        result[index * 2] = digits[hash[index] >> 4];
+        result[index * 2 + 1] = digits[hash[index] & 15];
+    }
+    return result;
+}
+
+UINT WordAt(const StaticResource& file, std::size_t index) noexcept
+{
+    UINT value = 0;
+    std::memcpy(&value, file.bytes.data() + index * sizeof(value), sizeof(value));
+    return value;
+}
+
+bool ReadSkinData(BufferComputeLibrary& library) noexcept
+{
+    const auto& files = library.skinFiles->Resources();
+    for (const auto& program : library.plan->Programs())
+    {
+        const auto& commands = program.commands[0];
+        if (std::none_of(commands.begin(), commands.end(), [&](const auto& command) {
+            return command.op == CommandOp::Compute && library.plan->Computes()[command.index].mode == ComputeMode::ApmiSkin;
+        })) continue;
+        for (const auto& command : commands)
+        {
+            if (command.op != CommandOp::Reference || command.sourceTarget.kind != TargetKind::Resource) continue;
+            const auto slot = ApmiSkinSlot(command.destination);
+            if (slot != 1 && slot != 5) continue;
+            const auto& file = files[command.sourceTarget.index];
+            auto& data = library.skinData[command.sourceTarget.index];
+            const auto words = file.bytes.size() / sizeof(UINT);
+            if (!words || file.bytes.size() % sizeof(UINT) || file.viewFormat != DXGI_FORMAT_R32_UINT ||
+                file.buffer.Usage != D3D11_USAGE_IMMUTABLE) return false;
+            if (slot == 5 && !data.sourceIds)
+            {
+                for (std::size_t index = 0; index < words; ++index)
+                    data.maxSourceId = (std::max)(data.maxSourceId, WordAt(file, index));
+                data.sourceIds = true;
+            }
+            else if (slot == 1 && !data.weights)
+            {
+                if (words % 8) return false;
+                for (std::size_t index = 0; index < words; index += 8)
+                    for (unsigned influence = 0; influence < 4; ++influence)
+                    {
+                        const float weight = std::bit_cast<float>(WordAt(file, index + influence));
+                        if (!std::isfinite(weight)) return false;
+                        if (!weight) continue;
+                        const auto bone = WordAt(file, index + influence + 4);
+                        if (bone >= data.bones.size()) return false;
+                        data.bones[bone] = true;
+                    }
+                data.weights = static_cast<UINT>(words);
+            }
+        }
+    }
+    return true;
+}
+
+bool AttachCoverage(const Dx11StaticResources& statics, const Dx11ApmiAttachShader& shader,
+                    const Dx11LeaseView& map, const Dx11LeaseView& palette, UINT poseBytes, ApmiPaletteWrite& write) noexcept
+{
+    const auto source = statics.SourceId(map);
+    write.resource = statics.SourceId(palette);
+    if (source == InvalidId || write.resource == InvalidId) return false;
+    const auto& file = statics.Files()->Resources()[source];
+    const unsigned words = shader.MapFormat() == DXGI_FORMAT_R32_UINT ? 1 : 2;
+    if (file.viewFormat != shader.MapFormat() || file.bytes.size() % (words * sizeof(UINT)) ||
+        palette.binding.byteSize % 64) return false;
+    const auto count = file.bytes.size() / (words * sizeof(UINT));
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        const auto bone = WordAt(file, index * words);
+        const auto local = words == 1 ? index : WordAt(file, index * words + 1);
+        if (local >= poseBytes / 64 || bone >= palette.binding.byteSize / 64 || bone >= write.bones.size() || write.bones[bone])
+            return false;
+        write.bones[bone] = true;
+    }
+    return write.bones.any();
 }
 
 bool Number(std::string_view text, UINT& value) noexcept
@@ -324,7 +422,7 @@ bool Reflect(ID3DBlob& bytes, const ComputeSpec& spec, BufferComputeShader& out)
     D3D11_SHADER_DESC desc{};
     if (FAILED(reflection->GetDesc(&desc)) || D3D11_SHVER_GET_TYPE(desc.Version)!=D3D11_SHVER_COMPUTE_SHADER ||
         D3D11_SHVER_GET_MAJOR(desc.Version)!=5 || D3D11_SHVER_GET_MINOR(desc.Version)) return false;
-    if (spec.inheritsCompute) return ReflectDispatch(bytes, *reflection.Get(), desc, out);
+    if (spec.mode == ComputeMode::AfterCaller) return ReflectDispatch(bytes, *reflection.Get(), desc, out);
     bool input=false, output=false;
     for (UINT n=0; n<desc.BoundResources; ++n)
     {
@@ -361,14 +459,736 @@ bool NoComputeOutputConflict(ID3D11DeviceContext* context, ID3D11Resource* outpu
     return NoOutputConflict(context, output);
 }
 
+Dx11ApmiMaterialShader Dx11ApmiMaterialShader::Load(ID3D11Device* device, const std::filesystem::path& path, ApmiMaterialKind kind)
+{
+    if (!device || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return {};
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto size = file ? file.tellg() : std::streampos(-1);
+    if (size <= 0 || size > 16 * 1024) return {};
+    std::vector<char> source(static_cast<std::size_t>(size));
+    file.seekg(0);
+    if (!file.read(source.data(), source.size()) || file.peek() != std::char_traits<char>::eof()) return {};
+    const auto digest = ComputeSourceDigest(source);
+    const bool body = kind == ApmiMaterialKind::Body;
+    constexpr std::string_view bodyHash = "E85B472778C5708EB3D09B0E26EAB750C45D359CDEC03433191AC16EDE22470B";
+    constexpr std::string_view stockingHash = "1CE9099FB8F91D1004B72A92EB0382EEE5E73AE2519B2E0B4788F4DD04E12B51";
+    if (std::string_view(digest.data(), digest.size()) != (body ? bodyHash : stockingHash)) return {};
+    ComPtr<ID3DBlob> code;
+    if (FAILED(D3DCompile(source.data(), source.size(), nullptr, nullptr, nullptr, "main", "cs_5_0",
+        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr))) return {};
+    ComPtr<ID3D11ShaderReflection> reflection;
+    if (FAILED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&reflection)))) return {};
+    D3D11_SHADER_DESC description{};
+    UINT width = 0, height = 0, depth = 0;
+    reflection->GetThreadGroupSize(&width, &height, &depth);
+    const UINT constantSlots = body ? 2u : 1u;
+    if (width != 64 || height != 1 || depth != 1 || FAILED(reflection->GetDesc(&description)) ||
+        description.BoundResources != constantSlots + 1) return {};
+    unsigned slots = 0;
+    for (UINT index = 0; index < description.BoundResources; ++index)
+    {
+        D3D11_SHADER_INPUT_BIND_DESC binding{};
+        if (FAILED(reflection->GetResourceBindingDesc(index, &binding)) || binding.BindCount != 1) return {};
+        unsigned slot = 0;
+        if (binding.Type == D3D_SIT_CBUFFER && binding.BindPoint < constantSlots)
+        {
+            slot = binding.BindPoint;
+            D3D11_SHADER_BUFFER_DESC buffer{};
+            if (FAILED(reflection->GetConstantBufferByName(binding.Name)->GetDesc(&buffer)) || buffer.Size != ApmiMaterialBytes) return {};
+        }
+        else if (binding.Type == D3D_SIT_UAV_RWTYPED && !binding.BindPoint &&
+            binding.Dimension == D3D_SRV_DIMENSION_BUFFER && binding.ReturnType == D3D_RETURN_TYPE_UINT &&
+            (binding.uFlags & D3D_SIF_TEXTURE_COMPONENTS) == D3D_SIF_TEXTURE_COMPONENTS)
+            slot = constantSlots;
+        else return {};
+        if (slots & (1u << slot)) return {};
+        slots |= 1u << slot;
+    }
+    Dx11ApmiMaterialShader result;
+    result.kind_ = kind;
+    if (FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &result.shader_))) return {};
+    return result;
+}
+
+bool Dx11ApmiMaterialStorage::Initialize(ID3D11Device* device)
+{
+    if (!device || allocation_ || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return false;
+    auto allocation = std::make_shared<Allocation>();
+    D3D11_BUFFER_DESC description{};
+    description.ByteWidth = ApmiMaterialBytes;
+    description.Usage = D3D11_USAGE_DEFAULT;
+    description.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    if (FAILED(device->CreateBuffer(&description, nullptr, &allocation->work))) return false;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+    view.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+    view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    view.Buffer.NumElements = ApmiMaterialRows;
+    if (FAILED(device->CreateUnorderedAccessView(allocation->work.Get(), &view, &allocation->output))) return false;
+    description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(device->CreateBuffer(&description, nullptr, &allocation->constants))) return false;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
+    allocation->offsets = SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof(options))) &&
+        options.ConstantBufferOffsetting;
+    allocation_ = std::move(allocation);
+    return true;
+}
+
+bool Dx11ApmiMaterial::Constant::Covers(UINT bytes, ID3D11Device* device) const noexcept
+{
+    if (!OnDevice(buffer.Get(), device) || first % 16 || count % 16 || count > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT ||
+        std::uint64_t(count) * 16 < bytes) return false;
+    D3D11_BUFFER_DESC description{};
+    buffer->GetDesc(&description);
+    return description.BindFlags == D3D11_BIND_CONSTANT_BUFFER && std::uint64_t(first) * 16 + bytes <= description.ByteWidth;
+}
+
+const char* Dx11ApmiMaterial::Prepare(ID3D11DeviceContext* context, const Dx11ApmiMaterialShader& shader,
+    const Dx11ApmiMaterialStorage& storage, UINT pixelSlot, ID3D11Buffer* body,
+    std::shared_ptr<const Dx11ApmiMaterialSnapshot> snapshot, ID3D11PixelShader* scene) noexcept
+{
+    const bool needsBody = shader.kind_ == ApmiMaterialKind::Body;
+    if (state_ != State::Empty || !context || !shader || !storage.allocation_ || storage.allocation_.use_count() != 1 ||
+        (pixelSlot != 2 && pixelSlot != 3) || needsBody != (bool(body) || bool(snapshot)) || (body && snapshot) ||
+        context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        return "APMI material packet or storage unavailable";
+    if (snapshot && !(body = snapshot->Match(context))) return "APMI material snapshot is not owned by this draw";
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    if (!OnDevice(shader.shader_.Get(), device.Get()) || !OnDevice(storage.allocation_->work.Get(), device.Get()) || !NoPredicate(context))
+        return "APMI material requires its immediate device and unpredicated dispatch";
+    ranges_.Reset();
+    vertex_ = {}; pixel_ = {}; computeConstants_ = {};
+    if (storage.allocation_->offsets && FAILED(context->QueryInterface(IID_PPV_ARGS(ranges_.ReleaseAndGetAddressOf()))))
+        return "APMI material constant buffer range interface unavailable";
+    inputs_ = needsBody ? 2u : 1u;
+    if (ranges_)
+    {
+        ranges_->VSGetConstantBuffers1(2, 1, vertex_.buffer.ReleaseAndGetAddressOf(), &vertex_.first, &vertex_.count);
+        ranges_->PSGetConstantBuffers1(pixelSlot, 1, pixel_.buffer.ReleaseAndGetAddressOf(), &pixel_.first, &pixel_.count);
+        for (UINT slot = 0; slot < inputs_; ++slot)
+        {
+            auto& saved = computeConstants_[slot];
+            ranges_->CSGetConstantBuffers1(slot, 1, saved.buffer.ReleaseAndGetAddressOf(), &saved.first, &saved.count);
+        }
+    }
+    else
+    {
+        context->VSGetConstantBuffers(2, 1, vertex_.buffer.ReleaseAndGetAddressOf());
+        context->PSGetConstantBuffers(pixelSlot, 1, pixel_.buffer.ReleaseAndGetAddressOf());
+        for (UINT slot = 0; slot < inputs_; ++slot)
+            context->CSGetConstantBuffers(slot, 1, computeConstants_[slot].buffer.ReleaseAndGetAddressOf());
+    }
+    body_.buffer = body;
+    if (!vertex_.Covers(ApmiMaterialBytes, device.Get()) || (needsBody && !body_.Covers(ApmiMaterialBytes, device.Get())) ||
+        vertex_.buffer == storage.allocation_->constants || body_.buffer == storage.allocation_->constants ||
+        pixel_.buffer == storage.allocation_->constants)
+        return "APMI material source does not cover 89 constant registers";
+    sceneShader_.Reset(); originalPixel_.Reset();
+    if (scene)
+    {
+        UINT pixelClasses = 0;
+        context->PSGetShader(originalPixel_.GetAddressOf(), nullptr, &pixelClasses);
+        if (!needsBody || pixelClasses || !originalPixel_ || !OnDevice(scene, device.Get()) || vertex_.buffer != pixel_.buffer)
+            return "APMI scene requires its original PS, shared material CB and static linkage";
+        sceneShader_ = scene;
+    }
+    UINT classes = 0;
+    context->CSGetShader(originalShader_.ReleaseAndGetAddressOf(), nullptr, &classes);
+    if (classes) return "APMI material cannot replace compute class instances";
+    context->CSGetUnorderedAccessViews(0, 1, originalOutput_.ReleaseAndGetAddressOf());
+    if (originalOutput_ == storage.allocation_->output) return "APMI material private UAV is already bound";
+    context_ = context;
+    storage_ = storage.allocation_;
+    snapshot_ = std::move(snapshot);
+    shader_ = shader.shader_;
+    pixelSlot_ = pixelSlot;
+    state_ = State::Prepared;
+    return nullptr;
+}
+
+bool Dx11ApmiMaterial::SubmitAndBind() noexcept
+{
+    if (state_ != State::Prepared) return false;
+    const auto setCompute = [&](UINT slot, const Constant& constant) {
+        auto* buffer = constant.buffer.Get();
+        if (ranges_ && buffer) ranges_->CSSetConstantBuffers1(slot, 1, &buffer, &constant.first, &constant.count);
+        else context_->CSSetConstantBuffers(slot, 1, &buffer);
+    };
+    context_->CSSetShader(shader_.Get(), nullptr, 0);
+    setCompute(0, vertex_);
+    if (inputs_ == 2) setCompute(1, body_);
+    const UINT keep = D3D11_KEEP_UNORDERED_ACCESS_VIEWS;
+    auto* output = storage_->output.Get();
+    context_->CSSetUnorderedAccessViews(0, 1, &output, &keep);
+    context_->Dispatch(2, 1, 1);
+    output = originalOutput_.Get();
+    context_->CSSetUnorderedAccessViews(0, 1, &output, &keep);
+    for (UINT slot = 0; slot < inputs_; ++slot) setCompute(slot, computeConstants_[slot]);
+    context_->CSSetShader(originalShader_.Get(), nullptr, 0);
+    context_->CopyResource(storage_->constants.Get(), storage_->work.Get());
+    auto* buffer = storage_->constants.Get();
+    context_->VSSetConstantBuffers(2, 1, &buffer);
+    context_->PSSetConstantBuffers(pixelSlot_, 1, &buffer);
+    if (sceneShader_) context_->PSSetShader(sceneShader_.Get(), nullptr, 0);
+    state_ = State::Bound;
+    return true;
+}
+
+bool Dx11ApmiMaterial::Restore() noexcept
+{
+    if (state_ != State::Bound) return false;
+    auto* vertex = vertex_.buffer.Get();
+    auto* pixel = pixel_.buffer.Get();
+    if (ranges_ && vertex) ranges_->VSSetConstantBuffers1(2, 1, &vertex, &vertex_.first, &vertex_.count);
+    else context_->VSSetConstantBuffers(2, 1, &vertex);
+    if (ranges_ && pixel) ranges_->PSSetConstantBuffers1(pixelSlot_, 1, &pixel, &pixel_.first, &pixel_.count);
+    else context_->PSSetConstantBuffers(pixelSlot_, 1, &pixel);
+    if (sceneShader_) context_->PSSetShader(originalPixel_.Get(), nullptr, 0);
+    state_ = State::Restored;
+    return true;
+}
+
+bool Dx11ApmiMaterialSnapshot::Storage::Initialize(ID3D11Device* device)
+{
+    if (!device || allocation_ || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return false;
+    auto allocation = std::make_shared<Allocation>();
+    D3D11_BUFFER_DESC description{};
+    description.ByteWidth = ApmiMaterialBytes;
+    description.Usage = D3D11_USAGE_DEFAULT;
+    description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(device->CreateBuffer(&description, nullptr, &allocation->buffer))) return false;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
+    allocation->offsets = SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof(options))) &&
+        options.ConstantBufferOffsetting;
+    allocation_ = std::move(allocation);
+    return true;
+}
+
+const char* Dx11ApmiMaterialSnapshot::Prepare(ID3D11DeviceContext* context, const Storage& storage) noexcept
+{
+    if (storage_ || !context || !storage.allocation_ || storage.allocation_.use_count() != 1 ||
+        context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !NoPredicate(context))
+        return "APMI body snapshot requires a free slot on the immediate context";
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    if (!OnDevice(storage.allocation_->buffer.Get(), device.Get())) return "APMI body snapshot uses a foreign device";
+    context->VSGetConstantBuffers(0, 1, owners_[0].ReleaseAndGetAddressOf());
+    context->VSGetConstantBuffers(1, 1, owners_[1].ReleaseAndGetAddressOf());
+    if (!owners_[0] || !owners_[1]) return "APMI body snapshot needs actual view and object owners";
+    source_ = {};
+    if (storage.allocation_->offsets)
+    {
+        ComPtr<ID3D11DeviceContext1> ranges;
+        if (FAILED(context->QueryInterface(IID_PPV_ARGS(&ranges)))) return "APMI body snapshot range interface unavailable";
+        ranges->VSGetConstantBuffers1(2, 1, source_.buffer.ReleaseAndGetAddressOf(), &source_.first, &source_.count);
+    }
+    else context->VSGetConstantBuffers(2, 1, source_.buffer.ReleaseAndGetAddressOf());
+    if (!source_.Covers(ApmiMaterialBytes, device.Get()) || source_.buffer == storage.allocation_->buffer)
+        return "APMI body snapshot source does not cover 89 constant registers";
+    storage_ = storage.allocation_;
+    context_ = context;
+    return nullptr;
+}
+
+bool Dx11ApmiMaterialSnapshot::Submit() noexcept
+{
+    if (!storage_ || submitted_) return false;
+    D3D11_BUFFER_DESC description{};
+    source_.buffer->GetDesc(&description);
+    if (!source_.first && description.ByteWidth == ApmiMaterialBytes)
+        context_->CopyResource(storage_->buffer.Get(), source_.buffer.Get());
+    else
+    {
+        const UINT start = source_.first * 16;
+        const D3D11_BOX region{start, 0, 0, start + ApmiMaterialBytes, 1, 1};
+        context_->CopySubresourceRegion(storage_->buffer.Get(), 0, 0, 0, 0, source_.buffer.Get(), 0, &region);
+    }
+    submitted_ = true;
+    return true;
+}
+
+ID3D11Buffer* Dx11ApmiMaterialSnapshot::Match(ID3D11DeviceContext* context) const noexcept
+{
+    if (!submitted_ || context != context_.Get()) return nullptr;
+    for (UINT slot = 0; slot < owners_.size(); ++slot)
+    {
+        ComPtr<ID3D11Buffer> actual;
+        context->VSGetConstantBuffers(slot, 1, &actual);
+        if (actual != owners_[slot]) return nullptr;
+    }
+    return storage_->buffer.Get();
+}
+
+void Dx11ApmiMaterialSnapshot::ResetAfterRetirement() noexcept
+{
+    storage_.reset(); context_.Reset(); owners_ = {}; source_ = {}; submitted_ = false;
+}
+
+bool Dx11ApmiMaterialProgram::Load(ID3D11Device* device, const ApmiMaterialSpec& spec)
+{
+    if (!device || compute) return false;
+    const bool body = !spec.pixel.empty();
+    compute = Dx11ApmiMaterialShader::Load(device, spec.compute, body ? ApmiMaterialKind::Body : ApmiMaterialKind::Stocking);
+    if (!compute || body != (spec.snapshot != InvalidId)) return false;
+    if (!body) return spec.defaults.empty() && !spec.pixelSlot;
+    std::ifstream stream(spec.pixel, std::ios::binary | std::ios::ate);
+    const auto size = stream ? stream.tellg() : std::streampos(-1);
+    if (size <= 0 || size > 256 * 1024) return false;
+    std::vector<char> source(static_cast<std::size_t>(size));
+    stream.seekg(0);
+    if (!stream.read(source.data(), source.size()) || stream.peek() != std::char_traits<char>::eof()) return false;
+    struct Pass { std::string_view digest; std::uint64_t original; UINT slot; };
+    constexpr Pass passes[] = {
+        {"C7B81912727562BE47916836B87B21236322BB46CA1262E381A95478C881059C", 0x3412d778adf96887, 2},
+        {"DB84A47596DE618488273E26211AEE5FB951E1F5ADD8DBAC666C10878895D42D", 0x24f46d0cfae8f9c5, 2},
+        {"DACA17C2CDE18C2FEF4E0D98372C61C290480B4A484A6261984C32D004AA4DAB", 0x1a7b1be92c53fc3b, 2},
+        {"AE34AF8903B0DCE336C22D5EFFA33892E15829ABB74150A0299959D097337CD1", 0x4bf287b27892d3d2, 2},
+        {"3BA2DFC083DE14EE106360692BDE609E7EFDC253FF8AD5689492B65F6C43E5B8", 0x7b3c997e778f3208, 3}
+    };
+    const auto digest = ComputeSourceDigest(source);
+    const auto found = std::find_if(std::begin(passes), std::end(passes), [&](const Pass& pass) {
+        return pass.digest == std::string_view(digest.data(), digest.size());
+    });
+    if (found == std::end(passes) || found->slot != spec.pixelSlot) return false;
+    ComPtr<ID3DBlob> code;
+    if (FAILED(D3DCompile(source.data(), source.size(), nullptr, nullptr, nullptr, "main", "ps_5_0",
+        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr))) return false;
+    ComPtr<ID3D11ShaderReflection> reflection;
+    D3D11_SHADER_DESC description{};
+    if (FAILED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&reflection))) ||
+        FAILED(reflection->GetDesc(&description)) || description.OutputParameters != 5 ||
+        dxbc::InspectPixelBindings(code->GetBufferPointer(), code->GetBufferSize(), description.Version, pixelInputs) != dxbc::Linkage::Static ||
+        !pixelInputs.qualified) return false;
+    unsigned targets = 0;
+    for (UINT index = 0; index < description.OutputParameters; ++index)
+    {
+        D3D11_SIGNATURE_PARAMETER_DESC output{};
+        if (FAILED(reflection->GetOutputParameterDesc(index, &output)) || output.SystemValueType != D3D_NAME_TARGET ||
+            output.Register >= 5 || output.SemanticIndex != output.Register || output.ComponentType != D3D_REGISTER_COMPONENT_FLOAT32 ||
+            (targets & (1u << output.Register))) return false;
+        targets |= 1u << output.Register;
+    }
+    if (FAILED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &pixel))) return false;
+    std::array<char, ApmiMaterialBytes> bytes{};
+    std::ifstream material(spec.defaults, std::ios::binary);
+    if (!material.read(bytes.data(), bytes.size()) || material.peek() != std::char_traits<char>::eof()) return false;
+    D3D11_BUFFER_DESC buffer{};
+    buffer.ByteWidth = ApmiMaterialBytes;
+    buffer.Usage = D3D11_USAGE_IMMUTABLE;
+    buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    const D3D11_SUBRESOURCE_DATA initial{bytes.data()};
+    if (FAILED(device->CreateBuffer(&buffer, &initial, &defaults))) return false;
+    slot = found->slot; originalPixel = found->original;
+    return true;
+}
+
+bool Dx11ApmiMaterialProgram::Matches(std::uint64_t hash, UINT pixelSlot) const noexcept
+{
+    if (pixel) return originalPixel == hash && slot == pixelSlot;
+    if (pixelSlot == 3) return hash == 0xdf63ee040c1a1a20;
+    if (pixelSlot != 2) return false;
+    constexpr std::uint64_t stocking[] = {0xb5d48ebb8b6580fc, 0x07c7684bfbb920a2, 0x8ddbe12e9d544838,
+        0x930f4184ddbd6653, 0x3fdbb1ed836faa60, 0x3225c3a49fb571e0};
+    return std::find(std::begin(stocking), std::end(stocking), hash) != std::end(stocking);
+}
+
+Dx11ApmiAttachShader Dx11ApmiAttachShader::Create(ID3D11Device* device, ID3DBlob& bytes) noexcept
+{
+    if (!device) return {};
+    ComPtr<ID3D11ShaderReflection> reflection;
+    if (FAILED(D3DReflect(bytes.GetBufferPointer(), bytes.GetBufferSize(), IID_PPV_ARGS(reflection.GetAddressOf())))) return {};
+    D3D11_SHADER_DESC desc{};
+    if (FAILED(reflection->GetDesc(&desc)) || D3D11_SHVER_GET_TYPE(desc.Version) != D3D11_SHVER_COMPUTE_SHADER ||
+        D3D11_SHVER_GET_MAJOR(desc.Version) != 5 || D3D11_SHVER_GET_MINOR(desc.Version) || desc.BoundResources != 3) return {};
+    UINT width = 0, height = 0, depth = 0;
+    reflection->GetThreadGroupSize(&width, &height, &depth);
+    if (width != 64 || height != 1 || depth != 1) return {};
+    Dx11ApmiAttachShader shader;
+    bool source = false, output = false;
+    for (UINT index = 0; index < desc.BoundResources; ++index)
+    {
+        D3D11_SHADER_INPUT_BIND_DESC binding{};
+        if (FAILED(reflection->GetResourceBindingDesc(index, &binding)) || binding.BindCount != 1) return {};
+        const UINT components = (binding.uFlags & D3D_SIF_TEXTURE_COMPONENTS) / D3D_SIF_TEXTURE_COMPONENT_0 + 1;
+        if (binding.Type == D3D_SIT_BYTEADDRESS && binding.BindPoint == 10 && binding.Dimension == D3D_SRV_DIMENSION_BUFFER)
+            source = true;
+        else if (binding.Type == D3D_SIT_TEXTURE && binding.BindPoint == 14 && binding.Dimension == D3D_SRV_DIMENSION_BUFFER &&
+                 binding.ReturnType == D3D_RETURN_TYPE_UINT && (components == 1 || components == 2))
+            shader.mapFormat_ = components == 1 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R32G32_UINT;
+        else if (binding.Type == D3D_SIT_UAV_RWTYPED && binding.BindPoint == 2 && binding.Dimension == D3D_SRV_DIMENSION_BUFFER &&
+                 binding.ReturnType == D3D_RETURN_TYPE_FLOAT && components == 4)
+            output = true;
+        else return {};
+    }
+    if (!source || !output || shader.mapFormat_ == DXGI_FORMAT_UNKNOWN ||
+        FAILED(device->CreateComputeShader(bytes.GetBufferPointer(), bytes.GetBufferSize(), nullptr, shader.shader_.GetAddressOf()))) return {};
+    return shader;
+}
+
+Dx11ApmiSkinShader Dx11ApmiSkinShader::Create(ID3D11Device* device, ID3DBlob& bytes, UINT blocks, bool morph) noexcept
+{
+    if (!device || (blocks != 1 && blocks != 3)) return {};
+    ComPtr<ID3D11ShaderReflection> reflection;
+    if (FAILED(D3DReflect(bytes.GetBufferPointer(), bytes.GetBufferSize(), IID_PPV_ARGS(reflection.GetAddressOf())))) return {};
+    D3D11_SHADER_DESC description{};
+    if (FAILED(reflection->GetDesc(&description)) || D3D11_SHVER_GET_TYPE(description.Version) != D3D11_SHVER_COMPUTE_SHADER ||
+        D3D11_SHVER_GET_MAJOR(description.Version) != 5 || D3D11_SHVER_GET_MINOR(description.Version) ||
+        description.BoundResources != ApmiSkinInputCount(morph) + 1) return {};
+    UINT width = 0, height = 0, depth = 0;
+    reflection->GetThreadGroupSize(&width, &height, &depth);
+    if (width != 64 || height != 1 || depth != 1) return {};
+    unsigned slots = 0;
+    for (unsigned index = 0; index < description.BoundResources; ++index)
+    {
+        D3D11_SHADER_INPUT_BIND_DESC binding{};
+        if (FAILED(reflection->GetResourceBindingDesc(index, &binding)) || binding.BindCount != 1 ||
+            binding.Dimension != D3D_SRV_DIMENSION_BUFFER) return {};
+        const bool output = binding.Type == D3D_SIT_UAV_RWTYPED;
+        const auto slot = ApmiSkinSlot({output ? TargetKind::ComputeOutput : TargetKind::ComputeTexture, binding.BindPoint});
+        if (slot == ApmiSkinSlots || (slots & (1u << slot))) return {};
+        if (slot == 3)
+        {
+            if (binding.Type != D3D_SIT_BYTEADDRESS) return {};
+        }
+        else
+        {
+            const auto returns = slot == 1 || slot == 5 ? D3D_RETURN_TYPE_UINT : D3D_RETURN_TYPE_FLOAT;
+            const UINT components = (binding.uFlags & D3D_SIF_TEXTURE_COMPONENTS) / D3D_SIF_TEXTURE_COMPONENT_0 + 1;
+            if (binding.Type != (slot == ApmiSkinInputs ? D3D_SIT_UAV_RWTYPED : D3D_SIT_TEXTURE) ||
+                binding.ReturnType != returns || components != (slot == 2 ? 4u : 1u)) return {};
+        }
+        slots |= 1u << slot;
+    }
+    if (slots != ApmiSkinBindingMask(morph)) return {};
+    Dx11ApmiSkinShader result;
+    if (FAILED(device->CreateComputeShader(bytes.GetBufferPointer(), bytes.GetBufferSize(), nullptr, result.shader_.GetAddressOf()))) return {};
+    result.blocks_ = blocks;
+    result.morph_ = morph;
+    return result;
+}
+
+const char* Dx11ApmiSkin::Prepare(ID3D11DeviceContext* context, const BufferComputeLibrary& library,
+    const Dx11StaticResources& statics, const Dx11ApmiDrawSource& source, const Action& action,
+    const std::array<Binding, ApmiSkinSlots>& bindings) noexcept
+{
+    if (shader_ || !context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !NoPredicate(context) ||
+        library.skinFiles != statics.Files() || !source.ApmiFrame() || action.compute >= library.shaders.size() ||
+        action.first != 1 || action.instances != 1) return "APMI Skin context, stage or dispatch axes";
+    const auto& shader = library.shaders[action.compute].skin;
+    const auto& spec = library.plan->Computes()[action.compute];
+    if (!shader || spec.mode != ComputeMode::ApmiSkin || shader.morph_ != spec.apmiMorph) return "APMI Skin kernel not qualified";
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(device.GetAddressOf());
+    if (!OnDevice(shader.shader_.Get(), device.Get())) return "APMI Skin shader device";
+
+    constexpr std::array formats{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT};
+    std::array<UINT, ApmiSkinInputs> elements{};
+    std::array<Id, ApmiSkinInputs> ids{};
+    Dx11ApmiSkin dispatch;
+    dispatch.inputCount_ = ApmiSkinInputCount(shader.morph_);
+    for (unsigned slot = 0; slot < dispatch.inputCount_; ++slot)
+    {
+        const auto binding = bindings[slot];
+        ids[slot] = InvalidId;
+        if (slot == 3)
+        {
+            if (Same(binding, {})) continue;
+            dispatch.morph_ = source.ApmiMorph(binding);
+            if (!dispatch.morph_ || !OnDevice(dispatch.morph_->srv.Get(), device.Get())) return "APMI Skin live morph has no current producer";
+            const auto window = Dx11ApmiCopySource::Raw(device.Get(), dispatch.morph_->srv.Get());
+            if (!window || window.Bytes() != binding.byteSize || binding.byteSize % ApmiVertexStride)
+                return "APMI Skin live morph range";
+            dispatch.inputs_[slot] = dispatch.morph_->srv;
+            continue;
+        }
+        Dx11LeaseView input;
+        if (!binding.object || binding.offset || !statics.Resolve(binding, input) || !input.buffer ||
+            !OnDevice(input.srv, device.Get())) return "APMI Skin static input is not owned";
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+        input.srv->GetDesc(&view);
+        if (view.ViewDimension != D3D11_SRV_DIMENSION_BUFFER || view.Format != formats[slot] ||
+            view.Buffer.FirstElement || !view.Buffer.NumElements ||
+            std::uint64_t(view.Buffer.NumElements) * FormatElementBytes(view.Format) != binding.byteSize)
+            return "APMI Skin typed input range";
+        ids[slot] = statics.SourceId(input);
+        if (ids[slot] >= library.skinData.size() ||
+            (slot != 2 && input.identity.buffer.Usage != D3D11_USAGE_IMMUTABLE) ||
+            (slot == 2 && (!input.uav || !NoUavConflict(context, input.resource)))) return "APMI Skin input ownership or hazard";
+        elements[slot] = view.Buffer.NumElements;
+        dispatch.inputs_[slot] = input.srv;
+    }
+    const auto& weights = library.skinData[ids[1]];
+    const UINT vertices = elements[0] / 10;
+    if (!vertices || elements[0] % 10 || elements[1] != std::uint64_t(vertices) * shader.blocks_ * 8 || weights.weights != elements[1] ||
+        elements[2] % 4 || action.count != (vertices + 63) / 64)
+        return "APMI Skin input shapes or dispatch coverage";
+    if (shader.morph_)
+    {
+        const auto& morphIds = library.skinData[ids[5]];
+        if (elements[5] != vertices || !morphIds.sourceIds || elements[4] % 10 ||
+            (dispatch.morph_ && morphIds.maxSourceId > elements[4] / 10)) return "APMI Skin morph input shapes";
+    }
+    ApmiBoneMask written;
+    if (!source.ApmiPalette(ids[2], written) || !written.any() || (weights.bones & ~written).any())
+        return "APMI Skin palette is not covered by current-frame Attach";
+    Dx11LeaseView result;
+    const auto output = bindings[ApmiSkinInputs];
+    if (!output.object || output.offset || !statics.Resolve(output, result) || statics.SourceId(result) != spec.output ||
+        output.byteSize != elements[0] * sizeof(float) || !result.uav || !NoOutputConflict(context, result.resource))
+        return "APMI Skin scalar output is not owned or conflicts with native bindings";
+    dispatch.vertices_ = Dx11ApmiCopySource::Vertex(device.Get(), result.buffer, result.uav, output.byteSize);
+    if (!dispatch.vertices_) return "APMI Skin output copy range";
+    UINT classes = 0;
+    context->CSGetShader(dispatch.original_.GetAddressOf(), nullptr, &classes);
+    if (classes) return "APMI Skin cannot restore dynamic CS linkage";
+    for (unsigned slot = 0; slot < dispatch.inputCount_; ++slot)
+        context->CSGetShaderResources(8 + slot, 1, dispatch.originalInputs_[slot].GetAddressOf());
+    context->CSGetUnorderedAccessViews(1, 1, dispatch.originalOutput_.GetAddressOf());
+    dispatch.shader_ = shader.shader_; dispatch.output_ = result.uav;
+    dispatch.outputBinding_ = output; dispatch.groups_ = action.count;
+    *this = std::move(dispatch);
+    return nullptr;
+}
+
+void Dx11ApmiSkin::Submit(ID3D11DeviceContext* context) const noexcept
+{
+    std::array<ID3D11ShaderResourceView*, ApmiSkinInputs> inputs{}, originalInputs{};
+    for (unsigned slot = 0; slot < inputCount_; ++slot)
+    { inputs[slot] = inputs_[slot].Get(); originalInputs[slot] = originalInputs_[slot].Get(); }
+    auto* output = output_.Get();
+    auto* originalOutput = originalOutput_.Get();
+    constexpr UINT preserve = UINT_MAX;
+    context->CSSetShader(shader_.Get(), nullptr, 0);
+    context->CSSetShaderResources(8, inputCount_, inputs.data());
+    context->CSSetUnorderedAccessViews(1, 1, &output, &preserve);
+    context->Dispatch(groups_, 1, 1);
+    context->CSSetUnorderedAccessViews(1, 1, &originalOutput, &preserve);
+    context->CSSetShaderResources(8, inputCount_, originalInputs.data());
+    context->CSSetShader(original_.Get(), nullptr, 0);
+}
+
+bool Dx11ApmiAttach::Prepare(ID3D11DeviceContext* context, const Dx11ApmiAttachShader& shader, ID3D11ShaderResourceView* pose,
+                            ID3D11ShaderResourceView* map, ID3D11UnorderedAccessView* output, UINT groups) noexcept
+{
+    if (context_ || !context || !shader || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !groups || groups > 64 || !NoPredicate(context)) return false;
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(device.GetAddressOf());
+    if (!OnDevice(shader.shader_.Get(), device.Get()) || !OnDevice(pose, device.Get()) || !OnDevice(map, device.Get()) || !OnDevice(output, device.Get()))
+        return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC poseView{}, mapView{};
+    pose->GetDesc(&poseView); map->GetDesc(&mapView);
+    if (poseView.ViewDimension != D3D11_SRV_DIMENSION_BUFFEREX || poseView.Format != DXGI_FORMAT_R32_TYPELESS ||
+        poseView.BufferEx.Flags != D3D11_BUFFEREX_SRV_FLAG_RAW || poseView.BufferEx.FirstElement || poseView.BufferEx.NumElements < 16 ||
+        poseView.BufferEx.NumElements > ApmiCopyByteLimit / 4 || mapView.ViewDimension != D3D11_SRV_DIMENSION_BUFFER || mapView.Format != shader.mapFormat_ ||
+        mapView.Buffer.FirstElement || !mapView.Buffer.NumElements || groups != (std::uint64_t(mapView.Buffer.NumElements) + 63) / 64)
+        return false;
+    ComPtr<ID3D11Resource> poseResource, mapResource, outputResource;
+    pose->GetResource(poseResource.GetAddressOf()); map->GetResource(mapResource.GetAddressOf()); output->GetResource(outputResource.GetAddressOf());
+    ComPtr<ID3D11Buffer> poseBuffer, mapBuffer, outputBuffer;
+    if (!poseResource || !mapResource || !outputResource || FAILED(poseResource.As(&poseBuffer)) ||
+        FAILED(mapResource.As(&mapBuffer)) || FAILED(outputResource.As(&outputBuffer))) return false;
+    D3D11_BUFFER_DESC snapshot{}, mapping{}, palette{};
+    poseBuffer->GetDesc(&snapshot); mapBuffer->GetDesc(&mapping); outputBuffer->GetDesc(&palette);
+    D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+    output->GetDesc(&view);
+    if (snapshot.Usage != D3D11_USAGE_DEFAULT || snapshot.BindFlags != D3D11_BIND_SHADER_RESOURCE || snapshot.CPUAccessFlags ||
+        snapshot.MiscFlags != D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS || snapshot.StructureByteStride ||
+        snapshot.ByteWidth != std::uint64_t(poseView.BufferEx.NumElements) * 4 ||
+        mapping.Usage != D3D11_USAGE_IMMUTABLE || mapping.MiscFlags || mapping.StructureByteStride ||
+        mapping.ByteWidth != std::uint64_t(mapView.Buffer.NumElements) * FormatElementBytes(mapView.Format) ||
+        palette.Usage != D3D11_USAGE_DEFAULT || palette.BindFlags != (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS) ||
+        palette.MiscFlags || palette.StructureByteStride || palette.CPUAccessFlags ||
+        view.ViewDimension != D3D11_UAV_DIMENSION_BUFFER || view.Format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
+        view.Buffer.FirstElement || view.Buffer.Flags || !view.Buffer.NumElements || view.Buffer.NumElements > 4096 || view.Buffer.NumElements % 4 ||
+        palette.ByteWidth != view.Buffer.NumElements * 16 || !NoOutputConflict(context, outputResource.Get())) return false;
+
+    Dx11ApmiAttach dispatch;
+    UINT classes = 0;
+    context->CSGetShader(dispatch.original_.GetAddressOf(), nullptr, &classes);
+    if (classes) return false;
+    context->CSGetShaderResources(10, 1, dispatch.originalInputs_[0].GetAddressOf());
+    context->CSGetShaderResources(14, 1, dispatch.originalInputs_[1].GetAddressOf());
+    context->CSGetUnorderedAccessViews(2, 1, dispatch.originalOutput_.GetAddressOf());
+    dispatch.context_ = context;
+    dispatch.shader_ = shader.shader_;
+    dispatch.inputs_[0] = pose; dispatch.inputs_[1] = map;
+    dispatch.output_ = output;
+    dispatch.groups_ = groups;
+    *this = std::move(dispatch);
+    return true;
+}
+
+void Dx11ApmiAttach::Submit() noexcept
+{
+    const UINT groups = std::exchange(groups_, 0u);
+    if (!groups) return;
+    constexpr UINT preserve = UINT_MAX;
+    auto* pose = inputs_[0].Get(); auto* map = inputs_[1].Get(); auto* palette = output_.Get();
+    context_->CSSetShader(shader_.Get(), nullptr, 0);
+    context_->CSSetShaderResources(10, 1, &pose);
+    context_->CSSetShaderResources(14, 1, &map);
+    context_->CSSetUnorderedAccessViews(2, 1, &palette, &preserve);
+    context_->Dispatch(groups, 1, 1);
+    pose = originalInputs_[0].Get(); map = originalInputs_[1].Get(); palette = originalOutput_.Get();
+    context_->CSSetUnorderedAccessViews(2, 1, &palette, &preserve);
+    context_->CSSetShaderResources(14, 1, &map);
+    context_->CSSetShaderResources(10, 1, &pose);
+    context_->CSSetShader(original_.Get(), nullptr, 0);
+}
+
+bool Dx11ApmiDispatch::AddCopy(ID3D11Device* device, Target slot, Id resource, Binding original,
+                             ID3D11ShaderResourceView* view, std::uint64_t object, Binding& destination) noexcept
+{
+    destination = {};
+    if (context_ || copyCount_ == CopyCapacity || resource == InvalidId ||
+        slot.kind != TargetKind::ComputeTexture || (slot.index != 0 && slot.index != 2) ||
+        !original.object || !original.view || !original.generation || !object || object == original.object) return false;
+    const auto source = Dx11ApmiCopySource::Raw(device, view);
+    if (!source || source.Bytes() > original.byteSize) return false;
+    destination = {object, object, original.generation, 4, 0, DXGI_FORMAT_R32_TYPELESS, source.Bytes()};
+    copies_[copyCount_++] = {slot, resource, original, destination, {}, source, view, {}};
+    return true;
+}
+
+bool Dx11ApmiDispatch::SetCopyTarget(unsigned index, std::shared_ptr<const Dx11ApmiCopyTarget> target) noexcept
+{
+    if (context_ || index >= copyCount_ || copies_[index].target || !target || !target->buffer || !target->srv) return false;
+    copies_[index].target = std::move(target);
+    return true;
+}
+
+const char* Dx11ApmiDispatch::Prepare(ID3D11DeviceContext* context, const BatchView& batch, const BufferComputeLibrary& library,
+                                      const Dx11StaticResources& statics, std::array<UINT, 3> callerGroups)
+{
+    if (context_ || !context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !NoPredicate(context) ||
+        !batch.plan || library.plan.get() != batch.plan || &statics.Files()->Commands() != batch.plan ||
+        !batch.actions || !batch.count || !batch.final || batch.ordered || !batch.includesDrawBoundary || batch.skipOriginal ||
+        !callerGroups[0] || !callerGroups[1] || !callerGroups[2]) return "incomplete APMI dispatch transaction";
+    std::vector<Step> steps;
+    steps.reserve((std::min)(batch.count, CopyCapacity * 2));
+    std::array<Binding, 3> bindings{};
+    unsigned copied = 0, populated = 0, attaches = 0;
+    bool executed = false;
+    for (UINT index = 0; index < batch.count; ++index)
+    {
+        const auto& action = batch.actions[index];
+        if (action.phase != Phase::Pre) return "APMI POST dispatch is unsupported";
+        switch (action.op)
+        {
+        case ActionOp::CopyBuffer:
+        {
+            if (populated || copied == copyCount_ || index + 1 == batch.count) return "unqualified APMI raw copy";
+            auto& copy = copies_[copied];
+            const auto& assign = batch.actions[++index];
+            ComPtr<ID3D11ShaderResourceView> live;
+            context->CSGetShaderResources(copy.slot.index, 1, live.GetAddressOf());
+            if (!copy.target || live.Get() != copy.originalView.Get() ||
+                action.destination != Target{TargetKind::Resource, copy.resource} || copy.resource >= batch.plan->Resources().size() ||
+                batch.plan->Resources()[copy.resource].kind != ResourceKind::RawCopyBuffer || action.copySource != copy.slot ||
+                !Same(action.previous, copy.original) || !Same(action.binding, copy.binding) ||
+                assign.phase != Phase::Pre || assign.op != ActionOp::SetResource || assign.destination != action.destination ||
+                !Same(assign.binding, copy.binding)) return "APMI raw copy does not own the journaled destination";
+            copy.replaced = assign.previous;
+            steps.emplace_back().copy = copied++;
+            break;
+        }
+        case ActionOp::Bind:
+        {
+            const auto target = action.destination;
+            const unsigned slot = target == Target{TargetKind::ComputeTexture, 10} ? 0 :
+                target == Target{TargetKind::ComputeTexture, 14} ? 1 : target == Target{TargetKind::ComputeOutput, 2} ? 2 : 3;
+            if (slot == 3) return "unsupported APMI CS binding";
+            const unsigned bit = 1u << slot;
+            if (action.binding.object)
+            {
+                if (executed || (populated & bit)) return "overlapping APMI attach bindings";
+                bindings[slot] = action.binding; populated |= bit;
+            }
+            else
+            {
+                if (!Same(action.binding, {}) || !executed || !(populated & bit)) return "unpaired APMI attach cleanup";
+                bindings[slot] = {}; populated &= ~bit;
+                if (!populated) executed = false;
+            }
+            break;
+        }
+        case ActionOp::Compute:
+        {
+            if (populated != 7 || executed || attaches == CopyCapacity || action.first != 1 || action.instances != 1 ||
+                action.compute >= library.shaders.size() || action.compute >= batch.plan->Computes().size() ||
+                batch.plan->Computes()[action.compute].mode != ComputeMode::ApmiAttach) return "unsupported APMI attach order or axes";
+            const auto end = copies_.begin() + copied;
+            const auto pose = std::find_if(copies_.begin(), end, [&](const Copy& candidate) {
+                return candidate.slot.index == 2 && Same(candidate.binding, bindings[0]);
+            });
+            Dx11LeaseView map, palette;
+            if (pose == end || !statics.Resolve(bindings[1], map) || !map.srv || !statics.Resolve(bindings[2], palette) || !palette.uav)
+                return "APMI attach requires a fresh pose and private static map/palette";
+            auto& attach = steps.emplace_back().attach;
+            const auto& kernel = library.shaders[action.compute].attach;
+            if (!attach.Prepare(context, kernel, pose->target->srv.Get(), map.srv, palette.uav, action.count))
+                return "APMI attach reflection, binding range, or hazard refused";
+            if (library.skinFiles)
+            {
+                if (library.skinFiles != statics.Files() || !AttachCoverage(statics, kernel, map, palette, pose->source.Bytes(), writes_[attaches]))
+                    return "APMI Attach cannot prove its exact palette bone writes";
+            }
+            ++attaches; executed = true;
+            break;
+        }
+        case ActionOp::OriginalDrawBoundary:
+            if (index + 1 != batch.count || populated || copied != copyCount_ || action.skipOriginal)
+                return "APMI attach must restore state before the unique original dispatch";
+            steps_ = std::move(steps); context_ = context; callerGroups_ = callerGroups; ready_ = true;
+            writeCount_ = library.skinFiles ? attaches : 0;
+            return nullptr;
+        default: return "unsupported APMI dispatch action";
+        }
+    }
+    return "missing original APMI dispatch boundary";
+}
+
+void Dx11ApmiDispatch::Submit(Original original) noexcept
+{
+    if (!original || !std::exchange(ready_, false)) return;
+    for (auto& step : steps_)
+    {
+        if (step.copy == InvalidId) step.attach.Submit();
+        else
+        {
+            const auto& copy = copies_[step.copy];
+            copy.source.Submit(context_.Get(), *copy.target);
+        }
+    }
+    original(context_.Get(), callerGroups_[0], callerGroups_[1], callerGroups_[2]);
+}
+
 std::shared_ptr<const BufferComputeLibrary> CreateBufferComputeLibrary(
-    std::shared_ptr<const Plan> plan, ID3D11Device* device, std::vector<Diagnostic>& diagnostics)
+    std::shared_ptr<const Plan> plan, ID3D11Device* device, std::vector<Diagnostic>& diagnostics,
+    std::shared_ptr<const ResourceFiles> files)
 {
     try
     {
         if (!plan || !device || (!plan->Computes().empty() && device->GetFeatureLevel()<D3D_FEATURE_LEVEL_11_0))
             throw std::runtime_error("Private buffer compute requires the real FL11 device");
         auto library=std::make_shared<BufferComputeLibrary>(); library->plan=plan; library->shaders.resize(plan->Computes().size());
+        library->materials.resize(plan->ApmiMaterials().size());
+        for (Id index = 0; index < library->materials.size(); ++index)
+        {
+            const auto& material = plan->ApmiMaterials()[index];
+            if (!library->materials[index].Load(device, material))
+            {
+                diagnostics.push_back({DiagnosticCode::Unsupported, material.source, "APMI material shader, MRT signature or default buffer refused"});
+                return {};
+            }
+        }
+        if (plan->Touches().apmiSkin)
+        {
+            if (!files || files->PlanOwner() != plan) throw std::runtime_error("APMI Skin requires its exact preloaded immutable data owners");
+            library->skinFiles = std::move(files); library->skinData.resize(plan->Resources().size());
+            if (!ReadSkinData(*library)) throw std::runtime_error("APMI Skin weights or morph index data are unsupported");
+        }
         std::size_t total=0;
         for (Id n=0; n<library->shaders.size(); ++n)
         {
@@ -386,11 +1206,45 @@ std::shared_ptr<const BufferComputeLibrary> CreateBufferComputeLibrary(
             const D3D_SHADER_MACRO macros[]={{"COMPUTE_SHADER",""},{nullptr,nullptr}};
             const auto name=PathUtf8(spec.shader);
             auto& shader=library->shaders[n];
-            if (FAILED(D3DCompile(source.data(),source.size(),name.c_str(),macros,nullptr,"main","cs_5_0",
-                D3DCOMPILE_OPTIMIZATION_LEVEL3|D3DCOMPILE_ALL_RESOURCES_BOUND,0,&bytes,&errors)) || !bytes || !Reflect(*bytes.Get(),spec,shader))
-            { fail(spec.inheritsCompute ? (shader.error.empty() ? "Native compute shader reflection refused" : shader.error) :
+            const bool skin = spec.mode == ComputeMode::ApmiSkin;
+            const auto flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | (skin ? 0u : D3DCOMPILE_ALL_RESOURCES_BOUND);
+            if (skin || (spec.mode == ComputeMode::ApmiAttach && library->skinFiles))
+            {
+                const auto digest = ComputeSourceDigest(source);
+                const std::string_view hash(digest.data(), digest.size());
+                constexpr std::string_view skin4 = "4CECC9BE9C815685784DAEF4602439A2927A35850D73446651615FA92F2AD229";
+                constexpr std::string_view skin12 = "75F5051C9B7F8B2727E653E958DC12A8DECC64C94264089AB5BD7DD8B53948FE";
+                constexpr std::string_view sceneSkin4 = "7D1AAF6CDF6444FEC5EB0C9B437BB47C31E8E75AA252EE5146EBABF4E34992A4";
+                constexpr std::string_view sceneSkin12 = "A6B028C3162C11A2AA0C9252498E1DD43E437204B969CD00E76211FCC3B42E2E";
+                constexpr std::string_view attach = "2FB53677D54911D3E49F4444AF7C04C54834BB171922731E15D54C87815066E8";
+                constexpr std::string_view rigid = "3DE4AFF8AAFAF85B70B166087BA2581579EE5B1EB1D264C116BCDA49340AE9D6";
+                if (skin)
+                {
+                    const auto fourWeights = spec.apmiMorph ? skin4 : sceneSkin4;
+                    const auto twelveWeights = spec.apmiMorph ? skin12 : sceneSkin12;
+                    if (hash != fourWeights && hash != twelveWeights)
+                    { fail("APMI Skin kernel has no verified full-output proof for its input layout"); return {}; }
+                    if (FAILED(D3DCompile(source.data(), source.size(), name.c_str(), macros, nullptr, "main", "cs_5_0", flags, 0,
+                        &bytes, &errors)) || !bytes || !(shader.skin = Dx11ApmiSkinShader::Create(device, *bytes.Get(),
+                            hash == fourWeights ? 1 : 3, spec.apmiMorph)))
+                    { fail("APMI Skin compile/reflected input and output contract refused"); return {}; }
+                    continue;
+                }
+                if (hash != attach && hash != rigid)
+                { fail("APMI Attach kernel has no verified palette-write proof"); return {}; }
+            }
+            const bool compiled = SUCCEEDED(D3DCompile(source.data(),source.size(),name.c_str(),macros,nullptr,"main","cs_5_0",
+                flags,0,&bytes,&errors)) && bytes;
+            if (spec.mode == ComputeMode::ApmiAttach)
+            {
+                if (!compiled || !(shader.attach = Dx11ApmiAttachShader::Create(device, *bytes.Get())))
+                { fail("APMI Attach compile/reflected t10/t14/u2 contract refused"); return {}; }
+                continue;
+            }
+            if (!compiled || !Reflect(*bytes.Get(),spec,shader))
+            { fail(spec.mode == ComputeMode::AfterCaller ? (shader.error.empty() ? "Native compute shader reflection refused" : shader.error) :
                                          "Compute compile/reflected t0/t120/u0/PS-CB reader contract refused"); return {}; }
-            if ((!spec.inheritsCompute && shader.structuredStride!=plan->Resources()[spec.output].stride) ||
+            if ((spec.mode == ComputeMode::VertexFromIa && shader.structuredStride!=plan->Resources()[spec.output].stride) ||
                 FAILED(device->CreateComputeShader(bytes->GetBufferPointer(),bytes->GetBufferSize(),nullptr,&shader.shader)))
             { fail("Compute UAV structured stride differs from bytecode or shader creation failed"); return {}; }
         }
@@ -464,7 +1318,7 @@ bool Dx11BufferCompute::Prepare(ID3D11DeviceContext* context, const Action& acti
     if (s.failed || !context || context->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE || !OnDevice(context,s.device.Get()) ||
         action.op!=ActionOp::Compute || action.compute>=s.library->shaders.size()) return false;
     const auto& spec=s.library->plan->Computes()[action.compute]; const auto& shader=s.library->shaders[action.compute];
-    if (spec.inheritsCompute) return false;
+    if (spec.mode != ComputeMode::VertexFromIa) return false;
     auto* output=s.Find(action.binding);
     if (!output || output->version==UINT64_MAX || !action.previous.object || action.previous.generation!=s.statics->DeviceGeneration() ||
         action.previous.offset%4 || action.previous.byteSize%4 || action.previous.offset>=action.previous.byteSize || !action.previous.stride) return false;

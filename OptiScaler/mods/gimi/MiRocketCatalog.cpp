@@ -13,13 +13,8 @@ namespace fs = std::filesystem;
 
 const wchar_t* RocketGameDirectory(runtime::Game game)
 {
-    switch (game)
-    {
-    case runtime::Game::Genshin: return L"YS";
-    case runtime::Game::StarRail: return L"SR";
-    case runtime::Game::ZenlessZoneZero: return L"ZZZ";
-    default: return nullptr;
-    }
+    const auto* profile = runtime::ProfileFor(game);
+    return profile ? profile->rocketDirectory : nullptr;
 }
 
 #ifndef F6_MI_HOST
@@ -242,6 +237,11 @@ const char* ToggleCatalogPackage(runtime::Selection& selection, const RocketPack
 ModSelectionAssessment AssessModSelection(runtime::Game game, HostGraphicsApi api, const runtime::Selection& selection)
 {
     ModSelectionAssessment result;
+    if (game == runtime::Game::AzurPromilia && api != HostGraphicsApi::Dx11)
+    {
+        result.error = "APMI requires a DX11 game source.";
+        return result;
+    }
     const auto fail = [&](const std::vector<Diagnostic>& diagnostics) {
         if (diagnostics.empty()) { result.error = "Could not prepare the selected Mods."; return; }
         const auto& first = diagnostics.front();
@@ -257,6 +257,7 @@ ModSelectionAssessment AssessModSelection(runtime::Game game, HostGraphicsApi ap
     compile.config = loaded.config;
     compile.package = true;
     compile.hostApi = api;
+    compile.apmiConstantIdentity = game == runtime::Game::AzurPromilia;
     const auto compiled = CompilePlan(compile);
     if (!compiled) { fail(compiled.diagnostics); return result; }
 
@@ -311,12 +312,14 @@ ModSelectionAssessment AssessModSelection(runtime::Game game, HostGraphicsApi ap
 
 std::vector<RocketPackage> DiscoverRocketPackages(runtime::Game game, HostGraphicsApi api, const fs::path& selectedHost)
 {
+    if (game == runtime::Game::AzurPromilia && api != HostGraphicsApi::Dx11) return {};
     return DiscoverRocketCatalog(game, api, selectedHost);
 }
 
 std::vector<RocketPackage> ScanModCatalog(runtime::Game game, HostGraphicsApi api,
     const fs::path& selectedHost, const fs::path& scanRoot, ModCatalogSource source)
 {
+    if (game == runtime::Game::AzurPromilia && api != HostGraphicsApi::Dx11) return {};
     if (source == ModCatalogSource::Legacy && scanRoot.empty())
         return DiscoverRocketPackages(game, api, selectedHost);
     return CatalogFolder(scanRoot, source);

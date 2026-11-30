@@ -217,16 +217,9 @@ bool Import(std::string_view originalRoot, Values& imported, std::string& error,
 
 std::filesystem::path PerGameUserStatePath(const std::filesystem::path& localDataRoot, runtime::Game game)
 {
-    std::wstring_view directory;
-    switch (game)
-    {
-    case runtime::Game::Genshin: directory = L"Genshin"; break;
-    case runtime::Game::StarRail: directory = L"StarRail"; break;
-    case runtime::Game::ZenlessZoneZero: directory = L"ZZZ"; break;
-    default: return {};
-    }
-    if (!localDataRoot.is_absolute()) return {};
-    return localDataRoot / L"HoYoShadeHub" / L"F6" / L"GIMI" / directory / L"persist-v1.ini";
+    const auto* profile = runtime::ProfileFor(game);
+    if (!profile || !localDataRoot.is_absolute()) return {};
+    return localDataRoot / L"HoYoShadeHub" / L"F6" / L"GIMI" / profile->stateDirectory / L"persist-v1.ini";
 }
 
 std::filesystem::path ProductUserStatePath(runtime::Game game, std::string& error)

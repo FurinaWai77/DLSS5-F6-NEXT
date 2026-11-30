@@ -16,13 +16,8 @@ namespace mi::textures
 {
 const char* ConfigSection(std::wstring_view executable) noexcept
 {
-    switch (gimi::runtime::GameFromExecutable(executable))
-    {
-    case gimi::runtime::Game::Genshin: return "MI Textures Genshin";
-    case gimi::runtime::Game::StarRail: return "MI Textures StarRail";
-    case gimi::runtime::Game::ZenlessZoneZero: return "MI Textures ZZZ";
-    default: return nullptr;
-    }
+    const auto* profile = gimi::runtime::ProfileFor(gimi::runtime::GameFromExecutable(executable));
+    return profile ? profile->textureSection : nullptr;
 }
 namespace
 {

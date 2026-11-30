@@ -41,6 +41,14 @@ struct Dx11PackageStream
     UINT byteWidth = 0;
 };
 inline constexpr unsigned DispatchHistoryVertexSlot = 3;
+struct Dx11ApmiVertexLease
+{
+    std::shared_ptr<const Dx11ApmiCopyTarget> owner;
+    Id resource = InvalidId, output = InvalidId;
+    std::uint64_t frame = 0;
+    bool previous = false;
+    std::uint64_t resourceGap = 0;
+};
 struct Dx11RetainedBinding
 {
     Dx11LeaseView value;
@@ -62,6 +70,7 @@ struct Dx11RetainedBinding
     std::uint64_t dispatchHistoryPrimary = 0;
     std::shared_ptr<const Dx11PackageStream> packageStream, dispatchStream;
     std::uint64_t packageWriteBegin = 0, packageWriteEnd = 0;
+    Dx11ApmiVertexLease apmiVertex;
     const Dx11PackageStream* PackageVertexStream() const noexcept
     { return dispatchStream ? dispatchStream.get() : packageStream.get(); }
 };
@@ -398,6 +407,15 @@ inline void ClearPrivateTexture(ID3D11DeviceContext* context, const Dx11OwnedTex
     }
 }
 
+inline bool ReadDx11RasterConstant(ID3D11DeviceContext* context, Target target,
+                                  Microsoft::WRL::ComPtr<ID3D11Buffer>& buffer) noexcept
+{
+    if (!context || !IsRasterConstant(target) || target.index >= ConstantBufferSlots) return false;
+    if (target.kind == TargetKind::VertexConstant) context->VSGetConstantBuffers(target.index, 1, buffer.ReleaseAndGetAddressOf());
+    else context->PSGetConstantBuffers(target.index, 1, buffer.ReleaseAndGetAddressOf());
+    return true;
+}
+
 // Adapter over R495 + the existing serial runtime's retained game registry.
 // No registry/hash/decoder is implemented here. Callbacks are bounded and
 // noexcept, with no file IO, upload, readback or GPU side effects.
@@ -417,6 +435,7 @@ public:
     virtual bool RetainStreamOutput(Dx11StreamOutputBinding&) const noexcept { return false; }
     virtual bool CurrentBinding(Target target, Binding& out) const noexcept = 0;
     virtual bool CurrentMetadataBinding(Target target, Binding& out) const noexcept { return CurrentBinding(target,out); }
+    virtual bool CurrentConstantIdentity(Target, std::uint64_t&) const noexcept { return false; }
     virtual bool CurrentCheckBinding(Target target, Binding& out, bool& noCandidates) const noexcept
     { noCandidates = false; return CurrentMetadataBinding(target, out); }
     virtual bool DescribeProperty(Target, Binding, ResourceProperty, float&) const noexcept { return false; }

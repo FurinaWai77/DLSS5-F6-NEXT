@@ -3,10 +3,40 @@
 This document describes the command core and its resource/executor integration. `GimiRuntime` owns the existing opt-in hook path; source integration and a successful build do not establish MOD rendering. No provider/proxy/second-loader dependency is introduced.
 
 The shared MI entry now admits the actual executable identities of Genshin,
-Star Rail and Zenless Zone Zero. The menu and runtime use `MiGame.h`; each
+Star Rail, Zenless Zone Zero and Azur Promilia. The menu and runtime use `MiGame.h`; each
 Session supplies the corresponding independent user-state path. Genshin keeps
 its existing path. The `[GIMI]` configuration schema and stable UI IDs remain
 compatible; `gimi/` is the implementation's historical directory name.
+
+### Azur Promilia (APMI)
+
+The F6 MI panel accepts a DX11 game source, including the source side of DX11-to-DX12 interop. It uses the ordinary MI grant and only runs explicitly enabled selections. Rocket's `backing/Config/AP/d3dx.ini` can supply the host and `backing/Mods/AP` the source. Separate outfits in a character category are separate cards. Only the selected Mods are imported; F6 does not load a second `d3d11.dll`. The Rocket host path does not require the unfinished upstream APMI Core overlay.
+
+F6 supports the bounded DX11 `RWBuffer` palette declaration used by AP outfits: `R32G32B32A32_FLOAT`, 1–4096 elements, explicit shader-resource and unordered-access binds. The two views share one device-owned buffer. Compare against [APMI Core 0.2.3](https://github.com/loyal37/APMI-Package/tree/b7a19b6e5514d7dc390ea8c957f96b6a5d4b66d8). Unsupported package commands reject the selection; native draws remain the fallback.
+
+The resource loader supports the outfit's `R32_FLOAT` Skin output at `u1`, with no explicit binds, stride or initial data. Each buffer is bounded to 8 MiB and charged to the aggregate preload budget before allocation.
+
+The DX11 command compiler understands `copy cs-t0/cs-t2` to an initially empty raw buffer and the ordered copies from scalar output to a 40-byte vertex stream, then from one private vertex stream to another. The raw copy primitive uses the actual SRV's first element, element width and count, not the size of its backing allocation; the destination is a zero-based raw view. Both copies require a new owning destination, not an alias, with a maximum of 8 MiB per destination. The caller must prove the producer and retain the copy sources, destinations and render readers until their GPU fence retires.
+
+An admitted APMI compute package has an exact original CS shader-hash entry and PRE resource filters. F6 preflights its whole packet before GPU work: raw pose from `cs-t2`, optional live morph from `cs-t0`, and reflected `t10/t14/u2` Attach calls. Palette conflicts or unknown operands leave the original path untouched. After the private work, F6 restores the caller's compute state and invokes the original Dispatch once. After submission, ownership loss quarantines the packet instead of replaying the call. The packet holds producers and original bindings through the real context fence; successful snapshots also have separate session owners for future readers. The existing post-caller structured compute lane is unchanged.
+
+On an exact selected indexed Check, Skin uses this frame's authenticated palette coverage. Main-scene kernels consume `t8–t13/u1` and support a live morph snapshot; Scene2 kernels consume only `t8–t10/u1` and leave the morph slots alone. Both have authenticated four- and twelve-weight variants. An exact shader-hash wrapper may set a non-persistent PRE pass selector to `1` or `2` around the index Check and reset it to `0` immediately after. Skin preflights the full raster tape, writes a separate current/history pair of 40-byte vertex buffers, and restores the caller's CS and IA bindings. The authored no-history branch seeds both from new output. Old-position copies and explicit fallback draws may use only the exact pair from the last authenticated successful Present, within the same resource epoch. Neither slot can be reused while an alias or unfinished GPU reader owns it.
+
+Selected APMI raster callbacks can capture VS/PS constant buffer identities with `ref vs-cbN` or `ref ps-cbN` into empty aliases. `@` supports `==` and `!=` against another identity or zero. These are exact object-lifetime IDs from the original slots, not floats, GPU bindings, content snapshots or constant ranges. The alias journal commits with the draw and rolls over in native Present POST. Failed, unpaired or changed-source frames clear identity history without suppressing normal POST resets after an actual return.
+
+水手服小恶魔's Body and Stocking material commands run in retained PRE draw packets, not as backbuffer passes. Body captures the actual `vs-cb2` window for matching view/object owners, or uses the declared defaults, then binds the authenticated replacement PS and private material CB around the nested indexed draws. Stocking keeps the original PS and selects its material CB slot by the original pass filter. Each scope restores the original state before another draw. Rejected preflight emits no draw or compute work.
+
+`tools/tests/Test-ApmiMaterial.ps1 -OriginalIni <女主/mod.ini> -RocketBacking <backing>` checks the unchanged Rocket card's Dispatch/raster/Present admission, resources and private shaders on WARP and hardware. It also runs the original CameraAux Body scope with all eight authored indexed draws on a synthetic native pipeline. Separate probe draws check both material compute shaders, all 89 rows, offset CB windows, native snapshots, five MRTs and actual GPU fence retirement. `tools/tests/Test-MiParameters.ps1 -ApmiSkinShaders <女主/Shaders> -ApmiSceneSkinShaders <女主/Scene2/Shaders>` covers both installed Skin layouts. These are offline checks; they do not establish live game routing, actual game VS/PS linkage, deployment or visual acceptance.
+
+For static card discovery and combined-selection checks, run `MiRocketCardsTests.exe --assess-apmi "<Rocket backing>" [<bundled d3dx.ini>]` after `tools/tests/Test-MiRocketCards.ps1` (without `-ModAsi`). The camera-fade card remains standalone-only, not a combined selection with sailor.
+
+With the full upstream host, the empty-filter startup check is supported; the first unimplemented operation is the implicit GUI buffer copy in `Core/APMI/GUI.ini:98`. Bone-matrix pools and callback redirection are also not supported.
+
+With the Rocket host, 蓝色星原反虚化 compiles as a camera-only plan. On a matching original PS, F6 verifies the camera-fade instruction block, same shader model, signature and unchanged surrounding executable words. Only the original draw uses the new PS; it reads the game's bindings, not F6 IniParams. A mixed resource/command plan cannot acquire this entry. `tools/tests/Test-ApmiCamera.ps1 -OriginalIni <CloseCamera.ini>` checks all eight material branches on PS 4.0/4.1/5.0, near misses, original-draw state restoration, t120 and the real queue fence on WARP and hardware. Its shader inputs are synthetic, not captured game shaders.
+
+To check upstream and local input closure, build the native probe with `tools/tests/Get-MiCoreCorpus.ps1 -BuildProbeOnly`. Run `python tools/tests/Test-ApmiCoreCorpus.py --probe <MiCoreCorpus.exe> --output <report.json> --mods-root <Mods/AP> --package <first card> --package <second card>`. The JSON contains input hashes, files, compile errors and `executed: false`. `python tools/tests/Test-ApmiMeshReference.py` separately checks the original upstream MeshSkinner on WARP; it does not run F6 or XXMI.
+
+`tools/tests/Test-MiParameters.ps1 -ApmiSkinShaders <original 女主/Shaders>` runs the original Attach and both Skin kernels through production code on WARP and hardware. It checks exact SRV windows, palette/morph inputs, both frames of current/previous vertices (including all 113,511 vertices of the 12-weight case), CB identity and Present rollover, restoration, zero GPU effects on a rejected raster suffix, and fence-gated reuse. This is synthetic-caller evidence, not an in-game load or visual acceptance.
 
 Global declarations have one parser for canonical names and `persist`/`locked`
 permissions. Locked values can initialize dependent declarations but cannot be

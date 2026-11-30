@@ -922,18 +922,6 @@ std::shared_ptr<const ShaderRegexLibrary> ShaderRegexLibrary::Compile(std::share
     }
     catch (const std::exception& exception) { diagnostics.push_back({DiagnosticCode::Unsupported, {}, exception.what()}); return {}; }
 }
-bool Dx11PixelReplacement::ValidFor(ID3D11Device* device, ID3D11PixelShader* original, ShaderIdentity identity,
-                                    std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept
-{
-    if (!device || device_.Get() != device || !shader_ || !original || originalAddress_ != reinterpret_cast<std::uintptr_t>(original) ||
-        !plan || plan == UINT64_MAX || plan_ != plan || !lease_ || lease_ == UINT64_MAX ||
-        (coverageTexture_ == InvalidId && !readCount_) || readCount_ > reads_.size() ||
-        (sourceModel_ != ShaderModel::PS50 && (coverageTexture_ == InvalidId || sourceModel_ != ShaderModel::PS40)) ||
-        identity.knowledge != Knowledge::Known || identity.generation != deviceGeneration) return false;
-    const auto& captured = sourceIdentity_;
-    return captured.knowledge == Knowledge::Known && captured.object == identity.object && captured.hash == identity.hash &&
-        captured.generation == identity.generation && identity.object && identity.object != UINT64_MAX && identity.generation && identity.generation != UINT64_MAX;
-}
 struct ShaderRegexLibrary::Prepared
 {
     ShaderEntryLink link;
@@ -954,18 +942,6 @@ PreparedVertexShader ShaderRegexLibrary::PrepareVertex(ShaderSourceResult source
 {
     auto prepared = PrepareStage(std::move(source), original, model, device, originalShader, plan, lease, true, nullptr);
     return {std::move(prepared.link), std::move(prepared.vertex), std::move(prepared.diagnostics)};
-}
-bool Dx11VertexReplacement::ValidFor(ID3D11Device* device, ID3D11VertexShader* original, ShaderIdentity identity,
-    std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept
-{
-    if (!device || device_.Get() != device || !shader_ || !original || originalAddress_ != reinterpret_cast<std::uintptr_t>(original) ||
-        !plan || plan == UINT64_MAX || plan_ != plan || !lease_ || lease_ == UINT64_MAX || readCount_ != 1 ||
-        reads_[0].vector != 169 || reads_[0].components != 15 || sourceModel_ != ShaderModel::VS50 ||
-        identity.knowledge != Knowledge::Known || identity.generation != deviceGeneration) return false;
-    const auto& captured = sourceIdentity_;
-    return captured.knowledge == Knowledge::Known && captured.object == identity.object && captured.hash == identity.hash &&
-        captured.generation == identity.generation && identity.object && identity.object != UINT64_MAX &&
-        identity.generation && identity.generation != UINT64_MAX;
 }
 ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(ShaderSourceResult receipt, ShaderIdentity original,
     ShaderModel model, ID3D11Device* device, ID3D11DeviceChild* originalShader, std::uint64_t planGeneration,
@@ -1012,7 +988,10 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(ShaderSourceResult
         if (!dxbc::Disassemble(source->Bytes(), text, error)) { fail(error); return result; }
         const auto originalText = text;
         CodeContract baseline;
-        if (!DescribeCode(text, false, baseline, error, false, false, vertexStage)) { fail(error); return result; }
+        const bool cameraOnly = !vertexStage && std::all_of(plan.ShaderRegexGroups().begin(), plan.ShaderRegexGroups().end(),
+            [&](const auto& group) { return !group.RequiresBytecode() || group.cameraFade ||
+                std::find(group.models.begin(), group.models.end(), model) == group.models.end(); });
+        if (!cameraOnly && !DescribeCode(text, false, baseline, error, false, false, vertexStage)) { fail(error); return result; }
         Context context(pcre2_match_context_create(nullptr));
         if (!context) { fail("PCRE2 match context allocation failed"); return result; }
         pcre2_set_match_limit(context.get(), 500000);
@@ -1020,6 +999,7 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(ShaderSourceResult
         pcre2_set_heap_limit(context.get(), 16384); // KiB, one preparation operation
         bool changed = false, exactOutline = false, exactDiffuse = false;
         Id coverage = InvalidId;
+        Id cameraProgram = InvalidId;
         unsigned coverageTemps = 0;
         SourceLocation changedAt;
         for (const auto& group : plan.ShaderRegexGroups())
@@ -1072,6 +1052,9 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(ShaderSourceResult
                 { fail("Pattern.Replace matched but produced no changed shader code; no consumer is published"); return result; }
                 if (candidate != text)
                 {
+                    if ((group.cameraFade && changed) || cameraProgram != InvalidId)
+                    { fail("APMI camera fade cannot compose with another shader rewrite"); return result; }
+                    if (group.cameraFade) cameraProgram = group.program;
                     if ((group.coverageTexture != InvalidId && changed) || coverage != InvalidId)
                     { fail("A texture-coverage predicate cannot compose with another bytecode transformation"); return result; }
                     if (vertexStage)
@@ -1126,6 +1109,37 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(ShaderSourceResult
         if (!entry) { result.diagnostics = std::move(entry.diagnostics); return result; }
         if (changed && text == originalText)
         { fail("Matched transformations cancel to the original shader; no replacement consumer is published"); return result; }
+        if (changed && cameraProgram != InvalidId)
+        {
+            at = changedAt;
+            std::vector<std::uint8_t> bytes;
+            std::string actual;
+            const auto version = model == ShaderModel::PS40 ? 0x40u : model == ShaderModel::PS41 ? 0x41u : 0x50u;
+            Microsoft::WRL::ComPtr<ID3D11ShaderReflection> reflection;
+            Microsoft::WRL::ComPtr<ID3D11PixelShader> originalPixel;
+            auto replacement = std::make_shared<Dx11PixelReplacement>();
+            if (!dxbc::AssemblePreservingSignatures(text, source->Bytes(), bytes, error) || !dxbc::Disassemble(bytes, actual, error))
+            { fail(error); return result; }
+            if (!dxbc::CameraFadeOnlyChange(source->Bytes(), bytes))
+            { fail("APMI camera fade altered DXBC outside the matched block"); return result; }
+            const auto expectedLines = Lines(text), actualLines = Lines(actual);
+            if (!std::equal(expectedLines.begin(), expectedLines.end(), actualLines.begin(), actualLines.end(),
+                [](const auto& expected, const auto& observed) {
+                    return expected == observed || (expected.starts_with("mov r") && expected.ends_with(", l(0.000000)") &&
+                        observed == expected.substr(0, expected.size() - std::string_view{"0.000000)"}.size()) + "0)");
+                }))
+            { fail("Assembled APMI camera fade differs from the matched replacement"); return result; }
+            if (dxbc::InspectLinkage(bytes.data(), bytes.size(), version) != dxbc::Linkage::Static)
+            { fail("APMI camera fade has no static pixel stage linkage"); return result; }
+            if (FAILED(D3DReflect(bytes.data(), bytes.size(), IID_PPV_ARGS(&reflection))) ||
+                !MatchesOriginalShaderSignature(*source, *reflection.Get()) || FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&originalPixel))) ||
+                FAILED(device->CreatePixelShader(bytes.data(), bytes.size(), nullptr, &replacement->shader_)))
+            { fail("APMI camera fade lacks a matching device shader or pixel signature"); return result; }
+            replacement->device_ = device; replacement->originalAddress_ = reinterpret_cast<std::uintptr_t>(originalPixel.Get());
+            replacement->sourceIdentity_ = original; replacement->sourceModel_ = model; replacement->cameraFadeProgram_ = cameraProgram;
+            replacement->plan_ = planGeneration; replacement->lease_ = replacementLease;
+            result.pixel = std::move(replacement); result.link = std::move(entry.link); return result;
+        }
         if (changed && coverage != InvalidId)
         {
             at = changedAt;

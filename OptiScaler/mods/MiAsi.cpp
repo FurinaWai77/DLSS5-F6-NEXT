@@ -14,7 +14,7 @@ bool Call(Result& result, Args... args) noexcept
 }
 }
 
-extern "C" __declspec(dllexport) const mi::AsiApi* F6ModGetApiV5(
+extern "C" __declspec(dllexport) const mi::AsiApi* F6ModGetApiV7(
     std::uint32_t revision, std::uint32_t tableSize, std::uint64_t fingerprint) noexcept
 {
     static constexpr mi::AsiApi api {Call<gimi::LoadConfig>, Call<gimi::CompilePlan>, Call<gimi::CompileBufferResizeRules>,

@@ -842,6 +842,18 @@ cache_shaders = 0
     rejected = gimi::LoadConfig(request);
     Check(!rejected && rejected.diagnostics.front().code == gimi::DiagnosticCode::InvalidSyntax &&
           rejected.diagnostics.front().source.line == 3, "Duplicate host field remains ambiguous");
+    const std::string sourceOptions = "[Hunting]\nhunting=1\n[System]\nscreen_width=-1\nscreen_height=-1\n"
+        "[Logging]\nunbuffered=1\nlog_level=warning\n[Include]\ninclude_recursive=Mods\n[Loader]\nmodule=d3d11.dll\ntarget=";
+    Write(host, sourceOptions + "AzurPromilia.exe\n");
+    const auto apHost = gimi::LoadConfig(request);
+    Check(apHost && std::count_if(apHost.config->host.settings.begin(), apHost.config->host.settings.end(), [](const auto& field) {
+        return field.kind == gimi::HostSettingKind::SourceTool;
+    }) == 5, "AP standalone diagnostics and dimensions retain source-only dispositions before Loader");
+    Write(host, sourceOptions + "YuanShen.exe\n");
+    rejected = gimi::LoadConfig(request);
+    Check(!rejected && rejected.diagnostics.front().source.line == 2, "AP options do not change other game hosts");
+    Write(host, sourceOptions + "AzurPromilia.exe\n[Rendering]\nunknown_native_setting=1\n");
+    Check(!gimi::LoadConfig(request), "AP host still rejects unknown keys");
     Write(host, "[Include]\ninclude = Core/core.ini\ninclude_recursive = Mods\n[Loader]\ntarget = YuanShen.exe\n");
     Write(directory / "Core" / "core.ini", "[Rendering]\nshader_hash = 3dmigoto\n");
     const auto includedHost = gimi::LoadConfig(request);
@@ -864,9 +876,40 @@ void GameAdmission()
     Check(GameFromExecutable(L"StarRail.exe") == Game::StarRail, "StarRail uses common MI entry");
     Check(GameFromExecutable(L"ZenlessZoneZero.exe") == Game::ZenlessZoneZero, "ZZZ uses common MI entry");
     Check(GameFromExecutable(L"sTaRrAiL.ExE") == Game::StarRail, "Executable matching preserves Windows case semantics");
+    Check(GameFromExecutable(L"AzUrPrOmIlIa.ExE") == Game::AzurPromilia, "APMI accepts the actual executable");
     for (const auto* name : {L"", L"YuanShen.exe.old", L"StarRailLauncher.exe", L"HonkaiImpact3rd.exe",
-                            L"D:\\StarRail.exe", L"OptiScaler.dll", L"ZenlessZoneZero.exe "})
+                            L"D:\\StarRail.exe", L"OptiScaler.dll", L"ZenlessZoneZero.exe ", L"AzurPromiliaLauncher.exe", L"AzurPromilia.exe.bak"})
         Check(GameFromExecutable(name) == Game::Unknown, "Unknown executable does not gain MI admission");
+}
+
+void ApmiStaticFilter(const std::filesystem::path& root)
+{
+    const auto host = root / "apmi-startup";
+    const auto selected = host / "Mods" / "selected";
+    Write(host / "d3dx.ini", "[Loader]\ntarget=AzurPromilia.exe\nmodule=d3d11.dll\n[Include]\ninclude=Core/main.ini\ninclude_recursive=Mods\n");
+    Write(selected / "mod.ini", "namespace=fixture\n[FilterEmpty]\n");
+    gimi::LoadRequest load;
+    load.packages = {selected}; load.hostRoot = host / "d3dx.ini";
+    const auto compile = [&](std::string_view body, std::string_view filter = "", bool apmi = true) {
+        Write(host / "Core/main.ini", std::string("namespace=core\n[Constants]\nrun=CommandListInit\nglobal $result=11\n"
+            "global persist $saved=5\n[FilterEmpty]\n") + std::string(filter) + "\n[CommandListInit]\nlocal $identity=-1\n" + std::string(body));
+        const auto loaded = gimi::LoadConfig(load);
+        if (!loaded) throw std::runtime_error(loaded.diagnostics.front().message);
+        gimi::CompileRequest request; request.package = true; request.config = loaded.config;
+        request.apmiConstantIdentity = apmi; return gimi::CompilePlan(request);
+    };
+    const auto result = compile("$identity=@FilterEmpty\nif $identity != 0\n$result=21\nelse\n$result=$result+6\nendif\n");
+    if (!result) throw std::runtime_error(result.diagnostics.front().message);
+    Check(result.plan->Variables().size() == 2 && result.plan->Variables()[Variable(*result.plan, "$\\core\\result")].initial == 17,
+          "AP empty-filter identity chooses real startup branch, later declaration does not overwrite, locals stay private");
+    Check(!compile("$identity=@FilterMissing\n"), "Missing Filter does not pretend to be empty");
+    Check(!compile("$identity=@FilterEmpty\n", "match_format=R8_UINT"), "Nonempty Filter cannot borrow empty identity");
+    Check(!compile("if 0\n$result=time\nendif\n"), "Dead startup branches cannot conceal runtime queries");
+    Check(!compile("if 0\n$saved=8\nendif\n"), "Even dead startup branches cannot overwrite persisted settings");
+    Check(!compile("$result=$saved\n"), "Startup cannot bake persisted variable defaults");
+    Check(!compile("local $sticky=$sticky+1\n"), "Startup cannot collapse a persistent lexical slot into a fresh zero");
+    Check(!compile("post $result=1\n"), "Startup cannot flatten PRE and POST");
+    Check(!compile("$identity=@FilterEmpty\n", "", false), "Other game compilers do not acquire AP startup interpretation");
 }
 
 void LockedVariables(const std::filesystem::path& root)
@@ -1193,8 +1236,356 @@ void BackbufferDeclarations(const std::filesystem::path& root)
           "No-view-cache swaps bind the same fresh native backbuffer viewport");
 }
 
+void ApmiCopyContracts(const std::filesystem::path& root)
+{
+    using namespace gimi;
+    const auto input = root / "apmi-buffer-copy";
+    const std::string raw = "[ResourceRaw]\ntype=ByteAddressBuffer\nmisc_flags=buffer_allow_raw_views\nbind_flags=shader_resource\nstride=4\n";
+    const std::string vertex = "[ResourceVertex]\ntype=Buffer\nbind_flags=vertex_buffer\nstride=40\n";
+    const auto compile = [&](const std::string& commands, const std::string& declarations, HostGraphicsApi api = HostGraphicsApi::Dx11) {
+        Write(input / "main.ini", "[CommandListEntry]\n" + commands + "\n" + declarations);
+        const auto loaded = Load(input);
+        Check(bool(loaded), "Load APMI copy test");
+        CompileRequest request;
+        request.config = loaded.config;
+        request.entries = {"commandlistentry"};
+        request.hostApi = api;
+        return CompilePlan(request);
+    };
+    const std::string snapshot = "ResourceRaw=copy cs-t2\ncs-t10=ResourceRaw";
+    const auto ready = compile(snapshot, raw);
+    Check(ready && ready.plan->Resources().front().kind == ResourceKind::RawCopyBuffer && ready.plan->Touches().nativeDispatch,
+          "Raw snapshot requires native Dispatch, not an immutable allocation");
+    Check(!compile(snapshot, raw, HostGraphicsApi::Dx12), "APMI raw copies do not admit native DX12");
+    Check(!compile(snapshot, raw + "array=1\n"), "Reject static allocation disguised as raw destination");
+    Check(!compile("ResourceRaw=copy cs-t1", raw), "Reject an unqualified native slot");
+    Check(!compile("ResourceRaw=copy cs-t2 unless_null", raw), "A missing snapshot must not leave old data available");
+    Check(!compile("ResourceRaw=ref cs-t2", raw), "Raw snapshot is not a live game view reference");
+    Check(!compile(snapshot + "\nps-t10=ResourceRaw", raw), "Reject a raw snapshot at a raster texture slot");
+    Check(bool(compile("if (cs-t0 == 6683050 && cs-t1 == 5582804) || (cs-u0 == 10355629 && cs-t2 == 8830182)\n" +
+                       snapshot + "\nendif", raw)), "APMI PRE dispatch predicates preserve the CS SRV/UAV operands");
+    Check(!compile("ResourceVertex=copy ResourceVertex", vertex), "Reject self-copy into the same history seat");
+    Check(!compile("ResourceVertex=copy ResourceRaw", raw + vertex), "Reject raw to vertex conversion without a typed producer");
+    Check(!compile("ResourceVertex=copy ResourceOutput", vertex + "[ResourceOutput]\ntype=RWBuffer\nformat=R32_FLOAT\narray=11\n"),
+          "Require integral 40-byte records");
+
+    struct CopyQueries
+    {
+        Binding input{10, 11, 8, 0, 0, 0, 256};
+        Binding output{20, 21, 8, 4, 0, 0, 128};
+        static bool Read(void* opaque, Target target, Binding& value) noexcept
+        {
+            if (!(target == Target{TargetKind::ComputeTexture, 2})) return false;
+            value = static_cast<CopyQueries*>(opaque)->input;
+            return true;
+        }
+        static bool Copy(void* opaque, Target target, Binding source, Id, Binding& value) noexcept
+        {
+            const auto& self = *static_cast<CopyQueries*>(opaque);
+            if (!(target == Target{TargetKind::ComputeTexture, 2}) || source != self.input) return false;
+            value = self.output;
+            return true;
+        }
+    } copy;
+    CommandQueries queries;
+    queries.context = &copy;
+    queries.readBinding = CopyQueries::Read;
+    queries.prepareBufferCopy = CopyQueries::Copy;
+    const ProgramInvocation entry{ready.plan->Entries().front(), {}};
+    DrawContext draw;
+    draw.drawIndexed = false;
+    draw.physicalCall = PhysicalDrawCall::Dispatch;
+    CommandState state(ready.plan);
+    Check(state.InitializeResource(0, {}), "Initialize known-null raw destination");
+    auto prepared = state.PrepareDraw(&entry, 1, draw, queries);
+    Check(prepared && prepared.batch.count == 4 && prepared.batch.actions[0].op == ActionOp::CopyBuffer &&
+          prepared.batch.actions[0].previous == copy.input && prepared.batch.actions[2].op == ActionOp::Bind &&
+          prepared.batch.actions[2].binding == copy.output, "Retain copy source and bind the new raw view at the tape position");
+    state.Accept();
+    Binding committed;
+    Check(state.ReadResource(0, committed) && committed == copy.output, "Only accepted raw copy publishes its version");
+    copy.output.object = 30;
+    copy.output.byteSize = 260;
+    Check(!state.PrepareDraw(&entry, 1, draw, queries) && state.ReadResource(0, committed) && committed.object == 20,
+          "Oversized destination rolls back without replacing history");
+    copy.input = {};
+    Check(!state.PrepareDraw(&entry, 1, draw, queries), "Known null native view is not a successful capture");
+
+    Write(input / "attach.hlsl", "[numthreads(64,1,1)] void main(){}\n");
+    const std::string attachment = raw + R"ini(
+[ResourceMap]
+[ResourcePalette]
+type=RWBuffer
+format=R32G32B32A32_FLOAT
+array=4
+bind_flags=shader_resource unordered_access
+[CustomShaderAttach]
+cs=attach.hlsl
+ResourceRaw=copy cs-t2
+cs-t10=ResourceRaw
+cs-t14=ResourceMap
+cs-u2=ResourcePalette
+dispatch=1,1,1
+cs-t10=null
+cs-t14=null
+cs-u2=null
+)ini";
+    const auto filtered = "if cs-u0 == 10355629 && cs-t2 == 8830182\nrun=CustomShaderAttach\nendif\n";
+    const auto admits = [&](std::string rootProgram) {
+        Write(input / "main.ini", attachment + std::move(rootProgram));
+        const auto loaded = Load(input);
+        Check(bool(loaded), "Load APMI callback qualification fixture");
+        CompileRequest request; request.config = loaded.config; request.package = true;
+        const auto compiled = CompilePlan(request);
+        Check(compiled && compiled.plan->Touches().apmiAttach, "Compile structural APMI Attach mode independently of live binding proof");
+        std::vector<bool> roots;
+        Diagnostic failure;
+        return QualifyApmiDispatch(*compiled.plan, roots, failure);
+    };
+    const std::string shaderRoot = "[ShaderOverrideAttach]\nhash=10749e66a6e6de89\n";
+    Check(admits(shaderRoot + filtered), "Qualify exact shader and resource-filtered PRE Attach root");
+    Check(!admits(shaderRoot + "run=CustomShaderAttach\n"), "Do not admit an unfiltered APMI attach root");
+    Check(!admits(shaderRoot + filtered + "post run=CustomShaderAttach\n"), "Do not admit an APMI post-dispatch suffix");
+    Check(!admits(shaderRoot + filtered + "handling=skip\n"), "An APMI attach cannot replace the original dispatch");
+    Check(!admits(std::string("[TextureOverrideApply]\nhash=e045fcaa\n") + filtered), "A texture callback is not a CS hash root");
+
+    const std::string skin = R"ini(
+[ResourceOutput]
+type=RWBuffer
+format=R32_FLOAT
+array=20
+[ResourcePosition]
+type=Buffer
+bind_flags=vertex_buffer
+stride=40
+[ResourcePrevious]
+type=Buffer
+bind_flags=vertex_buffer
+stride=40
+[CustomShaderSkin]
+cs=attach.hlsl
+cs-t8=null
+cs-t9=null
+cs-t10=ResourcePalette
+cs-t11=null
+cs-t12=null
+cs-t13=null
+cs-u1=ResourceOutput
+dispatch=1,1,1
+ResourcePrevious=copy ResourcePosition
+ResourcePosition=copy ResourceOutput
+)ini";
+    const std::string checkEntry = "[ShaderOverrideRaster]\nhash=1122334455667788\nchecktextureoverride=ib\n";
+    const std::string rasterEntry = "[TextureOverrideSkin]\nhash=e045fca1\nrun=CustomShaderSkin\n";
+    const auto skinPlan = [&](const std::string& attachEntry, const std::string& drawEntries) {
+        Write(input / "main.ini", attachment + skin + attachEntry + drawEntries);
+        const auto loaded = Load(input);
+        Check(bool(loaded), "Load APMI Skin ingress fixtures");
+        CompileRequest request; request.config = loaded.config; request.package = true;
+        const auto compiled = CompilePlan(request);
+        Check(compiled && compiled.plan->Touches().apmiSkin, "Compile structural APMI Skin lane independently of live binding proof");
+        return compiled.plan;
+    };
+    std::vector<bool> dispatch, raster;
+    Diagnostic failure;
+    const auto valid = skinPlan(shaderRoot + filtered, checkEntry + rasterEntry);
+    Check(QualifyApmiDispatch(*valid, dispatch, failure) && QualifyApmiRaster(*valid, raster, failure) &&
+        std::count(raster.begin(), raster.end(), true) == 1, "Separate exact PRE raster and Dispatch admission");
+    const auto rasterAdmitted = [&](std::string declarations, const char* tape) {
+        const auto candidate = skinPlan(shaderRoot + filtered, "[Constants]\n" + std::move(declarations) +
+            "[ShaderOverrideRaster]\nhash=1122334455667788\n" + tape + rasterEntry);
+        return QualifyApmiRaster(*candidate, raster, failure) && std::count(raster.begin(), raster.end(), true) == 1;
+    };
+    const std::string passVars = "global $pass=0\nglobal $other=0\n";
+    for (const auto& mode : {"1", "2"})
+    {
+        const auto tape = std::string("if ib == 15412350\npre $pass=") + mode + "\nchecktextureoverride=ib\npre $pass=0\nendif\n";
+        Check(rasterAdmitted(passVars, tape.c_str()), "Admit a bounded PRE pass scope around an exact index check");
+    }
+    for (const auto* tape : {
+        "pre $pass=1\nchecktextureoverride=ib\n",
+        "pre $pass=1\nchecktextureoverride=ib\npost $pass=0\n",
+        "pre $pass=1\nchecktextureoverride=ib\npre $other=0\n",
+        "pre $pass=1\npre checktextureoverride=ib\npre $pass=0\n",
+        "pre $pass=1\nchecktextureoverride=vb0\npre $pass=0\n",
+        "pre $pass=$other+1\nchecktextureoverride=ib\npre $pass=0\n",
+        "if $other\npre $pass=1\nchecktextureoverride=ib\nendif\npre $pass=0\n",
+        "pre $pass=1\nchecktextureoverride=ib\npre $pass=0\nhandling=skip\n"})
+        Check(!rasterAdmitted(passVars, tape), "Refuse an unbalanced or broader shader wrapper");
+    Check(!rasterAdmitted("global persist $pass=0\n", "pre $pass=1\nchecktextureoverride=ib\npre $pass=0\n"),
+        "Pass scope must not overwrite a persisted setting");
+    const auto mixed = skinPlan(shaderRoot + filtered + "run=CustomShaderSkin\n", checkEntry + rasterEntry);
+    Check(!QualifyApmiDispatch(*mixed, dispatch, failure), "Skin in an Attach Dispatch closure is refused at load");
+    const auto post = skinPlan(shaderRoot + filtered, checkEntry + "[TextureOverrideSkin]\nhash=e045fca1\npost run=CustomShaderSkin\n");
+    Check(!QualifyApmiRaster(*post, raster, failure), "Skin must not run after the original raster");
+    const auto stray = skinPlan(shaderRoot + filtered, checkEntry + rasterEntry +
+        "[TextureOverrideStray]\nhash=e045fca2\nResourcePosition=copy ResourceOutput\n");
+    Check(!QualifyApmiRaster(*stray, raster, failure), "Reject a vertex copy outside its Skin producer");
+}
+
+void ApmiConstantIdentities(const std::filesystem::path& root)
+{
+    using namespace gimi;
+    const auto input = root / "apmi-constant-identities";
+    const std::string prefix = R"ini(
+[Constants]
+global $same=0
+global $previous=0
+global $empty=0
+global $aliasempty=0
+global $posts=0
+[ResourceCurrent]
+[ResourceStage]
+[ResourcePrevious]
+[ShaderOverrideRaster]
+hash=1122334455667788
+checktextureoverride=ib
+[TextureOverridePart]
+hash=01020304
+ResourceCurrent=ref vs-cb0
+)ini";
+    const std::string conditions = R"ini(
+$same=@vs-cb0 != 0 && (@vs-cb0 == @ps-cb2)
+$previous=@ResourcePrevious != 0 && @ResourceCurrent == @ResourcePrevious
+$empty=0 == @vs-cb1
+$aliasempty=0 == @ResourceCurrent
+)ini";
+    const std::string present = R"ini(
+[Present]
+post ResourceStage=ref ResourceCurrent
+post ResourcePrevious=ref ResourceStage
+post ResourceCurrent=null
+post ResourceStage=null
+post $posts=$posts+1
+)ini";
+    const auto compile = [&](const std::string& text, bool apmi = true, HostGraphicsApi api = HostGraphicsApi::Dx11) {
+        Write(input / "main.ini", text);
+        const auto loaded = Load(input);
+        Check(bool(loaded), "Load the APMI constant identity fixture");
+        CompileRequest request; request.config = loaded.config; request.package = true;
+        request.apmiConstantIdentity = apmi; request.hostApi = api;
+        return CompilePlan(request);
+    };
+    const auto result = compile(prefix + conditions + present);
+    if (!result) throw std::runtime_error(result.diagnostics.front().message);
+    const auto& plan = *result.plan;
+    const auto current = Resource(plan, "resourcecurrent"), previous = Resource(plan, "resourceprevious");
+    const auto raster = Program(plan, "shaderoverrideraster"), part = Program(plan, "textureoverridepart");
+    const auto presentId = Program(plan, "present");
+    Check(plan.Touches().apmiConstantIdentity && plan.Resources()[current].constantIdentity && plan.Resources()[previous].constantIdentity &&
+        plan.Resources()[Resource(plan, "resourcestage")].constantIdentity, "Infer identity-only aliases across ordinary ref chains");
+    std::vector<bool> rasterChecks;
+    Diagnostic diagnostic;
+    Check(QualifyApmiRaster(plan, rasterChecks, diagnostic) && rasterChecks[raster], "Qualify the exact raster entry for identity-only plans");
+    PresentValueRequirements values{};
+    bool nativeGpu = true;
+    Check(ValidatePresentVariables(plan, presentId, diagnostic, values, &nativeGpu) && !nativeGpu,
+        "Rollover is CPU-only POST and does not reserve a GPU packet");
+    CommandState state(result.plan);
+    Binding binding;
+    Check(!state.ReadResource(current, binding) && !state.InitializeResource(current, {1}), "Identity aliases never expose or receive GPU bindings");
+    struct Inputs
+    {
+        Id part;
+        std::uint64_t vertex = 0x1'00000000'000000ull, pixel = vertex + 1;
+        unsigned reads = 0;
+        bool known = true;
+    } inputs{part};
+    CommandQueries queries;
+    queries.context = &inputs;
+    queries.readBinding = +[](void*, Target target, Binding& output) noexcept {
+        if (target != Target{TargetKind::IndexBuffer, 0}) return false;
+        output = {123}; return true;
+    };
+    queries.readConstantIdentity = +[](void* raw, Target target, std::uint64_t& output) noexcept {
+        auto& input = *static_cast<Inputs*>(raw);
+        ++input.reads;
+        if (target == Target{TargetKind::VertexConstant, 0}) { output = input.vertex; return true; }
+        if (target == Target{TargetKind::VertexConstant, 1}) { output = 0; return true; }
+        if (target == Target{TargetKind::PixelConstant, 2} && input.known) { output = input.pixel; return true; }
+        return false;
+    };
+    queries.textureMatches = +[](void* raw, const Plan&, const MatchQuery& query, Id* ids, std::uint32_t capacity,
+                                 std::uint32_t& count) noexcept {
+        if (!capacity || query.target != Target{TargetKind::IndexBuffer, 0} || query.binding.object != 123) return false;
+        ids[0] = static_cast<Inputs*>(raw)->part; count = 1; return true;
+    };
+    std::vector<std::uint8_t> admission(plan.Programs().size(), SelectDependency);
+    admission[raster] = SelectPackageRasterCheck; admission[part] = SelectPackageCheck;
+    const ProgramInvocation rasterEntry{raster, {TargetKind::VertexShader, 0}}, presentEntry{presentId, {}};
+    DrawContext draw; draw.indexCount = 3; draw.physicalCall = PhysicalDrawCall::DrawIndexed;
+    const auto prepare = [&] { return state.PrepareDraw(&rasterEntry, 1, draw, queries, InvalidId, nullptr, 0, nullptr, admission.data(), true); };
+    const auto accept = [&] {
+        const auto prepared = prepare();
+        Check(prepared && prepared.batch.count == 1 && prepared.batch.actions[0].op == ActionOp::OriginalDrawBoundary,
+            "Identity checks and alias captures do not emit GPU actions");
+        Check(!state.PendingResource(current, binding), "Identity alias cannot escape a pending tape");
+        state.Accept();
+    };
+    const NativePresentValues frame;
+    const auto begin = [&] { Check(bool(state.BeginVariablePresent(&presentEntry, 1, frame, true)), "Preflight invariant identity POST"); };
+    accept();
+    Check(inputs.reads == 3 && Value(state, "$same") == 0 && Value(state, "$previous") == 0 && Value(state, "$empty") == 1,
+        "Opaque IDs that differ beyond float precision remain distinct; true null is known");
+    begin();
+    Check(state.CompleteVariablePresent(false, frame) && Value(state, "$posts") == 0, "Cancelled Present does not publish POST");
+    begin();
+    Check(state.InvalidateConstantIdentities() && state.CompleteVariablePresent(true, frame) && Value(state, "$posts") == 1,
+        "A failed actual return clears identities without losing unrelated per-frame POST resets");
+    inputs.pixel = inputs.vertex;
+    accept();
+    Check(Value(state, "$same") == 1 && Value(state, "$previous") == 0, "Same VS/PS object matches; failed Present did not roll forward");
+    begin();
+    Check(state.CompleteVariablePresent(true, frame), "Publish the current identity only after matched Present returns");
+    inputs.known = false;
+    ++inputs.vertex;
+    Check(!prepare() && Value(state, "$same") == 1, "Unknown live PS binding rolls the whole command tape back");
+    begin();
+    Check(state.CompleteVariablePresent(true, frame), "An aborted capture does not corrupt the next Present rollover");
+    inputs.known = true;
+    inputs.vertex = inputs.pixel = 0;
+    accept();
+    Check(Value(state, "$previous") == 0 && Value(state, "$aliasempty") == 1, "Current aliases clear on rollover; actual null captures stay null");
+    inputs.vertex = inputs.pixel = 0x1'00000000'000000ull;
+    accept();
+    begin();
+    Check(state.CompleteVariablePresent(true, frame), "Roll a known original buffer through the two aliases");
+    accept();
+    Check(Value(state, "$previous") == 1, "Previous provenance matches the next draw without GPU content or pointer conversion");
+
+    Check(!compile(prefix + conditions + present, false) && !compile(prefix + conditions + present, true, HostGraphicsApi::Dx12),
+        "Identity commands cannot leak to another game's compiler or native DX12");
+    for (const auto* command : {"$same=@vs-cb0\n", "$same=@vs-cb0+1\n", "$same=@vs-cb0==1\n", "$same=@vs-cb0==@ib\n",
+        "ResourceCurrent=copy vs-cb0\n", "ps-cb2=ref ResourceCurrent\n", "vb0=ref ResourcePrevious\n", "$same=ResourcePrevious==0\n",
+        "post ResourceCurrent=null\n"})
+        Check(!compile(prefix + conditions + command + present), "Refuse untyped identity arithmetic, GPU access and raster POST alias writes");
+    Check(!compile(prefix + conditions + "[Present]\npost ResourcePrevious=ref vs-cb0\n"), "Never query a raster constant at native Present");
+    const auto wrongRoot = compile(prefix + conditions + present + "[ShaderOverrideBad]\nhash=4444555566667777\n$empty=@vs-cb0==0\n");
+    Check(wrongRoot && !QualifyApmiRaster(*wrongRoot.plan, rasterChecks, diagnostic), "Identity effects need an authenticated resource Check, not a shader root");
+}
+
 void Diagnostics(const std::filesystem::path& root)
 {
+    const auto palette = root / "apmi-palette";
+    const std::string prefix = "[CommandListEntry]\nvs-t0=ResourcePalette\n[ResourcePalette]\n";
+    for (const auto* declaration : {
+        "type=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=2476\nbind_flags=shader_resource\n",
+        "type=RWBuffer\nformat=R32_UINT\narray=2476\nbind_flags=shader_resource unordered_access\n",
+        "type=RWBuffer\nformat=R32_FLOAT\narray=2097153\n",
+        "type=RWBuffer\nformat=R32_FLOAT\narray=0\n",
+        "type=RWBuffer\nformat=R32_FLOAT\narray=8280\nbind_flags=vertex_buffer\n",
+        "type=StructuredBuffer\nstride=4\narray=8280\n",
+        "type=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=4097\nbind_flags=shader_resource unordered_access\n",
+        "type=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=2476\nbind_flags=shader_resource unordered_access\nstride=16\n"})
+    {
+        Write(palette / "main.ini", prefix + declaration);
+        const auto loaded = Load(palette);
+        Check(bool(loaded), "Load negative APMI declaration");
+        gimi::CompileRequest request;
+        request.config = loaded.config;
+        request.entries = {"commandlistentry"};
+        Check(!gimi::CompilePlan(request), "Reject unsupported typed views, flags, size or stride");
+    }
     const auto cycle = root / "cycle";
     Write(cycle / "main.ini", "[Include]\ninclude = other.ini\n[CommandListEntry]\n");
     Write(cycle / "other.ini", "[Include]\ninclude = main.ini\n");
@@ -1239,9 +1630,12 @@ int main(int argumentCount, char** arguments)
         TextBlendDeclarations(root);
         LogicalDescriptors(root);
         HostAdapter(root);
+        ApmiStaticFilter(root);
         SelectedPackages(root);
         PackageCheckAdmission(root);
         BackbufferDeclarations(root);
+        ApmiCopyContracts(root);
+        ApmiConstantIdentities(root);
         Diagnostics(root);
         std::cout << "GimiLanguage: " << checks << " production compiler/VM checks passed\n";
         return 0;

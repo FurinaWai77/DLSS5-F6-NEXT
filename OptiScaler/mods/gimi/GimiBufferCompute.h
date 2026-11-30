@@ -1,9 +1,151 @@
 #pragma once
 
 #include "GimiDx11Resources.h"
+#include "GimiDxbcLinkage.h"
+#include <bitset>
+#include <span>
 
 namespace gimi
 {
+using ApmiBoneMask = std::bitset<1024>;
+struct ApmiPaletteWrite
+{
+    Id resource = InvalidId;
+    ApmiBoneMask bones;
+};
+
+class Dx11ApmiAttachShader final
+{
+    friend class Dx11ApmiAttach;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_;
+    DXGI_FORMAT mapFormat_ = DXGI_FORMAT_UNKNOWN;
+public:
+    static Dx11ApmiAttachShader Create(ID3D11Device*, ID3DBlob&) noexcept;
+    explicit operator bool() const noexcept { return shader_ != nullptr; }
+    DXGI_FORMAT MapFormat() const noexcept { return mapFormat_; }
+};
+
+class Dx11ApmiSkinShader final
+{
+    friend class Dx11ApmiSkin;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_;
+    UINT blocks_ = 0;
+    bool morph_ = false;
+public:
+    static Dx11ApmiSkinShader Create(ID3D11Device*, ID3DBlob&, UINT blocks, bool morph) noexcept;
+    explicit operator bool() const noexcept { return shader_ != nullptr; }
+};
+
+enum class ApmiMaterialKind : std::uint8_t { Stocking, Body };
+inline constexpr UINT ApmiMaterialRows = 89;
+inline constexpr UINT ApmiMaterialBytes = ApmiMaterialRows * 16;
+
+class Dx11ApmiMaterialShader final
+{
+    friend class Dx11ApmiMaterial;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_;
+    ApmiMaterialKind kind_ = ApmiMaterialKind::Stocking;
+public:
+    static Dx11ApmiMaterialShader Load(ID3D11Device*, const std::filesystem::path&, ApmiMaterialKind);
+    explicit operator bool() const noexcept { return shader_ != nullptr; }
+};
+
+class Dx11ApmiMaterialStorage final
+{
+    friend class Dx11ApmiMaterial;
+    struct Allocation
+    {
+        Microsoft::WRL::ComPtr<ID3D11Buffer> work, constants;
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> output;
+        bool offsets = false;
+    };
+    std::shared_ptr<const Allocation> allocation_;
+public:
+    Dx11ApmiMaterialStorage() = default;
+    Dx11ApmiMaterialStorage(const Dx11ApmiMaterialStorage&) = delete;
+    Dx11ApmiMaterialStorage& operator=(const Dx11ApmiMaterialStorage&) = delete;
+    bool Initialize(ID3D11Device*);
+};
+
+class Dx11ApmiMaterialSnapshot;
+class Dx11ApmiMaterial final
+{
+    friend class Dx11ApmiMaterialSnapshot;
+    struct Constant
+    {
+        Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+        UINT first = 0, count = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
+        bool Covers(UINT bytes, ID3D11Device*) const noexcept;
+    } vertex_, pixel_, body_;
+    std::array<Constant, 2> computeConstants_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> ranges_;
+    std::shared_ptr<const Dx11ApmiMaterialStorage::Allocation> storage_;
+    std::shared_ptr<const Dx11ApmiMaterialSnapshot> snapshot_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> originalOutput_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_, originalShader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> sceneShader_, originalPixel_;
+    UINT pixelSlot_ = 0, inputs_ = 0;
+    enum class State : std::uint8_t { Empty, Prepared, Bound, Restored } state_ = State::Empty;
+public:
+    Dx11ApmiMaterial() = default;
+    Dx11ApmiMaterial(const Dx11ApmiMaterial&) = delete;
+    Dx11ApmiMaterial& operator=(const Dx11ApmiMaterial&) = delete;
+    const char* Prepare(ID3D11DeviceContext*, const Dx11ApmiMaterialShader&, const Dx11ApmiMaterialStorage&,
+        UINT pixelSlot, ID3D11Buffer* body, std::shared_ptr<const Dx11ApmiMaterialSnapshot> snapshot = {},
+        ID3D11PixelShader* scene = nullptr) noexcept;
+    bool SubmitAndBind() noexcept;
+    bool Restore() noexcept;
+};
+
+class Dx11ApmiMaterialSnapshot final
+{
+    friend class Dx11ApmiMaterial;
+public:
+    class Storage final
+    {
+        friend class Dx11ApmiMaterialSnapshot;
+        struct Allocation
+        {
+            Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+            bool offsets = false;
+        };
+        std::shared_ptr<const Allocation> allocation_;
+    public:
+        Storage() = default;
+        Storage(const Storage&) = delete;
+        Storage& operator=(const Storage&) = delete;
+        bool Initialize(ID3D11Device*);
+    };
+private:
+    std::shared_ptr<const Storage::Allocation> storage_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, 2> owners_;
+    Dx11ApmiMaterial::Constant source_;
+    bool submitted_ = false;
+    ID3D11Buffer* Match(ID3D11DeviceContext*) const noexcept;
+public:
+    Dx11ApmiMaterialSnapshot() = default;
+    Dx11ApmiMaterialSnapshot(const Dx11ApmiMaterialSnapshot&) = delete;
+    Dx11ApmiMaterialSnapshot& operator=(const Dx11ApmiMaterialSnapshot&) = delete;
+    const char* Prepare(ID3D11DeviceContext*, const Storage&) noexcept;
+    bool Submit() noexcept;
+    bool Matches(ID3D11DeviceContext* context) const noexcept { return Match(context) != nullptr; }
+    void ResetAfterRetirement() noexcept;
+};
+
+struct Dx11ApmiMaterialProgram
+{
+    Dx11ApmiMaterialShader compute;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> defaults;
+    dxbc::PixelBindings pixelInputs;
+    std::uint64_t originalPixel = 0;
+    UINT slot = 0;
+    bool Load(ID3D11Device*, const ApmiMaterialSpec&);
+    bool Matches(std::uint64_t hash, UINT pixelSlot) const noexcept;
+};
+
 struct BufferComputeShader
 {
     struct DispatchLayout
@@ -14,6 +156,8 @@ struct BufferComputeShader
         bool batched = false;
     } native;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader;
+    Dx11ApmiAttachShader attach;
+    Dx11ApmiSkinShader skin;
     std::array<UINT, 14> constantBytes{};
     UINT structuredStride = 0;
     bool parameters = false;
@@ -21,12 +165,107 @@ struct BufferComputeShader
 };
 struct BufferComputeLibrary
 {
+    struct SkinData
+    {
+        ApmiBoneMask bones;
+        UINT weights = 0, maxSourceId = 0;
+        bool sourceIds = false;
+    };
     std::shared_ptr<const Plan> plan;
+    std::shared_ptr<const ResourceFiles> skinFiles;
     std::vector<BufferComputeShader> shaders;
+    std::vector<Dx11ApmiMaterialProgram> materials;
+    std::vector<SkinData> skinData;
 };
 std::shared_ptr<const BufferComputeLibrary> CreateBufferComputeLibrary(
-    std::shared_ptr<const Plan>, ID3D11Device*, std::vector<Diagnostic>&);
+    std::shared_ptr<const Plan>, ID3D11Device*, std::vector<Diagnostic>&, std::shared_ptr<const ResourceFiles> = {});
 bool NoComputeOutputConflict(ID3D11DeviceContext*, ID3D11Resource*) noexcept;
+
+class Dx11ApmiDrawSource
+{
+public:
+    virtual ~Dx11ApmiDrawSource() = default;
+    virtual std::uint64_t ApmiFrame() const noexcept = 0;
+    virtual std::uint64_t ApmiPresentedFrame() const noexcept = 0;
+    virtual std::uint64_t ApmiResourceGap() const noexcept = 0;
+    virtual bool ApmiPalette(Id, ApmiBoneMask&) const noexcept = 0;
+    virtual std::shared_ptr<const Dx11ApmiCopyTarget> ApmiMorph(Binding) const noexcept = 0;
+    virtual bool ApmiVertex(Id, Dx11RetainedBinding&) const noexcept = 0;
+    virtual bool ResolveApmiVertex(Binding, Dx11RetainedBinding&) const noexcept = 0;
+    virtual bool AcquireApmiVertex(Id, UINT bytes, Dx11RetainedBinding&) noexcept = 0;
+    virtual std::shared_ptr<Dx11ApmiMaterialSnapshot> AcquireApmiMaterialSnapshot(Id, ID3D11DeviceContext*) noexcept { return {}; }
+    virtual std::shared_ptr<const Dx11ApmiMaterialSnapshot> ApmiMaterialSnapshot(Id) const noexcept { return {}; }
+};
+
+class Dx11ApmiSkin final
+{
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_, original_;
+    std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, ApmiSkinInputs> inputs_, originalInputs_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> output_, originalOutput_;
+    std::shared_ptr<const Dx11ApmiCopyTarget> morph_;
+    Dx11ApmiCopySource vertices_;
+    Binding outputBinding_;
+    UINT groups_ = 0;
+    UINT inputCount_ = 0;
+public:
+    const char* Prepare(ID3D11DeviceContext*, const BufferComputeLibrary&, const Dx11StaticResources&,
+        const Dx11ApmiDrawSource&, const Action&, const std::array<Binding, ApmiSkinSlots>&) noexcept;
+    void Submit(ID3D11DeviceContext*) const noexcept;
+    const Dx11ApmiCopySource& Vertices() const noexcept { return vertices_; }
+    Binding Output() const noexcept { return outputBinding_; }
+    bool KeepOwners(class Dx11RasterOwners&) const noexcept;
+};
+
+class Dx11ApmiAttach final
+{
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_, original_;
+    std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, 2> inputs_, originalInputs_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> output_, originalOutput_;
+    UINT groups_ = 0;
+public:
+    bool Prepare(ID3D11DeviceContext*, const Dx11ApmiAttachShader&, ID3D11ShaderResourceView* pose,
+                 ID3D11ShaderResourceView* map, ID3D11UnorderedAccessView*, UINT groups) noexcept;
+    void Submit() noexcept;
+};
+
+class Dx11ApmiDispatch final
+{
+public:
+    using Original = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT);
+    struct Copy
+    {
+        Target slot;
+        Id resource = InvalidId;
+        Binding original, binding, replaced;
+        Dx11ApmiCopySource source;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> originalView;
+        std::shared_ptr<const Dx11ApmiCopyTarget> target;
+    };
+    static constexpr unsigned CopyCapacity = 64;
+    bool AddCopy(ID3D11Device*, Target, Id resource, Binding original, ID3D11ShaderResourceView*,
+                 std::uint64_t object, Binding& destination) noexcept;
+    bool SetCopyTarget(unsigned, std::shared_ptr<const Dx11ApmiCopyTarget>) noexcept;
+    std::span<const Copy> Copies() const noexcept { return {copies_.data(), copyCount_}; }
+    std::span<const ApmiPaletteWrite> PaletteWrites() const noexcept { return {writes_.data(), writeCount_}; }
+    bool HasGpuWork() const noexcept { return !steps_.empty(); }
+    const char* Prepare(ID3D11DeviceContext*, const BatchView&, const BufferComputeLibrary&,
+                        const Dx11StaticResources&, std::array<UINT, 3> callerGroups);
+    void Submit(Original) noexcept;
+private:
+    struct Step
+    {
+        Id copy = InvalidId;
+        Dx11ApmiAttach attach;
+    };
+    std::array<Copy, CopyCapacity> copies_;
+    std::array<ApmiPaletteWrite, CopyCapacity> writes_;
+    std::vector<Step> steps_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    std::array<UINT, 3> callerGroups_{};
+    unsigned copyCount_ = 0, writeCount_ = 0;
+    bool ready_ = false;
+};
 
 // A typed float view of the exact IA byte range. Source ownership belongs to
 // each dispatch, never to an untyped pointer or an assumed immutable VB hash.

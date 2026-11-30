@@ -123,7 +123,7 @@ public:
                                 if (phase || (token.op == ExprOp::Filter && token.target.kind != TargetKind::VertexShader &&
                                     token.target.kind != TargetKind::PixelShader)) value.safe = false;
                             }
-                            else if ((token.op == ExprOp::Parameter && program.kind != ProgramKind::Compute) ||
+                            else if (token.op == ExprOp::ConstantIdentityTest || (token.op == ExprOp::Parameter && program.kind != ProgramKind::Compute) ||
                                 (token.op == ExprOp::NativeValue && token.index != static_cast<Id>(NativeValue::Time))) value.safe = false;
                         }
                     }

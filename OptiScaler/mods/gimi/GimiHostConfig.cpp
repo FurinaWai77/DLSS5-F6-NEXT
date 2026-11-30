@@ -34,6 +34,15 @@ void Adapt(Config& config, HostGraphicsApi api)
         return value;
     };
     const auto root = LowerAscii(PathUtf8(host.rootIni));
+    for (const auto& section : config.sections)
+        if (section.canonicalName == "loader" && LowerAscii(PathUtf8(section.source.file)) == root)
+            for (const auto& entry : section.entries)
+                if (entry.key == "target")
+                {
+                    const auto target = Trim(entry.value);
+                    host.targetGame = runtime::GameFromExecutable(std::wstring(target.begin(), target.end()));
+                }
+    const bool apmi = api == HostGraphicsApi::Dx11 && host.targetGame == runtime::Game::AzurPromilia;
     bool hasModule = false;
     for (auto& section : config.sections)
     {
@@ -61,7 +70,6 @@ void Adapt(Config& config, HostGraphicsApi api)
             {
                 if (entry.key == "target")
                 {
-                    host.targetGame = runtime::GameFromExecutable(std::wstring(value.begin(), value.end()));
                     if (host.targetGame == runtime::Game::Unknown)
                         Fail(DiagnosticCode::Unsupported, entry.source, "Host target is not a supported MI executable");
                     mapping = "MI executable admission; Runtime must match the actual game; no process is launched";
@@ -81,7 +89,9 @@ void Adapt(Config& config, HostGraphicsApi api)
                 Fail(DiagnosticCode::Unsupported, entry.source, "Unmapped native DX12 host setting: " + name + "." + entry.key);
             else if (name == "hunting")
             {
-                if (entry.key == "hunting") fixed("0", "hunting disabled; native import installs no hunting owner");
+                if (entry.key == "hunting" && apmi && value == "1")
+                { kind = HostSettingKind::SourceTool; mapping = "APMI standalone hunting UI and hotkeys are not installed in F6"; }
+                else if (entry.key == "hunting") fixed("0", "hunting disabled; native import installs no hunting owner");
                 else
                 {
                     static constexpr std::string_view controls[] = {
@@ -111,7 +121,7 @@ void Adapt(Config& config, HostGraphicsApi api)
                 else if (entry.key == "allow_check_interface" || entry.key == "allow_create_device" || entry.key == "allow_platform_update")
                 { fixed("1", "original proxy creation policy; F6 uses its existing game device owner"); kind = HostSettingKind::SourceTool; }
                 else if (entry.key == "screen_width" || entry.key == "screen_height")
-                { integer(entry, entry.key == "screen_width" ? 640 : 480, entry.key == "screen_width" ? 15360 : 8640);
+                { if (!apmi || value != "-1") integer(entry, entry.key == "screen_width" ? 640 : 480, entry.key == "screen_width" ? 15360 : 8640);
                   kind = HostSettingKind::SourceTool; mapping = "original host fallback dimensions retained; native HWND/Mouse values remain real and never substituted"; }
                 else if (entry.key == "clear_unknown_settings")
                 { boolean(entry); kind = HostSettingKind::SourceTool; mapping = "original XXMI sidecar maintenance; F6 retains unknown values in its independent append-only state"; }
@@ -157,10 +167,12 @@ void Adapt(Config& config, HostGraphicsApi api)
             {
                 if (entry.key == "log_level")
                 {
-                    if (value != "disabled" && value != "none")
-                        Fail(DiagnosticCode::Unsupported, entry.source, "Native import expects disabled original host log output");
-                    kind = HostSettingKind::SourceTool; mapping = "original host logging disabled; F6 keeps its own diagnostics";
+                    if (value != "disabled" && value != "none" && !(apmi && value == "warning"))
+                        Fail(DiagnosticCode::Unsupported, entry.source, "Unsupported standalone host log level: " + value);
+                    kind = HostSettingKind::SourceTool; mapping = "standalone host log level; F6 keeps its own diagnostics";
                 }
+                else if (entry.key == "unbuffered" && apmi && value == "1")
+                { kind = HostSettingKind::SourceTool; mapping = "standalone host file buffering; F6 does not open its log"; }
                 else if (entry.key == "show_warnings")
                 { boolean(entry); kind = HostSettingKind::SourceTool; mapping = "original warning overlay; F6 reports its own compiler and runtime diagnostics"; }
                 else if (entry.key == "calls" || entry.key == "input" || entry.key == "debug" || entry.key == "unbuffered" ||

@@ -37,6 +37,11 @@ struct DrawContext
     PhysicalDrawCall physicalCall = PhysicalDrawCall::Unknown;
     std::array<std::uint32_t, 3> groups{};
 };
+inline bool ApmiSkinIndexed(const DrawContext& draw) noexcept
+{
+    return draw.drawIndexed && ((!draw.instanced && draw.physicalCall == PhysicalDrawCall::DrawIndexed) ||
+        (draw.instanced && draw.physicalCall == PhysicalDrawCall::DrawIndexedInstanced && draw.instanceCount == 1));
+}
 inline bool SingleInstancedStreamDraw(const DrawContext& draw) noexcept
 {
     return draw.physicalCall == PhysicalDrawCall::DrawInstanced && !draw.drawIndexed && draw.instanced &&
@@ -118,9 +123,11 @@ struct CommandQueries
     // Check only: a bound view without a resource in the override registry
     // has no candidates. This outcome is neither a null binding nor a lease.
     bool (*readCheckBinding)(void*, Target, Binding&, bool& noCandidates) noexcept = nullptr;
+    bool (*prepareBufferCopy)(void*, Target source, Binding, Id destination, Binding&) noexcept = nullptr;
+    bool (*readConstantIdentity)(void*, Target, std::uint64_t&) noexcept = nullptr;
 };
 
-enum class ActionOp : std::uint8_t { Bind, CopyDepth, SetResource, SetParameter, DrawIndexed, Draw, OriginalDrawBoundary, FormatText, RenderText, CopyDescription, ClearTarget, BindOutput, BeginRasterCustom, EndRasterCustom, DrawIndexedInstanced, DebugOverlay, BackbufferViewport, BeginMouse, EndMouse, MouseDraw, UnbindVertexConstant, Compute, ClearBuffer, BackbufferDraw, DispatchFromCaller };
+enum class ActionOp : std::uint8_t { Bind, CopyDepth, SetResource, SetParameter, DrawIndexed, Draw, OriginalDrawBoundary, FormatText, RenderText, CopyDescription, ClearTarget, BindOutput, BeginRasterCustom, EndRasterCustom, DrawIndexedInstanced, DebugOverlay, BackbufferViewport, BeginMouse, EndMouse, MouseDraw, UnbindVertexConstant, Compute, ClearBuffer, BackbufferDraw, DispatchFromCaller, CopyBuffer, ApmiMaterialCapture, ApmiMaterialBegin, ApmiMaterialEnd };
 struct Action
 {
     ActionOp op = ActionOp::Bind;
@@ -145,6 +152,8 @@ struct Action
     std::array<Binding, 4> renderBindings{}; // exact font/text/params/same CS Position leases
     Id compute = InvalidId; // reflected ComputeSpec; binding=UAV, previous=VB snapshot
     Id constantSlot = InvalidId; // UnbindVertexConstant only; not an IniParams scalar
+    Id apmiMaterial = InvalidId;
+    Target copySource;
 };
 
 struct BatchView
@@ -211,7 +220,8 @@ bool ValidatePresentVariables(const Plan&, Id program, Diagnostic& failure, Pres
 // Load-owned callback admission, separate from declaration/required closure.
 // Full lookup results remain intact; an unselected effect rejects the tape.
 inline constexpr std::uint8_t SelectDependency = 1, SelectPassive = 2,
-    SelectExplicit = 4, SelectSkipCompanion = 8, SelectPackageCheck = 16;
+    SelectExplicit = 4, SelectSkipCompanion = 8, SelectPackageCheck = 16, SelectPackageDispatch = 32,
+    SelectPackageRasterCheck = 64;
 
 // One serial owner/context per state; create at Load/device preparation, never
 // in a draw. The plan is immutable and can be shared; mutable variables/aliases
@@ -237,6 +247,7 @@ public:
 
     // Preload stage only: initialize alias/file leases and persisted variables.
     bool InitializeResource(Id resource, Binding binding) noexcept;
+    bool InvalidateConstantIdentities() noexcept;
     bool InitializeVariable(Id variable, float value) noexcept;
     bool ReadVariable(Id variable, float& value) const noexcept;
     bool ReadResource(Id resource, Binding& value) const noexcept;

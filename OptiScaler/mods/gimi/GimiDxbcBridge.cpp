@@ -29,9 +29,7 @@ bool Container(const std::vector<std::uint8_t>& bytes)
         {
             ++code;
             if (length < 8 || (length & 3) || word(offset + 12) != length / 4) return false;
-            // Exact pixel/vertex 5.0 only. The assembler is shared, but the
-            // callers must prove their separate typed reader/signature ABI.
-            if (word(offset + 8) != 0x40 && word(offset + 8) != 0x50 && word(offset + 8) != 0x10050) return false;
+            if (word(offset + 8) != 0x40 && word(offset + 8) != 0x41 && word(offset + 8) != 0x50 && word(offset + 8) != 0x10050) return false;
             const auto end = offset + 8 + length;
             for (std::size_t at = offset + 16; at < end;)
             {
@@ -157,7 +155,7 @@ bool SetPixelInputs(const std::vector<std::uint8_t>& original, const ShaderSigna
 bool Disassemble(const std::vector<std::uint8_t>& bytes, std::string& text, std::string& error)
 {
     text.clear();
-    if (!Container(bytes)) { error = "Unsupported/malformed PS5.0/VS5.0 DXBC container"; return false; }
+    if (!Container(bytes)) { error = "Unsupported or malformed DXBC container"; return false; }
     std::lock_guard<std::mutex> lock(toolMutex);
     try
     {
@@ -202,7 +200,7 @@ static bool Assemble(const std::string& text, const std::vector<std::uint8_t>& o
         if (pixelInputs && !SetPixelInputs(original, *pixelInputs, seeded))
         { error = "Unsupported PS input-signature container for coverage extension"; return false; }
         bytes = gimi_dxbc_vendor::assembler(&assembly, target6 || pixelInputs ? seeded : original, nullptr);
-        if (!Container(bytes)) { error = "Assembler did not return a bounded PS5.0/VS5.0 DXBC"; bytes.clear(); return false; }
+        if (!Container(bytes)) { error = "Assembler did not return a bounded DXBC container"; bytes.clear(); return false; }
         return true;
     }
     catch (const std::exception& exception) { error = exception.what(); bytes.clear(); return false; }
@@ -211,6 +209,44 @@ static bool Assemble(const std::string& text, const std::vector<std::uint8_t>& o
 bool AssemblePreservingSignatures(const std::string& text, const std::vector<std::uint8_t>& original,
                                  std::vector<std::uint8_t>& bytes, std::string& error)
 { return Assemble(text, original, nullptr, nullptr, bytes, error); }
+bool CameraFadeOnlyChange(const std::vector<std::uint8_t>& original, const std::vector<std::uint8_t>& replacement)
+{
+    if (!Container(original) || !Container(replacement)) return false;
+    using Range = std::pair<std::size_t, std::size_t>;
+    const auto word = [](const auto& bytes, std::size_t offset) {
+        std::uint32_t value; std::memcpy(&value, bytes.data() + offset, 4); return value;
+    };
+    const auto code = [&](const auto& bytes) -> Range {
+        for (unsigned index = 0; index < word(bytes, 28); ++index)
+        {
+            const auto offset = word(bytes, 32 + 4 * index);
+            if (!std::memcmp(bytes.data() + offset, "SHDR", 4) || !std::memcmp(bytes.data() + offset, "SHEX", 4))
+                return {offset + 16, offset + 8 + word(bytes, offset + 4)};
+        }
+        return {};
+    };
+    const auto length = [&](const auto& bytes, std::size_t offset) {
+        const auto token = word(bytes, offset);
+        return 4 * ((token & 0x7ff) == 0x35 ? word(bytes, offset + 4) : ((token >> 24) & 0x7f));
+    };
+    auto [before, oldEnd] = code(original);
+    auto [after, newEnd] = code(replacement);
+    if (!before || !after || word(original, before - 8) != word(replacement, after - 8)) return false;
+    while (before < oldEnd && after < newEnd)
+    {
+        const auto bytes = length(original, before);
+        if (bytes != length(replacement, after) || std::memcmp(original.data() + before, replacement.data() + after, bytes)) break;
+        before += bytes; after += bytes;
+    }
+    for (unsigned opcode : {0x0f, 0x1a, 0x38, 0x1a, 0x00, 0x31, 0x0d})
+    {
+        if (before >= oldEnd || (word(original, before) & 0x7ff) != opcode) return false;
+        before += length(original, before);
+    }
+    if (after >= newEnd || (word(replacement, after) & 0x7ff) != 0x36) return false;
+    after += length(replacement, after);
+    return oldEnd - before == newEnd - after && !std::memcmp(original.data() + before, replacement.data() + after, oldEnd - before);
+}
 bool AssemblePixelTarget6(const std::string& text, const std::vector<std::uint8_t>& original,
                          const PixelTarget6Signature& target6, std::vector<std::uint8_t>& bytes, std::string& error)
 { return Assemble(text, original, &target6, nullptr, bytes, error); }

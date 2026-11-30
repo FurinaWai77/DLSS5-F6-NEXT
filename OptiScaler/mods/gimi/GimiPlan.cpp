@@ -4,6 +4,7 @@
 #include "GimiOutlineContract.h"
 #include "GimiDiffuseContract.h"
 #include "GimiVertexContract.h"
+#include "GimiCameraFade.h"
 
 #include <algorithm>
 #include <charconv>
@@ -118,6 +119,8 @@ class Compiler
     std::vector<ConstantInitializer> constantOrder_;
     bool initializingConstants_ = false;
     std::map<std::string, Id> globals_, resources_, programs_;
+    std::map<std::string, Id> apmiSnapshots_, apmiStocking_;
+    std::set<std::string> apmiMaterialHelpers_;
     std::set<std::string> compilingGlobals_, compilingPrograms_;
     std::set<std::string> triggerFiles_, keySections_;
     std::uint32_t commandCount_ = 0, tokenCount_ = 0;
@@ -227,6 +230,35 @@ class Compiler
         if (Starts(name, "resource")) return {TargetKind::Resource, Resource(ResolveSection(name, at.nameSpace, at.source), at.source)};
         Fail(at.source, "Unsupported resource target: " + name);
     }
+    static Target RasterConstantOf(std::string_view name)
+    {
+        Id slot;
+        if ((!Starts(name, "vs-cb") && !Starts(name, "ps-cb")) || !Integer(name.substr(5), slot) || slot >= ConstantBufferSlots) return {};
+        return {name.front() == 'v' ? TargetKind::VertexConstant : TargetKind::PixelConstant, slot};
+    }
+    bool SelectedApmiSource(const SourceLocation& source) const
+    {
+        if (!request_.apmiConstantIdentity || !request_.package || request_.hostApi != HostGraphicsApi::Dx11) return false;
+        const auto* origin = request_.config->RootFor(source.file);
+        return origin && request_.config->IsSelectedPackage(*origin);
+    }
+    bool ApmiHost() const
+    {
+        return request_.package && request_.hostApi == HostGraphicsApi::Dx11 && request_.apmiConstantIdentity &&
+            request_.config->host.targetGame == runtime::Game::AzurPromilia;
+    }
+    bool StaticFilter(const ConfigSection& section) const
+    {
+        return ApmiHost() && Starts(LowerAscii(section.name), "filter") && section.name.size() > 6 && section.entries.empty();
+    }
+    void RequireConstantIdentityAlias(Target target, const SourceLocation& source)
+    {
+        if (target.kind != TargetKind::Resource || plan_->resources_[target.index].kind != ResourceKind::Alias ||
+            !SelectedApmiSource(plan_->resources_[target.index].source))
+            Fail(source, "APMI constant buffer identity requires an empty selected-package alias");
+        plan_->resources_[target.index].constantIdentity = true;
+        plan_->touches_.apmiConstantIdentity = true;
+    }
     Id Expr(std::string_view value, const ConfigEntry& at, const Scope& scope, bool constant = false)
     {
         auto expression = ExpressionParser(value, at.source, request_.limits.expressionStack, [&](std::string_view token) -> ExprToken {
@@ -234,7 +266,26 @@ class Compiler
             if (token == "false") return {ExprOp::Literal, 0};
             if (token == "null") return {ExprOp::Literal, -0.0f};
             if (!token.empty() && token[0] == '$') return {ExprOp::Variable, 0, Var(token, at, scope)};
+            if (ApmiHost() && Starts(token, "@filter"))
+            {
+                const auto& filter = Section(ResolveSection(token.substr(1), at.nameSpace, at.source), at.source);
+                if (!StaticFilter(filter)) Fail(filter.source, "Only an empty APMI Filter has a static zero identity");
+                return {ExprOp::Literal, 0};
+            }
             if (constant) Fail(at.source, "Global initializers may only use constants and declared global variables");
+            if (!token.empty() && token.front() == '@')
+            {
+                if (!SelectedApmiSource(at.source)) Fail(at.source, "Constant buffer identity requires a selected DX11 APMI package");
+                token.remove_prefix(1);
+                auto target = RasterConstantOf(token);
+                if (!IsRasterConstant(target))
+                {
+                    target = TargetOf(token, at);
+                    RequireConstantIdentityAlias(target, at.source);
+                }
+                plan_->touches_.apmiConstantIdentity = true;
+                return {ExprOp::ConstantIdentity, 0.0f, 0, target};
+            }
             Id parameter;
             if (Parameter(token, parameter))
             {
@@ -274,6 +325,10 @@ class Compiler
             }
             if (token == "dxgi_format_bc3_unorm_srgb") return {ExprOp::Literal, 78.0f};
             return {ExprOp::Filter, 0, 0, TargetOf(token, at, true)};
+        }, [&](Target left, Target right, bool equal) -> ExprToken {
+            const auto index = static_cast<Id>(plan_->constantIdentityTests_.size());
+            plan_->constantIdentityTests_.push_back({left, right, equal});
+            return {ExprOp::ConstantIdentityTest, 0.0f, index};
         }).Compile();
         if (expression.code.size() > request_.maxExpressionTokens - tokenCount_)
             Fail(at.source, "Expression token budget exceeded", DiagnosticCode::Limit);
@@ -341,6 +396,8 @@ class Compiler
         ResourceSpec spec{section.source, name};
         std::set<std::string> keys;
         std::string type;
+        const ConfigEntry* bindFlags = nullptr;
+        const ConfigEntry* miscFlags = nullptr;
         const ConfigEntry* filename = nullptr;
         const std::filesystem::path* origin = nullptr;
         for (const auto& e : section.entries)
@@ -365,16 +422,43 @@ class Compiler
             }
             else if (e.key == "type") type = LowerAscii(e.value);
             else if (e.key == "format") spec.format = LowerAscii(e.value);
+            else if (e.key == "bind_flags") bindFlags = &e;
+            else if (e.key == "misc_flags") miscFlags = &e;
             else if (e.key == "data") spec.data = e.value;
             else if (e.key == "array")
-            { if (!Integer(e.value, spec.array) || !spec.array || spec.array > 4096) Fail(e.source, "Resource array exceeds native slice"); }
+            { if (!Integer(e.value, spec.array) || !spec.array) Fail(e.source, "Invalid Resource array length"); }
             else if (e.key == "stride")
             {
                 if (!Integer(e.value, spec.stride) || !spec.stride) Fail(e.source, "Invalid Resource stride");
             }
             else Fail(e.source, "Unsupported Resource property: " + e.key);
         }
-        if (type == "structuredbuffer")
+        const bool scalarOutput = type == "rwbuffer" && spec.format == "r32_float";
+        const auto arrayLimit = scalarOutput ? ApmiCopyByteLimit / 4u : 4096u;
+        if (spec.array > arrayLimit) Fail(section.source, "Resource array exceeds native slice", DiagnosticCode::Limit);
+        const auto flags = bindFlags ? LowerAscii(Trim(bindFlags->value)) : std::string{};
+        if (type == "byteaddressbuffer" || (type == "buffer" && flags == "vertex_buffer"))
+        {
+            const bool raw = type == "byteaddressbuffer";
+            if (request_.hostApi != HostGraphicsApi::Dx11 || filename || keys.contains("format") || keys.contains("array") || keys.contains("data") ||
+                (raw ? (spec.stride != 4 || flags != "shader_resource" || !miscFlags || LowerAscii(Trim(miscFlags->value)) != "buffer_allow_raw_views") :
+                       (spec.stride != ApmiVertexStride || miscFlags)))
+                Fail(miscFlags ? miscFlags->source : section.source, "Invalid DX11 raw/vertex copy destination declaration");
+            spec.kind = raw ? ResourceKind::RawCopyBuffer : ResourceKind::VertexCopyBuffer;
+        }
+        else if (miscFlags) Fail(miscFlags->source, "Explicit misc_flags require a raw copy destination");
+        else if (type == "rwbuffer")
+        {
+            const bool palette = spec.format == "r32g32b32a32_float" &&
+                (flags == "shader_resource unordered_access" || flags == "unordered_access shader_resource");
+            if (request_.hostApi != HostGraphicsApi::Dx11 || !(palette || (scalarOutput && !bindFlags)) || !spec.array ||
+                keys.contains("stride") || keys.contains("data") || filename)
+                Fail(section.source, "Unsupported DX11 RWBuffer format, size or binding declaration");
+            spec.kind = ResourceKind::WritableTypedBuffer;
+            spec.stride = scalarOutput ? 4 : 16;
+        }
+        else if (bindFlags) Fail(bindFlags->source, "Explicit bind_flags require a supported buffer declaration");
+        else if (type == "structuredbuffer")
         {
             if (!spec.format.empty() || (!spec.array && (spec.filename.empty() || !spec.stride || spec.stride % 4 || spec.stride > 2048)))
                 Fail(section.source, "StructuredBuffer requires an array or a file with an aligned structure stride and no typed format");
@@ -427,9 +511,52 @@ class Compiler
         return id;
     }
 
-    // A startup-only interpreter over declarations, not a GPU command tape.
-    // Restrict the entire called closure to unqualified run/ref/null, so PRE
-    // and POST scheduling cannot hide a dynamic or unsupported command.
+    void InitializeScalars(const ConfigSection& section)
+    {
+        const auto variableCount = plan_->variables_.size();
+        const auto expressionCount = plan_->expressions_.size();
+        for (const auto& entry : section.entries)
+        {
+            if (++initializationCommands_ > request_.limits.instructions)
+                Fail(entry.source, "Static scalar initialization instruction budget exceeded", DiagnosticCode::Limit);
+            const auto raw = LowerAscii(entry.raw);
+            if (Starts(entry.key, "local ") && !entry.hasEquals)
+                Fail(entry.source, "Static locals require an explicit initializer");
+            if (!(Starts(entry.key, "local ") || Variable(entry.key) || Starts(raw, "if ") || Starts(raw, "elif ") ||
+                Starts(raw, "else if ") || raw == "else" || raw == "endif"))
+                Fail(entry.source, "Static scalar initialization cannot execute phased, resource or device commands");
+        }
+        std::array<std::vector<Command>, 2> phases;
+        Commands(section, ProgramKind::CommandList, phases);
+        if (!phases[1].empty()) Fail(section.source, "Static scalar initialization cannot execute POST");
+        for (auto index = expressionCount; index < plan_->expressions_.size(); ++index)
+            for (const auto& token : plan_->expressions_[index].code)
+                if ((ExpressionOperand(token.op) && token.op != ExprOp::Literal && token.op != ExprOp::Variable) ||
+                    (token.op == ExprOp::Variable && plan_->variables_[token.index].persistent))
+                    Fail(plan_->expressions_[index].source, "Static scalar initialization requires non-persisted variables or constants");
+        for (const auto& command : phases[0])
+            if (command.op == CommandOp::Assign)
+            {
+                const auto& variable = plan_->variables_[command.index];
+                if (variable.persistent) Fail(command.source, "Static scalar initialization cannot overwrite persisted state");
+                const auto& code = plan_->expressions_[command.expressions[0]].code;
+                if (variable.local && variable.source.file == command.source.file && variable.source.line == command.source.line &&
+                    std::any_of(code.begin(), code.end(), [&](const auto& token) { return token.op == ExprOp::Variable && token.index == command.index; }))
+                    Fail(command.source, "Static local initialization cannot depend on a previous invocation");
+            }
+        for (std::size_t next = 0; next < phases[0].size();)
+        {
+            const auto& command = phases[0][next++];
+            if (command.op == CommandOp::Assign)
+                plan_->variables_[command.index].initial = Constant(plan_->expressions_[command.expressions[0]], command.source);
+            else if (command.op == CommandOp::Jump || (command.op == CommandOp::BranchFalse &&
+                !Constant(plan_->expressions_[command.expressions[0]], command.source))) next = command.index;
+            else if (command.op != CommandOp::BranchFalse) Fail(command.source, "Unsupported static scalar instruction");
+        }
+        plan_->variables_.resize(variableCount);
+        plan_->expressions_.resize(expressionCount);
+    }
+
     void InitializeResources(const ConfigEntry& entry)
     {
         if (++commandCount_ > request_.maxCommands || ++initializationCommands_ > request_.limits.instructions)
@@ -449,7 +576,10 @@ class Compiler
             triggerFiles_.insert(LowerAscii(PathUtf8(section.source.file)));
             for (const auto& declaration : section.declarations)
                 triggerFiles_.insert(LowerAscii(PathUtf8(declaration.file)));
-            for (const auto& command : section.entries)
+            if (ApmiHost() && std::any_of(section.entries.begin(), section.entries.end(), [](const ConfigEntry& command) {
+                return Starts(command.key, "local ") || Variable(command.key) || Starts(command.key, "if ");
+            })) InitializeScalars(section);
+            else for (const auto& command : section.entries)
             {
                 triggerFiles_.insert(LowerAscii(PathUtf8(command.source.file)));
                 InitializeResources(command);
@@ -484,9 +614,11 @@ class Compiler
                 const auto previous = initialResourceOrigins_.find(source.index);
                 if (previous != initialResourceOrigins_.end()) origin = previous->second;
             }
+            else if (IsBufferCopyDestination(resource.kind))
+                Fail(entry.source, "Static initialization cannot reference a buffer copy destination");
             else if (!resource.absentFile)
             {
-                if (resource.kind == ResourceKind::PositionsBuffer)
+                if (resource.kind == ResourceKind::PositionsBuffer || resource.kind == ResourceKind::WritableTypedBuffer)
                     Fail(entry.source, "Static initialization cannot reference a writable GPU output");
                 origin = source.index;
             }
@@ -798,7 +930,11 @@ class Compiler
             if (Starts(text, coverageDeclaration) && Integer(std::string_view(text).substr(coverageDeclaration.size()), slot) &&
                 slot < 128 && slot != IniParameterRegister) group.coverageTexture = slot;
         }
-        if (group.RequiresBytecode() && group.coverageTexture == InvalidId && (group.models.size() != 1 ||
+        group.cameraFade = SelectedApmiSource(section.source) && section.entries.size() == 1 &&
+            std::all_of(group.sections.begin(), group.sections.end(), [&](const auto& member) {
+                return member.source.file == section.source.file;
+            }) && cameraFade::ExactPattern(group);
+        if (group.RequiresBytecode() && !group.cameraFade && group.coverageTexture == InvalidId && (group.models.size() != 1 ||
             (group.models.front() != ShaderModel::PS50 && group.models.front() != ShaderModel::VS50)))
             Fail(section.source, "Bytecode consumers require exact ps_5_0 or typed vs_5_0; other models retain model-only support");
         const bool exactOutline = outline::ExactTemplate(group);
@@ -817,7 +953,7 @@ class Compiler
                 }
         if ((!group.temps.empty() || !group.declarations.empty()) && group.patterns.empty())
             Fail(section.source, "Temporary/declaration insertion requires an actual Pattern in this bounded consumer slice");
-        if (!group.declarations.empty() || std::any_of(group.patterns.begin(), group.patterns.end(), [](const auto& p) { return p.replace; }))
+        if (!group.cameraFade && (!group.declarations.empty() || std::any_of(group.patterns.begin(), group.patterns.end(), [](const auto& p) { return p.replace; })))
             plan_->touches_.iniParameters = true;
         plan_->shaderRegex_.push_back(std::move(group));
     }
@@ -923,6 +1059,19 @@ class Compiler
             if ((kind == ProgramKind::TextureOverride || kind == ProgramKind::ShaderOverride) && Starts(key, "match_"))
                 Fail(e.source, "Unsupported override predicate: " + key);
             Command command; command.source = e.source;
+            if (SelectedApmiSource(e.source) && Starts(key, "resource") && value == "copy vs-cb2")
+            {
+                const auto index = static_cast<std::size_t>(&e - section.entries.data());
+                if (phase != 0 || index + 2 >= section.entries.size()) Fail(e.source, "APMI material capture needs paired PRE owner references");
+                const auto& view = section.entries[index + 1];
+                const auto& object = section.entries[index + 2];
+                MaterialEquals(view, view.key, "ref vs-cb0");
+                MaterialEquals(object, object.key, "ref vs-cb1");
+                command.op = CommandOp::ApmiMaterialCapture;
+                command.index = MaterialSnapshot(e, key, view.key, object.key);
+                Emit(lists, command, 0);
+                continue;
+            }
             if (Starts(key, "local "))
             {
                 const auto name = Trim(std::string_view(key).substr(6));
@@ -996,6 +1145,8 @@ class Compiler
                 if (!custom && !unbind && !Starts(value, "commandlist")) Fail(e.source, "Unsupported explicit run target: " + value);
                 command.op = CommandOp::Run; command.together = explicitPhase;
                 command.index = ProgramOf(unbind ? value : ResolveSection(value, e.nameSpace, e.source), e.source);
+                if (plan_->programs_[command.index].kind == ProgramKind::ApmiMaterialHelper)
+                    Fail(e.source, "APMI material compute helper requires its complete save, draw and restore scope");
                 // Fixed ParseRunShader defaults to PRE; unlike CommandList it
                 // executes its own PRE+POST once, not again at native POST.
                 if (!explicitPhase && !custom) phase = -1;
@@ -1088,17 +1239,54 @@ class Compiler
                 {
                     command.unlessNull = true; source = Trim(std::string_view(source).substr(0, source.size() - suffix.size()));
                 }
+                if (const auto constant = RasterConstantOf(source); IsRasterConstant(constant))
+                {
+                    if (!e.hasEquals || !reference || command.unlessNull || !SelectedApmiSource(e.source))
+                        Fail(e.source, "Raster constant buffers support only explicit APMI identity references; content copy/binding is unsupported");
+                    RequireConstantIdentityAlias(command.destination, e.source);
+                    command.op = CommandOp::ReferenceConstantIdentity;
+                    command.sourceTarget = constant;
+                    Emit(lists, std::move(command), phase);
+                    continue;
+                }
                 command.sourceTarget = TargetOf(source, e);
-                // Explicit content copy remains depth-only. copy_desc creates
-                // private storage without authorizing its uninitialized contents.
+                const auto* copyDestination = command.destination.kind == TargetKind::Resource ?
+                    &plan_->resources_[command.destination.index] : nullptr;
                 if (copy)
                 {
-                    if (command.sourceTarget.kind != TargetKind::DepthTarget ||
-                        command.destination.kind != TargetKind::Resource ||
-                        plan_->resources_[command.destination.index].kind != ResourceKind::Alias)
-                        Fail(e.source, "Only explicit copy oD to an alias is supported");
-                    command.op = CommandOp::CopyDepth;
-                    plan_->touches_.depthCopy = true;
+                    if (copyDestination && IsBufferCopyDestination(copyDestination->kind))
+                    {
+                        const auto operand = command.sourceTarget;
+                        const auto* resource = operand.kind == TargetKind::Resource ? &plan_->resources_[operand.index] : nullptr;
+                        const bool rawDestination = copyDestination->kind == ResourceKind::RawCopyBuffer;
+                        const bool typedVertexData = resource && resource->kind == ResourceKind::WritableTypedBuffer && resource->format == "r32_float" &&
+                            (std::uint64_t(resource->stride) * resource->array) % ApmiVertexStride == 0;
+                        if (command.unlessNull || (rawDestination ? (operand.kind != TargetKind::ComputeTexture || (operand.index != 0 && operand.index != 2)) :
+                            (!resource || resource == copyDestination || !(typedVertexData || resource->kind == ResourceKind::VertexCopyBuffer))))
+                            Fail(e.source, "Copy requires cs-t0/cs-t2 to raw storage, or integral 40-byte vertex records to private vertex storage");
+                        command.op = CommandOp::CopyBuffer;
+                    }
+                    else
+                    {
+                        if (command.sourceTarget.kind != TargetKind::DepthTarget || !copyDestination || copyDestination->kind != ResourceKind::Alias)
+                            Fail(e.source, "Only explicit copy oD to an alias is supported for textures");
+                        command.op = CommandOp::CopyDepth;
+                        plan_->touches_.depthCopy = true;
+                    }
+                }
+                else
+                {
+                    if (copyDestination && IsBufferCopyDestination(copyDestination->kind))
+                        Fail(e.source, "Buffer copy destinations can only be written by explicit copy");
+                    if (command.sourceTarget.kind == TargetKind::Resource)
+                    {
+                        const auto sourceKind = plan_->resources_[command.sourceTarget.index].kind;
+                        if ((sourceKind == ResourceKind::RawCopyBuffer &&
+                             (command.destination.kind != TargetKind::ComputeTexture || (command.destination.index != 10 && command.destination.index != 11))) ||
+                            (sourceKind == ResourceKind::VertexCopyBuffer &&
+                             (command.destination.kind != TargetKind::VertexBuffer || (command.destination.index != 0 && command.destination.index != 3))))
+                            Fail(e.source, "Copy-backed buffers require an exact compute SRV or IA consumer");
+                    }
                 }
                 if (description)
                 {
@@ -1165,6 +1353,214 @@ class Compiler
         return path;
     }
 
+    std::string MaterialValue(const ConfigEntry& entry, std::string_view key)
+    {
+        if (!entry.hasEquals || entry.key != key || !SelectedApmiSource(entry.source))
+            Fail(entry.source, "Unexpected command in the APMI material sequence: " + entry.raw);
+        return LowerAscii(Trim(entry.value));
+    }
+
+    void MaterialEquals(const ConfigEntry& entry, std::string_view key, std::string_view value)
+    {
+        if (MaterialValue(entry, key) != value) Fail(entry.source, "Unexpected operand in the APMI material sequence: " + entry.raw);
+    }
+
+    void MaterialFlow(const ConfigEntry& entry, std::string_view line)
+    {
+        if (!SelectedApmiSource(entry.source) || LowerAscii(Trim(entry.raw)) != line)
+            Fail(entry.source, "Unexpected branch in the APMI material sequence: " + entry.raw);
+    }
+
+    const ConfigSection& MaterialSection(const ConfigEntry& at, std::string_view name, bool resource = false)
+    {
+        if (name.empty() || (resource ? !Starts(name, "resource") : !Starts(name, "commandlist") && !Starts(name, "customshader")))
+            Fail(at.source, "APMI material requires a private declared section");
+        const auto& section = Section(ResolveSection(name, at.nameSpace, at.source), at.source);
+        if (!SelectedApmiSource(section.source) || section.source.file != at.source.file || section.declarations.size() != 1)
+            Fail(section.source, "APMI material sections must belong to the same selected INI");
+        return section;
+    }
+
+    std::string MaterialRef(const ConfigEntry& entry, std::string_view key)
+    {
+        const auto value = MaterialValue(entry, key);
+        if (!Starts(value, "ref resource")) Fail(entry.source, "APMI material requires an explicit ref to a declared resource");
+        return value.substr(4);
+    }
+
+    std::string MaterialSaved(const ConfigEntry& entry, std::string_view slot)
+    {
+        MaterialEquals(entry, entry.key, "ref " + std::string(slot));
+        const auto& section = MaterialSection(entry, entry.key, true);
+        if (!section.entries.empty()) Fail(section.source, "APMI material save requires an empty resource alias");
+        return entry.key;
+    }
+
+    Id MaterialSnapshot(const ConfigEntry& at, std::string_view name, std::string_view view, std::string_view object)
+    {
+        const auto& body = MaterialSection(at, name, true);
+        const auto& viewOwner = MaterialSection(at, view, true);
+        const auto& objectOwner = MaterialSection(at, object, true);
+        if (body.entries.size() != 2 || !viewOwner.entries.empty() || !objectOwner.entries.empty() || &viewOwner == &objectOwner)
+            Fail(body.source, "APMI body snapshot needs private constant storage and distinct owner aliases");
+        MaterialEquals(body.entries[0], "type", "buffer");
+        MaterialEquals(body.entries[1], "bind_flags", "constant_buffer");
+        const auto [found, inserted] = apmiSnapshots_.emplace(body.canonicalName, static_cast<Id>(plan_->apmiMaterialSnapshots_.size()));
+        if (inserted) plan_->apmiMaterialSnapshots_.push_back({body.source, viewOwner.canonicalName, objectOwner.canonicalName});
+        const auto& spec = plan_->apmiMaterialSnapshots_[found->second];
+        if (spec.viewOwner != viewOwner.canonicalName || spec.objectOwner != objectOwner.canonicalName)
+            Fail(at.source, "APMI body snapshot writer and reader disagree about their owners");
+        plan_->touches_.apmiMaterial = true;
+        return found->second;
+    }
+
+    struct MaterialComputeShape { std::filesystem::path stage; std::string input, output; };
+    MaterialComputeShape MaterialCompute(const ConfigSection& section)
+    {
+        const auto& entries = section.entries;
+        const bool stocking = entries.size() == 9;
+        if (entries.size() != 6 && !stocking) Fail(section.source, "Unsupported APMI material compute sequence");
+        MaterialValue(entries[0], "cs");
+        MaterialComputeShape result{StagePath(entries[0])};
+        const auto uav = MaterialSaved(entries[stocking ? 2 : 1], "cs-u0");
+        if (stocking)
+        {
+            const auto cb = MaterialSaved(entries[1], "cs-cb0");
+            result.input = MaterialRef(entries[3], "cs-cb0");
+            MaterialEquals(entries[7], "cs-cb0", "ref " + cb);
+        }
+        const auto& assign = entries[stocking ? 4 : 2];
+        const auto work = MaterialValue(assign, "cs-u0");
+        const auto& storage = MaterialSection(assign, work, true);
+        if (storage.entries.size() != 4) Fail(storage.source, "APMI material work requires 89 uint4 UAV rows");
+        MaterialEquals(storage.entries[0], "type", "rwbuffer");
+        MaterialEquals(storage.entries[1], "format", "r32g32b32a32_uint");
+        MaterialEquals(storage.entries[2], "array", "89");
+        MaterialEquals(storage.entries[3], "bind_flags", "unordered_access");
+        MaterialEquals(entries[stocking ? 5 : 3], "dispatch", "2, 1, 1");
+        MaterialEquals(entries[stocking ? 6 : 4], "cs-u0", "ref " + uav);
+        MaterialEquals(entries.back(), entries.back().key, "copy " + work);
+        result.output = entries.back().key;
+        const auto& destination = MaterialSection(entries.back(), result.output, true);
+        if (destination.entries.size() != 2) Fail(destination.source, "APMI material output requires pure constant storage");
+        MaterialEquals(destination.entries[0], "type", "buffer");
+        MaterialEquals(destination.entries[1], "bind_flags", "constant_buffer");
+        return result;
+    }
+
+    void ApmiBodyMaterial(const ConfigSection& section, std::array<std::vector<Command>, 2>& lists)
+    {
+        const auto& e = section.entries;
+        if (e.size() != 13) Fail(section.source, "Unsupported APMI scene material sequence");
+        MaterialValue(e[0], "ps");
+        const auto saved0 = MaterialSaved(e[1], "cs-cb0"), saved1 = MaterialSaved(e[2], "cs-cb1");
+        MaterialEquals(e[3], "cs-cb0", "ref vs-cb2");
+        const auto body = MaterialRef(e[5], "cs-cb1");
+        const auto guard = LowerAscii(Trim(e[4].raw));
+        const auto prefix = "if @" + body + " != 0 && @";
+        constexpr std::string_view objectCheck = " == @vs-cb1 && @", viewCheck = " == @vs-cb0";
+        const auto split = guard.find(objectCheck, prefix.size());
+        if (!guard.starts_with(prefix) || !guard.ends_with(viewCheck) || split == guard.npos ||
+            split + objectCheck.size() >= guard.size() - viewCheck.size())
+            Fail(e[4].source, "APMI scene material requires both snapshot owner comparisons");
+        const auto object = std::string_view(guard).substr(prefix.size(), split - prefix.size());
+        const auto view = std::string_view(guard).substr(split + objectCheck.size(), guard.size() - viewCheck.size() - split - objectCheck.size());
+        const auto snapshot = MaterialSnapshot(e[5], body, view, object);
+        MaterialFlow(e[6], "else");
+        const auto& defaults = MaterialSection(e[7], MaterialRef(e[7], "cs-cb1"), true);
+        if (defaults.entries.size() != 4) Fail(defaults.source, "APMI scene material requires a typed constant default file");
+        MaterialEquals(defaults.entries[0], "type", "buffer");
+        MaterialEquals(defaults.entries[1], "bind_flags", "constant_buffer");
+        MaterialEquals(defaults.entries[2], "format", "r32g32b32a32_uint");
+        MaterialValue(defaults.entries[3], "filename");
+        MaterialFlow(e[8], "endif");
+        const auto& helper = MaterialSection(e[9], MaterialValue(e[9], "run"));
+        const auto compute = MaterialCompute(helper);
+        apmiMaterialHelpers_.insert(helper.canonicalName);
+        if (!compute.input.empty()) Fail(e[9].source, "APMI scene material requires its separate two-input CS");
+        MaterialEquals(e[10], "cs-cb0", "ref " + saved0);
+        MaterialEquals(e[11], "cs-cb1", "ref " + saved1);
+        const auto& draw = MaterialSection(e[12], MaterialValue(e[12], "run"));
+        const auto& d = draw.entries;
+        if (d.size() != 13 && d.size() != 16) Fail(draw.source, "Unsupported APMI scene draw scope");
+        const auto pixel = MaterialValue(d[1], d[1].key);
+        if (pixel != "ref ps-cb2" && pixel != "ref ps-cb3") Fail(d[1].source, "APMI scene material only replaces PS b2 or b3");
+        const auto slot = pixel.substr(4);
+        const auto savedVs = MaterialSaved(d[0], "vs-cb2"), savedPs = MaterialSaved(d[1], slot);
+        MaterialEquals(d[2], "vs-cb2", "ref " + compute.output);
+        MaterialEquals(d[3], slot, "ref " + compute.output);
+        MaterialEquals(d[d.size() - 2], slot, "ref " + savedPs);
+        MaterialEquals(d.back(), "vs-cb2", "ref " + savedVs);
+        const auto textures = (d.size() - 7) / 3;
+        std::set<std::string> touched;
+        for (std::size_t offset = 0; offset < textures; ++offset)
+        {
+            const auto& write = d[4 + textures + offset];
+            const auto target = TargetOf(write.key, write);
+            const auto input = TargetOf(MaterialValue(write, write.key), write);
+            if (target.kind != TargetKind::PixelTexture || !touched.insert(write.key).second ||
+                input.kind != TargetKind::Resource || plan_->resources_[input.index].kind != ResourceKind::FileTexture)
+                Fail(write.source, "APMI scene scope requires distinct private PS textures");
+            const auto saved = MaterialSaved(d[4 + offset], write.key);
+            MaterialEquals(d[d.size() - 3 - offset], write.key, "ref " + saved);
+        }
+        const auto& nested = d[4 + 2 * textures];
+        if (!Starts(LowerAscii(MaterialSection(nested, MaterialValue(nested, "run")).name), "commandlist"))
+            Fail(nested.source, "APMI scene shader requires a nested mesh command list");
+        const Id index = static_cast<Id>(plan_->apmiMaterials_.size());
+        plan_->apmiMaterials_.push_back({section.source, compute.stage, StagePath(e[0]), StagePath(defaults.entries[3]), snapshot,
+            pixel == "ref ps-cb2" ? 2u : 3u});
+        auto mesh = draw;
+        mesh.entries.assign(d.begin() + 4, d.end() - 2);
+        Command begin; begin.source = e[0].source; begin.op = CommandOp::ApmiMaterialBegin; begin.index = index;
+        Emit(lists, begin, 0);
+        mesh.entries[2 * textures].key = "pre run";
+        Commands(mesh, ProgramKind::CommandList, lists);
+        if (!lists[1].empty()) Fail(draw.source, "APMI scene material scope may not contain POST commands");
+        begin.source = d.back().source; begin.op = CommandOp::ApmiMaterialEnd;
+        Emit(lists, begin, 0);
+    }
+
+    void ApmiStockingMaterial(const ConfigSection& section, bool begin, std::array<std::vector<Command>, 2>& lists)
+    {
+        const auto& e = section.entries;
+        if (e.size() != (begin ? 12u : 8u)) Fail(section.source, "Unsupported APMI stocking material scope");
+        const auto& helper = MaterialSection(e[0], "customshaderstockingdensity");
+        const auto compute = MaterialCompute(helper);
+        if (begin) apmiMaterialHelpers_.insert(helper.canonicalName);
+        if (compute.input.empty()) Fail(helper.source, "APMI stocking material requires its single-input CS");
+        MaterialFlow(e[0], "if ps == 733061 || ps == 733062");
+        MaterialFlow(e[begin ? 4 : 2], "if ps == 733061");
+        MaterialFlow(e[begin ? 7 : 4], "else");
+        MaterialFlow(e[e.size() - 2], "endif");
+        MaterialFlow(e.back(), "endif");
+        if (begin)
+        {
+            if (MaterialSaved(e[1], "vs-cb2") != compute.input) Fail(e[1].source, "Stocking CS does not consume the saved VS slot");
+            if (&MaterialSection(e[2], MaterialValue(e[2], "run")) != &helper) Fail(e[2].source, "Unexpected stocking CS");
+            MaterialEquals(e[3], "vs-cb2", "ref " + compute.output);
+            if (MaterialSaved(e[5], "ps-cb3") != "resourcestockingsavedps" || MaterialSaved(e[8], "ps-cb2") != e[5].key)
+                Fail(section.source, "Stocking branches must save the corresponding original PS slot");
+            MaterialEquals(e[6], "ps-cb3", "ref " + compute.output);
+            MaterialEquals(e[9], "ps-cb2", "ref " + compute.output);
+        }
+        else
+        {
+            MaterialEquals(e[1], "vs-cb2", "ref " + compute.input);
+            MaterialEquals(e[3], "ps-cb3", "ref resourcestockingsavedps");
+            MaterialEquals(e[5], "ps-cb2", "ref resourcestockingsavedps");
+        }
+        const auto [found, inserted] = apmiStocking_.emplace(helper.canonicalName, static_cast<Id>(plan_->apmiMaterials_.size()));
+        if (inserted) plan_->apmiMaterials_.push_back({helper.source, compute.stage});
+        plan_->touches_.apmiMaterial = true;
+        Command command; command.source = e[0].source; command.op = begin ? CommandOp::ApmiMaterialBegin : CommandOp::ApmiMaterialEnd;
+        command.index = found->second;
+        Scope scope(1);
+        command.expressions[0] = Expr("ps == 733061 || ps == 733062", e[0], scope);
+        command.expressions[1] = Expr("ps == 733061", e[begin ? 4 : 2], scope);
+        Emit(lists, command, 0);
+    }
+
     void BackbufferShader(const ConfigSection& section, std::array<std::vector<Command>, 2>& lists)
     {
         BackbufferShaderSpec spec; spec.source = section.source;
@@ -1205,11 +1601,35 @@ class Compiler
     void Compute(const ConfigSection& section, std::array<std::vector<Command>, 2>& lists)
     {
         ComputeSpec spec; spec.source = section.source;
-        spec.inheritsCompute = std::any_of(section.entries.begin(), section.entries.end(), [](const auto& entry) {
-            return Starts(entry.key, "cs-t") && entry.key != "cs-t0";
+        const auto binds = [&](std::string_view slot) {
+            return std::any_of(section.entries.begin(), section.entries.end(), [&](const auto& entry) { return entry.key == slot; });
+        };
+        const bool copiesPose = std::any_of(section.entries.begin(), section.entries.end(), [](const auto& entry) {
+            const auto value = LowerAscii(Trim(entry.value));
+            return Starts(value, "copy ") && Trim(std::string_view(value).substr(5)) == "cs-t2";
         });
-        if (spec.inheritsCompute) plan_->touches_.nativeDispatch = plan_->touches_.iniParameters = true;
+        const bool morph = binds("cs-t11") && binds("cs-t12") && binds("cs-t13");
+        const bool noMorph = !binds("cs-t11") && !binds("cs-t12") && !binds("cs-t13");
+        const bool copiesResource = std::any_of(section.entries.begin(), section.entries.end(), [](const auto& entry) {
+            return Starts(entry.key, "resource") && Starts(LowerAscii(Trim(entry.value)), "copy resource");
+        });
+        if (copiesPose && binds("cs-t10") && binds("cs-t14") && binds("cs-u2"))
+            spec.mode = ComputeMode::ApmiAttach;
+        else if (binds("cs-t8") && binds("cs-t9") && binds("cs-t10") && binds("cs-u1") &&
+                 (morph || (request_.package && noMorph && copiesResource)))
+        {
+            spec.mode = ComputeMode::ApmiSkin;
+            spec.apmiMorph = morph;
+        }
+        else if (std::any_of(section.entries.begin(), section.entries.end(), [](const auto& entry) {
+            return Starts(entry.key, "cs-t") && entry.key != "cs-t0";
+        })) spec.mode = ComputeMode::AfterCaller;
+        const bool skin = spec.mode == ComputeMode::ApmiSkin;
+        if (spec.mode != ComputeMode::VertexFromIa && !skin) plan_->touches_.nativeDispatch = true;
+        if (spec.mode == ComputeMode::ApmiAttach) plan_->touches_.apmiAttach = true;
+        const bool fromIa = spec.mode == ComputeMode::VertexFromIa;
         ConfigSection commands = section; commands.entries.clear();
+        const auto firstCompute = plan_->computes_.size();
         unsigned flow = 0, dispatches = 0;
         bool cs = false;
         for (auto entry : section.entries)
@@ -1228,7 +1648,7 @@ class Compiler
                     Fail(entry.source, "Unsupported compute compiler flags");
                 continue; // D3DCompile keeps validation enabled; reflection proves the consumer ABI.
             }
-            if (!spec.inheritsCompute && (entry.key == "cs-u0" || entry.key == "cs-t0" || Starts(entry.key, "cs-cb")))
+            if (fromIa && (entry.key == "cs-u0" || entry.key == "cs-t0" || Starts(entry.key, "cs-cb")))
             {
                 if (flow) Fail(entry.source, "Conditional compute binding snapshots are not implemented");
                 if (entry.key == "cs-u0")
@@ -1267,7 +1687,7 @@ class Compiler
             if (LowerAscii(entry.raw)=="endif") { if (!flow) Fail(entry.source,"Unpaired compute flow"); --flow; }
             if (entry.key=="dispatch")
             {
-                if (!cs || (!spec.inheritsCompute && (spec.output==InvalidId || spec.vertexSlot==InvalidId)) || plan_->computes_.size()>=256)
+                if (!cs || (fromIa && (spec.output==InvalidId || spec.vertexSlot==InvalidId)) || plan_->computes_.size()>=256)
                     Fail(entry.source,"Incomplete/budget-exceeding compute Dispatch contract");
                 const auto id=plan_->computes_.size(); plan_->computes_.push_back(spec); ++dispatches;
                 entry.key="f6_compute_dispatch"; entry.value=std::to_string(id)+","+entry.value;
@@ -1276,7 +1696,64 @@ class Compiler
         }
         if (!cs || !dispatches) Fail(section.source,"Compute requires a real stage and Dispatch");
         Commands(commands, ProgramKind::Compute, lists);
-        plan_->touches_.iniParameters=true;
+        if (skin)
+        {
+            if (!request_.package || request_.hostApi != HostGraphicsApi::Dx11 || dispatches != 1 || !lists[1].empty())
+                Fail(section.source, "APMI Skin needs one DX11 package PRE compute and publication sequence");
+            auto& skinSpec = plan_->computes_[firstCompute];
+            for (const auto& command : lists[0])
+            {
+                switch (command.op)
+                {
+                case CommandOp::Assign: case CommandOp::BranchFalse: case CommandOp::Jump:
+                case CommandOp::Compute: case CommandOp::CopyBuffer: break;
+                case CommandOp::Reference:
+                {
+                    const auto slot = ApmiSkinSlot(command.destination);
+                    const auto src = command.sourceTarget;
+                    if (slot == ApmiSkinSlots || !(ApmiSkinBindingMask(skinSpec.apmiMorph) & (1u << slot)) ||
+                        (src.kind != TargetKind::Resource && src.kind != TargetKind::Null))
+                        Fail(command.source, "APMI Skin accepts only its private input/output bindings and their cleanup");
+                    if (src.kind == TargetKind::Null) break;
+                    const auto& resource = plan_->resources_[src.index];
+                    const bool typed = resource.kind == ResourceKind::WritableTypedBuffer;
+                    const bool immutable = resource.kind == ResourceKind::FileBuffer || resource.kind == ResourceKind::InlineBuffer;
+                    const bool valid = slot == ApmiSkinInputs ? typed && resource.format == "r32_float" :
+                        slot == 2 ? typed && resource.format == "r32g32b32a32_float" :
+                        slot == 3 ? resource.kind == ResourceKind::RawCopyBuffer :
+                        immutable && resource.format == (slot == 1 || slot == 5 ? "r32_uint" : "r32_float");
+                    if (!valid) Fail(command.source, "APMI Skin binding has no matching resource type");
+                    if (slot == ApmiSkinInputs)
+                    {
+                        if (skinSpec.output != InvalidId && skinSpec.output != src.index)
+                            Fail(command.source, "APMI Skin must write one declared scalar output");
+                        skinSpec.output = src.index;
+                    }
+                    break;
+                }
+                default: Fail(command.source, "APMI Skin program contains an unqualified effect");
+                }
+            }
+            for (const auto& command : lists[0]) if (command.op == CommandOp::CopyBuffer &&
+                command.sourceTarget == Target{TargetKind::Resource, skinSpec.output})
+            {
+                if (skinSpec.apmiPosition != InvalidId)
+                    Fail(command.source, "APMI Skin needs exactly one output-to-current vertex copy");
+                skinSpec.apmiPosition = command.destination.index;
+            }
+            for (const auto& command : lists[0]) if (command.op == CommandOp::CopyBuffer &&
+                command.sourceTarget != Target{TargetKind::Resource, skinSpec.output})
+            {
+                if (command.sourceTarget != Target{TargetKind::Resource, skinSpec.apmiPosition} ||
+                    (skinSpec.apmiPrevious != InvalidId && skinSpec.apmiPrevious != command.destination.index))
+                    Fail(command.source, "APMI Skin history must copy only its paired position stream");
+                skinSpec.apmiPrevious = command.destination.index;
+            }
+            if (skinSpec.output == InvalidId || skinSpec.apmiPosition == InvalidId || skinSpec.apmiPrevious == InvalidId)
+                Fail(section.source, "APMI Skin needs its scalar output, current vertices and previous vertices");
+            plan_->touches_.apmiSkin = true;
+        }
+        else if (spec.mode != ComputeMode::ApmiAttach) plan_->touches_.iniParameters = true;
     }
 
     void FormatText(const ConfigSection& section, std::array<std::vector<Command>, 2>& lists)
@@ -1588,8 +2065,18 @@ class Compiler
         for (const auto& entry : section.entries)
             triggerFiles_.insert(LowerAscii(PathUtf8(entry.source.file)));
         const auto lower = LowerAscii(section.name);
+        const auto& sourceEntries = section.entries;
+        const bool apmi = SelectedApmiSource(section.source);
+        const bool bodyMaterial = apmi && Starts(lower, "customshader") && sourceEntries.size() >= 4 &&
+            sourceEntries[0].key == "ps" && sourceEntries[3].key == "cs-cb0";
+        const bool stockingBefore = apmi && lower == "commandliststockingdensitybefore";
+        const bool stockingAfter = apmi && lower == "commandliststockingdensityafter";
+        const bool materialHelper = apmi && Starts(lower, "customshader") && sourceEntries.size() >= 3 && sourceEntries[0].key == "cs" &&
+            (LowerAscii(Trim(sourceEntries[1].value)) == "ref cs-u0" ||
+             (LowerAscii(Trim(sourceEntries[1].value)) == "ref cs-cb0" && LowerAscii(Trim(sourceEntries[2].value)) == "ref cs-u0"));
         ProgramKind kind;
-        if (Starts(lower, "commandlist")) kind = ProgramKind::CommandList;
+        if (materialHelper) kind = ProgramKind::ApmiMaterialHelper;
+        else if (bodyMaterial || Starts(lower, "commandlist")) kind = ProgramKind::CommandList;
         else if (Starts(lower, "textureoverride")) kind = ProgramKind::TextureOverride;
         else if (Starts(lower, "shaderoverride")) kind = ProgramKind::ShaderOverride;
         else if (Starts(lower, "shaderregex") && lower.find('.') == lower.npos) kind = ProgramKind::ShaderRegex;
@@ -1646,7 +2133,10 @@ class Compiler
             plan_->touches_.rasterCustom = plan_->touches_.outputMetadata = true;
         }
         if (kind == ProgramKind::ShaderRegex) ShaderRegex(section, id);
-        if (kind == ProgramKind::Compute) Compute(section, lists);
+        if (bodyMaterial) ApmiBodyMaterial(section, lists);
+        else if (stockingBefore || stockingAfter) ApmiStockingMaterial(section, stockingBefore, lists);
+        else if (kind == ProgramKind::ApmiMaterialHelper) MaterialCompute(section);
+        else if (kind == ProgramKind::Compute) Compute(section, lists);
         else if (kind == ProgramKind::BackbufferShader) BackbufferShader(section, lists);
         else if (kind == ProgramKind::FormatText) FormatText(section, lists);
         else if (kind == ProgramKind::RenderText) RenderText(section, lists);
@@ -1770,6 +2260,56 @@ class Compiler
         triggerFiles_.insert(LowerAscii(PathUtf8(section.source.file)));
     }
 
+    void QualifyConstantIdentityAliases()
+    {
+        if (!plan_->touches_.apmiConstantIdentity) return;
+        auto& resources = plan_->resources_;
+        const auto emptyAlias = [&](Target target) {
+            return target.kind == TargetKind::Resource && resources[target.index].kind == ResourceKind::Alias;
+        };
+        const auto identityAlias = [&](Target target) { return emptyAlias(target) && resources[target.index].constantIdentity; };
+        std::vector<Id> parents(resources.size());
+        for (Id index = 0; index < parents.size(); ++index) parents[index] = index;
+        const auto group = [&](Id index) {
+            while (parents[index] != index) { parents[index] = parents[parents[index]]; index = parents[index]; }
+            return index;
+        };
+        for (const auto& program : plan_->programs_)
+            for (const auto& phase : program.commands)
+                for (const auto& command : phase)
+                    if (command.op == CommandOp::Reference && emptyAlias(command.sourceTarget) && emptyAlias(command.destination))
+                        parents[group(command.destination.index)] = group(command.sourceTarget.index);
+        std::vector<bool> identityGroups(resources.size());
+        for (Id index = 0; index < resources.size(); ++index)
+            if (resources[index].constantIdentity) identityGroups[group(index)] = true;
+        for (Id index = 0; index < resources.size(); ++index)
+            if (identityGroups[group(index)]) RequireConstantIdentityAlias({TargetKind::Resource, index}, resources[index].source);
+
+        for (auto& program : plan_->programs_)
+            for (unsigned phase = 0; phase < program.commands.size(); ++phase)
+                for (auto& command : program.commands[phase])
+                {
+                    if (!identityAlias(command.destination) && !identityAlias(command.sourceTarget) &&
+                        command.op != CommandOp::ReferenceConstantIdentity) continue;
+                    const bool present = program.kind == ProgramKind::Present;
+                    const auto source = command.sourceTarget;
+                    if (!SelectedApmiSource(command.source) || !identityAlias(command.destination) || command.unlessNull ||
+                        (command.op != CommandOp::Reference && command.op != CommandOp::ReferenceConstantIdentity) ||
+                        !(identityAlias(source) || source.kind == TargetKind::Null || (!present && IsRasterConstant(source))))
+                        Fail(command.source, "APMI constant identity aliases cannot supply GPU bindings, copies or ordinary resource queries");
+                    if (phase != (present ? 1u : 0u))
+                        Fail(command.source, "APMI constant identity references require raster PRE or Present POST");
+                    command.op = CommandOp::ReferenceConstantIdentity;
+                }
+        for (const auto& expression : plan_->expressions_)
+            for (const auto& token : expression.code)
+                if ((token.op == ExprOp::Filter || token.op == ExprOp::ResourceProperty) && identityAlias(token.target))
+                    Fail(expression.source, "Use an exact @ comparison for APMI constant identity aliases");
+        for (const auto& initializer : plan_->initialResources_)
+            if (resources[initializer.destination].constantIdentity)
+                Fail(initializer.source, "APMI constant identity aliases always start empty");
+    }
+
 public:
     explicit Compiler(const CompileRequest& request) : request_(request) {}
     std::shared_ptr<const Plan> Compile()
@@ -1816,6 +2356,9 @@ public:
         // their original merged order. Alias snapshots do not execute a GPU
         // tape or admit dynamic Constants commands.
         initializingConstants_ = true;
+        if (ApmiHost())
+            for (const auto& initializer : constantOrder_)
+                if (initializer.global) Global(initializer.global->name, initializer.entry->source);
         for (const auto& initializer : constantOrder_)
         {
             const auto* entry = initializer.entry;
@@ -1879,17 +2422,35 @@ public:
                     }
                     else if (Starts(name, "customshader")) ProgramOf(section.canonicalName, section.source);
                     else if (Starts(name, "key")) KeyCycle(section);
-                    else if (Starts(name, "resource") || Starts(name, "commandlist") || Starts(name, "include") || name == "constants") {}
+                    else if (Starts(name, "resource") || Starts(name, "commandlist") || Starts(name, "include") || name == "constants" || StaticFilter(section)) {}
                     else if (section.adaptedHost && !request_.config->host.rootIni.empty() &&
                         section.source.file == request_.config->host.rootIni) {} // every field already has an explicit native/source-tool disposition
                     else Fail(section.source, "Unsupported required dependency section: " + section.name);
                 }
         } while (previousFiles != triggerFiles_.size());
+        for (const auto& program : plan_->programs_)
+            if (program.kind == ProgramKind::ApmiMaterialHelper && !apmiMaterialHelpers_.contains(program.name))
+                Fail(program.source, "APMI material compute helper has no complete runnable scope");
+        if (plan_->touches_.apmiMaterial)
+        {
+            if (!plan_->touches_.apmiSkin || plan_->apmiMaterials_.size() > 16 || plan_->apmiMaterialSnapshots_.size() > 8)
+                Fail({}, "APMI material requires its bounded indexed Skin lane");
+            std::vector<bool> captured(plan_->apmiMaterialSnapshots_.size()), read(captured.size());
+            for (const auto& program : plan_->programs_)
+                for (const auto& command : program.commands[0])
+                    if (command.op == CommandOp::ApmiMaterialCapture) captured[command.index] = true;
+            for (const auto& material : plan_->apmiMaterials_)
+                if (material.snapshot != InvalidId) read[material.snapshot] = true;
+            for (Id index = 0; index < captured.size(); ++index)
+                if (!captured[index] || !read[index])
+                    Fail(plan_->apmiMaterialSnapshots_[index].source, "APMI body storage must have both qualified capture and reader");
+        }
         // A misspelled trigger file must not silently drop all of its dependencies.
         for (const auto& file : triggerFiles_)
             if (std::none_of(request_.config->files.begin(), request_.config->files.end(), [&](const auto& f) {
                 return LowerAscii(PathUtf8(f.path)) == file; }))
                 Fail({std::filesystem::u8path(file), 1}, "Required trigger file was not loaded", DiagnosticCode::MissingDependency);
+        QualifyConstantIdentityAliases();
         std::stable_sort(plan_->overrides_.begin(), plan_->overrides_.end(), [&](const auto& a, const auto& b) {
             return std::tuple(a.shader, a.matchKind, a.hash, a.shader ? 0 : a.priority, std::string_view(plan_->programs_[a.program].name)) <
                    std::tuple(b.shader, b.matchKind, b.hash, b.shader ? 0 : b.priority, std::string_view(plan_->programs_[b.program].name));
@@ -1915,6 +2476,22 @@ public:
         std::sort(plan_->shaderRegex_.begin(), plan_->shaderRegex_.end(), [](const auto& a, const auto& b) {
             return a.name < b.name;
         });
+        if (std::any_of(plan_->shaderRegex_.begin(), plan_->shaderRegex_.end(), [](const auto& group) { return group.cameraFade; }))
+        {
+            for (const auto& section : request_.config->sections)
+            {
+                const auto name = LowerAscii(section.name);
+                if (Starts(name, "shaderregex") || Starts(name, "include")) continue;
+                for (const auto& source : section.declarations)
+                    if (SelectedApmiSource(source)) Fail(source, "Camera-only selection contains a non-regex Mod section");
+            }
+            if (!plan_->overrides_.empty() || !plan_->resources_.empty() || plan_->touches_.iniParameters ||
+                !std::all_of(plan_->shaderRegex_.begin(), plan_->shaderRegex_.end(), [](const auto& group) { return group.cameraFade; }) ||
+                std::any_of(plan_->programs_.begin(), plan_->programs_.end(), [](const auto& program) {
+                    return !program.commands[0].empty() || !program.commands[1].empty(); }))
+                Fail(plan_->shaderRegex_.front().source, "APMI camera-only draw entry cannot substitute for resource or command callbacks in a mixed plan");
+            plan_->cameraFadeOnly_ = true;
+        }
         plan_->overrideIndices_.assign(plan_->programs_.size(), InvalidId);
         for (Id i = 0; i < plan_->overrides_.size(); ++i) plan_->overrideIndices_[plan_->overrides_[i].program] = i;
         // Accumulate potential binding requirements through aliases, once at Load.
@@ -2028,6 +2605,196 @@ CompileResult CompilePlan(const CompileRequest& request)
     try { return {detail::Compiler(request).Compile(), {}}; }
     catch (const detail::CompileFailure& e) { return {nullptr, {e.diagnostic}}; }
     catch (const std::exception& e) { return {nullptr, {{DiagnosticCode::Io, {}, e.what()}}}; }
+}
+
+bool QualifyApmiDispatch(const Plan& plan, std::vector<bool>& roots, Diagnostic& failure)
+{
+    enum : unsigned { Copy = 1, Attach = 2, Filter = 4, Unsupported = 8 };
+    constexpr unsigned qualified = Copy | Attach | Filter;
+    const auto& programs = plan.Programs();
+    std::vector<int> closure(programs.size(), -1);
+    const auto inspect = [&](auto&& self, Id id, unsigned depth) -> unsigned {
+        if (depth == plan.Limits().callDepth) return Unsupported;
+        if (closure[id] >= 0) return static_cast<unsigned>(closure[id]);
+        const auto& program = programs[id];
+        unsigned result = 0;
+        for (unsigned phase = 0; phase < program.commands.size(); ++phase)
+            for (const auto& command : program.commands[phase])
+            {
+                if (phase) result |= Unsupported;
+                switch (command.op)
+                {
+                case CommandOp::Run: result |= self(self, command.index, depth + 1); break;
+                case CommandOp::Assign: case CommandOp::BranchFalse: case CommandOp::Jump: break;
+                case CommandOp::CopyBuffer:
+                    result |= plan.Resources()[command.destination.index].kind == ResourceKind::RawCopyBuffer ? Copy : Unsupported;
+                    break;
+                case CommandOp::Compute:
+                    result |= plan.Computes()[command.index].mode == ComputeMode::ApmiAttach ? Attach : Unsupported;
+                    break;
+                case CommandOp::Reference:
+                    if (command.destination == Target{TargetKind::ComputeTexture, 10} ||
+                        command.destination == Target{TargetKind::ComputeTexture, 14} ||
+                        command.destination == Target{TargetKind::ComputeOutput, 2}) break;
+                    result |= Unsupported;
+                    break;
+                default: result |= Unsupported; break;
+                }
+                if (command.op == CommandOp::BranchFalse)
+                    for (const auto& token : plan.Expressions()[command.expressions[0]].code)
+                        if (token.op == ExprOp::Filter && IsComputeBinding(token.target)) result |= Filter;
+                for (const auto expression : command.expressions) if (expression != InvalidId)
+                    for (const auto& token : plan.Expressions()[expression].code)
+                        if (token.op == ExprOp::ConstantIdentityTest) result |= Unsupported;
+            }
+        closure[id] = static_cast<int>(result);
+        return result;
+    };
+    std::vector<bool> admitted(programs.size());
+    for (Id id = 0; id < programs.size(); ++id)
+    {
+        const auto& program = programs[id];
+        if (program.kind == ProgramKind::Compute || program.kind == ProgramKind::CommandList) continue;
+        const auto effects = inspect(inspect, id, 0);
+        if (!(effects & (Copy | Attach))) continue;
+        const auto* spec = plan.OverrideForProgram(id);
+        const auto& configuration = *plan.Configuration();
+        const auto* origin = configuration.RootFor(program.source.file);
+        if (effects != qualified || program.kind != ProgramKind::ShaderOverride || !spec || !spec->shader ||
+            spec->matchKind != OverrideMatchKind::Hash || !origin || !configuration.IsSelectedPackage(*origin))
+        {
+            failure = {DiagnosticCode::Unsupported, program.source,
+                "APMI Attach requires a selected PRE shader-hash and CS resource-filter closure"};
+            return false;
+        }
+        admitted[id] = true;
+    }
+    if (std::find(admitted.begin(), admitted.end(), true) != admitted.end())
+    {
+        roots = std::move(admitted);
+        return true;
+    }
+    failure = {DiagnosticCode::Unsupported, {}, "No exact APMI Attach dispatch root"};
+    return false;
+}
+
+bool QualifyApmiRaster(const Plan& plan, std::vector<bool>& rasterChecks, Diagnostic& failure)
+{
+    const auto& programs = plan.Programs();
+    const auto& resources = plan.Resources();
+    const auto& config = *plan.Configuration();
+    const auto refuse = [&](const SourceLocation& source, const char* reason) {
+        failure = {DiagnosticCode::Unsupported, source, reason}; return false;
+    };
+    std::vector<bool> vertexAliases(resources.size()), outputs(resources.size());
+    for (const auto& spec : plan.Computes()) if (spec.mode == ComputeMode::ApmiSkin)
+    {
+        if (spec.output >= resources.size() || outputs[spec.output])
+            return refuse(spec.source, "APMI Skin requires a distinct scalar output per vertex pair");
+        outputs[spec.output] = true;
+        for (const auto alias : {spec.apmiPosition, spec.apmiPrevious})
+        {
+            if (alias >= resources.size() || resources[alias].kind != ResourceKind::VertexCopyBuffer || vertexAliases[alias])
+                return refuse(spec.source, "APMI Skin requires exclusive current/previous vertex aliases");
+            vertexAliases[alias] = true;
+        }
+    }
+    constexpr unsigned SkinEffect = 1, ConstantEffect = 2, MaterialEffect = 4;
+    std::vector<std::array<unsigned, 2>> localEffects(programs.size());
+    for (Id id = 0; id < programs.size(); ++id)
+    {
+        const auto& program = programs[id];
+        for (unsigned phase = 0; phase < program.commands.size(); ++phase)
+        {
+            auto& effects = localEffects[id][phase];
+            for (const auto& command : program.commands[phase])
+            {
+                if (command.op == CommandOp::Compute && plan.Computes()[command.index].mode == ComputeMode::ApmiSkin)
+                    effects |= SkinEffect;
+                if (command.op == CommandOp::ReferenceConstantIdentity && program.kind != ProgramKind::Present)
+                    effects |= ConstantEffect;
+                if (command.op == CommandOp::ApmiMaterialCapture || command.op == CommandOp::ApmiMaterialBegin || command.op == CommandOp::ApmiMaterialEnd)
+                    effects |= MaterialEffect;
+                for (const auto expression : command.expressions) if (expression != InvalidId)
+                    if (std::any_of(plan.Expressions()[expression].code.begin(), plan.Expressions()[expression].code.end(),
+                        [](const ExprToken& token) { return token.op == ExprOp::ConstantIdentityTest; })) effects |= ConstantEffect;
+            }
+            for (const auto& command : program.commands[phase])
+                if (command.op == CommandOp::CopyBuffer && resources[command.destination.index].kind == ResourceKind::VertexCopyBuffer &&
+                    (phase || !(effects & SkinEffect) || program.kind != ProgramKind::Compute || !vertexAliases[command.destination.index]))
+                    return refuse(command.source, "Vertex copy must belong to its APMI Skin PRE producer");
+        }
+    }
+    std::vector<std::array<int, 2>> memo(programs.size(), {-1, -1});
+    const auto closure = [&](auto&& self, Id id, unsigned phase) -> unsigned {
+        auto& cached = memo[id][phase];
+        if (cached >= 0) return static_cast<unsigned>(cached);
+        auto effects = localEffects[id][phase];
+        for (const auto& command : programs[id].commands[phase]) if (command.op == CommandOp::Run)
+        {
+            const auto kind = programs[command.index].kind;
+            const bool paired = command.together || kind == ProgramKind::RasterCustom ||
+                kind == ProgramKind::SoftwareMouse || kind == ProgramKind::SoftwareMouseBW;
+            effects |= paired ? self(self, command.index, 0) | self(self, command.index, 1) : self(self, command.index, phase);
+        }
+        cached = static_cast<int>(effects);
+        return effects;
+    };
+    const auto indexCheck = [](const Command& command) {
+        return command.op == CommandOp::Check && command.sourceTarget == Target{TargetKind::IndexBuffer, 0} && !command.together;
+    };
+    const auto branch = [](const Command& command) { return command.op == CommandOp::BranchFalse || command.op == CommandOp::Jump; };
+    const auto checkOnly = [&](const Command& command) { return indexCheck(command) || branch(command); };
+    const auto sets = [&](const Command& command, float value) {
+        if (command.op != CommandOp::Assign) return false;
+        const auto& expression = plan.Expressions()[command.expressions[0]].code;
+        return expression.size() == 1 && expression.front().op == ExprOp::Literal && expression.front().literal == value;
+    };
+    const auto rasterIngress = [&](const Program& program) {
+        const auto& pre = program.commands[0];
+        const auto& post = program.commands[1];
+        if (!std::any_of(pre.begin(), pre.end(), indexCheck) || !std::all_of(post.begin(), post.end(), checkOnly)) return false;
+        if (std::all_of(pre.begin(), pre.end(), checkOnly)) return true;
+
+        std::vector<bool> scopeInterior(pre.size() + 1);
+        for (std::size_t position = 0; position < pre.size(); ++position)
+        {
+            const auto& command = pre[position];
+            if (checkOnly(command)) continue;
+            if ((!sets(command, 1.0f) && !sets(command, 2.0f)) || position + 2 >= pre.size() ||
+                !indexCheck(pre[position + 1]) || !sets(pre[position + 2], 0.0f) || pre[position + 2].index != command.index)
+                return false;
+            const auto& variable = plan.Variables()[command.index];
+            if (variable.persistent || variable.local || variable.initial != 0.0f) return false;
+            scopeInterior[position + 1] = scopeInterior[position + 2] = true;
+            position += 2;
+        }
+        return std::none_of(pre.begin(), pre.end(), [&](const Command& command) {
+            return branch(command) && (command.index >= scopeInterior.size() || scopeInterior[command.index]);
+        });
+    };
+    std::vector<bool> admitted(programs.size());
+    unsigned selectedEffects = 0;
+    for (Id id = 0; id < programs.size(); ++id)
+    {
+        const auto& program = programs[id];
+        if (program.kind != ProgramKind::TextureOverride && program.kind != ProgramKind::ShaderOverride &&
+            program.kind != ProgramKind::ShaderRegex && program.kind != ProgramKind::Present) continue;
+        const auto* origin = config.RootFor(program.source.file);
+        const auto* spec = plan.OverrideForProgram(id);
+        const bool selected = origin && config.IsSelectedPackage(*origin) && spec && spec->matchKind == OverrideMatchKind::Hash;
+        const auto pre = closure(closure, id, 0), post = closure(closure, id, 1);
+        if (post || (pre && (!selected || program.kind != ProgramKind::TextureOverride)))
+            return refuse(program.source, "APMI Skin and constant identity require an exact selected raster resource Check in PRE");
+        selectedEffects |= pre;
+        admitted[id] = selected && program.kind == ProgramKind::ShaderOverride && rasterIngress(program);
+    }
+    if (plan.Touches().apmiSkin && !(selectedEffects & SkinEffect)) return refuse({}, "No exact APMI Skin raster resource callback");
+    if (plan.Touches().apmiMaterial && !(selectedEffects & MaterialEffect)) return refuse({}, "No exact APMI material raster resource callback");
+    if (plan.Touches().apmiConstantIdentity && (!(selectedEffects & ConstantEffect) || std::find(admitted.begin(), admitted.end(), true) == admitted.end()))
+        return refuse({}, "No exact APMI constant identity raster callback and shader ingress");
+    rasterChecks = std::move(admitted);
+    return true;
 }
 #endif
 

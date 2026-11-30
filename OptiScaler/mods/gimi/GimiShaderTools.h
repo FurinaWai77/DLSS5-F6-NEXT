@@ -34,8 +34,18 @@ public:
     const auto& AddedConstantBytes() const noexcept { return addedConstantBytes_; }
     const auto& RequiredConstantBytes() const noexcept { return requiredConstantBytes_; }
     auto NullGuards() const noexcept { return nullGuards_; }
-    bool ValidFor(ID3D11Device*, ID3D11VertexShader* original, ShaderIdentity,
-                  std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept;
+    bool ValidFor(ID3D11Device* device, ID3D11VertexShader* original, ShaderIdentity identity,
+                  std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept
+    {
+        if (!device || device_.Get() != device || !shader_ || !original || originalAddress_ != reinterpret_cast<std::uintptr_t>(original) ||
+            !plan || plan == UINT64_MAX || plan_ != plan || !lease_ || lease_ == UINT64_MAX || readCount_ != 1 ||
+            reads_[0].vector != 169 || reads_[0].components != 15 || sourceModel_ != ShaderModel::VS50 ||
+            identity.knowledge != Knowledge::Known || identity.generation != deviceGeneration) return false;
+        const auto& captured = sourceIdentity_;
+        return captured.knowledge == Knowledge::Known && captured.object == identity.object && captured.hash == identity.hash &&
+            captured.generation == identity.generation && identity.object && identity.object != UINT64_MAX &&
+            identity.generation && identity.generation != UINT64_MAX;
+    }
 };
 struct PreparedVertexShader
 {
@@ -60,6 +70,7 @@ class Dx11PixelReplacement final
     bool diffuseResources_ = false; // genuine float4 Target6 + exact TexFx instructions
     bool outlineResources_ = false; // exact content-qualified template only
     Id coverageTexture_ = InvalidId;
+    Id cameraFadeProgram_ = InvalidId;
 public:
     Dx11PixelReplacement() = default;
     ID3D11PixelShader* Shader() const noexcept { return shader_.Get(); }
@@ -70,8 +81,23 @@ public:
     bool OutlineResources() const noexcept { return outlineResources_; }
     bool DiffuseResources() const noexcept { return diffuseResources_; }
     Id CoverageTexture() const noexcept { return coverageTexture_; }
-    bool ValidFor(ID3D11Device*, ID3D11PixelShader* original, ShaderIdentity,
-                  std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept;
+    Id CameraFadeProgram() const noexcept { return cameraFadeProgram_; }
+    bool ValidFor(ID3D11Device* device, ID3D11PixelShader* original, ShaderIdentity identity,
+                  std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept
+    {
+        if (!device || device_.Get() != device || !shader_ || !original || originalAddress_ != reinterpret_cast<std::uintptr_t>(original) ||
+            !plan || plan == UINT64_MAX || plan_ != plan || !lease_ || lease_ == UINT64_MAX ||
+            (cameraFadeProgram_ == InvalidId ? ((coverageTexture_ == InvalidId && !readCount_) ||
+                (sourceModel_ != ShaderModel::PS50 && (coverageTexture_ == InvalidId || sourceModel_ != ShaderModel::PS40))) :
+                (coverageTexture_ != InvalidId || readCount_ || outlineResources_ || diffuseResources_ ||
+                 (sourceModel_ != ShaderModel::PS40 && sourceModel_ != ShaderModel::PS41 && sourceModel_ != ShaderModel::PS50))) ||
+            readCount_ > reads_.size() ||
+            identity.knowledge != Knowledge::Known || identity.generation != deviceGeneration) return false;
+        const auto& captured = sourceIdentity_;
+        return captured.knowledge == Knowledge::Known && captured.object == identity.object && captured.hash == identity.hash &&
+            captured.generation == identity.generation && identity.object && identity.object != UINT64_MAX &&
+            identity.generation && identity.generation != UINT64_MAX;
+    }
 };
 struct PreparedPixelShader
 {

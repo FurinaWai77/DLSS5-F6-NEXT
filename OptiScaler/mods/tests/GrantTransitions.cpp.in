@@ -4,6 +4,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <mods/gimi/GimiSelection.h>
 
 namespace mi::textures {
 struct Selection {
@@ -24,11 +25,6 @@ namespace gimi {
 std::atomic_bool authorized{false};
 bool IsMiAuthorized() noexcept { return authorized.load(); }
 namespace runtime {
-struct Selection {
-    bool enabled = false;
-    std::string ini, hostRoot, bundledHost, launchSource, launchScanRoot;
-    bool operator==(const Selection&) const = default;
-};
 void CheckAuthorizationAtPresent() noexcept;
 }
 }
@@ -47,8 +43,7 @@ void Configure(const gimi::runtime::Selection& selection) {
 }
 
 namespace gimi::runtime {
-enum class Game { Unknown, Native, Genshin, StarRail, ZenlessZoneZero };
-Game game = Game::Native;
+Game game = Game::Unknown;
 Game CurrentGame() { return game; }
 enum class CaptureLoss { TrackingDisabled };
 struct CaptureRouting { void LoseAll(CaptureLoss) {} } captureRouting;
@@ -69,7 +64,7 @@ bool Enabled() noexcept;
 
 int main() {
     using namespace gimi::runtime;
-    for (const auto target : {Game::Genshin, Game::StarRail, Game::ZenlessZoneZero}) {
+    for (const auto target : {Game::Genshin, Game::StarRail, Game::ZenlessZoneZero, Game::AzurPromilia}) {
         const auto reconcile = [target] {
             if (target == Game::ZenlessZoneZero) return zzmi::NeedsPresent();
             return NeedsPresent();
@@ -82,22 +77,22 @@ int main() {
             StopAccepting();
             gimi::authorized = false;
             Selection initial{mesh};
-            if (target == Game::Genshin && mesh) initial.ini = "existing.ini";
+            if (mesh) initial.ini = "existing.ini";
             Configure(initial, false);
             ConfigureTextures({empty ? "" : "synthetic-packs", texture});
-            const auto verify = [&](bool active, bool startup = false) {
-                const bool startupMesh = startup && target == Game::Genshin && mesh;
-                assert(Enabled() == ((active || startupMesh) && mesh));
+            const auto verify = [&](bool active, bool localSelection = false) {
+                const bool localMesh = localSelection && target == Game::Genshin && mesh;
+                assert(Enabled() == ((active || localMesh) && mesh));
                 assert(mi::textures::Enabled() == (active && texture && !empty));
                 assert(zzmi::requested == (active && mesh && target == Game::ZenlessZoneZero));
-                assert(CaptureEnabled() == ((active && (mesh || (texture && !empty))) || startupMesh));
+                assert(CaptureEnabled() == ((active && (mesh || (texture && !empty))) || localMesh));
             };
             verify(false, true);
             for (unsigned edge = 0; edge < 4; ++edge) {
                 const bool active = (edge % 2) == 0;
                 gimi::authorized = active;
                 reconcile();
-                verify(active);
+                verify(active, true);
             }
             StopAccepting();
             gimi::authorized = true;
@@ -111,5 +106,5 @@ int main() {
             verify(false);
         }
     }
-    std::cout << "PASS extracted grant transitions: 16 feature/backend combinations\n";
+    std::cout << "PASS extracted grant transitions: four games, eight selections each\n";
 }

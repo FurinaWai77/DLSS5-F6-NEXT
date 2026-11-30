@@ -149,7 +149,7 @@ ShaderEntryResult LinkShaderEntry(const Plan& plan, ShaderIdentity original, Sha
                 if (!matched) continue;
             }
             const auto& program = plan.Programs()[group.program];
-            if (program.commands[0].empty() && program.commands[1].empty() && !group.hasFilterIndex) continue;
+            if (program.commands[0].empty() && program.commands[1].empty() && !group.hasFilterIndex && !group.cameraFade) continue;
             if (!append(group.program, group.source)) return result;
             if (!explicitFilter && group.hasFilterIndex) { link.filterIndex = group.filterIndex; explicitFilter = true; }
             else if (!explicitFilter) link.filterIndex = 1.0f;

@@ -19,7 +19,7 @@ $runner = $runner.Replace('@MESH@', $mesh).Replace('@GRANT@', $grant).Replace('@
 $source = "$output/grant_transitions.cpp"
 $exe = "$output/grant_transitions.exe"
 [IO.File]::WriteAllText($source, $runner)
-$command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /EHsc /W4 /WX /Z7 /Fo:"{1}/grant_transitions.obj" /Fe:"{2}" "{3}"' -f $DevCmd,$output,$exe,$source
+$command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /EHsc /W4 /WX /Z7 /I"{4}/OptiScaler" /Fo:"{1}/grant_transitions.obj" /Fe:"{2}" "{3}"' -f $DevCmd,$output,$exe,$source,$root
 cmd.exe /d /s /c $command *> "$output/grant-transitions-compile.log"
 if ($LASTEXITCODE) { Get-Content "$output/grant-transitions-compile.log"; throw 'Transition fixture compilation failed' }
 & $exe

@@ -1257,12 +1257,9 @@ bool Config::Reload(std::filesystem::path iniPath)
                 miBundledHost.clear();
                 if (readBool("F6MI", "BundledCore").value_or(false))
                 {
-                    using gimi::runtime::Game;
-                    const auto* importer = game == Game::Genshin ? "GIMI" : game == Game::StarRail ? "SRMI" :
-                        game == Game::ZenlessZoneZero ? "ZZMI" : nullptr;
-                    if (importer)
+                    if (const auto* profile = gimi::runtime::ProfileFor(game))
                     {
-                        miBundledHost = gimi::PathUtf8(Util::DllPath().parent_path() / "MiCore" / importer / "d3dx.ini");
+                        miBundledHost = gimi::PathUtf8(Util::DllPath().parent_path() / "MiCore" / profile->importer / "d3dx.ini");
                         gimi::runtime::Selection selected;
                         selected.launchSource = readString("F6MI", "Source").value_or("");
                         selected.launchScanRoot = readString("F6MI", "ModsRoot").value_or("");

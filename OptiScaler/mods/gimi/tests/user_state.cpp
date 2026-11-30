@@ -53,9 +53,9 @@ int main(int argc, char** argv)
         Check(static_cast<bool>(compiled), "Compile common persisted and locked variables");
         const auto plan = compiled.plan;
         using gimi::runtime::Game;
-        const Game games[] = {Game::Genshin, Game::StarRail, Game::ZenlessZoneZero};
-        std::filesystem::path paths[3];
-        for (unsigned i = 0; i < 3; ++i)
+        const Game games[] = {Game::Genshin, Game::StarRail, Game::ZenlessZoneZero, Game::AzurPromilia};
+        std::filesystem::path paths[std::size(games)];
+        for (unsigned i = 0; i < std::size(games); ++i)
         {
             paths[i] = gimi::PerGameUserStatePath(root / "local-app-data", games[i]);
             Check(paths[i].is_absolute(), "Each actual game has explicit absolute state authority");
@@ -79,6 +79,8 @@ int main(int argc, char** argv)
                   "Reload preserves game-specific scalar and locked default");
         }
         Check(paths[0] != paths[1] && paths[1] != paths[2] && paths[0] != paths[2], "Same-name variables use distinct game files");
+        Check(paths[3] == root / "local-app-data/HoYoShadeHub/F6/GIMI/AzurPromilia/persist-v1.ini" &&
+              paths[3] != paths[0] && paths[3] != paths[1] && paths[3] != paths[2], "APMI reopens its own state");
         Check(paths[0] == root / "local-app-data/HoYoShadeHub/F6/GIMI/Genshin/persist-v1.ini",
               "Original Genshin state path remains compatible");
         const auto recentPath = paths[0].parent_path() / "selection-v1.ini";
@@ -182,7 +184,7 @@ int main(int argc, char** argv)
         Check(priorLocked.Load(restored, paths[2], {}, error) && Value(restored, "$frozen") == 7,
               "Old sidecar locked key is preserved without mutating declaration");
         Check(commands.InitializeVariable(Variable(*plan, "$shared"), 42), "Test ordinary variable update");
-        std::cout << "MiUserState: " << checks << " production load/import/save/reload permission and three-game isolation checks passed\n";
+        std::cout << "MiUserState: " << checks << " production load/import/save/reload permission and four-game isolation checks passed\n";
         return 0;
     }
     catch (const std::exception& error)

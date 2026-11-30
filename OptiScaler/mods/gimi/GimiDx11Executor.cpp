@@ -6,6 +6,7 @@
 
 #include <bit>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -214,7 +215,7 @@ bool StandardSampleFilter(D3D11_FILTER filter) noexcept
     default: return false; // mode_default cannot infer a comparison/reduction ABI
     }
 }
-bool IsBatchRasterAction(const Action& action) noexcept
+bool IsBatchRasterAction(const Action& action, bool apmi = false) noexcept
 {
     switch (action.op)
     {
@@ -222,6 +223,8 @@ bool IsBatchRasterAction(const Action& action) noexcept
     case ActionOp::Draw: case ActionOp::DrawIndexed: case ActionOp::DrawIndexedInstanced:
     case ActionOp::OriginalDrawBoundary: case ActionOp::UnbindVertexConstant:
         return true;
+    case ActionOp::Compute: case ActionOp::CopyBuffer:
+        return apmi;
     default: return false;
     }
 }
@@ -232,6 +235,7 @@ struct PreparedAction
     bool skipRaster = false; // XXMI auto with an empty IB emits no physical draw
     bool coverage = false;
     std::uint32_t resource = NoResource;
+    std::uint32_t apmiIndex = NoResource;
     ID3D11Texture2D* depthCopySource = nullptr;
     std::uint32_t parameters = 0; // packet-owned parameter version at this reader
     std::array<std::uint32_t, 4> overlayResources{}; // owning packet indices, including known-null
@@ -255,10 +259,37 @@ struct ResolutionCache
 };
 } // namespace
 
+bool Dx11ApmiSkin::KeepOwners(Dx11RasterOwners& owners) const noexcept
+{
+    if (!owners.Keep(shader_.Get()) || !owners.Keep(original_.Get()) || !owners.Keep(output_.Get()) ||
+        !owners.Keep(originalOutput_.Get()) || !owners.Keep(morph_) || !owners.Keep(vertices_.Buffer())) return false;
+    for (unsigned slot = 0; slot < inputs_.size(); ++slot)
+        if (!owners.Keep(inputs_[slot].Get()) || !owners.Keep(originalInputs_[slot].Get())) return false;
+    return true;
+}
+
 struct Dx11ExecutionLease::Storage
 {
     std::shared_ptr<const Plan> plan;
     std::shared_ptr<Dx11BufferCompute> bufferCompute;
+    std::shared_ptr<const BufferComputeLibrary> apmiShaders;
+    std::shared_ptr<const Dx11StaticResources> apmiStatics;
+    static constexpr unsigned ApmiDrawCapacity = 16;
+    struct ApmiVertexCopy
+    {
+        Dx11ApmiCopySource source;
+        unsigned target = NoResource;
+    };
+    std::array<Dx11ApmiSkin, ApmiDrawCapacity> apmiSkins;
+    std::array<ApmiVertexCopy, ApmiDrawCapacity * 2> apmiCopies;
+    std::array<unsigned, ApmiDrawCapacity * 2> apmiReservations{};
+    unsigned apmiSkinCount = 0, apmiCopyCount = 0, apmiReservationCount = 0;
+    static constexpr unsigned ApmiMaterialCapacity = 8;
+    std::array<Dx11ApmiMaterialStorage, ApmiMaterialCapacity> materialStorage;
+    std::array<std::optional<Dx11ApmiMaterial>, ApmiMaterialCapacity> materials;
+    std::array<Dx11ApmiMaterialPublication, ApmiMaterialCapacity> materialPublications;
+    std::array<std::shared_ptr<Dx11ApmiMaterialSnapshot>, ApmiMaterialCapacity> materialCaptures;
+    unsigned materialCount = 0, materialCaptureCount = 0, activeMaterial = NoResource;
     std::shared_ptr<const Dx11StaticResources> parameters, rasterOwner;
     std::shared_ptr<Dx11ParameterPages> parameterPages;
     std::uint64_t initialParameterRevision = 0;
@@ -300,7 +331,9 @@ struct Dx11ExecutionLease::Storage
     // Retain the game's actual samplers without rebinding them.
     std::array<ComPtr<ID3D11SamplerState>, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT> pixelSamplers;
     std::uint32_t pixelSamplerMask = 0;
-    bool pixelSamplersCaptured = false;
+    const dxbc::PixelBindings* pixelSamplerInputs = nullptr;
+    const dxbc::PixelBindings* materialPixelInputs = nullptr;
+    const dxbc::PixelBindings* qualifiedPixelInputs = nullptr;
     Dx11StreamOutputBinding streams;
     std::array<std::uint64_t, D3D11_SO_BUFFER_SLOT_COUNT> streamPlanned{}, streamIssued{};
     Dx11PackagePoseKey packagePose;
@@ -375,7 +408,7 @@ struct Dx11ExecutionLease::Storage
         plannedPhysicalTail = {}; issuedPhysicalTail = {}; nativeTailSourceSubmitted = false;
         for (unsigned slot = 0; slot < pixelSamplers.size(); ++slot)
             if (pixelSamplerMask & (1u << slot)) pixelSamplers[slot].Reset();
-        pixelSamplerMask = 0; pixelSamplersCaptured = false;
+        pixelSamplerMask = 0; pixelSamplerInputs = materialPixelInputs = qualifiedPixelInputs = nullptr;
         simulatedPixels.fill(NoResource); qualifiedPixels.fill(NoResource); materialSlotCount = 0;
         simulatedVertexTextures.fill(NoResource); qualifiedVertexTextures.fill(NoResource); vertexTextureSlotCount = 0;
         for (unsigned n = 0; n < resourceCount; ++n) resources[n] = {};
@@ -392,6 +425,14 @@ struct Dx11ExecutionLease::Storage
         simulatedExplicitIa0 = false;
         simulatedOutline.fill(NoResource);
         pipeline = {}; plan.reset(); parameters.reset(); rasterOwner.reset(); bufferCompute.reset();
+        for (unsigned index = 0; index < apmiSkinCount; ++index) apmiSkins[index] = {};
+        for (unsigned index = 0; index < apmiCopyCount; ++index) apmiCopies[index] = {};
+        apmiSkinCount = apmiCopyCount = apmiReservationCount = 0;
+        for (unsigned index = 0; index < materialCount; ++index) materials[index].reset();
+        for (unsigned index = 0; index < materialCaptureCount; ++index)
+        { materialPublications[index] = {}; materialCaptures[index].reset(); }
+        materialCount = materialCaptureCount = 0; activeMaterial = NoResource;
+        apmiShaders.reset(); apmiStatics.reset();
         parameterPages.reset();
         context.Reset(); device.Reset();
     }
@@ -421,6 +462,12 @@ struct Dx11ExecutionLease::Storage
             parameterPages->Reset(r.commands->Parameters());
         }
         bufferCompute=r.bufferCompute;
+        if (r.apmi)
+        {
+            if (!plan->Touches().apmiSkin || !r.apmiShaders || r.apmiShaders->plan != plan ||
+                r.apmiShaders->skinFiles != r.statics->Files()) return Fail(Dx11ExecutionError::WrongOwner);
+            apmiShaders = r.apmiShaders; apmiStatics = r.statics;
+        }
         initialParameterRevision = r.commands->ParameterRevision();
         return true;
     }
@@ -436,7 +483,7 @@ struct Dx11ExecutionLease::Storage
         const auto keepBinding = [&](const Dx11RetainedBinding& binding) {
             keep(binding.statics); keep(binding.game); keep(binding.ownedTexture);
             keepCom(binding.nativeResource); keepCom(binding.nativeView); keep(binding.packageStream); keep(binding.dispatchStream);
-            keepOutput(binding.output);
+            keepOutput(binding.output); keep(binding.apmiVertex.owner);
         };
         const auto keepReaders = [&](const VertexInputRetention& inputs) {
             keepComArray(inputs.constants); keepComArray(inputs.views); keepComArray(inputs.samplers);
@@ -457,6 +504,9 @@ struct Dx11ExecutionLease::Storage
         for (unsigned index = 0; index < writeCount; ++index) keepCom(writes[index]);
         for (unsigned index = 0; index < resourceCount; ++index) keepBinding(resources[index]);
         for (const auto& target : streams.targets) { keep(target.owner); keepCom(target.nativeBuffer); }
+        keep(apmiShaders); keep(apmiStatics);
+        for (unsigned index = 0; index < apmiSkinCount && success; ++index) success = apmiSkins[index].KeepOwners(owners);
+        for (unsigned index = 0; index < apmiCopyCount; ++index) keep(apmiCopies[index].source.Buffer());
         return success;
     }
     template<class T> bool WriteView(T* view) noexcept
@@ -477,7 +527,11 @@ struct Dx11ExecutionLease::Storage
             !p.vertexReplacement->ValidFor(r.device, p.vertexShader, p.vertexIdentity, p.epochs.plan, p.epochs.device) ||
             !OnDevice(p.vertexReplacement->Shader(), r.device)))
             return Fail(Dx11ExecutionError::VertexShader);
-        if (p.pixelReplacement && ((p.pixelReplacement->CoverageTexture() == InvalidId && (!parameters || !p.iniParameterSlotUnused)) || p.geometryShader ||
+        const bool cameraOnly = p.pixelReplacement && p.pixelReplacement->CameraFadeProgram() != InvalidId;
+        if (cameraOnly && (!plan->CameraFadeOnly() || r.requiredProgram != p.pixelReplacement->CameraFadeProgram() ||
+            !r.programs || r.programCount != 1 || r.programs[0].program != r.requiredProgram || parameters || p.vertexReplacement))
+            return Fail(Dx11ExecutionError::Unsupported, "camera fade requires its sole matched original-draw root");
+        if (p.pixelReplacement && ((!cameraOnly && p.pixelReplacement->CoverageTexture() == InvalidId && (!parameters || !p.iniParameterSlotUnused)) || p.geometryShader ||
             !p.pixelReplacement->ValidFor(r.device, p.pixelShader, p.pixelIdentity, p.epochs.plan, p.epochs.device) ||
             !OnDevice(p.pixelReplacement->Shader(), r.device)))
             return Fail(Dx11ExecutionError::UnsupportedParameter);
@@ -792,6 +846,10 @@ struct Dx11ExecutionLease::Storage
             if (!allowOutput && resources[cached.resource].output.owner) return Fail(Dx11ExecutionError::Binding);
             out = cached.resource; return true;
         }
+        if (r.apmi && binding.stride == ApmiVertexStride)
+            for (unsigned index = 0; index < apmiReservationCount; ++index)
+                if (const auto slot = apmiReservations[index]; SameBinding(resources[slot].value.binding, binding))
+                { out = slot; return true; }
         if (resourceCount == resources.size()) return Fail(Dx11ExecutionError::Capacity);
         Dx11RetainedBinding resolved;
         if (!binding.object)
@@ -813,10 +871,31 @@ struct Dx11ExecutionLease::Storage
                 resolved.value = {resolved.output.texture, nullptr, nullptr, binding, resolved.output.identity};
                 resolved.game = resolved.output.owner; // typed ownership, no content/read authority
             }
+            else if (r.apmi && r.apmi->ResolveApmiVertex(binding, resolved)) { }
             else if (!r.resources->ResolveGame(binding, resolved)) return Fail(Dx11ExecutionError::Binding);
             const auto& v = resolved.value;
             const auto& identity = v.identity;
-            if (resolved.output.owner)
+            if (resolved.apmiVertex.owner)
+            {
+                const auto& apmi = resolved.apmiVertex;
+                D3D11_BUFFER_DESC desc{};
+                if (!r.apmi || !OnDevice(v.buffer, r.device) || v.buffer != apmi.owner->buffer.Get() || v.resource != v.buffer ||
+                    v.srv || v.uav || apmi.owner->srv || !SameBinding(v.binding, binding) || binding.view || binding.offset || binding.format ||
+                    binding.stride != ApmiVertexStride || binding.generation != r.pipeline.epochs.device ||
+                    !binding.byteSize || binding.byteSize > ApmiCopyByteLimit || binding.byteSize % ApmiVertexStride ||
+                    apmi.resource >= plan->Resources().size() || plan->Resources()[apmi.resource].kind != ResourceKind::VertexCopyBuffer ||
+                    (!acquired && (!apmi.frame || !identity.gpuOrdered)) || identity.object != binding.object ||
+                    identity.deviceGeneration != binding.generation || identity.kind != IdentityKind::Buffer ||
+                    identity.origin != ResourceOrigin::Custom || identity.knowledge != Knowledge::Known ||
+                    resolved.statics || resolved.game || resolved.output.owner) return Fail(Dx11ExecutionError::Binding);
+                v.buffer->GetDesc(&desc);
+                if (!BufferDescriptor(desc, identity.buffer) || desc.ByteWidth != binding.byteSize || desc.Usage != D3D11_USAGE_DEFAULT ||
+                    desc.BindFlags != D3D11_BIND_VERTEX_BUFFER || desc.CPUAccessFlags || desc.MiscFlags || desc.StructureByteStride)
+                    return Fail(Dx11ExecutionError::Binding);
+                for (unsigned index = 0; index < writeCount; ++index)
+                    if (writes[index].Get() == v.resource) return Fail(Dx11ExecutionError::Hazard);
+            }
+            else if (resolved.output.owner)
             {
                 if (!allowOutput || resolved.statics || resolved.game != resolved.output.owner || resolved.stableReadOnly ||
                     v.srv || v.buffer || v.resource != resolved.output.texture || !SameBinding(v.binding, binding) ||
@@ -1064,8 +1143,10 @@ struct Dx11ExecutionLease::Storage
         }
         return true; // binding a destination grants NO initialized-content receipt
     }
-    void Restore(ID3D11DeviceContext* context) const noexcept
+    void Restore(ID3D11DeviceContext* context) noexcept
     {
+        if (activeMaterial != NoResource)
+        { materials[activeMaterial]->Restore(); activeMaterial = NoResource; }
         if (outputsChanged)
         {
             // Release only modified read slots before rebinding the exact game
@@ -1250,6 +1331,25 @@ struct Dx11ExecutionLease::Storage
             if (!w.Resolve(q.request, acquired.value.binding, index, &acquired)) return false;
             destination = acquired.value.binding; q.readFailure = nullptr; return true; // storage only, no producer receipt
         }
+        static bool ApmiCopy(void* raw, Target sourceTarget, Binding source, Id alias, Binding& destination) noexcept
+        {
+            auto& q = *static_cast<CheckedQueries*>(raw); auto& w = q.work;
+            const auto& r = q.request;
+            q.readFailure = "APMI Skin vertex storage unavailable";
+            if (!r.apmi || sourceTarget.kind != TargetKind::Resource || !ApmiSkinIndexed(r.draw) ||
+                source.generation != r.pipeline.epochs.device || w.apmiReservationCount == w.apmiReservations.size() ||
+                !r.owner->Current(r.device, r.context, r.pipeline.epochs)) return false;
+            Dx11RetainedBinding reserved;
+            if (!r.apmi->AcquireApmiVertex(alias, source.byteSize, reserved) || !reserved.apmiVertex.owner ||
+                reserved.apmiVertex.resource != alias || reserved.apmiVertex.frame || reserved.value.identity.gpuOrdered) return false;
+            unsigned index;
+            if (!w.Resolve(r, reserved.value.binding, index, &reserved) ||
+                w.resources[index].apmiVertex.owner != reserved.apmiVertex.owner || w.resources[index].apmiVertex.frame) return false;
+            for (unsigned copy = 0; copy < w.apmiReservationCount; ++copy)
+                if (w.apmiReservations[copy] == index) return false;
+            w.apmiReservations[w.apmiReservationCount++] = index;
+            destination = reserved.value.binding; q.readFailure = nullptr; return true;
+        }
         static bool OutputReference(void* raw, Binding binding, bool depth, Binding& typed) noexcept
         {
             auto& q = *static_cast<CheckedQueries*>(raw); std::uint32_t index; Dx11OutputBinding output;
@@ -1291,6 +1391,14 @@ struct Dx11ExecutionLease::Storage
             const auto& r = q.request;
             return r.owner->Current(r.device, r.context, r.pipeline.epochs) && r.queries.readPixelConstant &&
                 r.queries.readPixelConstant(r.queries.context, slot, scalar, value);
+        }
+        static bool ConstantIdentity(void* raw, Target target, std::uint64_t& value) noexcept
+        {
+            auto& q = *static_cast<CheckedQueries*>(raw);
+            const auto& r = q.request;
+            if (r.owner->Current(r.device, r.context, r.pipeline.epochs) && r.resources->CurrentConstantIdentity(target, value)) return true;
+            q.readFailure = "APMI constant-buffer identity unavailable";
+            return false;
         }
         static bool Metadata(void* raw, Target target, Binding& binding) noexcept
         {
@@ -1342,6 +1450,8 @@ struct Dx11ExecutionLease::Storage
             out.readMetadataBinding=Metadata; out.resourceProperty=Property; out.readBufferScalar=Store;
             out.readOriginalPixel = OriginalPixel;
             out.readCheckBinding = CheckBinding;
+            if (work.plan->Touches().apmiConstantIdentity) out.readConstantIdentity = ConstantIdentity;
+            if (request.apmi && !request.skipOnlyUnderPressure) out.prepareBufferCopy = ApmiCopy;
             if (request.skipOnlyUnderPressure || request.useRasterBatch)
             {
                 out.depthCopy = nullptr;
@@ -1384,8 +1494,115 @@ struct Dx11ExecutionLease::Storage
             return Fail(Dx11ExecutionError::Raster);
         return true;
     }
+    bool ApmiLane(const Dx11ExecutionRequest& r, const BatchView& batch) const noexcept
+    {
+        return r.apmi && apmiShaders && !r.privateComputeObservation && !r.isolatePackageStream &&
+            ApmiSkinIndexed(r.draw) && !pipeline.geometryShader && !streams.mask &&
+            batch.final && batch.includesDrawBoundary && !batch.ordered;
+    }
+    struct ApmiSequence
+    {
+        std::array<Binding, ApmiSkinSlots> bindings{};
+        const ComputeSpec* spec = nullptr;
+        Dx11RetainedBinding old;
+        Binding position;
+        unsigned binds = 0, clears = 0, skin = NoResource;
+        bool previous = false;
+        bool Pending() const noexcept { return binds != 0; }
+    };
+    bool PrepareApmiBind(ApmiSequence& sequence, const Action& action) noexcept
+    {
+        const auto slot = ApmiSkinSlot(action.destination);
+        const auto bit = 1u << slot;
+        if (sequence.spec)
+        {
+            if (!SameBinding(action.binding, {}) || (sequence.clears & bit))
+                return Fail(Dx11ExecutionError::Tape, "APMI Skin cleanup must restore all CS slots");
+            sequence.clears |= bit;
+        }
+        else
+        {
+            if (sequence.binds & bit) return Fail(Dx11ExecutionError::Tape, "APMI Skin duplicate CS slot");
+            sequence.binds |= bit; sequence.bindings[slot] = action.binding;
+        }
+        return true;
+    }
+    bool PrepareApmiSkin(const Dx11ExecutionRequest& r, ApmiSequence& sequence, PreparedAction& prepared) noexcept
+    {
+        const auto& spec = plan->Computes()[prepared.action.compute];
+        if (sequence.spec || sequence.binds != ApmiSkinBindingMask(spec.apmiMorph) || apmiSkinCount == apmiSkins.size())
+            return Fail(Dx11ExecutionError::Tape, "APMI Skin incomplete or overlapping CS binding sequence");
+        const auto frame = r.apmi->ApmiFrame();
+        const auto presented = r.apmi->ApmiPresentedFrame();
+        Dx11RetainedBinding previous;
+        if (!frame || !r.apmi->ApmiVertex(spec.apmiPosition, sequence.old) || !r.apmi->ApmiVertex(spec.apmiPrevious, previous))
+            return Fail(Dx11ExecutionError::Retention, "APMI Skin position/history owner missing");
+        const auto& old = sequence.old.apmiVertex;
+        const auto& history = previous.apmiVertex;
+        if (sequence.old.value.binding.object ? (!old.owner || !history.owner || old.resource != spec.apmiPosition ||
+            history.resource != spec.apmiPrevious || old.output != spec.output || history.output != spec.output ||
+            old.previous || !history.previous || !old.frame || history.frame != old.frame || history.resourceGap != old.resourceGap ||
+            !sequence.old.value.identity.gpuOrdered || !previous.value.identity.gpuOrdered) : previous.value.binding.object != 0)
+            return Fail(Dx11ExecutionError::Retention, "APMI Skin history is not the exact published pair");
+        if (!presented || presented == frame || old.frame != presented || old.resourceGap != r.apmi->ApmiResourceGap())
+            sequence.old = {};
+        auto& shader = apmiSkins[apmiSkinCount];
+        if (const auto* reason = shader.Prepare(r.context, *apmiShaders, *apmiStatics, *r.apmi, prepared.action, sequence.bindings))
+            return Fail(Dx11ExecutionError::Binding, reason);
+        prepared.apmiIndex = sequence.skin = apmiSkinCount++;
+        sequence.spec = &spec;
+        return true;
+    }
+    bool PrepareApmiCopy(const Dx11ExecutionRequest& r, ApmiSequence& sequence, PreparedAction& prepared,
+                         const Action* next) noexcept
+    {
+        const auto& action = prepared.action;
+        if (!sequence.spec || sequence.clears != ApmiSkinBindingMask(sequence.spec->apmiMorph) || apmiCopyCount == apmiCopies.size() || !next ||
+            next->op != ActionOp::SetResource || action.destination != next->destination || !SameBinding(action.binding, next->binding))
+            return Fail(Dx11ExecutionError::Tape, "APMI Skin vertex copy is not journaled after CS cleanup");
+        const auto& spec = *sequence.spec;
+        const bool history = action.destination.index == spec.apmiPrevious;
+        const bool existing = sequence.old.value.binding.object != 0;
+        Dx11ApmiCopySource source;
+        if (history)
+        {
+            const auto expected = existing ? sequence.old.value.binding : sequence.position;
+            if (sequence.previous || (existing ? sequence.position.object != 0 : !sequence.position.object) ||
+                action.copySource != Target{TargetKind::Resource, spec.apmiPosition} || !SameBinding(action.previous, expected))
+                return Fail(Dx11ExecutionError::Tape, "APMI Skin previous copy must preserve old position, or seed only on first use");
+            unsigned prior;
+            if (!Resolve(r, expected, prior) || !resources[prior].apmiVertex.owner) return false;
+            const auto& position = resources[prior];
+            source = Dx11ApmiCopySource::Vertex(r.device, position.value.buffer, nullptr, expected.byteSize);
+            sequence.previous = true;
+        }
+        else
+        {
+            const auto& shader = apmiSkins[sequence.skin];
+            if (action.destination.index != spec.apmiPosition || sequence.position.object || sequence.previous != existing ||
+                action.copySource != Target{TargetKind::Resource, spec.output} || !SameBinding(action.previous, shader.Output()))
+                return Fail(Dx11ExecutionError::Tape, "APMI Skin current copy must follow its own dispatch and preserve old history first");
+            source = shader.Vertices();
+            sequence.position = action.binding;
+        }
+        unsigned destination;
+        if (!source || !Resolve(r, action.binding, destination)) return Fail(Dx11ExecutionError::Binding);
+        auto& retained = resources[destination];
+        auto& lease = retained.apmiVertex;
+        if (!lease.owner || lease.resource != action.destination.index || lease.frame || source.Bytes() != action.binding.byteSize ||
+            retained.value.buffer == source.Buffer()) return Fail(Dx11ExecutionError::Binding, "APMI Skin copy requires distinct fresh vertex storage");
+        lease.frame = r.apmi->ApmiFrame(); lease.output = spec.output; lease.previous = history;
+        lease.resourceGap = r.apmi->ApmiResourceGap();
+        retained.value.identity.contentGeneration = lease.frame;
+        retained.value.identity.gpuOrdered = true;
+        apmiCopies[apmiCopyCount] = {std::move(source), destination};
+        prepared.apmiIndex = apmiCopyCount++;
+        if (sequence.position.object && sequence.previous) sequence = {};
+        return true;
+    }
     bool CaptureBindings(const Dx11ExecutionRequest& r, const BatchView& batch) noexcept
     {
+        const bool skin = ApmiLane(r, batch);
         std::uint32_t vertexMask = r.pipeline.layout->Slots();
         std::array<std::uint64_t, 2> pixelMask{}, materialMask{}, vertexTextureMask{};
         bool index = false;
@@ -1398,6 +1615,7 @@ struct Dx11ExecutionLease::Storage
             switch (a.op)
             {
             case ActionOp::Bind:
+                if (skin && ApmiSkinSlot(a.destination) != ApmiSkinSlots) break;
                 if (parameters && (a.destination.kind == TargetKind::PixelTexture || a.destination.kind == TargetKind::VertexTexture) &&
                     a.destination.index == IniParameterRegister)
                     return Fail(Dx11ExecutionError::UnsupportedParameter);
@@ -1467,7 +1685,20 @@ struct Dx11ExecutionLease::Storage
                     return Fail(Dx11ExecutionError::Tape);
                 break;
             case ActionOp::Compute:
+                if (skin && a.compute < plan->Computes().size() && plan->Computes()[a.compute].mode == ComputeMode::ApmiSkin) break;
                 if (!r.bufferCompute || !parameters || a.compute>=plan->Computes().size()) return Fail(Dx11ExecutionError::Tape);
+                break;
+            case ActionOp::CopyBuffer:
+                if (!skin || a.destination.kind != TargetKind::Resource || a.destination.index >= plan->Resources().size() ||
+                    plan->Resources()[a.destination.index].kind != ResourceKind::VertexCopyBuffer) return Fail(Dx11ExecutionError::Tape);
+                break;
+            case ActionOp::ApmiMaterialCapture:
+            case ActionOp::ApmiMaterialBegin:
+            case ActionOp::ApmiMaterialEnd:
+                if (!skin || !plan->Touches().apmiMaterial || r.useRasterBatch || boundaries || a.phase != Phase::Pre)
+                    return Fail(Dx11ExecutionError::Tape, "APMI material requires a complete retained PRE draw packet");
+                if (a.op == ActionOp::ApmiMaterialBegin && a.apmiMaterial < apmiShaders->materials.size() &&
+                    apmiShaders->materials[a.apmiMaterial].pixel) outputTape = true;
                 break;
             case ActionOp::ClearBuffer:
                 if (!r.bufferCompute) return Fail(Dx11ExecutionError::Tape);
@@ -1702,6 +1933,7 @@ struct Dx11ExecutionLease::Storage
         const bool customDraw = indexed && indexed->action.op != ActionOp::OriginalDrawBoundary;
         const bool package = customDraw && r.requirePackageCheck &&
             resources[simulatedIndex].value.identity.origin == ResourceOrigin::Custom;
+        const Dx11RetainedBinding* apmiPosition = nullptr;
         Dx11MeshReadRange primary;
         for (unsigned slot = 0; slot < GimiVertexSlots; ++slot) if (layout.Slots() & (1u << slot))
         {
@@ -1710,6 +1942,21 @@ struct Dx11ExecutionLease::Storage
             const auto& vb = retained.value;
             const auto stride = vb.binding.stride;
             const auto elementEnd = layout.Ends()[slot];
+            if (slot == DispatchHistoryVertexSlot && apmiPosition && !retained.apmiVertex.owner)
+                return Fail(Dx11ExecutionError::VertexBounds, "APMI Skin cannot pair replacement position with native history", slot);
+            if (const auto& apmi = retained.apmiVertex; apmi.owner)
+            {
+                const auto frame = r.apmi ? r.apmi->ApmiFrame() : 0;
+                const bool presented = frame && package && apmi.frame == r.apmi->ApmiPresentedFrame();
+                if (!indexed || !frame || (apmi.frame != frame && !presented) || apmi.output == InvalidId ||
+                    apmi.resourceGap != r.apmi->ApmiResourceGap() ||
+                    slot != (apmi.previous ? DispatchHistoryVertexSlot : 0u) ||
+                    (apmi.previous && (!apmiPosition || apmiPosition->apmiVertex.output != apmi.output ||
+                        apmiPosition->apmiVertex.frame != apmi.frame ||
+                        apmiPosition->value.binding.byteSize != vb.binding.byteSize)))
+                    return Fail(Dx11ExecutionError::VertexBounds, "APMI Skin draw requires its current or last presented vertex/history pair", slot);
+                if (!slot) apmiPosition = &retained;
+            }
             if (!vb.buffer)
                 return Fail(Dx11ExecutionError::VertexBounds, "input vertex buffer missing", slot);
             const auto requiredStride = vb.identity.origin == ResourceOrigin::Custom ? elementEnd : layout.Strides()[slot];
@@ -1810,14 +2057,17 @@ struct Dx11ExecutionLease::Storage
     }
     bool CapturePixelSamplers(const Dx11ExecutionRequest& r, const dxbc::PixelBindings& inputs) noexcept
     {
-        if (pixelSamplersCaptured) return true;
+        if (pixelSamplerInputs == &inputs) return true;
         for (unsigned slot = 0; slot < pixelSamplers.size(); ++slot)
         {
             const auto mask = 1u << slot;
             if (!(inputs.samplers & mask)) continue;
-            pixelSamplerMask |= 1u << slot;
             auto& sampler = pixelSamplers[slot];
-            r.context->PSGetSamplers(slot, 1, sampler.GetAddressOf());
+            if (!(pixelSamplerMask & mask))
+            {
+                pixelSamplerMask |= mask;
+                r.context->PSGetSamplers(slot, 1, sampler.GetAddressOf());
+            }
             if (!sampler) continue; // authentic API null is retained as null
             if (!OnDevice(sampler.Get(), r.device))
                 return Fail(Dx11ExecutionError::PixelSampler, "pixel-sampler-device", slot);
@@ -1826,7 +2076,7 @@ struct Dx11ExecutionLease::Storage
             if (expectedComparison != bool(D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter)))
                 return Fail(Dx11ExecutionError::PixelSampler, "pixel-sampler-mode", slot, desc.Filter);
         }
-        pixelSamplersCaptured = true;
+        pixelSamplerInputs = &inputs;
         return true;
     }
     bool VertexTextureMaterials(const Dx11ExecutionRequest& r) noexcept
@@ -1873,6 +2123,10 @@ struct Dx11ExecutionLease::Storage
     }
     bool PixelMaterials(const Dx11ExecutionRequest& r) noexcept
     {
+        const auto* inputs = materialPixelInputs ? materialPixelInputs : pipeline.pixelInputs;
+        if (qualifiedPixelInputs != inputs)
+        { qualifiedPixels.fill(NoResource); qualifiedPixelInputs = inputs; }
+        if (materialPixelInputs && !CapturePixelSamplers(r, *materialPixelInputs)) return false;
         // Iterate only command-touched slots, in their actual state at THIS
         // physical draw. An overwritten PRE bind or POST-only alias is not a
         // material consumer. Original PS resources are not guessed from names.
@@ -1886,7 +2140,6 @@ struct Dx11ExecutionLease::Storage
             // fabricated entry in the ORIGINAL PS reflection resource table.
             if (pipeline.pixelReplacement && ((pipeline.pixelReplacement->OutlineResources() && (slot == 69 || slot == 70)) ||
                 (pipeline.pixelReplacement->DiffuseResources() && slot == 69))) continue;
-            const auto* inputs = pipeline.pixelInputs;
             if (!pipeline.pixelShader) continue; // no physical PS consumer
             if (!inputs || !inputs->qualified) return Fail(Dx11ExecutionError::PixelMaterial);
             if (!inputs->DeclaresResource(slot)) continue; // binding transport only
@@ -2016,6 +2269,53 @@ struct Dx11ExecutionLease::Storage
             replacementBytes, *contract);
         return true;
     }
+    bool PrepareMaterialCapture(const Dx11ExecutionRequest& r, PreparedAction& prepared) noexcept
+    {
+        const auto slot = prepared.action.apmiMaterial;
+        if (slot >= plan->ApmiMaterialSnapshots().size() || materialCaptureCount == materialCaptures.size() ||
+            std::any_of(materialPublications.begin(), materialPublications.begin() + materialCaptureCount,
+                [&](const auto& entry) { return entry.slot == slot; }))
+            return Fail(Dx11ExecutionError::Tape, "APMI material capture slot or duplicate capture", slot);
+        auto capture = r.apmi->AcquireApmiMaterialSnapshot(slot, r.context);
+        if (!capture) return Fail(Dx11ExecutionError::Retention, "APMI material snapshot writer unavailable", slot);
+        prepared.apmiIndex = materialCaptureCount;
+        materialPublications[materialCaptureCount] = {slot, capture};
+        materialCaptures[materialCaptureCount++] = std::move(capture);
+        return true;
+    }
+    bool PrepareMaterialBegin(const Dx11ExecutionRequest& r, PreparedAction& prepared) noexcept
+    {
+        const auto& action = prepared.action;
+        if (action.apmiMaterial >= apmiShaders->materials.size() || materialCount == materials.size() ||
+            !pipeline.pixelShader || pipeline.pixelReplacement || pipeline.vertexReplacement || (simulatedConstantNulls & (1u << 2)))
+            return Fail(Dx11ExecutionError::Tape, "APMI material requires the original VS and PS");
+        const auto& shader = apmiShaders->materials[action.apmiMaterial];
+        if (!shader.Matches(pipeline.pixelIdentity.hash, action.constantSlot))
+            return Fail(Dx11ExecutionError::PixelMaterial, "APMI material does not match the original PS hash and slot");
+        std::shared_ptr<const Dx11ApmiMaterialSnapshot> snapshot;
+        if (shader.pixel)
+        {
+            for (unsigned slot = 0; slot < 5; ++slot)
+                if (!originalOutputs[slot] || originalOutputs[slot].Get() != simulatedOutputs[slot].rtv)
+                    return Fail(Dx11ExecutionError::PixelMaterial, "APMI scene PS requires the five original MRTs", slot);
+            if (simulatedOutputs[4].view.format != DXGI_FORMAT_R16G16_FLOAT)
+                return Fail(Dx11ExecutionError::PixelMaterial, "APMI scene PS requires the original motion target format", 4, simulatedOutputs[4].view.format);
+            const auto source = plan->ApmiMaterials()[action.apmiMaterial].snapshot;
+            if (std::any_of(materialPublications.begin(), materialPublications.begin() + materialCaptureCount,
+                [&](const auto& entry) { return entry.slot == source; }))
+                return Fail(Dx11ExecutionError::Tape, "APMI material requires a previously committed body snapshot");
+            snapshot = r.apmi->ApmiMaterialSnapshot(source);
+            if (snapshot && !snapshot->Matches(r.context)) snapshot.reset();
+            materialPixelInputs = &shader.pixelInputs;
+        }
+        const auto index = materialCount++;
+        auto& material = materials[index].emplace();
+        auto* defaults = snapshot ? nullptr : shader.defaults.Get();
+        if (const auto* error = material.Prepare(r.context, shader.compute, materialStorage[index], action.constantSlot,
+            defaults, std::move(snapshot), shader.pixel.Get())) return Fail(Dx11ExecutionError::PixelMaterial, error);
+        prepared.apmiIndex = index;
+        return true;
+    }
     bool PrepareTape(const Dx11ExecutionRequest& r, const BatchView& batch) noexcept
     {
         if ((!batch.includesDrawBoundary && !batch.ordered) || batch.phase != Phase::Pre || batch.plan != plan.get() ||
@@ -2045,13 +2345,49 @@ struct Dx11ExecutionLease::Storage
         }
         const unsigned firstAction = tapeCount;
         tapeCount += batch.count;
+        const bool skinLane = ApmiLane(r, batch);
+        bool crossedOriginal = false;
+        ApmiSequence skinSequence;
+        Id scopeSpec = InvalidId, scopeSlot = InvalidId;
+        unsigned scope = NoResource, scopeDraws = 0;
         for (unsigned n = 0; n < batch.count; ++n)
         {
             failedAction = n;
             auto& prepared = tape[firstAction + n]; prepared = {}; prepared.resource = NoResource; prepared.action = batch.actions[n];
             auto& a = prepared.action;
+            if (scope != NoResource && a.op != ActionOp::Bind && a.op != ActionOp::SetResource &&
+                a.op != ActionOp::DrawIndexed && a.op != ActionOp::ApmiMaterialEnd)
+                return Fail(Dx11ExecutionError::Tape, "APMI scope may only contain nested indexed raster and bindings");
+            if (skinLane && ((a.op == ActionOp::Bind && ApmiSkinSlot(a.destination) != ApmiSkinSlots) ||
+                (a.op == ActionOp::Compute && a.compute < plan->Computes().size() && plan->Computes()[a.compute].mode == ComputeMode::ApmiSkin) ||
+                a.op == ActionOp::CopyBuffer))
+            {
+                if (crossedOriginal || a.phase != Phase::Pre) return Fail(Dx11ExecutionError::Tape, "APMI Skin work must precede the physical original");
+                if (a.op == ActionOp::Bind && !PrepareApmiBind(skinSequence, a)) return false;
+                if (a.op == ActionOp::Compute && !PrepareApmiSkin(r, skinSequence, prepared)) return false;
+                if (a.op == ActionOp::CopyBuffer && !PrepareApmiCopy(r, skinSequence, prepared,
+                    n + 1 < batch.count ? &batch.actions[n + 1] : nullptr)) return false;
+                continue;
+            }
+            if (skinSequence.Pending() && !(a.op == ActionOp::SetResource && n && batch.actions[n - 1].op == ActionOp::CopyBuffer))
+                return Fail(Dx11ExecutionError::Tape, "APMI Skin cannot interleave side effects with its compute/copy sequence");
+            crossedOriginal |= a.op == ActionOp::OriginalDrawBoundary;
             switch (a.op)
             {
+            case ActionOp::ApmiMaterialCapture:
+                if (!skinLane || crossedOriginal || !PrepareMaterialCapture(r, prepared)) return false;
+                break;
+            case ActionOp::ApmiMaterialBegin:
+                if (!skinLane || crossedOriginal || !PrepareMaterialBegin(r, prepared)) return false;
+                scope = prepared.apmiIndex; scopeSpec = a.apmiMaterial; scopeSlot = a.constantSlot; scopeDraws = 0;
+                break;
+            case ActionOp::ApmiMaterialEnd:
+                if (scope == NoResource || !scopeDraws || scopeSpec != a.apmiMaterial || scopeSlot != a.constantSlot)
+                    return Fail(Dx11ExecutionError::Tape, "APMI material scope is empty or has an unmatched restore");
+                prepared.apmiIndex = scope;
+                scope = NoResource;
+                materialPixelInputs = nullptr;
+                break;
             case ActionOp::Compute:
                 if (!bufferCompute || !bufferCompute->Prepare(r.context,a,*r.resources,prepared.compute) ||
                     !parameterPages || !parameterPages->Reader(prepared.parameters)) return Fail(Dx11ExecutionError::Binding);
@@ -2159,6 +2495,9 @@ struct Dx11ExecutionLease::Storage
             {
                 std::uint32_t previous, next;
                 if (!Resolve(r, a.previous, previous, nullptr, true) || !Resolve(r, a.binding, next, nullptr, true)) return false;
+                if (skinLane && plan->Resources()[a.destination.index].kind == ResourceKind::VertexCopyBuffer &&
+                    (!n || batch.actions[n - 1].op != ActionOp::CopyBuffer || !resources[next].apmiVertex.frame))
+                    return Fail(Dx11ExecutionError::Tape, "APMI Skin vertex alias needs its preceding physical copy");
                 if (aliasCount == aliases.size()) return Fail(Dx11ExecutionError::Capacity);
                 // CommandState already applied alias semantics transactionally.
                 // This is ownership journaling, never a second alias interpreter.
@@ -2173,6 +2512,7 @@ struct Dx11ExecutionLease::Storage
                 [[fallthrough]];
             case ActionOp::DrawIndexed:
                 if (!AutoIndices(r, a, prepared.skipRaster) || !Indexed(r, a.count, a.first, a.baseVertex, prepared)) return false;
+                if (scope != NoResource && !prepared.skipRaster) ++scopeDraws;
                 break;
             case ActionOp::Draw:
                 if (!NonIndexed(r, a.count, a.first)) return false;
@@ -2243,6 +2583,9 @@ struct Dx11ExecutionLease::Storage
                 if (!VertexTextureMaterials(r) || !PixelMaterials(r) || !OutlineMaterial(r) || !DiffuseMaterial(r) || !PrepareStreams(r, count, indexed, prepared.streamBytes)) return false;
             }
         }
+        if (skinSequence.Pending() || (skinLane && apmiReservationCount != apmiCopyCount))
+            return Fail(Dx11ExecutionError::Tape, "APMI Skin incomplete current/previous publication");
+        if (scope != NoResource) return Fail(Dx11ExecutionError::Tape, "APMI material scope has no restore");
         if ((!batch.ordered || batch.final) && rasterDepth) return Fail(Dx11ExecutionError::Tape);
         // Actual t120 loads qualify the parameter consumer independently of
         // optional t69/t70 material presence. Full-null resource state is legal
@@ -2297,6 +2640,8 @@ std::uint64_t Dx11ExecutionLease::NativeStreamBytesIssued() const noexcept { ret
 Dx11PhysicalPackageTail Dx11ExecutionLease::PhysicalPackageTailPlanned() const noexcept { return state_->plannedPhysicalTail; }
 Dx11PhysicalPackageTail Dx11ExecutionLease::PhysicalPackageTailIssued() const noexcept { return state_->issuedPhysicalTail; }
 bool Dx11ExecutionLease::UsesRasterBatch() const noexcept { return state_->rasterBatch; }
+std::span<const Dx11ApmiMaterialPublication> Dx11ExecutionLease::ApmiMaterials() const noexcept
+{ return {state_->materialPublications.data(), state_->materialCaptureCount}; }
 bool Dx11ExecutionLease::KeepRasterOwners(Dx11RasterOwners& owners) const noexcept { return state_->KeepRasterOwners(owners); }
 void Dx11ExecutionLease::Retire() const noexcept { state_->ReleaseInvocation(); }
 
@@ -2320,7 +2665,13 @@ Dx11Executor::Dx11Executor(std::uint32_t actions, std::uint32_t flights, ID3D11D
     state_ = std::make_unique<Storage>(actions);
     state_->flights.reserve(flights);
     for (unsigned n = 0; n < flights; ++n)
-        state_->flights.push_back(std::shared_ptr<Dx11ExecutionLease>(new Dx11ExecutionLease(actions)));
+    {
+        auto flight = std::shared_ptr<Dx11ExecutionLease>(new Dx11ExecutionLease(actions));
+        if (statics && statics->Files()->PlanOwner()->Touches().apmiMaterial)
+            for (auto& storage : flight->state_->materialStorage)
+                if (!storage.Initialize(device)) throw std::runtime_error("APMI material flight allocation failed");
+        state_->flights.push_back(std::move(flight));
+    }
     if (statics && statics->Files()->Parameters().required)
     {
         if (!parameterFlights) throw std::invalid_argument("Missing shared IniParams flights");
@@ -2434,14 +2785,15 @@ Dx11ExecutionResult Dx11Executor::ExecuteInvocation(const Dx11ExecutionRequest& 
         return result;
     }
     Dx11ExecutionLease::Storage::CheckedQueries queries{work, r};
-    const auto prepare = r.isolatePackageStream || r.useRasterBatch ? &CommandState::PrepareDraw : &CommandState::BeginDraw;
+    const auto prepare = r.isolatePackageStream || r.useRasterBatch || r.apmi ? &CommandState::PrepareDraw : &CommandState::BeginDraw;
     result.prepared = (r.commands->*prepare)(r.programs, r.programCount, r.draw, queries.Commands(), r.requiredProgram,
         r.requiredOverrides, r.requiredOverrideCount, r.observationPrograms, r.selectionPrograms, r.requirePackageCheck);
     if (r.useRasterBatch)
     {
         const auto& batch = result.prepared.batch;
         const bool prepared = result.prepared && batch.final && batch.includesDrawBoundary;
-        const auto* unsupported = prepared ? std::find_if_not(batch.actions, batch.actions + batch.count, IsBatchRasterAction) : nullptr;
+        const auto* unsupported = prepared ? std::find_if_not(batch.actions, batch.actions + batch.count,
+            [&](const Action& action) { return IsBatchRasterAction(action, r.apmi != nullptr); }) : nullptr;
         if (!prepared || unsupported != batch.actions + batch.count)
         {
             if (!std::exchange(state_->reportedBatchFallback, true))
@@ -2532,8 +2884,32 @@ Dx11ExecutionResult Dx11Executor::ExecuteInvocation(const Dx11ExecutionRequest& 
         if (a.op == ActionOp::Compute)
         {
             gpuIssued=segmentIssued=true;
-            if (!work.bufferCompute->Submit(r.context,&prepared.compute,work.parameterPages->View(prepared.parameters)))
+            if (prepared.apmiIndex != NoResource) work.apmiSkins[prepared.apmiIndex].Submit(r.context);
+            else if (!work.bufferCompute->Submit(r.context,&prepared.compute,work.parameterPages->View(prepared.parameters)))
             { successful=false; executionError=Dx11ExecutionError::Raster; break; }
+        }
+        else if (a.op == ActionOp::CopyBuffer)
+        {
+            const auto& copy = work.apmiCopies[prepared.apmiIndex];
+            gpuIssued = segmentIssued = true;
+            copy.source.Submit(r.context, *work.resources[copy.target].apmiVertex.owner);
+        }
+        else if (a.op == ActionOp::ApmiMaterialCapture || a.op == ActionOp::ApmiMaterialBegin || a.op == ActionOp::ApmiMaterialEnd)
+        {
+            gpuIssued = segmentIssued = true;
+            const auto index = prepared.apmiIndex;
+            if (a.op == ActionOp::ApmiMaterialCapture) successful = work.materialCaptures[index]->Submit();
+            else if (a.op == ActionOp::ApmiMaterialBegin)
+            {
+                successful = work.materials[index]->SubmitAndBind();
+                if (successful) work.activeMaterial = index;
+            }
+            else
+            {
+                successful = work.activeMaterial == index && work.materials[index]->Restore();
+                if (successful) work.activeMaterial = NoResource;
+            }
+            if (!successful) { executionError = Dx11ExecutionError::Raster; break; }
         }
         else if (a.op == ActionOp::ClearBuffer)
         {
@@ -2581,6 +2957,7 @@ Dx11ExecutionResult Dx11Executor::ExecuteInvocation(const Dx11ExecutionRequest& 
         }
         else if (a.op == ActionOp::Bind)
         {
+            if (IsComputeBinding(a.destination)) continue;
             const auto& v = work.resources[prepared.resource].value;
             // Mark potential command emission BEFORE the void D3D call. There
             // is no HRESULT proving that no command reached the driver.
@@ -2783,7 +3160,8 @@ Dx11ExecutionResult Dx11Executor::ExecuteInvocation(const Dx11ExecutionRequest& 
         // successful Accept/Finish pair commits those exact aliases.
     }
 
-        if (successful && (!r.owner->Current(r.device, r.context, work.pipeline.epochs) || !r.owner->InternalActive(r.context)))
+        if (successful && (!r.owner->Current(r.device, r.context, work.pipeline.epochs) || !r.owner->InternalActive(r.context) ||
+            ((work.apmiCopyCount || work.materialCount || work.materialCaptureCount) && FAILED(r.device->GetDeviceRemovedReason()))))
         { successful = false; executionError = Dx11ExecutionError::OwnerChanged; }
         if (!successful)
         { failedLocal = action - firstAction; uncertain = segmentIssued; break; }

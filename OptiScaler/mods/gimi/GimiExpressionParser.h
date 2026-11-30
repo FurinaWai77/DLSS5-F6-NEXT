@@ -29,6 +29,7 @@ class ExpressionParser
     std::size_t pos_ = 0;
     SourceLocation source_;
     std::function<ExprToken(std::string_view)> operand_;
+    std::function<ExprToken(Target, Target, bool)> identityTest_;
     std::vector<ExprToken> code_;
     std::uint32_t depth_ = 0, maxDepth_;
 
@@ -64,26 +65,31 @@ class ExpressionParser
             return;
         }
         const auto start = pos_;
+        const bool identity = c == '@';
+        if (identity) ++pos_;
+        const auto name = pos_;
         while (pos_ < text_.size())
         {
             const auto x = text_[pos_];
             if ((x >= 'a' && x <= 'z') || (x >= '0' && x <= '9') || x == '_' || x == '$' || x == '\\' || x == '.') ++pos_;
             else if (x == '-' && pos_ + 1 < text_.size() && text_[pos_ + 1] == '>') pos_ += 2;
-            // Stage SRV targets use ps-tN/vs-tN, not subtraction.
-            else if (x == '-' && pos_ == start + 2 && (text_.compare(start, 2, "ps") == 0 || text_.compare(start, 2, "vs") == 0) &&
-                     pos_ + 1 < text_.size() && text_[pos_ + 1] == 't') ++pos_;
+            else if (x == '-' && pos_ == name + 2 && pos_ + 1 < text_.size() &&
+                     (((identity ? text_.compare(pos_ + 1, 2, "cb") == 0 : text_[pos_ + 1] == 't') &&
+                       (text_.compare(name, 2, "ps") == 0 || text_.compare(name, 2, "vs") == 0)) ||
+                      (!identity && (text_[pos_ + 1] == 't' || text_[pos_ + 1] == 'u') && text_.compare(name, 2, "cs") == 0))) ++pos_;
             // A package-relative namespace may contain a hyphen in a filename;
             // only consume it inside the namespace portion, before a '\\'.
             else if (x == '-' && text_.find('\\', start) < pos_ &&
                      text_.find('\\', pos_ + 1) < text_.find_first_of(" \t()!<>=+*/%&|,$", pos_ + 1)) ++pos_;
             else break;
         }
-        if (start == pos_) Fail(source_, "Unsupported expression token at column " + std::to_string(pos_ + 1));
+        if (name == pos_) Fail(source_, "Unsupported expression token at column " + std::to_string(start + 1));
         code_.push_back(operand_(std::string_view(text_).substr(start, pos_ - start)));
     }
     void Parse(int minimum)
     {
         if (++depth_ > maxDepth_) Fail(source_, "Expression nesting limit exceeded", DiagnosticCode::Limit);
+        const auto left = code_.size();
         Atom();
         for (;;)
         {
@@ -95,15 +101,32 @@ class ExpressionParser
                     (!found || op.token.size() > found->token.size())) found = &op;
             if (!found || found->precedence < minimum) break;
             pos_ += found->token.size();
+            const auto right = code_.size();
             Parse(found->precedence + (found->right ? 0 : 1));
-            code_.push_back({found->op});
+            const bool leftIdentity = right == left + 1 && code_[left].op == ExprOp::ConstantIdentity;
+            const bool rightIdentity = code_.size() == right + 1 && code_[right].op == ExprOp::ConstantIdentity;
+            if (leftIdentity || rightIdentity)
+            {
+                const auto nullLiteral = [&](std::size_t index) {
+                    return code_[index].op == ExprOp::Literal && code_[index].literal == 0.0f;
+                };
+                if (!identityTest_ || (found->op != ExprOp::Equal && found->op != ExprOp::NotEqual) ||
+                    (!leftIdentity && (right != left + 1 || !nullLiteral(left))) ||
+                    (!rightIdentity && (code_.size() != right + 1 || !nullLiteral(right))))
+                    Fail(source_, "Constant buffer identity only supports == or != against another identity or zero");
+                const auto test = identityTest_(code_[left].target, code_[right].target, found->op == ExprOp::Equal);
+                code_.resize(left);
+                code_.push_back(test);
+            }
+            else code_.push_back({found->op});
         }
         --depth_;
     }
 public:
     ExpressionParser(std::string_view text, SourceLocation source, std::uint32_t depth,
-                     std::function<ExprToken(std::string_view)> operand)
-        : text_(LowerAscii(text)), source_(std::move(source)), operand_(std::move(operand)), maxDepth_(depth) {}
+                     std::function<ExprToken(std::string_view)> operand,
+                     std::function<ExprToken(Target, Target, bool)> identityTest)
+        : text_(LowerAscii(text)), source_(std::move(source)), operand_(std::move(operand)), identityTest_(std::move(identityTest)), maxDepth_(depth) {}
     Expression Compile()
     {
         Parse(1); Space();
@@ -111,6 +134,7 @@ public:
         std::uint32_t current = 0, maximum = 0;
         for (const auto& token : code_)
         {
+            if (token.op == ExprOp::ConstantIdentity) Fail(source_, "Constant buffer identity requires an exact comparison");
             if (ExpressionOperand(token.op)) ++current;
             else if (token.op <= ExprOp::Not) { if (!current) Fail(source_, "Invalid unary expression"); }
             else { if (current < 2) Fail(source_, "Invalid binary expression"); --current; }
