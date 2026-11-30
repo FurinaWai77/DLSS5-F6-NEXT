@@ -284,54 +284,319 @@ void CheckExternalPreview(Host &host, bool zenless)
     }
     Check(replacementWrites == 2, "disable and retirement do not keep a diagnostic owner on the old runtime");
     {
-        ComPtr<ID3D12CommandAllocator> ringAlloc;
-        ComPtr<ID3D12GraphicsCommandList> ringList;
+        // Re-assert MXAO_DEBUG_VIEW_ENABLE = false on the active stream-20 runtime so PreviewProbe
+        // writes R=64 and the depth channel (G=64 for depthA, G=191 for depthB) on both zenless=0/1.
+        const auto activeUniform = managedRuntime->find_uniform_variable("MartysMods_MXAO.fx", "MXAO_DEBUG_VIEW_ENABLE");
+        Check(activeUniform.handle != 0, "active runtime exposes preview switch");
+        const bool previewOff = false;
+        managedRuntime->set_uniform_value_bool(activeUniform, &previewOff, 1);
+    }
+    {
+        ComPtr<ID3D12CommandAllocator> setupAlloc, ringAlloc, idleResetAlloc;
+        ComPtr<ID3D12GraphicsCommandList> setupList, ringList;
+        Hr(host.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&setupAlloc)));
+        Hr(host.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, setupAlloc.Get(), nullptr,
+                                          IID_PPV_ARGS(&setupList)));
+        Hr(setupList->Close());
         Hr(host.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ringAlloc)));
         Hr(host.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ringAlloc.Get(), nullptr,
                                           IID_PPV_ARGS(&ringList)));
         Hr(ringList->Close());
+        Hr(host.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&idleResetAlloc)));
         (void)State::Blocked(ringList.Get()); // enroll list before first Reset, matching HookLateNrQueue
 
-        host.Upload(true, true);
-        auto *ringDepth = host.depth[0].Get();
-        Downstream::Transition(host.list.Get(), host.color.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Downstream::Transition(host.list.Get(), ringDepth, D3D12_RESOURCE_STATE_COPY_DEST,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE);
-        const HoYoShade::ExternalSrInput ringInput1{host.color.Get(), ringDepth, 0, 0, 0, 0, Width, Height, true, false, 20};
-        const bool wroteRing1 = HoYoShade::RecordExternalBeforeSr(host.list.Get(), ringInput1);
-        const auto ringStatus1 = HoYoShade::ReadStatus().latest;
-        host.Submit(); // Submitted & GPU-complete, but host.list is NOT Reset() yet!
-        Check(wroteRing1 && ringStatus1.techniques == 1, "first ring list records and submits external effects");
+        const auto makeTex = [&](DXGI_FORMAT fmt) {
+            D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = Width; d.Height = Height; d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
+            d.Format = fmt; d.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+            ComPtr<ID3D12Resource> res;
+            Hr(host.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON,
+                                                    nullptr, IID_PPV_ARGS(&res)));
+            return res;
+        };
+        const auto colorA = makeTex(DXGI_FORMAT_R8G8B8A8_UNORM);
+        const auto colorB = makeTex(DXGI_FORMAT_R8G8B8A8_UNORM);
+        const auto depthA = makeTex(DXGI_FORMAT_R32_FLOAT);
+        const auto depthB = makeTex(DXGI_FORMAT_R32_FLOAT);
+        const auto depthR16 = makeTex(DXGI_FORMAT_R16_UNORM);
 
+        const auto makeUpload = [&](UINT64 bytes) {
+            D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC bd{}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = bytes; bd.Height = bd.DepthOrArraySize = bd.MipLevels = bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            ComPtr<ID3D12Resource> buf;
+            Hr(host.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                    nullptr, IID_PPV_ARGS(&buf)));
+            return buf;
+        };
+        const auto dR16Desc = depthR16->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpR16{};
+        UINT64 bytesR16 = 0;
+        host.device->GetCopyableFootprints(&dR16Desc, 0, 1, 0, &fpR16, nullptr, nullptr, &bytesR16);
+        const auto depthUploadB = makeUpload(UINT64(Height) * host.footprint.Footprint.RowPitch);
+        const auto depthUploadR16 = makeUpload(bytesR16);
+        {
+            unsigned char *mapped = nullptr;
+            Hr(host.upload->Map(0, nullptr, reinterpret_cast<void **>(&mapped)));
+            for (unsigned y = 0; y < Height; ++y)
+                for (unsigned x = 0; x < Width; ++x)
+                {
+                    auto *p = mapped + y * host.footprint.Footprint.RowPitch + x * 4;
+                    p[0] = 128; p[1] = 32; p[2] = 32; p[3] = 255;
+                }
+            host.upload->Unmap(0, nullptr);
+
+            Hr(host.depthUpload->Map(0, nullptr, reinterpret_cast<void **>(&mapped)));
+            const float valA = 0.25f;
+            for (unsigned y = 0; y < Height; ++y)
+                for (unsigned x = 0; x < Width; ++x)
+                    std::memcpy(mapped + y * host.footprint.Footprint.RowPitch + x * 4, &valA, 4);
+            host.depthUpload->Unmap(0, nullptr);
+
+            Hr(depthUploadB->Map(0, nullptr, reinterpret_cast<void **>(&mapped)));
+            const float valB = 0.75f;
+            for (unsigned y = 0; y < Height; ++y)
+                for (unsigned x = 0; x < Width; ++x)
+                    std::memcpy(mapped + y * host.footprint.Footprint.RowPitch + x * 4, &valB, 4);
+            depthUploadB->Unmap(0, nullptr);
+
+            Hr(depthUploadR16->Map(0, nullptr, reinterpret_cast<void **>(&mapped)));
+            const uint16_t valR16 = 49151u; // ~0.75 * 65535 -> G = 191
+            for (unsigned y = 0; y < Height; ++y)
+                for (unsigned x = 0; x < Width; ++x)
+                    std::memcpy(mapped + y * fpR16.Footprint.RowPitch + x * 2, &valR16, 2);
+            depthUploadR16->Unmap(0, nullptr);
+        }
+
+        const auto resetColorsTo128 = [&](bool firstTime) {
+            Hr(setupAlloc->Reset());
+            Hr(setupList->Reset(setupAlloc.Get(), nullptr));
+            D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+            src.pResource = host.upload.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src.PlacedFootprint = host.footprint;
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.pResource = colorA.Get(); setupList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            dst.pResource = colorB.Get(); setupList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            if (firstTime)
+            {
+                src.pResource = host.depthUpload.Get();
+                src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+                dst.pResource = depthA.Get();
+                setupList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+                src.pResource = depthUploadB.Get();
+                dst.pResource = depthB.Get();
+                setupList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+                src.pResource = depthUploadR16.Get();
+                src.PlacedFootprint = fpR16;
+                dst.pResource = depthR16.Get();
+                setupList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+                Downstream::Transition(setupList.Get(), depthA.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                       D3D12_RESOURCE_STATE_COMMON);
+                Downstream::Transition(setupList.Get(), depthB.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                       D3D12_RESOURCE_STATE_COMMON);
+                Downstream::Transition(setupList.Get(), depthR16.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                       D3D12_RESOURCE_STATE_COMMON);
+            }
+            Downstream::Transition(setupList.Get(), colorA.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                   D3D12_RESOURCE_STATE_COMMON);
+            Downstream::Transition(setupList.Get(), colorB.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                   D3D12_RESOURCE_STATE_COMMON);
+            Hr(setupList->Close());
+            ID3D12CommandList *sl[]{setupList.Get()};
+            host.queue->ExecuteCommandLists(1, sl);
+            Hr(host.queue->Signal(host.done.Get(), ++host.serial));
+            Wait(host.done.Get(), host.serial);
+        };
+        const auto checkRg = [&](ID3D12Resource *tex, unsigned expectedR, unsigned expectedG, const char *msg) {
+            Hr(setupAlloc->Reset());
+            Hr(setupList->Reset(setupAlloc.Get(), nullptr));
+            D3D12_TEXTURE_COPY_LOCATION src{tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            D3D12_TEXTURE_COPY_LOCATION dst{};
+            dst.pResource = host.readback.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint = host.footprint;
+            setupList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            Downstream::Transition(setupList.Get(), tex, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                   D3D12_RESOURCE_STATE_COMMON);
+            Hr(setupList->Close());
+            ID3D12CommandList *sl[]{setupList.Get()};
+            host.queue->ExecuteCommandLists(1, sl);
+            Hr(host.queue->Signal(host.done.Get(), ++host.serial));
+            Wait(host.done.Get(), host.serial);
+            unsigned char *mapped = nullptr;
+            Hr(host.readback->Map(0, nullptr, reinterpret_cast<void **>(&mapped)));
+            bool ok = true;
+            unsigned badR = 0, badG = 0, badB = 0, badA = 0;
+            for (unsigned y = 0; y < Height && ok; ++y)
+                for (unsigned x = 0; x < Width && ok; ++x)
+                {
+                    const auto *p = mapped + y * host.footprint.Footprint.RowPitch + x * 4;
+                    if (p[0] != expectedR || p[1] != expectedG)
+                    {
+                        ok = false;
+                        badR = p[0]; badG = p[1]; badB = p[2]; badA = p[3];
+                    }
+                }
+            host.readback->Unmap(0, nullptr);
+            if (!ok)
+                std::printf("checkRg mismatch: got=(%u,%u,%u,%u) expected=(%u,%u) [%s]\n",
+                            badR, badG, badB, badA, expectedR, expectedG, msg);
+            Check(ok, msg);
+        };
+
+        resetColorsTo128(true);
+
+        // Record A (colorA + R32_FLOAT depthA) on host.list, submit, and leave host.list un-reset.
+        host.Begin();
+        Downstream::Transition(host.list.Get(), colorA.Get(), D3D12_RESOURCE_STATE_COMMON,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Downstream::Transition(host.list.Get(), depthA.Get(), D3D12_RESOURCE_STATE_COMMON,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const HoYoShade::ExternalSrInput ringInputA{colorA.Get(), depthA.Get(), 0, 0, 0, 0, Width, Height, true, false, 20};
+        const bool wroteRingA = HoYoShade::RecordExternalBeforeSr(host.list.Get(), ringInputA);
+        const auto ringStatusA = HoYoShade::ReadStatus().latest;
+        Downstream::Transition(host.list.Get(), colorA.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               D3D12_RESOURCE_STATE_COMMON);
+        Downstream::Transition(host.list.Get(), depthA.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               D3D12_RESOURCE_STATE_COMMON);
+        host.Submit();
+        if (!wroteRingA || ringStatusA.techniques != 1 || !ringStatusA.depthBound)
+            std::printf("ringA wrote=%d reason=%s tech=%llu depth=%d\n",
+                        wroteRingA, HoYoShade::Text(ringStatusA.reason), ringStatusA.techniques, ringStatusA.depthBound);
+        Check(wroteRingA && ringStatusA.techniques == 1 && ringStatusA.depthBound,
+              "first ring list records and submits external effects with R32_FLOAT depth");
+        checkRg(colorA.Get(), 64, 64, "initial list A execution writes depthA (G=64) to colorA");
+
+        // P1 #2 format-switch guard test: changing depth format (R32_FLOAT -> R16_UNORM) while
+        // un-reset list A is still replayable must refuse cleanly without mutating ReShade's DEPTH slot.
         Hr(ringAlloc->Reset());
         Hr(ringList->Reset(ringAlloc.Get(), nullptr));
         State::ResetNative(ringList.Get(), nullptr);
-        Downstream::Transition(ringList.Get(), host.color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                               D3D12_RESOURCE_STATE_COMMON);
-        Downstream::Transition(ringList.Get(), host.color.Get(), D3D12_RESOURCE_STATE_COMMON,
+        Downstream::Transition(ringList.Get(), colorB.Get(), D3D12_RESOURCE_STATE_COMMON,
                                D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Downstream::Transition(ringList.Get(), ringDepth, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                               D3D12_RESOURCE_STATE_COMMON);
-        Downstream::Transition(ringList.Get(), ringDepth, D3D12_RESOURCE_STATE_COMMON,
+        Downstream::Transition(ringList.Get(), depthR16.Get(), D3D12_RESOURCE_STATE_COMMON,
                                D3D12_RESOURCE_STATE_COPY_SOURCE);
-        const bool wroteRing2 = HoYoShade::RecordExternalBeforeSr(ringList.Get(), ringInput1);
-        const auto ringStatus2 = HoYoShade::ReadStatus().latest;
+        const HoYoShade::ExternalSrInput ringInputR16{colorB.Get(), depthR16.Get(), 0, 0, 0, 0, Width, Height, true, false, 20};
+        const bool wroteMismatch = HoYoShade::RecordExternalBeforeSr(ringList.Get(), ringInputR16);
+        const auto mismatchStatus = HoYoShade::ReadStatus().latest;
+        Check(!wroteMismatch && mismatchStatus.reason == Reason::EffectBatchPending,
+              "changing depth format while an earlier recording remains un-reset is refused without descriptor aliasing");
         Hr(ringList->Close());
-        ID3D12CommandList *ringLists[] = {ringList.Get()};
-        host.queue->ExecuteCommandLists(1, ringLists);
+
+        // Record B (colorB + same-format R32_FLOAT depthB=0.75) while A is un-reset.
+        Hr(ringAlloc->Reset());
+        Hr(ringList->Reset(ringAlloc.Get(), nullptr));
+        State::ResetNative(ringList.Get(), nullptr);
+        Downstream::Transition(ringList.Get(), colorB.Get(), D3D12_RESOURCE_STATE_COMMON,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Downstream::Transition(ringList.Get(), depthB.Get(), D3D12_RESOURCE_STATE_COMMON,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const HoYoShade::ExternalSrInput ringInputB{colorB.Get(), depthB.Get(), 0, 0, 0, 0, Width, Height, true, false, 20};
+        const bool wroteRingB = HoYoShade::RecordExternalBeforeSr(ringList.Get(), ringInputB);
+        const auto ringStatusB = HoYoShade::ReadStatus().latest;
+        Downstream::Transition(ringList.Get(), colorB.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               D3D12_RESOURCE_STATE_COMMON);
+        Downstream::Transition(ringList.Get(), depthB.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               D3D12_RESOURCE_STATE_COMMON);
+        Hr(ringList->Close());
+        if (!wroteRingB || ringStatusB.techniques != 1 || !ringStatusB.depthBound)
+            std::printf("ringB wrote=%d reason=%s tech=%llu depth=%d\n",
+                        wroteRingB, HoYoShade::Text(ringStatusB.reason), ringStatusB.techniques, ringStatusB.depthBound);
+        Check(wroteRingB && ringStatusB.techniques == 1 && ringStatusB.depthBound,
+              "second command list records immediately with matching depth format while A remains un-reset");
+
+        // Cross-queue replay ordering test (P1 #2 + P1 #3):
+        // Submit B on queue2 behind replayGate, then replay A on host.queue before releasing replayGate.
+        resetColorsTo128(false);
+        ComPtr<ID3D12CommandQueue> queue2;
+        const D3D12_COMMAND_QUEUE_DESC q2Desc{};
+        Hr(host.device->CreateCommandQueue(&q2Desc, IID_PPV_ARGS(&queue2)));
+        ComPtr<ID3D12Fence> done2, replayGate, batchGate;
+        Hr(host.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done2)));
+        Hr(host.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&replayGate)));
+        Hr(host.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&batchGate)));
+
+        ID3D12CommandList *listsB[]{ringList.Get()};
+        Hr(queue2->Wait(replayGate.Get(), 1));
+        auto subB = HoYoShade::ExternalBatch::Submissions().Begin(queue2.Get(), 1, listsB);
+        Check(bool(subB), "second queue submission matches recording B");
+        queue2->ExecuteCommandLists(1, listsB);
+        subB.Submitted(queue2.Get());
+        Hr(queue2->Signal(done2.Get(), 1));
+
+        ID3D12CommandList *listsA[]{host.list.Get()};
+        auto subA = HoYoShade::ExternalBatch::Submissions().Begin(host.queue.Get(), 1, listsA);
+        Check(bool(subA), "replay submission on queue1 matches recording A while queue2 is pending");
+        host.queue->ExecuteCommandLists(1, listsA);
+        subA.Submitted(host.queue.Get());
         Hr(host.queue->Signal(host.done.Get(), ++host.serial));
+
+        Hr(replayGate->Signal(1));
+        Wait(done2.Get(), 1);
         Wait(host.done.Get(), host.serial);
-        if (!wroteRing2 || ringStatus2.techniques != 1)
-            std::printf("ring2 wrote=%d reason=%s tech=%llu depth=%d blocked=%d\n",
-                        wroteRing2, HoYoShade::Text(ringStatus2.reason), ringStatus2.techniques,
-                        ringStatus2.depthBound,
-                        HoYoShade::ExternalState::Blocked(ringList.Get()) ? 1 : 0);
-        Check(wroteRing2 && ringStatus2.techniques == 1,
-              "second command list records immediately after GPU completion without waiting for prior list Reset");
+        checkRg(colorA.Get(), 64, 64, "cross-queue replay preserves A depth (G=64) and scratch output in colorA");
+        checkRg(colorB.Get(), 64, 191, "cross-queue execution preserves B depth (G=191) and scratch output in colorB");
+
+        // Multi-list combined [A, B] batch submission test (P1 #1):
+        resetColorsTo128(false);
+        ID3D12CommandList *batch[]{host.list.Get(), ringList.Get()};
+        Hr(host.queue->Wait(batchGate.Get(), 1));
+        auto batchSub = HoYoShade::ExternalBatch::Submissions().Begin(host.queue.Get(), 2, batch);
+        Check(batchSub.Count() == 2,
+              "multi-list ExecuteCommandLists tracks both A and B");
+        host.queue->ExecuteCommandLists(2, batch);
+        batchSub.Submitted(host.queue.Get());
+        Hr(host.queue->Signal(host.done.Get(), ++host.serial));
+
+        // Reset second list B immediately with a separate idle allocator before GPU finishes the batch.
+        Hr(idleResetAlloc->Reset());
+        Hr(ringList->Reset(idleResetAlloc.Get(), nullptr));
+        State::ResetNative(ringList.Get(), nullptr);
+        Hr(ringList->Close());
+        Check(!batchSub.Complete(), "Resetting second list B in [A, B] batch cannot retire before batch GPU fence completes");
+        auto probeRec = std::make_shared<HoYoShade::ExternalBatch::Recording>(ringList.Get());
+        Check(!HoYoShade::ExternalBatch::Submissions().Arm(probeRec),
+              "Pending [A, B] batch blocks new Arm even after B was Reset");
+
+        Hr(batchGate->Signal(1));
+        Wait(host.done.Get(), host.serial);
+        Check(batchSub.GpuIdle() && !batchSub.Complete(),
+              "[A, B] batch is GPU-idle while un-reset A keeps full batch replayable");
+        checkRg(colorA.Get(), 64, 64, "[A, B] batch produces exact colorA output (R=64, G=64)");
+        checkRg(colorB.Get(), 64, 191, "[A, B] batch produces exact colorB output (R=64, G=191)");
 
         host.Begin();
         Hr(host.list->Close());
+        Check(batchSub.Complete(), "[A, B] batch completes once both B and A are Reset");
+
+        // Now both A and B are Reset and retired: R16_UNORM depth format switch must succeed cleanly.
+        resetColorsTo128(false);
+        Hr(ringAlloc->Reset());
+        Hr(ringList->Reset(ringAlloc.Get(), nullptr));
+        State::ResetNative(ringList.Get(), nullptr);
+        Downstream::Transition(ringList.Get(), colorB.Get(), D3D12_RESOURCE_STATE_COMMON,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Downstream::Transition(ringList.Get(), depthR16.Get(), D3D12_RESOURCE_STATE_COMMON,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const bool wroteR16 = HoYoShade::RecordExternalBeforeSr(ringList.Get(), ringInputR16);
+        const auto r16Status = HoYoShade::ReadStatus().latest;
+        Downstream::Transition(ringList.Get(), colorB.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               D3D12_RESOURCE_STATE_COMMON);
+        Downstream::Transition(ringList.Get(), depthR16.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               D3D12_RESOURCE_STATE_COMMON);
+        Hr(ringList->Close());
+        Check(wroteR16 && r16Status.techniques == 1 && r16Status.depthBound,
+              "R16_UNORM depth format switch succeeds once all prior recordings reset");
+        ID3D12CommandList *r16Lists[]{ringList.Get()};
+        host.queue->ExecuteCommandLists(1, r16Lists);
+        Hr(host.queue->Signal(host.done.Get(), ++host.serial));
+        Wait(host.done.Get(), host.serial);
+        checkRg(colorB.Get(), 64, 191, "post-reset R16_UNORM execution writes depthR16 (G=191) to colorB");
+
         Hr(ringAlloc->Reset());
         Hr(ringList->Reset(ringAlloc.Get(), nullptr));
         State::ResetNative(ringList.Get(), nullptr);

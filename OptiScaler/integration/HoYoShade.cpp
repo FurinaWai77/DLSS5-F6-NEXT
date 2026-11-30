@@ -529,6 +529,23 @@ struct State
         Diagnostics::ChangeReports<SelectionObservation> selectionReports;
     } natural[32]{};
     std::shared_ptr<OwnedRuntime::Resource> scratch;
+    std::shared_ptr<OwnedRuntime::Resource> externalDepth;
+    uint64_t externalDepthGeneration = 0;
+    reshade::api::effect_runtime* externalDepthRuntime = nullptr;
+    reshade::api::resource_view boundExternalDepthView{ 0 };
+    bool boundExternalDepthActive = false;
+    bool boundExternalDepthReversed = false;
+    bool boundExternalDepthFlipped = false;
+    void ResetExternalDepth() noexcept
+    {
+        externalDepth.reset();
+        externalDepthRuntime = nullptr;
+        externalDepthGeneration = 0;
+        boundExternalDepthView = { 0 };
+        boundExternalDepthActive = false;
+        boundExternalDepthReversed = false;
+        boundExternalDepthFlipped = false;
+    }
     uint64_t scratchGeneration = 0;
     reshade::api::format scratchFormat = reshade::api::format::unknown;
     reshade::api::format scratchSrgb = reshade::api::format::unknown;
@@ -720,6 +737,14 @@ struct OwnedRtvBundle final : OwnedRuntime::Resource
         try { if (color.handle && !externalColor) device->destroy_resource(color); } catch (...) {}
         externalColor.Reset();
         linear = { 0 }; srgb = { 0 }; color = { 0 };
+    }
+};
+struct OwnedDepthCacheBundle final : OwnedRuntime::Resource
+{
+    Depth::Cache depth;
+    void DestroyGpuObjects(reshade::api::device* device) noexcept override
+    {
+        if (device) depth.Destroy(device);
     }
 };
 // Caller must already own the transaction slot.  Lease release is deliberately
@@ -1424,6 +1449,7 @@ bool EnsureNativeBinding(uint64_t owner, ID3D12Device *device, ID3D12CommandQueu
     Get().ResetExternalPreview();
     Get().ResetExternalFilterOwners();
     Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
+    Get().ResetExternalDepth();
     OwnedRuntime::TryCollect();
     LOG_INFO("HoYoShade runtime binding old_stream={} stream={} device={} queue={} size={}x{} format={} setup_and_retire_ms={:.3f}",
         oldOwner, owner, Key(device), Key(queue), width, height, unsigned(format),
@@ -3068,6 +3094,7 @@ void OnDestroy(reshade::api::effect_runtime* runtime) noexcept
                 OwnedRuntime::Retire(Get().ownedBinding.owner, Get().ownedBinding.generation);
                 Get().ownedBinding = {}; Get().ownedNatural = nullptr;
                 Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
+                Get().ResetExternalDepth();
             }
             entry.selection = {};
         }
@@ -3560,7 +3587,7 @@ ObservationDemand ReadObservationDemand() noexcept
         }
         // Off/zero selection is only demand, never GPU retirement. Historical
         // CPU cache roots alone do not subscribe; actual custody still refuses.
-        if (state.scratch || state.ownedBindingOwner) return {};
+        if (state.scratch || state.externalDepth || state.ownedBindingOwner) return {};
         // nextDirectLifetime is an enrollment serial, not a live consumer.
         // Check actual recording/retirement custody at this locked claim boundary;
         // scalar chain tombstones and cache keys alone do not subscribe draws.
@@ -4570,6 +4597,7 @@ bool EnsureDx11Binding(uint64_t owner,ID3D11Device* device,ID3D11DeviceContext* 
     const auto oldOwner=Get().ownedBindingOwner;
     Get().ResetExternalFilterOwners();
     Get().scratch.reset();Get().scratchRuntime=nullptr;Get().scratchGeneration=0;
+    Get().ResetExternalDepth();
     Get().effectPreparation = {};
     Get().ownedFactory=factory;Get().ownedDevice.Reset();
     Get().ownedConsumerQueue.Reset();Get().ownedEffectQueue.Reset();
@@ -5132,6 +5160,7 @@ void RetirePhysicalOutput(uint64_t stream) noexcept
     if (Get().ownedBindingOwner == stream) {
         Get().ResetExternalFilterOwners();
         Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
+        Get().ResetExternalDepth();
         Get().ownedBinding = {}; Get().ownedBindingOwner = 0; Get().ownedNatural = nullptr;
     }
     OwnedRuntime::Retire(stream);

@@ -24,8 +24,7 @@ class Recording final
     std::array<Tail, 4> tails_{};
     std::array<std::shared_ptr<void>, 4> keepAlives_{};
     mutable std::mutex mutex_;
-    // Serialize only submissions containing this executable generation. Different
-    // direct queues can legally replay it and must order its shared FX scratch.
+    // Serialize standalone Recording::Begin/Submitted when used directly outside Monitor.
     std::mutex submitOrder_;
     Fence prepared_;
     UINT64 preparedValue_ = 0;
@@ -34,10 +33,27 @@ class Recording final
     bool lost_ = false;
     bool timingAmbiguous_ = false;
     ID3D12CommandList *const list_; // The list-owned state observer closes this generation on destruction.
+
+    bool RecordTailLocked(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value) noexcept
+    {
+        if (!queue || !fence) return false;
+        Tail *tail = nullptr;
+        for (auto &entry : tails_)
+        {
+            if (entry.queue.Get() == queue) { tail = &entry; break; }
+            if (!entry.queue && !tail) tail = &entry;
+        }
+        if (!tail) return false;
+        tail->queue = queue;
+        tail->fence = fence;
+        tail->value = value;
+        return true;
+    }
   public:
     explicit Recording(ID3D12CommandList *list) : list_(list)
     {
     }
+    ID3D12CommandList *List() const noexcept { return list_; }
     void Quarantine() noexcept
     {
         std::lock_guard lock(mutex_);
@@ -48,6 +64,50 @@ class Recording final
         std::lock_guard lock(mutex_);
         prepared_ = fence;
         preparedValue_ = value;
+    }
+    bool BeginManaged(ID3D12CommandQueue *queue, unsigned matches, Fence &outPrepared, UINT64 &outPreparedValue) noexcept
+    {
+        outPrepared.Reset();
+        outPreparedValue = 0;
+        if (!matches) return false;
+        std::lock_guard lock(mutex_);
+        if (closed_.load(std::memory_order_relaxed))
+            return false;
+        timingAmbiguous_ |= matches > 1 || bool(tails_.front().queue);
+        if (!queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+            !prepared_ || prepared_->GetCompletedValue() == UINT64_MAX)
+        {
+            lost_ = true;
+        }
+        else
+        {
+            const auto done = prepared_->GetCompletedValue();
+            if (done < preparedValue_)
+            {
+                outPrepared = prepared_;
+                outPreparedValue = preparedValue_;
+            }
+        }
+        ++submitting_;
+        return true;
+    }
+    void RecordSubmittedManaged(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value) noexcept
+    {
+        std::lock_guard lock(mutex_);
+        if (!submitting_)
+        {
+            lost_ = true;
+            return;
+        }
+        --submitting_;
+        if (!RecordTailLocked(queue, fence, value))
+            lost_ = true;
+    }
+    void AbortManaged() noexcept
+    {
+        std::lock_guard lock(mutex_);
+        if (submitting_) --submitting_;
+        lost_ = true;
     }
     bool Begin(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists) noexcept
     {
@@ -268,13 +328,120 @@ class Recording final
 };
 
 using Use = std::shared_ptr<Recording>;
+class Monitor;
+
+class Submission final
+{
+    friend class Monitor;
+    static constexpr size_t Capacity = 8;
+    Monitor *monitor_ = nullptr;
+    std::unique_lock<std::mutex> orderLock_;
+    std::array<Use, Capacity> recordings_{};
+    size_t count_ = 0;
+  public:
+    Submission() = default;
+    Submission(Submission &&other) noexcept
+        : monitor_(std::exchange(other.monitor_, nullptr)),
+          orderLock_(std::move(other.orderLock_)),
+          recordings_(std::move(other.recordings_)),
+          count_(std::exchange(other.count_, 0))
+    {
+    }
+    Submission &operator=(Submission &&other) noexcept
+    {
+        if (this != &other)
+        {
+            if (monitor_ && count_) Submitted(nullptr);
+            monitor_ = std::exchange(other.monitor_, nullptr);
+            orderLock_ = std::move(other.orderLock_);
+            recordings_ = std::move(other.recordings_);
+            count_ = std::exchange(other.count_, 0);
+        }
+        return *this;
+    }
+    Submission(const Submission &) = delete;
+    Submission &operator=(const Submission &) = delete;
+    ~Submission()
+    {
+        if (monitor_ && count_)
+            Submitted(nullptr);
+    }
+    explicit operator bool() const noexcept { return count_ != 0; }
+    size_t Count() const noexcept { return count_; }
+    bool Contains(const Use &use) const noexcept
+    {
+        for (size_t i = 0; i < count_; ++i)
+            if (recordings_[i] == use) return true;
+        return false;
+    }
+    bool Complete() const noexcept
+    {
+        if (!count_) return false;
+        for (size_t i = 0; i < count_; ++i)
+            if (!recordings_[i] || !recordings_[i]->Complete()) return false;
+        return true;
+    }
+    bool GpuIdle() const noexcept
+    {
+        if (!count_) return false;
+        for (size_t i = 0; i < count_; ++i)
+            if (!recordings_[i] || !recordings_[i]->GpuIdle()) return false;
+        return true;
+    }
+    inline void Submitted(ID3D12CommandQueue *queue) noexcept;
+};
+
 class Monitor final
 {
+    friend class Submission;
     static constexpr size_t Capacity = 8;
-    std::mutex mutex_;
+    struct SharedTail
+    {
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        UINT64 value = 0;
+    };
+    // Lock order: submitOrder_ -> mutex_ -> recording.mutex_.
+    // Never acquire submitOrder_ inside Arm or Reset.
+    std::mutex submitOrder_;
+    mutable std::mutex mutex_;
     std::array<Use, Capacity> active_{};
+    std::array<SharedTail, Capacity> sharedTails_{};
     std::atomic<bool> watching_{};
     bool poisoned_ = false;
+
+    static unsigned MatchCount(ID3D12CommandList *target, UINT count, ID3D12CommandList *const *lists,
+                               std::array<ID3D12GraphicsCommandList *, 64> &resolved,
+                               std::array<bool, 64> &hasResolved) noexcept
+    {
+        unsigned matches = 0;
+        for (UINT j = 0; j < count; ++j)
+        {
+            ID3D12CommandList *item = lists[j];
+            if (item == target)
+            {
+                if (++matches == 2) break;
+                continue;
+            }
+            ID3D12GraphicsCommandList *canon = nullptr;
+            if (j < resolved.size())
+            {
+                if (!hasResolved[j])
+                {
+                    resolved[j] = ExternalIdentity::Resolve<ID3D12GraphicsCommandList>(item).Get();
+                    hasResolved[j] = true;
+                }
+                canon = resolved[j];
+            }
+            else
+            {
+                canon = ExternalIdentity::Resolve<ID3D12GraphicsCommandList>(item).Get();
+            }
+            if (canon == target && ++matches == 2)
+                break;
+        }
+        return matches;
+    }
 
     void Refresh()
     {
@@ -298,6 +465,90 @@ class Monitor final
         watching_.store(any, std::memory_order_release);
     }
 
+    void EndSubmission(Submission &sub, ID3D12CommandQueue *queue) noexcept
+    {
+        if (!sub.count_)
+        {
+            sub.monitor_ = nullptr;
+            if (sub.orderLock_.owns_lock()) sub.orderLock_.unlock();
+            return;
+        }
+        Microsoft::WRL::ComPtr<ID3D12Fence> signalFence;
+        UINT64 signalValue = 0;
+        bool signaled = false;
+        if (queue && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+        {
+            std::lock_guard lock(mutex_);
+            SharedTail *tail = nullptr;
+            for (auto &entry : sharedTails_)
+            {
+                if (entry.queue.Get() == queue) { tail = &entry; break; }
+                if (!entry.queue && !tail) tail = &entry;
+            }
+            if (!tail)
+            {
+                for (auto &entry : sharedTails_)
+                {
+                    if (entry.queue && entry.fence)
+                    {
+                        const auto done = entry.fence->GetCompletedValue();
+                        if (done != UINT64_MAX && done >= entry.value)
+                        {
+                            entry = {};
+                            tail = &entry;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (tail)
+            {
+                if (!tail->queue)
+                {
+                    Microsoft::WRL::ComPtr<ID3D12Device> device;
+                    if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) &&
+                        SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&tail->fence))))
+                    {
+                        tail->queue = queue;
+                        tail->value = 0;
+                    }
+                }
+                if (tail->queue && tail->fence && tail->value < UINT64_MAX - 1 &&
+                    SUCCEEDED(queue->Signal(tail->fence.Get(), ++tail->value)))
+                {
+                    signalFence = tail->fence;
+                    signalValue = tail->value;
+                    signaled = true;
+                }
+                else
+                {
+                    poisoned_ = true;
+                }
+            }
+            else
+            {
+                poisoned_ = true;
+            }
+        }
+        for (size_t i = 0; i < sub.count_; ++i)
+        {
+            const auto &rec = sub.recordings_[i];
+            if (!rec) continue;
+            if (signaled)
+                rec->RecordSubmittedManaged(queue, signalFence.Get(), signalValue);
+            else
+                rec->AbortManaged();
+        }
+        {
+            std::lock_guard lock(mutex_);
+            if (!signaled) poisoned_ = true;
+            Refresh();
+        }
+        sub.monitor_ = nullptr;
+        if (sub.orderLock_.owns_lock())
+            sub.orderLock_.unlock();
+    }
+
   public:
     bool Arm(const Use &use)
     {
@@ -305,40 +556,120 @@ class Monitor final
         Refresh();
         if (poisoned_ || !use)
             return false;
-        Use *empty = nullptr;
+        for (const auto &slot : active_)
+            if (slot && slot->GpuState() != Progress::Complete)
+                return false;
+        for (const auto &tail : sharedTails_)
+            if (tail.queue)
+            {
+                const auto done = tail.fence ? tail.fence->GetCompletedValue() : UINT64_MAX;
+                if (done == UINT64_MAX) { poisoned_ = true; return false; }
+                if (done < tail.value) return false;
+            }
         for (auto &slot : active_)
         {
             if (!slot)
             {
-                if (!empty) empty = &slot;
-                continue;
+                slot = use;
+                watching_.store(true, std::memory_order_release);
+                return true;
             }
-            if (slot->GpuState() != Progress::Complete)
-                return false;
         }
-        if (!empty)
-            return false;
-        *empty = use;
-        watching_.store(true, std::memory_order_release);
-        return true;
+        return false;
     }
-    Use Begin(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists)
+    Submission Begin(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists)
     {
-        if (!watching_.load(std::memory_order_acquire))
+        if (!watching_.load(std::memory_order_acquire) || !lists || !count)
             return {};
-        std::array<Use, Capacity> snapshot{};
-        size_t n = 0;
+        {
+            std::array<Use, Capacity> snapshot{};
+            size_t n = 0;
+            {
+                std::lock_guard lock(mutex_);
+                Refresh();
+                if (!watching_.load(std::memory_order_relaxed)) return {};
+                for (const auto &slot : active_)
+                    if (slot && !slot->Closed()) snapshot[n++] = slot;
+            }
+            if (!n) return {};
+            std::array<ID3D12GraphicsCommandList *, 64> resolved{};
+            std::array<bool, 64> hasResolved{};
+            bool anyMatch = false;
+            for (size_t i = 0; i < n; ++i)
+                if (MatchCount(snapshot[i]->List(), count, lists, resolved, hasResolved))
+                {
+                    anyMatch = true;
+                    break;
+                }
+            if (!anyMatch) return {};
+        }
+
+        std::unique_lock<std::mutex> orderLock(submitOrder_);
+        struct WaitTarget { Microsoft::WRL::ComPtr<ID3D12Fence> fence; UINT64 value = 0; };
+        std::array<WaitTarget, Capacity * 2> waits{};
+        size_t waitCount = 0;
+        const auto addWait = [&](const Microsoft::WRL::ComPtr<ID3D12Fence> &fence, UINT64 value) {
+            if (!fence || !value) return;
+            for (size_t w = 0; w < waitCount; ++w)
+                if (waits[w].fence.Get() == fence.Get())
+                {
+                    if (value > waits[w].value) waits[w].value = value;
+                    return;
+                }
+            if (waitCount < waits.size())
+                waits[waitCount++] = {fence, value};
+        };
+
+        std::array<Use, Capacity> matched{};
+        size_t matchedCount = 0;
+        bool lost = false;
         {
             std::lock_guard lock(mutex_);
             Refresh();
             if (!watching_.load(std::memory_order_relaxed)) return {};
+            std::array<ID3D12GraphicsCommandList *, 64> resolved{};
+            std::array<bool, 64> hasResolved{};
             for (const auto &slot : active_)
-                if (slot) snapshot[n++] = slot;
+            {
+                if (!slot || slot->Closed()) continue;
+                const unsigned matches = MatchCount(slot->List(), count, lists, resolved, hasResolved);
+                if (!matches) continue;
+                Microsoft::WRL::ComPtr<ID3D12Fence> prepFence;
+                UINT64 prepVal = 0;
+                if (slot->BeginManaged(queue, matches, prepFence, prepVal))
+                {
+                    matched[matchedCount++] = slot;
+                    if (prepFence) addWait(prepFence, prepVal);
+                }
+            }
+            if (!matchedCount) return {};
+            for (const auto &tail : sharedTails_)
+                if (tail.queue && tail.fence)
+                {
+                    const auto done = tail.fence->GetCompletedValue();
+                    if (done == UINT64_MAX) lost = true;
+                    else if (tail.queue.Get() != queue && done < tail.value) addWait(tail.fence, tail.value);
+                }
+            if (poisoned_) lost = true;
         }
-        for (size_t i = 0; i < n; ++i)
-            if (snapshot[i]->Begin(queue, count, lists))
-                return snapshot[i];
-        return {};
+
+        for (size_t w = 0; w < waitCount && !lost; ++w)
+            if (!queue || FAILED(queue->Wait(waits[w].fence.Get(), waits[w].value)))
+                lost = true;
+        if (lost)
+        {
+            std::lock_guard lock(mutex_);
+            poisoned_ = true;
+            for (size_t i = 0; i < matchedCount; ++i)
+                if (matched[i]) matched[i]->Quarantine();
+        }
+
+        Submission result;
+        result.monitor_ = this;
+        result.orderLock_ = std::move(orderLock);
+        result.recordings_ = std::move(matched);
+        result.count_ = matchedCount;
+        return result;
     }
     void Reset(ID3D12CommandList *list)
     {
@@ -350,6 +681,17 @@ class Monitor final
         Refresh();
     }
 };
+
+inline void Submission::Submitted(ID3D12CommandQueue *queue) noexcept
+{
+    if (monitor_)
+        monitor_->EndSubmission(*this, queue);
+    else
+    {
+        count_ = 0;
+        if (orderLock_.owns_lock()) orderLock_.unlock();
+    }
+}
 inline Monitor &Submissions()
 {
     static auto *monitor = new Monitor;

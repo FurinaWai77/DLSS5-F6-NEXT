@@ -64,11 +64,15 @@ void Hr(HRESULT hr, const std::source_location& at = std::source_location::curre
 template<class Function> Function Export(HMODULE module, const char* name) {
     auto value = reinterpret_cast<Function>(GetProcAddress(module, name)); Check(value != nullptr, name); return value;
 }
-void Wait(ID3D12Fence* fence, uint64_t value) {
+void Wait(ID3D12Fence* fence, uint64_t value, const std::source_location& at = std::source_location::current()) {
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr); Check(event != nullptr, "completion event");
     Hr(fence->SetEventOnCompletion(value, event));
     const auto result = WaitForSingleObject(event, 10000); CloseHandle(event);
-    Check(result == WAIT_OBJECT_0 && fence->GetCompletedValue() != UINT64_MAX && fence->GetCompletedValue() >= value, "actual GPU completion");
+    const auto completed = fence->GetCompletedValue();
+    if (result != WAIT_OBJECT_0 || completed == UINT64_MAX || completed < value)
+        std::printf("Wait failed at %s:%u result=%lu completed=%llu want=%llu\n",
+                    at.file_name(), at.line(), result, completed, value);
+    Check(result == WAIT_OBJECT_0 && completed != UINT64_MAX && completed >= value, "actual GPU completion");
 }
 struct TestDepthReader final : HoYoShade::Depth::Reader {
     HoYoShade::Depth::Access expected;
@@ -191,9 +195,9 @@ struct Host {
         }
         Hr(closed);
         ID3D12CommandList* commands[]{list.Get()};
-        const auto use=HoYoShade::ExternalBatch::Submissions().Begin(queue.Get(),1,commands);
+        auto use=HoYoShade::ExternalBatch::Submissions().Begin(queue.Get(),1,commands);
         queue->ExecuteCommandLists(1, commands);
-        if(use) use->Submitted(queue.Get());
+        if(use) use.Submitted(queue.Get());
         Hr(queue->Signal(done.Get(), ++serial));
         if (wait) Wait(done.Get(), serial);
     }
@@ -1086,16 +1090,16 @@ int main(int argc, char** argv) {
                     Check(!HoYoShade::ExternalBatch::Submissions().Begin(other.Get(),1,wrong),"same device does not identify a recording");
                     ID3D12CommandList* forwarded[]{unrelated.Get(),alias.Get()};
                     auto tail=HoYoShade::ExternalBatch::Submissions().Begin(other.Get(),2,forwarded);
-                    Check(tail && !tail->Complete(),"completed queue retains executable generation for replay");
+                    Check(tail && !tail.Complete(),"completed queue retains executable generation for replay");
                     ID3D12CommandList* actual[]{altList.Get(),host.list.Get()};
                     ComPtr<ID3D12Fence> replayGate; Hr(host.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&replayGate)));
-                    Hr(other->Wait(replayGate.Get(),1)); other->ExecuteCommandLists(2,actual); tail->Submitted(other.Get());
+                    Hr(other->Wait(replayGate.Get(),1)); other->ExecuteCommandLists(2,actual); tail.Submitted(other.Get());
                     Hr(other->Signal(host.done.Get(),++host.serial));
                     Hr(host.list->Reset(altAllocator.Get(),nullptr)); HoYoShade::ExternalState::Reset(alias.Get(),nullptr);
                     Hr(host.list->Close()); alias.Reset();
-                    const bool pendingAfterReset=!tail->Complete();
+                    const bool pendingAfterReset=!tail.Complete();
                     Hr(replayGate->Signal(1)); Wait(host.done.Get(),host.serial);
-                    Check(pendingAfterReset && tail->Complete(),"alias Reset closes replay only after the second queue fence completes");
+                    Check(pendingAfterReset && tail.Complete(),"alias Reset closes replay only after the second queue fence completes");
                     downstream.Verify(host,frame);
                     replayed=true;
                     Check(managedRuntime!=nullptr,"live external runtime");
@@ -1223,13 +1227,13 @@ int main(int argc, char** argv) {
                 aliasOwner.Attach(alias);
                 ID3D12CommandList *batch[]{alias, abandoned.Get()};
                 auto reserved = monitor.Begin(host.queue.Get(), 2, batch);
-                Check(reserved == lost,"unrelated wrapper before native target does not hide the recorded list");
+                Check(reserved.Contains(lost),"unrelated wrapper before native target does not hide the recorded list");
                 Check(lost->State() == Progress::Lost,"missing preparation quarantines submission");
                 monitor.Reset(abandoned.Get());
                 bool sealed = true;
                 Check(lost->State(&sealed) == Progress::Lost && !sealed,"reset does not seal an in-flight reservation");
                 Check(!monitor.Arm(unused),"lost reservation blocks replacement");
-                reserved->Submitted(nullptr);
+                reserved.Submitted(nullptr);
                 const auto priorQueries = alias->identityQueries;
                 Check(!monitor.Begin(host.queue.Get(), 1, batch) && alias->identityQueries == priorQueries,"sealed lost monitor bypasses wrapper QI");
                 Check(!monitor.Arm(unused) && lost->State() == Progress::Lost,"lost generation is never collectible or replaceable");

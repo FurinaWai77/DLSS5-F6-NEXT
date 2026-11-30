@@ -13,6 +13,8 @@
 #include <shaders/dlssnr/DlssNr_SurfaceFormats.h>
 #include <shaders/dlssnr/DlssNr_HistoryExposure.h>
 #include <shaders/dlssnr/DlssNr_Spatial.h>
+#include <shaders/dlssnr/DlssNr_NativeSpatialPack.h>
+#include <shaders/dlssnr/DlssNr_Guides.h>
 #pragma warning(pop)
 #include <fstream>
 #include <iterator>
@@ -158,6 +160,7 @@ struct TextureStorage
 {
     std::array<DXGI_FORMAT, 9> inputs;
     DXGI_FORMAT output = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    DXGI_FORMAT secondOutput = DXGI_FORMAT_UNKNOWN;
     bool copyback = false;
     TextureStorage() { inputs.fill(DXGI_FORMAT_R32G32B32A32_FLOAT); }
 };
@@ -167,6 +170,8 @@ UINT PixelBytes(DXGI_FORMAT format)
     switch (format)
     {
     case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
+    case DXGI_FORMAT_R32G32_FLOAT: return 8;
+    case DXGI_FORMAT_R32_FLOAT: return 4;
     case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8;
     case DXGI_FORMAT_R11G11B10_FLOAT: return 4;
     default: throw std::runtime_error("Unsupported fixture storage format");
@@ -183,7 +188,16 @@ std::vector<unsigned char> Pack(const Image& image, DXGI_FORMAT format)
     {
         const auto p = image.pixels[i];
         auto* target = packed.data() + i * bytes;
-        if (format == DXGI_FORMAT_R11G11B10_FLOAT)
+        if (format == DXGI_FORMAT_R32_FLOAT)
+        {
+            std::memcpy(target, &p.r, sizeof(float));
+        }
+        else if (format == DXGI_FORMAT_R32G32_FLOAT)
+        {
+            const std::array<float, 2> value{p.r, p.g};
+            std::memcpy(target, value.data(), sizeof(value));
+        }
+        else if (format == DXGI_FORMAT_R11G11B10_FLOAT)
         {
             XMFLOAT3PK value;
             XMStoreFloat3PK(&value, XMVectorSet(p.r, p.g, p.b, p.a));
@@ -204,6 +218,18 @@ Pixel Unpack(const void* data, DXGI_FORMAT format)
 {
     using namespace DirectX;
     using namespace DirectX::PackedVector;
+    if (format == DXGI_FORMAT_R32_FLOAT)
+    {
+        float value = 0.0f;
+        std::memcpy(&value, data, sizeof(value));
+        return {value, 0.0f, 0.0f, 1.0f};
+    }
+    if (format == DXGI_FORMAT_R32G32_FLOAT)
+    {
+        std::array<float, 2> value{};
+        std::memcpy(value.data(), data, sizeof(value));
+        return {value[0], value[1], 0.0f, 1.0f};
+    }
     if (format == DXGI_FORMAT_R11G11B10_FLOAT)
     {
         XMFLOAT3PK packed;
@@ -312,6 +338,28 @@ public:
             spatialShader.Get(), storage, constants.mode >= 102u);
     }
 
+    DispatchResult RunSpatialGuides(const Inputs& inputs, const DlssNr::Spatial::Constants& constants)
+    {
+        if (!spatialGuidesShader)
+        {
+            const auto path = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                "precompile/dlssnr_spatial.hlsl";
+            const D3D_SHADER_MACRO macros[] = { { "SPATIAL_GUIDES", "1" }, { nullptr, nullptr } };
+            ComPtr<ID3DBlob> code, errors;
+            const auto result = D3DCompileFromFile(path.c_str(), macros, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                "CSMain", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+            if (FAILED(result) && errors) std::cerr << static_cast<const char*>(errors->GetBufferPointer());
+            RequireHr(result, "Compile production spatial guides HLSL");
+            RequireHr(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                &spatialGuidesShader), "Create production spatial guides shader");
+        }
+        TextureStorage storage;
+        storage.output = DXGI_FORMAT_R32_FLOAT;
+        storage.secondOutput = DXGI_FORMAT_R32G32_FLOAT;
+        return RunPass(inputs, constants, constants.mode, constants.width, constants.height,
+            spatialGuidesShader.Get(), storage, true);
+    }
+
 private:
     template<class PassConstants>
     DispatchResult RunPass(const Inputs& inputs, const PassConstants& constants, unsigned mode, UINT width,
@@ -349,7 +397,9 @@ private:
         const float clear[4] {};
         for (size_t i = 0; i < outputs.size(); ++i)
         {
-            RequireHr(device->CreateTexture2D(&desc, nullptr, &outputs[i]), "Create output texture");
+            auto outDesc = desc;
+            outDesc.Format = (i == 1 && storage.secondOutput != DXGI_FORMAT_UNKNOWN) ? storage.secondOutput : storage.output;
+            RequireHr(device->CreateTexture2D(&outDesc, nullptr, &outputs[i]), "Create output texture");
             RequireHr(device->CreateUnorderedAccessView(outputs[i].Get(), nullptr, &uavs[i]), "Create output UAV");
             context->ClearUnorderedAccessViewFloat(uavs[i].Get(), clear);
             rawUavs[i] = uavs[i].Get();
@@ -425,6 +475,7 @@ private:
     ComPtr<ID3D11DeviceContext> context;
     std::array<ComPtr<ID3D11ComputeShader>, DlssNrMode_LightVisibilityInspect + 1> shaders;
     ComPtr<ID3D11ComputeShader> spatialShader;
+    ComPtr<ID3D11ComputeShader> spatialGuidesShader;
     ComPtr<ID3D11SamplerState> sampler;
     bool reportedFirstDispatch = false;
 };
@@ -1745,25 +1796,60 @@ int main(int argc, char** argv)
             HdrRangeIdentity(current, checks);
             FinishedPictureReducedResolve(current, checks);
             {
-                const UINT nativeW = 2560, nativeH = 1600;
-                const float workScale = 0.69f;
-                const UINT mvW = 1280, mvH = 800;
+                // Verify real WARP GPU mode 101 guide packing + non-spatial scaling for MVLowRes,
+                // including cropped motion subrects (128 -> 104, analogous to 1280 -> 1024).
+                const UINT nativeW = 256, nativeH = 160;
+                const UINT renderW = 128, renderH = 80;
+                const float gameMvX = -128.0f, gameMvY = -80.0f;
+                const float rawMvX = -4.0f / 128.0f, rawMvY = -2.0f / 80.0f; // +4,+2 render px == +8,+4 native px
                 DlssNr::Spatial::Settings s;
                 s.enabled = true;
                 s.centerX = s.centerY = 70.0f;
                 s.workX = s.workY = 80.0f;
-                const auto lowResLayout = DlssNr::Spatial::Build(s, nativeW, nativeH, workScale);
-                const auto lowResRegions = DlssNr::ResolveGuideRegions({mvW, mvH}, {mvW, mvH}, {mvW, mvH}, {nativeW, nativeH}, true, 0, 0, 0, 0);
-                const float gameMvScaleX = -1280.0f, gameMvScaleY = -800.0f;
-                const float spatialMvX = gameMvScaleX * (static_cast<float>(lowResLayout.nativeW) / static_cast<float>(lowResRegions.motion.width));
-                const float spatialMvY = gameMvScaleY * (static_cast<float>(lowResLayout.nativeH) / static_cast<float>(lowResRegions.motion.height));
-                const auto lowResConstants = DlssNr::Spatial::MakeConstants(lowResLayout, 101, lowResRegions, spatialMvX, spatialMvY);
-                const auto highResRegions = DlssNr::ResolveGuideRegions({nativeW, nativeH}, {nativeW, nativeH}, {nativeW, nativeH}, {nativeW, nativeH}, false, 0, 0, 0, 0);
-                const auto highResConstants = DlssNr::Spatial::MakeConstants(lowResLayout, 101, highResRegions, -2560.0f, -1600.0f);
-                checks.Expect(std::abs(lowResConstants.motionScale[0] - highResConstants.motionScale[0]) < 1e-3f &&
-                              std::abs(lowResConstants.motionScale[1] - highResConstants.motionScale[1]) < 1e-3f &&
-                              std::abs(lowResConstants.motionScale[0] + 2560.0f) < 1e-3f,
-                              "MVLowRes spatial guide packing scales render-subrect vectors to exact native pixels");
+                const auto layout = DlssNr::Spatial::Build(s, nativeW, nativeH, 1.0f);
+
+                Image dummyColor({}, 4, 4);
+                Image depthImg({}, renderW, renderH);
+                Image motionImg({}, renderW, renderH);
+                for (UINT y = 0; y < renderH; ++y)
+                    for (UINT x = 0; x < renderW; ++x)
+                    {
+                        depthImg.At(x, y) = {0.5f, 0.0f, 0.0f, 1.0f};
+                        motionImg.At(x, y) = {rawMvX, rawMvY, 0.0f, 1.0f};
+                    }
+                Inputs guideInputs;
+                guideInputs[0] = dummyColor;
+                guideInputs[1] = depthImg;
+                guideInputs[2] = motionImg;
+
+                const auto fullRegions = DlssNr::ResolveGuideRegions(
+                    {renderW, renderH}, {renderW, renderH}, {renderW, renderH}, {nativeW, nativeH}, true, 0, 0, 0, 0);
+                const auto fullConsts = DlssNr::Spatial::GuidePackConstants(
+                    layout, fullRegions, gameMvX, gameMvY, nativeW, nativeH, renderW, renderH, true, false);
+                const auto fullOut = current.RunSpatialGuides(guideInputs, fullConsts);
+                const auto fullCenter = fullOut.colourDepth.At(layout.modelW / 2, layout.modelH / 2);
+
+                const auto cropRegions = DlssNr::ResolveGuideRegions(
+                    {renderW, renderH}, {renderW, renderH}, {renderW, renderH}, {nativeW, nativeH}, true, 0, 0, 24, 0);
+                const auto cropConsts = DlssNr::Spatial::GuidePackConstants(
+                    layout, cropRegions, gameMvX, gameMvY, nativeW, nativeH, renderW, renderH, true, false);
+                const auto cropOut = current.RunSpatialGuides(guideInputs, cropConsts);
+                const auto cropCenter = cropOut.colourDepth.At(layout.modelW / 2, layout.modelH / 2);
+
+                const auto nonSpatialScale = DlssNr::Spatial::ResolveMotionToTargetScale(
+                    nativeW, nativeH, nativeW, nativeH, renderW, renderH,
+                    cropRegions.motion.width, cropRegions.motion.height, true, false);
+                const float nonSpatialNativeX = rawMvX * gameMvX * nonSpatialScale.x;
+                const float nonSpatialNativeY = rawMvY * gameMvY * nonSpatialScale.y;
+
+                checks.Expect(cropRegions.motion.width == 104u &&
+                              std::abs(fullCenter.r - 8.0f) < 1e-3f &&
+                              std::abs(fullCenter.g - 4.0f) < 1e-3f &&
+                              std::abs(cropCenter.r - 8.0f) < 1e-3f &&
+                              std::abs(cropCenter.g - 4.0f) < 1e-3f &&
+                              std::abs(nonSpatialNativeX - 8.0f) < 1e-3f &&
+                              std::abs(nonSpatialNativeY - 4.0f) < 1e-3f,
+                              "WARP GPU mode-101 and non-spatial MVLowRes keep exact displacement even under cropped subrects");
             }
             if (argc > 1)
             {

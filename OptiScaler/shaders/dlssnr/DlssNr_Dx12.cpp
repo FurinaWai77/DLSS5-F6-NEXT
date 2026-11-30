@@ -5269,20 +5269,17 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     {
         using DlssNr::Spatial::MakeConstants;
         const auto& spatialLayout = EdgeCompression::Layout();
-        const bool lowResMotionUnits = frame.MotionVectorsLowResolution && !frame.MotionIsPictureFlow && guides.motion.width > 0 && guides.motion.height > 0;
-        const float spatialMvX = lowResMotionUnits ? g_nr.guideMvScaleX * (static_cast<float>(spatialLayout.nativeW) / static_cast<float>(guides.motion.width)) : g_nr.guideMvScaleX;
-        const float spatialMvY = lowResMotionUnits ? g_nr.guideMvScaleY * (static_cast<float>(spatialLayout.nativeH) / static_cast<float>(guides.motion.height)) : g_nr.guideMvScaleY;
-        auto guideConstants = MakeConstants(spatialLayout, 101, guides, spatialMvX, spatialMvY);
+        auto guideConstants = DlssNr::Spatial::GuidePackConstants(
+            spatialLayout, guides, g_nr.guideMvScaleX, g_nr.guideMvScaleY,
+            width, height, frame.RenderSubrectWidth, frame.RenderSubrectHeight,
+            frame.MotionVectorsLowResolution, frame.MotionIsPictureFlow,
+            frame.MotionVectorsLowResolution && !frame.MotionIsPictureFlow && nativePhase.verified && !frame.BeforeUpscale,
+            nativePhase.motionX, nativePhase.motionY);
         if (sceneModelGuides && sceneModelMotionCanonical)
             guideConstants = DlssNr::Spatial::CanonicalGuidePack(spatialLayout, workWidth, workHeight);
         else if (nativeSceneSpatialPack)
             guideConstants = DlssNr::Spatial::NativeSceneGuidePack(spatialLayout, guides,
                 g_nr.guideMvScaleX, g_nr.guideMvScaleY, nativePhase.motionX, nativePhase.motionY);
-        else if (lowResMotionUnits && nativePhase.verified && !frame.BeforeUpscale)
-        {
-            guideConstants.padding[DlssNr::Spatial::NativeScenePhaseOffset] = nativePhase.motionX;
-            guideConstants.padding[DlssNr::Spatial::NativeScenePhaseOffset + 1] = nativePhase.motionY;
-        }
 
         if (!guides.depth.valid())
         {
@@ -5336,11 +5333,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // Ordinary routes retain their existing full-frame ABI. Canonical scene MODEL
     // motion above is already in work pixels; native HISTORY separately keeps source units.
     const bool sceneSourceUnits = sceneAdmission.Admitted() && !frame.MotionIsPictureFlow;
-    const bool lowResWorkUnits = !sceneSourceUnits && frame.MotionVectorsLowResolution && !frame.MotionIsPictureFlow && motionWidth != 0 && motionHeight != 0;
-    const float mvToWorkX = sceneSourceUnits ? float(workWidth) / sourceMotionW : lowResWorkUnits ? float(workWidth) / motionWidth :
-        width != 0 ? float(workWidth) / width : 1.0f;
-    const float mvToWorkY = sceneSourceUnits ? float(workHeight) / sourceMotionH : lowResWorkUnits ? float(workHeight) / motionHeight :
-        height != 0 ? float(workHeight) / height : 1.0f;
+    const auto unitScale = DlssNr::Spatial::ResolveMotionToTargetScale(
+        workWidth, workHeight, width, height, frame.RenderSubrectWidth, frame.RenderSubrectHeight,
+        motionWidth, motionHeight, frame.MotionVectorsLowResolution, frame.MotionIsPictureFlow);
+    const float mvToWorkX = sceneSourceUnits ? float(workWidth) / sourceMotionW : unitScale.x;
+    const float mvToWorkY = sceneSourceUnits ? float(workHeight) / sourceMotionH : unitScale.y;
 
 
     SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);

@@ -25,7 +25,7 @@ namespace
 using Microsoft::WRL::ComPtr;
 namespace api = reshade::api;
 constexpr uint64_t MaxValue = (std::numeric_limits<uint64_t>::max)();
-constexpr size_t MaxPath = 2048, MaxPayloads = 8;
+constexpr size_t MaxPath = 2048, MaxPayloads = 8, MaxResources = 24;
 // ReShade's DXGI swapchain implementation reads the Special K color-space tag
 // at runtime creation. Its CUSTOM value maps to the same unknown color space
 // that ReShade uses with an external RTV. This chain is never presented.
@@ -79,7 +79,7 @@ struct Entry
         // shared flag belongs to this adoption, never to a reused array slot.
         std::shared_ptr<std::atomic<bool>> released;
     };
-    std::array<OwnedResource, MaxPayloads> resources{};
+    std::array<OwnedResource, MaxResources> resources{};
     uint64_t nextResourceToken = 0;
     WarmupTrace warmupTrace{}; // scalar last-attempt context, no extra owners
 };
@@ -366,15 +366,8 @@ bool GetList(Entry& e)
     e.nativeList = native;
     return true;
 }
-// Entry is reserved/collecting and no active lease exists. User destructors and
-// SDK destruction run without the pool mutex, preventing callback deadlocks.
-bool ReleasePayloads(Entry& e)
+bool ReleaseRetiredResources(Entry& e)
 {
-    // Entry is reserved exclusively. Custom adopted-owner deleters only store
-    // to their own atomic receipt; callbacks cannot acquire/render this entry.
-    // Every caller already observed this exact entry's genuine completion.
-    ObservePayloads(e,PayloadEvent::Completed);
-    for (auto& payload : e.payloads) {payload.owner.reset();payload.observer=nullptr;}
     for (auto& resource : e.resources)
     {
         if (!resource.object || !resource.released ||
@@ -384,6 +377,18 @@ bool ReleasePayloads(Entry& e)
         delete resource.object;
         resource = {};
     }
+    return true;
+}
+// Entry is reserved/collecting and no active lease exists. User destructors and
+// SDK destruction run without the pool mutex, preventing callback deadlocks.
+bool ReleasePayloads(Entry& e)
+{
+    // Entry is reserved exclusively. Custom adopted-owner deleters only store
+    // to their own atomic receipt; callbacks cannot acquire/render this entry.
+    // Every caller already observed this exact entry's genuine completion.
+    ObservePayloads(e,PayloadEvent::Completed);
+    for (auto& payload : e.payloads) {payload.owner.reset();payload.observer=nullptr;}
+    if (!ReleaseRetiredResources(e)) return false;
     e.sdkList = nullptr;
     e.nativeList.Reset();
     return true;
@@ -552,14 +557,14 @@ bool Lease::AdoptResource(std::unique_ptr<Resource>& resource, std::shared_ptr<R
     if (!e || !resource || owner) return false;
     std::shared_ptr<std::atomic<bool>> released;
     try { released = std::make_shared<std::atomic<bool>>(false); } catch (...) { return false; }
-    size_t index = MaxPayloads;
+    size_t index = MaxResources;
     uint64_t resourceToken = 0;
     {
         std::lock_guard lock(Get().mutex);
         if (e->nextResourceToken == MaxValue) return false;
-        for (size_t n = 0; n < MaxPayloads; ++n)
+        for (size_t n = 0; n < MaxResources; ++n)
             if (!e->resources[n].object) { index = n; break; }
-        if (index == MaxPayloads) return false;
+        if (index == MaxResources) return false;
         resourceToken = ++e->nextResourceToken;
         e->resources[index] = {resource.get(), resourceToken, released};
     }
@@ -643,6 +648,15 @@ ExternalBatch::Use Lease::BeginExternal(ID3D12GraphicsCommandList* list) noexcep
         e->lastArmedExternal = use;
         return use;
     } catch (...) { return {}; }
+}
+bool Lease::HasUnresetExternals() const noexcept
+{
+    auto* e = Active(_slot, _token, _thread, _submitted);
+    if (!e) return false;
+    std::lock_guard lock(Get().mutex);
+    for (const auto& slot : e->externals)
+        if (slot) return true;
+    return false;
 }
 Status Lease::Submit(Completion& completion, Detail* detail, const WarmupTrace* trace) noexcept
 {
@@ -878,10 +892,9 @@ Status AcquireForRender(const Binding& b, HMODULE loadedCore, const CoreApi& acc
             bool allExternalsRetired = true;
             for (const auto& ext : e.externals)
                 if (ext) { allExternalsRetired = false; break; }
-            if (allExternalsRetired) {
-                report.At(DiagnosticOperation::ReleasePayloads);
-                if (!ReleasePayloads(e)) { Quarantine(e); return report.Result(Status::CompletionUnknown); }
-            }
+            report.At(DiagnosticOperation::ReleasePayloads);
+            const bool released = allExternalsRetired ? ReleasePayloads(e) : ReleaseRetiredResources(e);
+            if (!released) { Quarantine(e); return report.Result(Status::CompletionUnknown); }
         }
         report.At(DiagnosticOperation::ImmediateList);
         if (!MeasureWarmup(measured, WallOperation::ImmediateList, [&] { return GetList(e); }))
@@ -1002,11 +1015,13 @@ void Retire(uint64_t owner, uint64_t generation) noexcept
     for (auto& e : pool.entries)
         if (e.phase != Phase::Free && (!owner || e.owner == owner) && (!generation || e.generation == generation)) e.retiring = true;
 }
-bool WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs) noexcept
+ExternalWaitResult WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs) noexcept
 {
-    if (!b.owner || !b.generation || !timeoutMs) return false;
+    if (!b.owner || !b.generation || !timeoutMs) return ExternalWaitResult::NoPending;
     std::array<ExternalBatch::Use, 8> pending{};
     size_t count = 0;
+    ComPtr<ID3D12Fence> entryFence;
+    uint64_t entryFenceValue = 0;
     {
         std::lock_guard lock(Get().mutex);
         for (const auto& e : Get().entries)
@@ -1017,19 +1032,44 @@ bool WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs) noexcept
             for (const auto& ext : e.externals)
                 if (ext && ext->Executed() && !ext->GpuIdle() && count < pending.size())
                     pending[count++] = ext;
+            if (e.fenceValue && e.fence && !e.context11)
+            {
+                const auto done = Completed(e.fence.Get());
+                if (done != MaxValue && done < e.fenceValue)
+                {
+                    entryFence = e.fence;
+                    entryFenceValue = e.fenceValue;
+                }
+            }
             break;
         }
     }
-    if (!count) return false;
+    if (!count && !entryFence) return ExternalWaitResult::NoPending;
     const auto start = GetTickCount64();
     for (size_t i = 0; i < count; ++i)
     {
         const auto elapsed = GetTickCount64() - start;
         const DWORD remain = elapsed >= timeoutMs ? 0 : static_cast<DWORD>(timeoutMs - elapsed);
         if (!pending[i]->WaitForGpuIdle(remain))
-            return false;
+            return ExternalWaitResult::TimedOut;
     }
-    return true;
+    if (entryFence)
+    {
+        const auto done = Completed(entryFence.Get());
+        if (done == MaxValue) return ExternalWaitResult::TimedOut;
+        if (done < entryFenceValue)
+        {
+            const auto elapsed = GetTickCount64() - start;
+            const DWORD remain = elapsed >= timeoutMs ? 0 : static_cast<DWORD>(timeoutMs - elapsed);
+            HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!ev) return ExternalWaitResult::TimedOut;
+            const bool ok = SUCCEEDED(entryFence->SetEventOnCompletion(entryFenceValue, ev)) &&
+                WaitForSingleObject(ev, remain) == WAIT_OBJECT_0;
+            CloseHandle(ev);
+            if (!ok) return ExternalWaitResult::TimedOut;
+        }
+    }
+    return ExternalWaitResult::Idle;
 }
 Collection TryCollect() noexcept
 {

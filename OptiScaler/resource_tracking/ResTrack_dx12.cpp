@@ -677,12 +677,12 @@ void ResTrack_Dx12::hkExecuteCommandLists(ID3D12CommandQueue* This, UINT NumComm
     const auto fgExecution=fg && fg->TracksNativeGuides() ?
         fg->NativeGuidesSubmitting(This, NumCommandLists, ppCommandLists) : 0;
     const auto previewReceipt=DlssNr::FinishedPictureSubmitting(This,NumCommandLists,ppCommandLists);
-    const auto effects = HoYoShade::ExternalBatch::Submissions().Begin(This, NumCommandLists, ppCommandLists);
+    auto effects = HoYoShade::ExternalBatch::Submissions().Begin(This, NumCommandLists, ppCommandLists);
     {
         struct FinishSubmission {
-            const HoYoShade::ExternalBatch::Use& recording;
+            HoYoShade::ExternalBatch::Submission& submission;
             ID3D12CommandQueue* submittedQueue = nullptr;
-            ~FinishSubmission() { if (recording) recording->Submitted(submittedQueue); }
+            ~FinishSubmission() { if (submission) submission.Submitted(submittedQueue); }
         } finish{effects};
         o_ExecuteCommandLists(This, NumCommandLists, ppCommandLists);
         finish.submittedQueue = This;

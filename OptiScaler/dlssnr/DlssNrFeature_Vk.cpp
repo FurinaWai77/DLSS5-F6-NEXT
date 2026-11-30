@@ -31,6 +31,7 @@
 #include <dlssnr/DlssNrDetailReuseHost.h>
 #include <shaders/dlssnr/DlssNrDetailReuse_Vk.h>
 #include <shaders/dlssnr/DlssNrSpatial_Vk.h>
+#include <shaders/dlssnr/DlssNr_NativeSpatialPack.h>
 #include <shaders/dlssnr/DlssNr_Spatial.h>
 #include <shaders/output_scaling/OS_Vk.h>
 #include <shaders/sgsr1/SGSR1_Vk.h>
@@ -2100,17 +2101,14 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
                                                          {}, {} };
         const DlssNrSpatial_Vk::Read guideReads[3] = { {}, depthRead, motionRead };
 
-        const float spatialMvX = (motionLowRes && guides.motion.width > 0)
-            ? gameMvX * (static_cast<float>(spatialLayout.nativeW) / static_cast<float>(guides.motion.width))
-            : gameMvX;
-        const float spatialMvY = (motionLowRes && guides.motion.height > 0)
-            ? gameMvY * (static_cast<float>(spatialLayout.nativeH) / static_cast<float>(guides.motion.height))
-            : gameMvY;
+        const auto guideConstants = DlssNr::Spatial::GuidePackConstants(
+            spatialLayout, guides, gameMvX, gameMvY, width, height, renderWidth, renderHeight,
+            motionLowRes, false);
         const bool packed =
             depthRead.view != VK_NULL_HANDLE &&
             EdgeCompressionVk::pass->Dispatch(cmdBuffer, MakeConstants(spatialLayout, 100, guides, 1.0f, 1.0f),
                                               colourReads, EdgeCompressionVk::color.view, VK_NULL_HANDLE) &&
-            EdgeCompressionVk::pass->Dispatch(cmdBuffer, MakeConstants(spatialLayout, 101, guides, spatialMvX, spatialMvY),
+            EdgeCompressionVk::pass->Dispatch(cmdBuffer, guideConstants,
                                               guideReads, EdgeCompressionVk::depth.view, EdgeCompressionVk::motion.view);
 
         if (!packed)
@@ -2130,11 +2128,12 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     }
     else
     {
-        // Match D3D12: under MVLowRes, raw * gameMv encodes motionWidth x motionHeight render pixels.
-        const float denomX = (motionLowRes && guides.motion.width > 0) ? static_cast<float>(guides.motion.width) : static_cast<float>(width);
-        const float denomY = (motionLowRes && guides.motion.height > 0) ? static_cast<float>(guides.motion.height) : static_cast<float>(height);
-        mvX *= static_cast<float>(workWidth) / denomX;
-        mvY *= static_cast<float>(workHeight) / denomY;
+        // Match D3D12: under MVLowRes, raw * gameMv encodes uncropped renderWidth x renderHeight pixels.
+        const auto unitScale = DlssNr::Spatial::ResolveMotionToTargetScale(
+            workWidth, workHeight, width, height, renderWidth, renderHeight,
+            guides.motion.width, guides.motion.height, motionLowRes, false);
+        mvX *= unitScale.x;
+        mvY *= unitScale.y;
     }
 
     OwnedImage* answer = &g_vk.output;
