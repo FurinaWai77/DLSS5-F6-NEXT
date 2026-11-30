@@ -113,7 +113,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         {
             uint2 p = id.xy;
             if (gPadding0.y != 0.0) p.y = motionSize.y - 1u - p.y;
-            motion = gSource2.Load(int3(uint2(gMotionRect.xy) + p, 0)).xy;
+            motion = gSource2.Load(int3(uint2(gMotionRect.xy) + p, 0)).xy + gMotionScale;
         }
         gTarget0[id.xy] = depth;
 #ifdef VK_MODE

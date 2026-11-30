@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <filesystem>
+#include <system_error>
 #include <vector>
 #include <cwchar>
 
@@ -56,23 +57,37 @@ inline std::filesystem::path Unique(const std::vector<std::filesystem::path>& di
     return found;
 }
 
+enum class LauncherConfigStatus { Found, Missing, AccessError };
+
 struct LauncherConfigMatch {
+    LauncherConfigStatus status = LauncherConfigStatus::Missing;
     std::filesystem::path config;
     bool coreFallback = false;
+    std::error_code error;
 };
 
 inline LauncherConfigMatch LauncherConfig(const std::filesystem::path& game, const std::filesystem::path& core)
 {
     namespace fs = std::filesystem;
-    std::error_code error;
-    const auto gameConfig = game / L"ReShade.ini";
-    if (!game.empty() && gameConfig.is_absolute() && fs::is_regular_file(gameConfig, error))
-        return {gameConfig, false};
-    error.clear();
+    const auto probe = [](const fs::path& candidate, bool fallback) -> LauncherConfigMatch {
+        if (!candidate.is_absolute())
+            return {LauncherConfigStatus::AccessError, candidate, fallback, std::make_error_code(std::errc::invalid_argument)};
+        std::error_code error;
+        const auto st = fs::status(candidate, error);
+        if (st.type() == fs::file_type::regular && !error)
+            return {LauncherConfigStatus::Found, candidate, fallback, {}};
+        if (st.type() != fs::file_type::not_found)
+            return {LauncherConfigStatus::AccessError, candidate, fallback,
+                error ? error : std::make_error_code(std::errc::is_a_directory)};
+        return {LauncherConfigStatus::Missing, {}, fallback, {}};
+    };
+    if (!game.empty()) {
+        const auto match = probe(game / L"ReShade.ini", false);
+        if (match.status != LauncherConfigStatus::Missing) return match;
+    }
     if (!core.empty()) {
-        const auto coreConfig = core.parent_path() / L"ReShade.ini";
-        if (coreConfig.is_absolute() && fs::is_regular_file(coreConfig, error))
-            return {coreConfig, true};
+        const auto match = probe(core.parent_path() / L"ReShade.ini", true);
+        if (match.status != LauncherConfigStatus::Missing) return match;
     }
     return {};
 }

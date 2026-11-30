@@ -289,6 +289,7 @@ bool DLSSG_Dx12::CompletePendingTeardown()
         }
         drain.value = ++_teardownFenceValue;
         drain.phase = TeardownDrain::Phase::Submitting;
+        bool drainedUiSlot[BUFFER_COUNT] {};
         for (UINT i = 0; i < BUFFER_COUNT; ++i)
         {
             if (_uiCommandListResetted[i] && !_uiCloseFailed[i])
@@ -306,6 +307,7 @@ bool DLSSG_Dx12::CompletePendingTeardown()
                         DlssNr::FinishedPictureSubmitted(drain.queue.Get(),1,
                             (ID3D12CommandList**)&_uiCommandList[i],previewReceipt);
                     _uiCommandListResetted[i] = false; // Execute survives a failed Signal.
+                    drainedUiSlot[i] = true;
                 }
             }
             if (_scCommandListResetted[i] && !_scCloseFailed[i])
@@ -323,6 +325,8 @@ bool DLSSG_Dx12::CompletePendingTeardown()
             QuarantineFailedTeardown();
             return false;
         }
+        for (UINT i = 0; i < BUFFER_COUNT; ++i)
+            if (drainedUiSlot[i]) ObservePassiveGuideSubmission(i, drain.fence.Get(), drain.value);
         drain.phase = TeardownDrain::Phase::Polling;
         LOG_INFO("F6 FG teardown host drain submitted: queue={:X} fence={:X} target={} asynchronous={}; retirement pending",
             reinterpret_cast<uintptr_t>(drain.queue.Get()), reinterpret_cast<uintptr_t>(drain.fence.Get()),
@@ -469,6 +473,7 @@ bool DLSSG_Dx12::CompletePendingTeardown()
     _nativeGuideListInterest.Clear();
     _nativeGuideTracking.store(false,std::memory_order_release);
     _depthSourceRejected=_depthSourceGap=false;
+    PollGuideObservations();
     drain.swapchain = nullptr; drain.fence.Reset(); drain.queue.Reset(); drain.device.Reset();
     drain.value = 0;
     drain.phase = TeardownDrain::Phase::Idle;

@@ -176,6 +176,8 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
         UINT64 sourceFrame, UINT64 sourceGeneration, ID3D12GraphicsCommandList* cmdList, uint32_t token,
         const GuideDiagnostics::Resource& resource, bool regionValid,
         const framegen::GuideOrientation& orientation, bool flipped) noexcept;
+    void ObservePassiveGuideConstantsAccepted(UINT slot, UINT64 frame, UINT64 sourceGeneration,
+        const sl::Constants& constData) noexcept;
     void ObservePassiveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept;
     void RequestGuideHooks();
     void ResetCompletedGuideRecordings() noexcept;

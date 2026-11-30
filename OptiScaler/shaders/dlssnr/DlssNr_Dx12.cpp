@@ -48,6 +48,7 @@
 #include "DlssNr_ActiveColor.h"
 #include "DlssNr_Guides.h"
 #include "DlssNr_GuideCoordinates.h"
+#include "DlssNr_MotionJitterCancellation.h"
 #include "SceneGuideContract.h"
 #include "EvaluateColourSnapshot.h"
 #include "DlssNr_NativeGuidePhase.h"
@@ -544,6 +545,8 @@ struct NrState
     std::array<uint64_t, 23> sceneModelContract {};
     bool nativeSceneSpatialPack = false;
     unsigned guideCoordinateKey = ~0u;
+    DlssNr::MotionJitterCancellation::State mvJitterState {};
+    bool mvJitterCancelLogged = false;
 
     // The constant-depth probe's surface. Separate from depthClone on purpose: it is defined by
     // never having been written, and sharing a surface with a mode that writes would destroy that.
@@ -3327,9 +3330,26 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     g_nr.guideMvScaleY = invertMotionY ? -frame.MvScaleY : frame.MvScaleY;
     const bool depthTextureFlipY = coordinateMapping.depthRowsFlip;
     const bool motionTextureFlipY = coordinateMapping.motionRowsFlip;
-    const bool normalizeGuides = depthTextureFlipY || motionTextureFlipY;
     const unsigned coordinateKey = coordinateMapping.key;
-    if (g_nr.guideCoordinateKey != coordinateKey)
+    const bool coordinateKeyChanged = g_nr.guideCoordinateKey != coordinateKey;
+    const bool jitterReset = frame.Reset || frame.FreshColorResetFallback || g_nr.reset || coordinateKeyChanged;
+    const auto mvJitterCancel = DlssNr::MotionJitterCancellation::Compute(
+        g_nr.mvJitterState, frame.NativeMotionJitterKnown, frame.NativeMotionVectorsJittered,
+        frame.MotionIsPictureFlow || frame.MotionIsPictureAligned,
+        frame.NativeCurrentJitterKnown, frame.NativeJitterX, frame.NativeJitterY,
+        jitterReset, g_nr.guideMvScaleX, g_nr.guideMvScaleY,
+        frame.SourceCaptureSerial, frame.SceneGuideOwner[0], frame.SceneGuideOwner[1],
+        motionWidth, motionHeight);
+    if (mvJitterCancel.active != g_nr.mvJitterCancelLogged)
+    {
+        g_nr.mvJitterCancelLogged = mvJitterCancel.active;
+        LOG_INFO("DLSS-NR jittered MV cancellation: active={} mvScale={},{} jitter={},{} rawOffset={},{}",
+                 mvJitterCancel.active, g_nr.guideMvScaleX, g_nr.guideMvScaleY,
+                 frame.NativeJitterX, frame.NativeJitterY,
+                 mvJitterCancel.rawOffsetX, mvJitterCancel.rawOffsetY);
+    }
+    const bool normalizeGuides = depthTextureFlipY || motionTextureFlipY || mvJitterCancel.active;
+    if (coordinateKeyChanged)
     {
         g_nr.guideCoordinateKey = coordinateKey;
         g_nr.reset = true;
@@ -5051,7 +5071,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     };
     if (normalizeGuides)
     {
-        const auto constants = DlssNr::Spatial::NormalizeGuides(guides, depthTextureFlipY, motionTextureFlipY);
+        const auto constants = DlssNr::Spatial::NormalizeGuides(
+            guides, depthTextureFlipY, motionTextureFlipY, mvJitterCancel.rawOffsetX, mvJitterCancel.rawOffsetY);
         const auto EnsureCoordinateTexture = [&](ID3D12Resource*& texture, DXGI_FORMAT format)
         {
             if (texture && (texture->GetDesc().Width != constants.width || texture->GetDesc().Height != constants.height))
@@ -8658,6 +8679,8 @@ void Shutdown()
         if (*resource) { (*resource)->Release(); *resource = nullptr; }
     }
     g_nr.guideCoordinateKey = ~0u;
+    g_nr.mvJitterState.Reset();
+    g_nr.mvJitterCancelLogged = false;
     g_nr.sceneModelContract = {};
     g_capture.release();
     g_gpuTime.reset();

@@ -3427,7 +3427,11 @@ Reason LoadManagedBeforeSrCore(HMODULE self, uint64_t settings) noexcept
                 }
             } else {
                 const auto matched = CorePaths::LauncherConfig(game, core);
-                if (matched.config.empty()) return Reason::CoreMissing;
+                if (matched.status == CorePaths::LauncherConfigStatus::AccessError) {
+                    LOG_WARN("HoYoShade configuration access failed ({}): {}", matched.error.value(), Selection::Utf8(matched.config));
+                    return Reason::CoreConfigInvalid;
+                }
+                if (matched.status != CorePaths::LauncherConfigStatus::Found) return Reason::CoreMissing;
                 config = matched.config;
                 coreConfigFallback = matched.coreFallback;
             }
@@ -3445,10 +3449,10 @@ Reason LoadManagedBeforeSrCore(HMODULE self, uint64_t settings) noexcept
             }
         } else if (coreConfigFallback) {
             workspace = Editor::Workspace::Prepare(config, core.parent_path(), Editor::UserPreset(executable),
-                Editor::AssetLayout::ExistingCore, core.parent_path());
+                Editor::AssetLayout::ExistingCore, core.parent_path(), true);
             if (!workspace.files) {
-                LOG_WARN("HoYoShade launcher core configuration invalid: {}", Selection::Utf8(config));
-                return Reason::CoreMissing;
+                LOG_WARN("HoYoShade launcher core configuration or saved preset invalid: {}", Selection::Utf8(config));
+                return Reason::CoreConfigInvalid;
             }
         }
         if (state.desiredSettings.load(std::memory_order_acquire) != settings) return Reason::CoreMissing;

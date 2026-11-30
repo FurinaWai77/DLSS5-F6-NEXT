@@ -465,12 +465,6 @@ void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int sl
             snapshot.motionFlip = receipt.MotionFlipRecorded();
             snapshot.yNegated = receipt.MotionYNegatedRecorded();
             snapshot.depthInverted = IsInvertedDepth();
-            snapshot.scaleX = receipt.motion.resource.region.width
-                ? _mvScaleX[slot] / static_cast<float>(receipt.motion.resource.region.width) : 0.0f;
-            snapshot.scaleY = receipt.motion.resource.region.height
-                ? _mvScaleY[slot] / static_cast<float>(receipt.motion.resource.region.height) : 0.0f;
-            snapshot.jitterX = _jitterX[slot];
-            snapshot.jitterY = _jitterY[slot];
             snapshot.accepted = true;
             const bool depthBounds = receipt.DepthBoundsValid();
             const bool motionBounds = receipt.MotionBoundsValid();
@@ -480,8 +474,8 @@ void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int sl
                 GuideDiagnostics::Origin::ActualCall);
 
             std::string reason =
-                "generic dx11w12 depth/MV SDK tags accepted (passive observation); submission pending; "
-                "preview/readback not authorized; pixel_orientation=UNKNOWN";
+                "generic dx11w12 depth/MV SDK tags accepted (passive observation); sdk_constants=pending; "
+                "submission pending; preview/readback not authorized; pixel_orientation=UNKNOWN";
             if (receipt.DepthFlipRequestedNotRecorded())
                 reason += "; depth_flip_requested_not_recorded";
             if (receipt.MotionTransformRequestedNotRecorded())
@@ -529,9 +523,53 @@ void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int sl
     }
 }
 
+void DLSSG_Dx12::ObservePassiveGuideConstantsAccepted(UINT slot, UINT64 frame, UINT64 sourceGeneration,
+    const sl::Constants& constData) noexcept
+{
+    if (OwnsDepthContract() || slot >= std::size(_guideObservations) ||
+        !GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire))
+        return;
+
+    try
+    {
+        const auto& receipt = _passiveGuideReceipts[slot];
+        auto& observation = _guideObservations[slot];
+        if (!receipt.recordedPublished || receipt.invalidated || receipt.providerFrame != frame ||
+            receipt.generation != sourceGeneration || observation.frame != frame ||
+            observation.snapshot.epoch != sourceGeneration)
+            return;
+
+        auto& snapshot = observation.snapshot;
+        snapshot.scaleX = constData.mvecScale.x;
+        snapshot.scaleY = constData.mvecScale.y;
+        snapshot.jitterX = constData.jitterOffset.x;
+        snapshot.jitterY = constData.jitterOffset.y;
+        snapshot.depthInverted = (constData.depthInverted == sl::Boolean::eTrue);
+
+        auto& pending = _guidePendingCompletions[slot];
+        if (pending.submitted && pending.frame == observation.frame &&
+            pending.snapshot.source == snapshot.source && pending.snapshot.epoch == snapshot.epoch &&
+            pending.snapshot.feature == snapshot.feature &&
+            pending.snapshot.configuration == snapshot.configuration)
+        {
+            pending.snapshot.scaleX = snapshot.scaleX;
+            pending.snapshot.scaleY = snapshot.scaleY;
+            pending.snapshot.jitterX = snapshot.jitterX;
+            pending.snapshot.jitterY = snapshot.jitterY;
+            pending.snapshot.depthInverted = snapshot.depthInverted;
+        }
+
+        PublishGuideObservation(static_cast<int>(slot),
+            observation.submitted ? GuideDiagnostics::Stage::Submitted : GuideDiagnostics::Stage::Recorded,
+            "generic dx11w12 depth/MV tags and SDK SetConstants accepted (passive observation); preview/readback not authorized; pixel_orientation=UNKNOWN");
+    }
+    catch (...) {}
+}
+
 void DLSSG_Dx12::ObservePassiveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept
 {
-    if (OwnsDepthContract() || slot >= std::size(_guideObservations) || !fence || fence != _uiFence ||
+    if (OwnsDepthContract() || slot >= std::size(_guideObservations) || !fence ||
+        (fence != _uiFence && (_teardownFence == nullptr || fence != _teardownFence)) ||
         !value || value == UINT64_MAX)
         return;
 

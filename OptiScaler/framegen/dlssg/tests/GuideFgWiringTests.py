@@ -250,10 +250,11 @@ assert "GetLastPreparedUpscalerFrameId(), cmdList)" in dx11_upscale_start
 passive_begin = body("uint64_t DLSSG_Dx12::BeginPassiveUpscalerGuideObservation(")
 passive_record = body("void DLSSG_Dx12::RecordPassiveGuideTag(")
 passive_end = body("void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(")
+passive_consts = body("void DLSSG_Dx12::ObservePassiveGuideConstantsAccepted(")
 passive_submit = body("void DLSSG_Dx12::ObservePassiveGuideSubmission(")
 passive_owner = body("dlssg::passive_guide::OwnerKey DLSSG_Dx12::CurrentPassiveGuideOwner(")
 passive_wants = body("bool DLSSG_Dx12::WantsPassiveGuideToken(")
-for fn in (passive_begin, passive_record, passive_end, passive_submit):
+for fn in (passive_begin, passive_record, passive_end, passive_consts, passive_submit):
     assert "_guideTags" not in fn
     assert "!OwnsDepthContract()" in fn or "OwnsDepthContract()" in fn
     for forbidden in ("->Signal(", "->Wait(", "ExecuteCommandLists(", "WaitForSingleObject(", "->Reset("):
@@ -268,6 +269,12 @@ for required in ("receipt.DepthFlipRecorded()", "receipt.MotionFlipRecorded()",
                  "receipt.MotionYNegatedRecorded()", "receipt.DepthBoundsValid()",
                  "receipt.MotionBoundsValid()", "receipt.MarkRecordedPublished()"):
     assert required in passive_end
+# Do not publish prepared Evaluate scalars as SDK-accepted constants during tag recording.
+assert "snapshot.scaleX" not in passive_end and "snapshot.jitterX" not in passive_end
+assert "snapshot.scaleX = constData.mvecScale.x" in passive_consts
+assert "snapshot.jitterX = constData.jitterOffset.x" in passive_consts
+dispatch = body("bool DLSSG_Dx12::Dispatch(")
+assert dispatch.index("StreamlineProxy::SetConstants()") < dispatch.index("ObservePassiveGuideConstantsAccepted(")
 assert "GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire)" in set_resource
 token_gate = set_resource.index("if (!checkedGuide && WantsPassiveGuideToken(fIndex, type))")
 token_read = set_resource.index("acceptedToken = static_cast<uint32_t>(*frameToken);")
@@ -278,6 +285,13 @@ assert "dlssg::depth_contract::Region(" in set_resource
 assert "fResource->GetResource()->GetDesc()" in set_resource
 assert "passivePublicationOwner == CurrentPassiveGuideOwner()" in set_resource
 assert receipt < ui_submit.index("ObservePassiveGuideSubmission(index,_uiFence")
-assert "fence != _uiFence" in passive_submit
+assert "fence != _uiFence" in passive_submit and "_teardownFence" in passive_submit
 assert "receipt.CanSubmit(" in passive_submit
+lifetime = (ROOT / "framegen/dlssg/DLSSG_Dx12_Lifetime.cpp").read_text(encoding="utf-8-sig")
+drain_fn = lifetime[lifetime.index("bool DLSSG_Dx12::CompletePendingTeardown("):lifetime.index("bool DLSSG_Dx12::WaitForTeardownTarget(")]
+drain_signal = drain_fn.index("drain.queue->Signal(drain.fence.Get(), drain.value)")
+drain_submit = drain_fn.index("ObservePassiveGuideSubmission(i, drain.fence.Get(), drain.value)")
+drain_poll = drain_fn.index("PollGuideObservations();")
+drain_reset = drain_fn.index("drain.fence.Reset();")
+assert drain_signal < drain_submit < drain_poll < drain_reset
 print("FG guide diagnostic wiring verified; no compiler/SDK/game was invoked")

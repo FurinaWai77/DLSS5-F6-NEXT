@@ -1,9 +1,12 @@
 // CPU contract checks only. These do not identify native texture orientation or validate GPU pixels.
 #include "../../shaders/dlssnr/DlssNr_GuideCoordinates.h"
+#include "../../shaders/dlssnr/DlssNr_MotionJitterCancellation.h"
 #include "../../shaders/dlssnr/DlssNr_Spatial.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 namespace
 {
@@ -74,6 +77,41 @@ int main()
         Require(c.padding[0] == ((flips & 1) ? 1.0f : 0.0f) && c.padding[1] == ((flips & 2) ? 1.0f : 0.0f),
                 "depth and motion row flags remain independent");
         Require(c.motionScale[0] == 0 && c.motionScale[1] == 0, "row normalization does not introduce MV scaling");
+    }
+
+    // NGX MVJittered frame-to-frame jitter cancellation
+    {
+        using DlssNr::MotionJitterCancellation::Compute;
+        using DlssNr::MotionJitterCancellation::State;
+        State s;
+        const auto f0 = Compute(s, true, true, false, true, 0.25f, -0.375f, false, -1280.0f, -800.0f, 100, 1, 2, 1280, 800);
+        Require(!f0.active && f0.rawOffsetX == 0.0f && f0.rawOffsetY == 0.0f, "first frame has no prior jitter");
+        const auto f1 = Compute(s, true, true, false, true, -0.375f, 0.25f, false, -1280.0f, -800.0f, 101, 1, 2, 1280, 800);
+        Require(f1.active, "second consecutive jittered-MV frame activates cancellation");
+        const float residualX = f1.rawOffsetX * (-1280.0f) - ((-0.375f) - 0.25f);
+        const float residualY = f1.rawOffsetY * (-800.0f) - (0.25f - (-0.375f));
+        Require(std::abs(residualX) < 1e-6f && std::abs(residualY) < 1e-6f, "cancellation matches delta jitter / scale");
+
+        const auto n = DlssNr::Spatial::NormalizeGuides(regions, false, false, f1.rawOffsetX, f1.rawOffsetY);
+        Require(n.mode == 104 && n.motionScale[0] == f1.rawOffsetX && n.motionScale[1] == f1.rawOffsetY,
+                "NormalizeGuides forwards motion offset into mode 104 constants");
+
+        const auto gap = Compute(s, true, true, false, true, 0.125f, -0.125f, false, -1280.0f, -800.0f, 103, 1, 2, 1280, 800);
+        Require(!gap.active, "non-consecutive source frame suppresses cancellation");
+        const auto resetFrame = Compute(s, true, true, false, true, 0.25f, -0.25f, true, -1280.0f, -800.0f, 104, 1, 2, 1280, 800);
+        Require(!resetFrame.active, "reset frame suppresses cancellation");
+        const auto nonJittered = Compute(s, true, false, false, true, -0.25f, 0.25f, false, -1280.0f, -800.0f, 105, 1, 2, 1280, 800);
+        Require(!nonJittered.active, "MVJittered=false suppresses cancellation");
+        const auto picFlow = Compute(s, true, true, true, true, 0.1f, 0.1f, false, -1280.0f, -800.0f, 106, 1, 2, 1280, 800);
+        Require(!picFlow.active, "picture-aligned motion suppresses cancellation");
+        const auto ownerChange = Compute(s, true, true, false, true, 0.1f, 0.1f, false, -1280.0f, -800.0f, 107, 1, 9, 1280, 800);
+        Require(!ownerChange.active, "owner change suppresses cancellation");
+        const auto sizeChange = Compute(s, true, true, false, true, 0.2f, 0.2f, false, -1280.0f, -800.0f, 108, 1, 9, 1920, 1080);
+        Require(!sizeChange.active, "motion size change suppresses cancellation");
+        const auto zeroScale = Compute(s, true, true, false, true, 0.3f, 0.3f, false, 0.0f, -1080.0f, 109, 1, 9, 1920, 1080);
+        Require(!zeroScale.active, "zero MV scale suppresses cancellation");
+        const auto nanJitter = Compute(s, true, true, false, true, std::numeric_limits<float>::quiet_NaN(), 0.0f, false, -1920.0f, -1080.0f, 110, 1, 9, 1920, 1080);
+        Require(!nanJitter.active && !s.prevValid, "NaN jitter resets prior jitter state");
     }
     std::printf("NR depth orientation CPU PASS checks=%u; native rows/GPU/pixels remain UNKNOWN\n", checks);
 }

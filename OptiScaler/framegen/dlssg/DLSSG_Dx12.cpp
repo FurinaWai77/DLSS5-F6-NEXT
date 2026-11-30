@@ -2078,6 +2078,8 @@ bool DLSSG_Dx12::Dispatch()
         }
         catch (...) {}
     }
+    else if (!OwnsDepthContract())
+        ObservePassiveGuideConstantsAccepted(fIndex, willDispatchFrame, sourceGeneration, constData);
 
     // Menu interlocks may successfully submit Off. That does not authorize a
     // native source transaction at the next SDK Present.

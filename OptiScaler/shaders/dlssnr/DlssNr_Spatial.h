@@ -438,7 +438,8 @@ inline Constants CanonicalGuidePack(const Layout& layout, uint32_t workWidth, ui
 }
 
 // A point-load extraction in the existing typed guides PSO. No vector scaling, Z remap or colour transform.
-inline Constants NormalizeGuides(const GuideRegions& regions, bool depthFlipY, bool motionFlipY) {
+inline Constants NormalizeGuides(const GuideRegions& regions, bool depthFlipY, bool motionFlipY,
+                                 float motionOffsetX = 0.0f, float motionOffsetY = 0.0f) {
     Constants c{};
     c.mode = 104;
     c.width = std::max(regions.depth.width, regions.motion.width);
@@ -447,6 +448,8 @@ inline Constants NormalizeGuides(const GuideRegions& regions, bool depthFlipY, b
     c.depthRect[2] = static_cast<float>(regions.depth.width); c.depthRect[3] = static_cast<float>(regions.depth.height);
     c.motionRect[0] = static_cast<float>(regions.motion.x); c.motionRect[1] = static_cast<float>(regions.motion.y);
     c.motionRect[2] = static_cast<float>(regions.motion.width); c.motionRect[3] = static_cast<float>(regions.motion.height);
+    c.motionScale[0] = motionOffsetX;
+    c.motionScale[1] = motionOffsetY;
     c.padding[0] = depthFlipY ? 1.0f : 0.0f;
     c.padding[1] = motionFlipY ? 1.0f : 0.0f;
     return c;

@@ -180,28 +180,44 @@ void TestPrivateFiles()
     const auto gameIni = gameDir / L"ReShade.ini";
     const auto coreIni = coreDir / L"ReShade.ini";
     Write(coreDll, "core-stub");
-    Check(HoYoShade::CorePaths::LauncherConfig(gameDir, coreDll).config.empty(),
-        "LauncherConfig returns empty when neither game nor core ini exists");
+    const auto missingMatch = HoYoShade::CorePaths::LauncherConfig(gameDir, coreDll);
+    Check(missingMatch.status == HoYoShade::CorePaths::LauncherConfigStatus::Missing && missingMatch.config.empty(),
+        "LauncherConfig returns Missing when neither game nor core ini exists");
 
     const char* relIni =
+        "[ADDON]\n"
+        "AddonPath=D:\\Launcher\\Addons\n"
+        "LoadFromDllMain=foo.addon64\n"
         "[GENERAL]\n"
         "EffectSearchPaths=.\\reshade-shaders\\Shaders\\**,Shaders\n"
         "TextureSearchPaths=.\\reshade-shaders\\Textures\\**\n";
     Write(coreIni, relIni);
     const auto fallbackMatch = HoYoShade::CorePaths::LauncherConfig(gameDir, coreDll);
-    Check(fallbackMatch.coreFallback && fallbackMatch.config == coreIni,
+    Check(fallbackMatch.status == HoYoShade::CorePaths::LauncherConfigStatus::Found &&
+        fallbackMatch.coreFallback && fallbackMatch.config == coreIni,
         "LauncherConfig falls back to core directory ini when game ini is absent");
+
+    fs::create_directory(gameIni);
+    const auto dirErrorMatch = HoYoShade::CorePaths::LauncherConfig(gameDir, coreDll);
+    Check(dirErrorMatch.status == HoYoShade::CorePaths::LauncherConfigStatus::AccessError &&
+        dirErrorMatch.config == gameIni && !dirErrorMatch.coreFallback,
+        "LauncherConfig does not silently fall back when game ini path is an access error");
+    fs::remove(gameIni);
 
     Write(gameIni, "[GENERAL]\n");
     const auto gameMatch = HoYoShade::CorePaths::LauncherConfig(gameDir, coreDll);
-    Check(!gameMatch.coreFallback && gameMatch.config == gameIni,
+    Check(gameMatch.status == HoYoShade::CorePaths::LauncherConfigStatus::Found &&
+        !gameMatch.coreFallback && gameMatch.config == gameIni,
         "LauncherConfig prefers game ini when both game and core ini exist");
 
     auto existingWorkspace = Editor::Workspace::Prepare(
-        coreIni, coreDir, fixture.directory / L"unused_saved.ini", Editor::AssetLayout::ExistingCore, coreDir);
+        coreIni, coreDir, fixture.directory / L"unused_saved.ini", Editor::AssetLayout::ExistingCore, coreDir, true);
     Check(bool(existingWorkspace.files), "ExistingCore workspace prepares cleanly");
     CSimpleIniA materializedIni(true);
     Check(Editor::ReadIni(materializedIni, existingWorkspace.config), "read materialized ExistingCore ini");
+    Check(fs::u8path(materializedIni.GetValue("ADDON", "AddonPath", "")) == existingWorkspace.files->directory &&
+        *materializedIni.GetValue("ADDON", "LoadFromDllMain", "nonempty") == '\0',
+        "ExistingCore fallback isolates shared launcher addons to private directory");
     const auto effPaths = Editor::SplitList(materializedIni.GetValue("GENERAL", "EffectSearchPaths", ""));
     const auto texPaths = Editor::SplitList(materializedIni.GetValue("GENERAL", "TextureSearchPaths", ""));
     Check(effPaths.size() == 2 && fs::u8path(effPaths[0]).is_absolute() && fs::u8path(effPaths[1]).is_absolute(),
