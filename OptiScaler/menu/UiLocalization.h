@@ -61,7 +61,6 @@ inline const std::pair<const char*, const char*> Dictionary[] = {
     { "状态已过期；等待新采样", "Status expired; waiting for a new sample" },
     { "（FG：%s）", " (FG: %s)" },
     { "已启用；生成状态未确认", "Enabled; generation unconfirmed" },
-    { "源 %s / FG 后 %s", "Src %s / FG %s" },
     { "源 %s FPS", "Src %s FPS" },
     { "源：超分调用频率。FG 后：SDK 报告的总输出帧率。", "Src: upscaler calls per second. FG: total output FPS reported by the SDK." },
     { "（%s 状态未知）", " (%s status unknown)" },

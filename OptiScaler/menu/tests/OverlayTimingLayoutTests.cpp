@@ -95,5 +95,17 @@ int main()
         sourceOnly.intervals[0].endMs == 3.0 && sourceOnly.intervals[3].beginMs == 15.0 &&
         sourceOnly.intervals[3].endMs == 16.0 && sourceOnly.intervals[3].estimated,
         "Source simulation and completed endpoint reconstruction still have distinct bars without driver telemetry");
-    std::cout << "OverlayTimingLayout: 16 checks passed\n";
+
+    const auto pinned = OverlayTimingLayout::PinDisplayIntervals(anchored, 2, 0);
+    Check(pinned.first == &anchored.intervals[2] && pinned.last == &anchored.intervals[0],
+        "Pin the display endpoints independently of the chronological order");
+    Check(pinned.middleCount == 2 && pinned.middle[0] == &anchored.intervals[1] && pinned.middle[1] == &anchored.intervals[3],
+        "Leave the middle rows chronological, including estimated intervals");
+    Check(pinned.first->beginMs == 10.0 && pinned.last->beginMs == 5.0 && pinned.last->endMs == 15.0 &&
+        pinned.middle[0]->estimated && pinned.middle[0]->beginMs == 9.0,
+        "Display ordering does not shift measured or estimated endpoints on the shared axis");
+    const auto missing = OverlayTimingLayout::PinDisplayIntervals(sourceOnly, 1, 4);
+    Check(!missing.first && missing.last == &sourceOnly.intervals[3] && missing.middleCount == sourceOnly.intervalCount - 1,
+        "A missing first interval does not acquire a fabricated bar or displace the last interval");
+    std::cout << "OverlayTimingLayout: 20 checks passed\n";
 }

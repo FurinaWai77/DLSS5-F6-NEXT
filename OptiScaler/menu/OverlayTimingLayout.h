@@ -137,4 +137,30 @@ double PlaceEstimates(Layout<Count>& layout, double frameMs, std::size_t gpuStag
         });
     return range;
 }
+
+template<std::size_t Count>
+struct DisplayIntervals
+{
+    const IntervalRow* first = nullptr;
+    const IntervalRow* last = nullptr;
+    std::array<const IntervalRow*, Count> middle {};
+    std::size_t middleCount = 0;
+};
+
+template<std::size_t Count>
+DisplayIntervals<Count> PinDisplayIntervals(const Layout<Count>& layout, std::size_t first, std::size_t last)
+{
+    DisplayIntervals<Count> display;
+    for (std::size_t index = 0; index < layout.intervalCount; ++index)
+    {
+        const auto& row = layout.intervals[index];
+        if (row.index == first)
+            display.first = &row;
+        else if (row.index == last)
+            display.last = &row;
+        else
+            display.middle[display.middleCount++] = &row;
+    }
+    return display;
+}
 }

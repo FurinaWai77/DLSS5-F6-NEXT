@@ -1,16 +1,14 @@
 #pragma once
 
 #include <hooks/Reflex_Hooks.h>
+#include <cmath>
 
 namespace ReflexMonitor
 {
-inline const char* LatencyLabel(const ReflexHooks::TimingReportSnapshot& sample, bool english)
+inline std::optional<double> DriverLatencyMs(const ReflexHooks::TimingReportSnapshot& sample)
 {
-    if (sample.markerOnly)
-        return english ? "Simulation to Present (marker estimate)" : "模拟至呈现（标记估算）";
-    if (sample.simulation != ReflexMarkerTiming::Source::Application)
-        return english ? "Simulation to GPU end (estimated start)" : "模拟至 GPU 完成（起点估算）";
-    return english ? "Simulation to GPU end (game marker)" : "模拟至 GPU 完成（游戏标记）";
+    const auto& latency = sample.simulationLatencyMs;
+    return !sample.markerOnly && latency && std::isfinite(*latency) && *latency > 0.0 ? latency : std::nullopt;
 }
 
 inline const ReflexHooks::TimingReportSnapshot& Read()
