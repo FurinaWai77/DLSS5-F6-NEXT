@@ -3923,9 +3923,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             LOG_WARN("DLSS-NR: could not allocate the eye adaptation texture; Automatic follows every frame at once");
     }
 
-    DlssNr::Nvfp4::Configure(wantsNvfp4,
-                             Util::DllPath().parent_path() / L"OptiScaler" / L"nvfp4");
-    if (proxyBackend && DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses))
+    if (wantsNvfp4)
+        DlssNr::Nvfp4::Configure(true, Util::DllPath().parent_path() / L"OptiScaler" / L"nvfp4");
+    if (proxyBackend && wantsNvfp4)
     {
         DlssNr::Nvfp4::Refuse("NVFP4 requires the NGX D3D12 path; the driver proxy cannot select these models");
         device->Release();

@@ -147,6 +147,9 @@ int main()
         Check(!Nvfp4::Running() && Nvfp4::Problem().find("Vulkan") != std::string::npos, "unsupported backend reports its reason");
         Nvfp4::BeginEvaluation(1); Nvfp4::EndEvaluation(nullptr);
         Check(Nvfp4::OursRan(true) && Test::paused, "ordinary model passes through with hooks idle");
+        Nvfp4::Configure(true, "test/assets");
+        Nvfp4::BeginEvaluation(4); Test::Work(); Nvfp4::EndEvaluation(nullptr);
+        Check(Nvfp4::OursRan(true) && Test::paused, "NVFP4 resumes after an ordinary model without reconfiguration");
         Test::loadFailure = true;
         Nvfp4::Configure(true, "test/missing-assets");
         Nvfp4::BeginEvaluation(4); Test::Work(); Nvfp4::EndEvaluation(nullptr);
