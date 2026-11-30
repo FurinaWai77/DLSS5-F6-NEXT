@@ -1616,8 +1616,10 @@ void RenderLowLatencySection(Config* config)
             range && std::isfinite(range->length) && range->length > 0.0 &&
             simulation && simulation->length > 0.0 && simulation->length <= 1.0;
         const bool english = NextgenUi::English();
-        if (sample.simulationLatencyMs)
-            MenuText::Text("%s：%.1f ms", ReflexMonitor::LatencyLabel(sample, english),
+        if (const auto latency = ReflexMonitor::DriverLatencyMs(sample))
+            MenuText::Text(english ? "Reflex latency: %.1f ms" : "Reflex 耗时：%.1f ms", *latency);
+        else if (sample.markerOnly && sample.simulationLatencyMs)
+            MenuText::Text(english ? "Simulation to Present (marker estimate): %.1f ms" : "模拟至呈现（标记估算）：%.1f ms",
                            *sample.simulationLatencyMs);
         else if (hasSourceCpuSimulation)
             MenuText::Text(english ? "Source-frame CPU simulation (estimate): %.1f ms" : "源帧 CPU 模拟（估算）：%.1f ms",
