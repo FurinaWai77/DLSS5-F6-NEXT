@@ -251,17 +251,30 @@ passive_begin = body("uint64_t DLSSG_Dx12::BeginPassiveUpscalerGuideObservation(
 passive_record = body("void DLSSG_Dx12::RecordPassiveGuideTag(")
 passive_end = body("void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(")
 passive_submit = body("void DLSSG_Dx12::ObservePassiveGuideSubmission(")
+passive_owner = body("dlssg::passive_guide::OwnerKey DLSSG_Dx12::CurrentPassiveGuideOwner(")
+passive_wants = body("bool DLSSG_Dx12::WantsPassiveGuideToken(")
 for fn in (passive_begin, passive_record, passive_end, passive_submit):
     assert "_guideTags" not in fn
     assert "!OwnsDepthContract()" in fn or "OwnsDepthContract()" in fn
     for forbidden in ("->Signal(", "->Wait(", "ExecuteCommandLists(", "WaitForSingleObject(", "->Reset("):
         assert forbidden not in fn
+assert "CurrentInputOwner()" in passive_owner
+assert "GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire)" in passive_wants
+assert "_passiveGuideReceipts[slot].open" in passive_wants
 assert "GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire)" in passive_begin
 assert "GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire)" in passive_end
+assert "receipt.Invalidate();" in passive_end[passive_end.index("!GuideDiagnostics::ConsumerObservationDemand()"):]
+for required in ("receipt.DepthFlipRecorded()", "receipt.MotionFlipRecorded()",
+                 "receipt.MotionYNegatedRecorded()", "receipt.DepthBoundsValid()",
+                 "receipt.MotionBoundsValid()", "receipt.MarkRecordedPublished()"):
+    assert required in passive_end
 assert "GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire)" in set_resource
-assert "acceptedToken = static_cast<uint32_t>(*frameToken);" in set_resource
-assert set_resource.index("StreamlineProxy::SetTagForFrame()") < set_resource.index("acceptedToken = static_cast<uint32_t>(*frameToken);")
-assert set_resource.index("acceptedToken = static_cast<uint32_t>(*frameToken);") < set_resource.index("RecordPassiveGuideTag(")
+token_gate = set_resource.index("if (!checkedGuide && WantsPassiveGuideToken(fIndex, type))")
+token_read = set_resource.index("acceptedToken = static_cast<uint32_t>(*frameToken);")
+assert set_resource.index("StreamlineProxy::SetTagForFrame()") < token_gate < token_read
+assert set_resource.index("passiveTokenCaptured = true;") < set_resource.index("RecordPassiveGuideTag(")
+assert "passiveTokenCaptured &&" in set_resource
+assert "dlssg::depth_contract::Region(" in set_resource
 assert "fResource->GetResource()->GetDesc()" in set_resource
 assert "passivePublicationOwner == CurrentPassiveGuideOwner()" in set_resource
 assert receipt < ui_submit.index("ObservePassiveGuideSubmission(index,_uiFence")

@@ -3037,6 +3037,7 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
 
         // We will us UI color later with Render UI
         uint32_t acceptedToken = 0;
+        bool passiveTokenCaptured = false;
         {
             auto frameId = nativeSource ? nativeSource.sdkFrame : static_cast<uint32_t>(_frameCount - indexDiff);
 
@@ -3083,7 +3084,11 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
 
                 return false;
             }
-            acceptedToken = static_cast<uint32_t>(*frameToken);
+            if (!checkedGuide && WantsPassiveGuideToken(fIndex, type))
+            {
+                acceptedToken = static_cast<uint32_t>(*frameToken);
+                passiveTokenCaptured = true;
+            }
             // Map retention is not SDK tag acceptance. Observe only the exact
             // leased HUDless input after its real successful SetTagForFrame.
             }
@@ -3117,6 +3122,7 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
                 nativeSource.sdkFrame : static_cast<uint32_t>(sourceFrame);
         }
         else if ((type == FG_ResourceType::Depth || type == FG_ResourceType::Velocity) &&
+                 passiveTokenCaptured &&
                  GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire) &&
                  !OwnsDepthContract() && CanSubmitInputs() && sourceFrame == _frameCount &&
                  sourceGeneration == _inputContinuity.SourceGeneration() &&
@@ -3128,8 +3134,11 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
                 true, static_cast<UINT>(actualDesc.Format), actualDesc.Width, actualDesc.Height,
                 { fResource->left, fResource->top, static_cast<UINT>(fResource->width), fResource->height }
             };
+            const bool regionValid = dlssg::depth_contract::Region(
+                actualDesc, fResource->left, fResource->top, fResource->width, fResource->height);
             RecordPassiveGuideTag(fIndex, type == FG_ResourceType::Depth, passivePublicationOwner,
-                sourceFrame, sourceGeneration, fResource->cmdList, acceptedToken, actual, orientation, flipped);
+                sourceFrame, sourceGeneration, fResource->cmdList, acceptedToken, actual, regionValid,
+                orientation, flipped);
         }
         if ((type==FG_ResourceType::HudlessColor || type==FG_ResourceType::UIColor) &&
             sourceFrame==_frameCount && sourceGeneration==_inputContinuity.SourceGeneration() &&

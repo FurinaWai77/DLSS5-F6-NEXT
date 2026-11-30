@@ -170,11 +170,12 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void ObserveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept;
     dlssg::passive_guide::SlotReceipt _passiveGuideReceipts[BUFFER_COUNT] {};
     uint64_t _passiveGuideScopeSerial = 0;
-    dlssg::passive_guide::OwnerKey CurrentPassiveGuideOwner() const noexcept;
+    dlssg::passive_guide::OwnerKey CurrentPassiveGuideOwner() const;
+    bool WantsPassiveGuideToken(int slot, FG_ResourceType type) const noexcept;
     void RecordPassiveGuideTag(int slot, bool isDepth, const dlssg::passive_guide::OwnerKey& owner,
         UINT64 sourceFrame, UINT64 sourceGeneration, ID3D12GraphicsCommandList* cmdList, uint32_t token,
-        const GuideDiagnostics::Resource& resource, const framegen::GuideOrientation& orientation,
-        bool flipped) noexcept;
+        const GuideDiagnostics::Resource& resource, bool regionValid,
+        const framegen::GuideOrientation& orientation, bool flipped) noexcept;
     void ObservePassiveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept;
     void RequestGuideHooks();
     void ResetCompletedGuideRecordings() noexcept;

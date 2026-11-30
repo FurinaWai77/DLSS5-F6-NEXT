@@ -170,30 +170,51 @@ int main(){try{
     // Passive generic DX11-w-DX12 -> DLSSG receipt invariants.
     {
         using namespace dlssg::passive_guide;
-        const OwnerKey ownA{0x100, 0x200, 0x300, 1};
-        const OwnerKey ownB{0x100, 0x201, 0x300, 2};
+        const dlssg::InputOwner inputA{0x100, 0x200, 1, 1920, 1080, 5, 0, 0, 1920, 1080, 0, 0, 0, 0, 0};
+        const dlssg::InputOwner inputB{0x100, 0x201, 2, 1920, 1080, 5, 0, 0, 1920, 1080, 0, 0, 0, 0, 0};
+        auto inputFlipChanged = inputA;
+        inputFlipChanged.flip = 1;
+        auto inputScaleChanged = inputA;
+        inputScaleChanged.depthScale = 1;
+        inputScaleChanged.depthScaleBits = 0x3f800000u;
+
+        const OwnerKey ownA{inputA, 0x300};
+        const OwnerKey ownB{inputB, 0x300};
+        const OwnerKey ownSwapChanged{inputA, 0x301};
+        const OwnerKey ownFlipChanged{inputFlipChanged, 0x300};
+        const OwnerKey ownScaleChanged{inputScaleChanged, 0x300};
+
         const GuideDiagnostics::Resource depthRes{true, 45, 1920, 1080, {0, 0, 1920, 1080}};
         const GuideDiagnostics::Resource mvRes{true, 10, 1920, 1080, {0, 0, 1920, 1080}};
+        const GuideDiagnostics::Resource smallDepthRes{true, 45, 1280, 720, {0, 0, 1920, 1080}};
+        const GuideDiagnostics::Resource overflowMvRes{true, 10, 1920, 1080, {UINT32_MAX, 0, 1, 1080}};
 
-        // 1. Matching Velocity + Depth -> AcceptedPair, single CanSubmit, MarkSubmitted prevents reuse.
+        // 1. Matching Velocity + Depth -> AcceptedPair; requires MarkRecordedPublished before CanSubmit; MarkSubmitted prevents reuse.
         SlotReceipt r;
         r.Begin(10, 55, 500, 12602, 4, 2, 0xABCD, ownA);
-        check(r.RecordTag(false, 55, 12602, 4, 2, 0xABCD, ownA, 12602, mvRes, false, false, false, false));
-        check(r.RecordTag(true, 55, 12602, 4, 2, 0xABCD, ownA, 12602, depthRes, false, true, false, true));
+        check(r.RecordTag(false, 55, 12602, 4, 2, 0xABCD, ownA, 12602, mvRes, true, false, false, false, false));
+        check(r.RecordTag(true, 55, 12602, 4, 2, 0xABCD, ownA, 12602, depthRes, true, true, true, false, true));
         check(r.Finish(10, 55, 12602, 4, 2, ownA) == FinalizeResult::AcceptedPair);
         check(r.pairAccepted && r.depth.accepted && r.motion.accepted && r.depth.token == 12602);
+        check(!r.CanSubmit(2, 0xABCD, 12602, 4, ownA)); // Not yet published as Recorded.
+        r.MarkRecordedPublished();
         check(r.CanSubmit(2, 0xABCD, 12602, 4, ownA));
+        check(r.DepthFlipRecorded() && !r.DepthFlipRequestedNotRecorded());
+        check(r.DepthBoundsValid() && r.MotionBoundsValid());
+        // Physical owner match still allows submission even if a later-frame config knob changes.
+        check(r.CanSubmit(2, 0xABCD, 12602, 4, ownFlipChanged));
         r.MarkSubmitted();
         check(!r.CanSubmit(2, 0xABCD, 12602, 4, ownA));
 
         // 2. Single-side only (Velocity only / Depth only / neither) -> Incomplete*, CanSubmit == false.
         r.Begin(11, 56, 501, 12603, 4, 2, 0xABCD, ownA);
-        check(r.RecordTag(false, 56, 12603, 4, 2, 0xABCD, ownA, 12603, mvRes, false, false, false, false));
+        check(r.RecordTag(false, 56, 12603, 4, 2, 0xABCD, ownA, 12603, mvRes, true, false, false, false, false));
         check(r.Finish(11, 56, 12603, 4, 2, ownA) == FinalizeResult::IncompleteMissingDepth);
-        check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12603, 4, ownA));
+        r.MarkRecordedPublished();
+        check(!r.pairAccepted && !r.recordedPublished && !r.CanSubmit(2, 0xABCD, 12603, 4, ownA));
 
         r.Begin(12, 57, 502, 12604, 4, 2, 0xABCD, ownA);
-        check(r.RecordTag(true, 57, 12604, 4, 2, 0xABCD, ownA, 12604, depthRes, false, false, false, false));
+        check(r.RecordTag(true, 57, 12604, 4, 2, 0xABCD, ownA, 12604, depthRes, true, false, false, false, false));
         check(r.Finish(12, 57, 12604, 4, 2, ownA) == FinalizeResult::IncompleteMissingMotion);
         check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12604, 4, ownA));
 
@@ -203,48 +224,94 @@ int main(){try{
 
         // 3. Token mismatch between Velocity and Depth -> MismatchedPair.
         r.Begin(14, 59, 504, 12606, 4, 2, 0xABCD, ownA);
-        check(r.RecordTag(false, 59, 12606, 4, 2, 0xABCD, ownA, 12606, mvRes, false, false, false, false));
-        check(r.RecordTag(true, 59, 12606, 4, 2, 0xABCD, ownA, 12607, depthRes, false, false, false, false));
+        check(r.RecordTag(false, 59, 12606, 4, 2, 0xABCD, ownA, 12606, mvRes, true, false, false, false, false));
+        check(r.RecordTag(true, 59, 12606, 4, 2, 0xABCD, ownA, 12607, depthRes, true, false, false, false, false));
         check(r.Finish(14, 59, 12606, 4, 2, ownA) == FinalizeResult::MismatchedPair);
         check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12606, 4, ownA));
 
         // 4. Command list mismatch -> RecordTag returns false.
         r.Begin(15, 60, 505, 12607, 4, 2, 0xABCD, ownA);
-        check(!r.RecordTag(false, 60, 12607, 4, 2, 0xABCE, ownA, 12607, mvRes, false, false, false, false));
-        check(r.RecordTag(true, 60, 12607, 4, 2, 0xABCD, ownA, 12607, depthRes, false, false, false, false));
+        check(!r.RecordTag(false, 60, 12607, 4, 2, 0xABCE, ownA, 12607, mvRes, true, false, false, false, false));
+        check(r.RecordTag(true, 60, 12607, 4, 2, 0xABCD, ownA, 12607, depthRes, true, false, false, false, false));
         check(r.Finish(15, 60, 12607, 4, 2, ownA) == FinalizeResult::IncompleteMissingMotion);
 
         // 5. Cross-frame or slot mismatch -> RecordTag returns false.
         r.Begin(16, 61, 506, 12608, 4, 2, 0xABCD, ownA);
-        check(!r.RecordTag(false, 61, 12609, 4, 2, 0xABCD, ownA, 12608, mvRes, false, false, false, false));
-        check(!r.RecordTag(false, 61, 12608, 4, 1, 0xABCD, ownA, 12608, mvRes, false, false, false, false));
+        check(!r.RecordTag(false, 61, 12609, 4, 2, 0xABCD, ownA, 12608, mvRes, true, false, false, false, false));
+        check(!r.RecordTag(false, 61, 12608, 4, 1, 0xABCD, ownA, 12608, mvRes, true, false, false, false, false));
         check(r.Finish(16, 61, 12608, 4, 2, ownA) == FinalizeResult::IncompleteNeither);
 
         // 6. Owner / generation / epoch change (reentry) -> InvalidatedReentry.
         r.Begin(17, 62, 507, 12609, 4, 2, 0xABCD, ownA);
-        check(r.RecordTag(false, 62, 12609, 4, 2, 0xABCD, ownA, 12609, mvRes, false, false, false, false));
-        check(!r.RecordTag(true, 62, 12609, 5, 2, 0xABCD, ownA, 12609, depthRes, false, false, false, false));
-        check(!r.RecordTag(true, 62, 12609, 4, 2, 0xABCD, ownB, 12609, depthRes, false, false, false, false));
+        check(r.RecordTag(false, 62, 12609, 4, 2, 0xABCD, ownA, 12609, mvRes, true, false, false, false, false));
+        check(!r.RecordTag(true, 62, 12609, 5, 2, 0xABCD, ownA, 12609, depthRes, true, false, false, false, false));
+        check(!r.RecordTag(true, 62, 12609, 4, 2, 0xABCD, ownB, 12609, depthRes, true, false, false, false, false));
         check(r.Finish(17, 62, 12609, 4, 2, ownB) == FinalizeResult::InvalidatedReentry);
         check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12609, 4, ownA));
 
         // 7. Evaluate ordinal mismatch -> RecordTag false and Finish InvalidatedReentry.
         r.Begin(18, 63, 508, 12610, 4, 2, 0xABCD, ownA);
-        check(!r.RecordTag(false, 64, 12610, 4, 2, 0xABCD, ownA, 12610, mvRes, false, false, false, false));
+        check(!r.RecordTag(false, 64, 12610, 4, 2, 0xABCD, ownA, 12610, mvRes, true, false, false, false, false));
         check(r.Finish(18, 64, 12610, 4, 2, ownA) == FinalizeResult::InvalidatedReentry);
 
         // 8. Recording after Finish -> false; 9. CanSubmit rejects mismatched fields.
         r.Begin(19, 65, 509, 12611, 4, 2, 0xABCD, ownA);
-        check(r.RecordTag(false, 65, 12611, 4, 2, 0xABCD, ownA, 12611, mvRes, false, false, false, false));
-        check(r.RecordTag(true, 65, 12611, 4, 2, 0xABCD, ownA, 12611, depthRes, false, false, false, false));
-        check(!r.RecordTag(true, 65, 12611, 4, 2, 0xABCD, ownA, 12611, depthRes, false, false, false, false));
+        check(r.RecordTag(false, 65, 12611, 4, 2, 0xABCD, ownA, 12611, mvRes, true, false, false, false, false));
+        check(r.RecordTag(true, 65, 12611, 4, 2, 0xABCD, ownA, 12611, depthRes, true, false, false, false, false));
+        check(!r.RecordTag(true, 65, 12611, 4, 2, 0xABCD, ownA, 12611, depthRes, true, false, false, false, false));
         check(r.Finish(19, 65, 12611, 4, 2, ownA) == FinalizeResult::AcceptedPair);
-        check(!r.RecordTag(true, 65, 12611, 4, 2, 0xABCD, ownA, 12611, depthRes, false, false, false, false));
+        r.MarkRecordedPublished();
+        check(!r.RecordTag(true, 65, 12611, 4, 2, 0xABCD, ownA, 12611, depthRes, true, false, false, false, false));
         check(!r.CanSubmit(1, 0xABCD, 12611, 4, ownA));
         check(!r.CanSubmit(2, 0xABCE, 12611, 4, ownA));
         check(!r.CanSubmit(2, 0xABCD, 12612, 4, ownA));
         check(!r.CanSubmit(2, 0xABCD, 12611, 5, ownA));
         check(!r.CanSubmit(2, 0xABCD, 12611, 4, ownB));
+        check(!r.CanSubmit(2, 0xABCD, 12611, 4, ownSwapChanged));
+
+        // 10. Unrecorded flip (FlipResource failed / returned false) must NOT report flipped=true.
+        r.Begin(20, 66, 510, 12612, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 66, 12612, 4, 2, 0xABCD, ownA, 12612, mvRes, true, false, false, true, true));
+        check(r.RecordTag(true, 66, 12612, 4, 2, 0xABCD, ownA, 12612, depthRes, true, false, true, false, false));
+        check(r.Finish(20, 66, 12612, 4, 2, ownA) == FinalizeResult::AcceptedPair);
+        check(!r.DepthFlipRecorded() && !r.MotionFlipRecorded() && !r.MotionYNegatedRecorded());
+        check(r.DepthFlipRequestedNotRecorded() && r.MotionTransformRequestedNotRecorded());
+        r.Begin(21, 67, 511, 12613, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 67, 12613, 4, 2, 0xABCD, ownA, 12613, mvRes, true, true, false, true, true));
+        check(r.RecordTag(true, 67, 12613, 4, 2, 0xABCD, ownA, 12613, depthRes, true, true, true, false, false));
+        check(r.Finish(21, 67, 12613, 4, 2, ownA) == FinalizeResult::AcceptedPair);
+        check(r.DepthFlipRecorded() && r.MotionFlipRecorded() && r.MotionYNegatedRecorded());
+        check(!r.DepthFlipRequestedNotRecorded() && !r.MotionTransformRequestedNotRecorded());
+
+        // 11. Out-of-bounds extent (1280x720 with 1920x1080 extent, overflow, or non-2D regionValid=false) -> BoundsValid false.
+        r.Begin(22, 68, 512, 12614, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 68, 12614, 4, 2, 0xABCD, ownA, 12614, overflowMvRes, true, false, false, false, false));
+        check(r.RecordTag(true, 68, 12614, 4, 2, 0xABCD, ownA, 12614, smallDepthRes, false, false, false, false, false));
+        check(r.Finish(22, 68, 12614, 4, 2, ownA) == FinalizeResult::AcceptedPair);
+        check(!r.DepthBoundsValid() && !r.MotionBoundsValid());
+        r.Begin(23, 69, 513, 12615, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 69, 12615, 4, 2, 0xABCD, ownA, 12615, mvRes, false, false, false, false, false));
+        check(r.RecordTag(true, 69, 12615, 4, 2, 0xABCD, ownA, 12615, depthRes, true, false, false, false, false));
+        check(r.Finish(23, 69, 12615, 4, 2, ownA) == FinalizeResult::AcceptedPair);
+        check(r.DepthBoundsValid() && !r.MotionBoundsValid());
+
+        // 12. Demand closed after AcceptedPair before Recorded publish -> Invalidate() blocks CanSubmit.
+        r.Begin(24, 70, 514, 12616, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 70, 12616, 4, 2, 0xABCD, ownA, 12616, mvRes, true, false, false, false, false));
+        check(r.RecordTag(true, 70, 12616, 4, 2, 0xABCD, ownA, 12616, depthRes, true, false, false, false, false));
+        check(r.Finish(24, 70, 12616, 4, 2, ownA) == FinalizeResult::AcceptedPair);
+        check(!r.CanSubmit(2, 0xABCD, 12616, 4, ownA));
+        r.Invalidate();
+        r.MarkRecordedPublished();
+        check(!r.pairAccepted && !r.recordedPublished && !r.CanSubmit(2, 0xABCD, 12616, 4, ownA));
+
+        // 13. Mid-scope flip / depthScale config change between tags -> second RecordTag fails & Finish invalidates.
+        r.Begin(25, 71, 515, 12617, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 71, 12617, 4, 2, 0xABCD, ownA, 12617, mvRes, true, false, false, false, false));
+        check(!r.RecordTag(true, 71, 12617, 4, 2, 0xABCD, ownFlipChanged, 12617, depthRes, true, false, false, false, false));
+        check(!r.RecordTag(true, 71, 12617, 4, 2, 0xABCD, ownScaleChanged, 12617, depthRes, true, false, false, false, false));
+        check(r.Finish(25, 71, 12617, 4, 2, ownFlipChanged) == FinalizeResult::InvalidatedReentry);
+        check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12617, 4, ownA));
     }
 
     std::printf("GuideDiagnostics: %u checks passed\n",checks);return 0;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "DlssgInputContinuity.h"
 #include <cstdint>
 #include <runtime/GuideDiagnostics.h>
 
@@ -10,13 +11,29 @@ namespace dlssg::passive_guide
 {
 struct OwnerKey
 {
-    uintptr_t device = 0;
-    uintptr_t queue = 0;
+    dlssg::InputOwner input {};
     uintptr_t swapchain = 0;
-    uint64_t epoch = 0;
 
     bool operator==(const OwnerKey&) const = default;
+
+    bool SamePhysicalOwner(const OwnerKey& other) const noexcept
+    {
+        return input.device == other.input.device &&
+               input.queue == other.input.queue &&
+               swapchain == other.swapchain &&
+               input.epoch == other.input.epoch;
+    }
 };
+
+inline bool ResourceRegionInBounds(const GuideDiagnostics::Resource& res) noexcept
+{
+    return res.present && res.format != 0 &&
+           res.width > 0 && res.height > 0 && res.width <= UINT32_MAX &&
+           res.region.width > 0 && res.region.height > 0 &&
+           res.region.x <= res.width && res.region.y <= res.height &&
+           res.region.width <= res.width - res.region.x &&
+           res.region.height <= res.height - res.region.y;
+}
 
 struct TagSide
 {
@@ -30,6 +47,7 @@ struct TagSide
     uintptr_t cmdList = 0;
     OwnerKey owner {};
     GuideDiagnostics::Resource resource {};
+    bool regionValid = false;
     bool flipped = false;
     bool depthFlipY = false;
     bool motionFlipY = false;
@@ -51,6 +69,7 @@ struct SlotReceipt
 {
     bool open = false;
     bool pairAccepted = false;
+    bool recordedPublished = false;
     bool submitted = false;
     bool invalidated = false;
     uint64_t scopeSerial = 0;
@@ -73,6 +92,7 @@ struct SlotReceipt
     {
         open = false;
         pairAccepted = false;
+        recordedPublished = false;
         submitted = false;
         invalidated = true;
     }
@@ -94,7 +114,7 @@ struct SlotReceipt
 
     bool RecordTag(bool isDepth, uint64_t evalOrdinal, uint64_t provFrame, uint64_t gen,
                    uint32_t slotIndex, uintptr_t list, OwnerKey own, uint32_t token,
-                   const GuideDiagnostics::Resource& res, bool flipped,
+                   const GuideDiagnostics::Resource& res, bool regionValid, bool flipped,
                    bool depthFlipY, bool motionFlipY, bool motionYInverted) noexcept
     {
         if (!open || invalidated || list == 0 || !res.present || res.width == 0 || res.height == 0 ||
@@ -118,6 +138,7 @@ struct SlotReceipt
         side.cmdList = list;
         side.owner = own;
         side.resource = res;
+        side.regionValid = regionValid && ResourceRegionInBounds(res);
         side.flipped = flipped;
         side.depthFlipY = depthFlipY;
         side.motionFlipY = motionFlipY;
@@ -176,12 +197,30 @@ struct SlotReceipt
         return FinalizeResult::AcceptedPair;
     }
 
-    bool CanSubmit(uint32_t slotIndex, uintptr_t list, uint64_t obsFrame, uint64_t obsGen,
-                   OwnerKey own) const noexcept
+    void MarkRecordedPublished() noexcept
     {
-        return pairAccepted && !open && !submitted && !invalidated &&
+        if (pairAccepted && !open && !invalidated)
+            recordedPublished = true;
+    }
+
+    bool DepthFlipRecorded() const noexcept { return depth.accepted && depth.flipped && depth.depthFlipY; }
+    bool MotionFlipRecorded() const noexcept { return motion.accepted && motion.flipped && motion.motionFlipY; }
+    bool MotionYNegatedRecorded() const noexcept { return motion.accepted && motion.flipped && motion.motionYInverted; }
+    bool DepthFlipRequestedNotRecorded() const noexcept { return depth.accepted && depth.depthFlipY && !depth.flipped; }
+    bool MotionTransformRequestedNotRecorded() const noexcept
+    {
+        return motion.accepted && (motion.motionFlipY || motion.motionYInverted) && !motion.flipped;
+    }
+    bool DepthBoundsValid() const noexcept { return depth.accepted && depth.regionValid; }
+    bool MotionBoundsValid() const noexcept { return motion.accepted && motion.regionValid; }
+
+    bool CanSubmit(uint32_t slotIndex, uintptr_t list, uint64_t obsFrame, uint64_t obsGen,
+                   const OwnerKey& own) const noexcept
+    {
+        return pairAccepted && recordedPublished && !open && !submitted && !invalidated &&
                slotIndex == slot && list != 0 && list == cmdList &&
-               obsFrame == providerFrame && obsGen == generation && own == owner &&
+               obsFrame == providerFrame && obsGen == generation &&
+               owner.SamePhysicalOwner(own) && depth.owner == owner && motion.owner == owner &&
                depth.accepted && motion.accepted && depth.token == motion.token;
     }
 

@@ -311,14 +311,18 @@ void DLSSG_Dx12::ObserveUpscalerGuideSource(IFeature* feature, const NVSDK_NGX_P
     catch (...) {}
 }
 
-dlssg::passive_guide::OwnerKey DLSSG_Dx12::CurrentPassiveGuideOwner() const noexcept
+dlssg::passive_guide::OwnerKey DLSSG_Dx12::CurrentPassiveGuideOwner() const
 {
-    return {
-        reinterpret_cast<uintptr_t>(_device),
-        reinterpret_cast<uintptr_t>(_gameCommandQueue),
-        reinterpret_cast<uintptr_t>(_swapChain),
-        _inputOwnerEpoch
-    };
+    return { CurrentInputOwner(), reinterpret_cast<uintptr_t>(_swapChain) };
+}
+
+bool DLSSG_Dx12::WantsPassiveGuideToken(int slot, FG_ResourceType type) const noexcept
+{
+    return (type == FG_ResourceType::Depth || type == FG_ResourceType::Velocity) &&
+           GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire) &&
+           !OwnsDepthContract() &&
+           slot >= 0 && static_cast<size_t>(slot) < std::size(_passiveGuideReceipts) &&
+           _passiveGuideReceipts[slot].open && !_passiveGuideReceipts[slot].invalidated;
 }
 
 uint64_t DLSSG_Dx12::BeginPassiveUpscalerGuideObservation(IFeature* feature, const NVSDK_NGX_Parameter* parameters,
@@ -410,15 +414,15 @@ uint64_t DLSSG_Dx12::BeginPassiveUpscalerGuideObservation(IFeature* feature, con
 
 void DLSSG_Dx12::RecordPassiveGuideTag(int slot, bool isDepth, const dlssg::passive_guide::OwnerKey& owner,
     UINT64 sourceFrame, UINT64 sourceGeneration, ID3D12GraphicsCommandList* cmdList, uint32_t token,
-    const GuideDiagnostics::Resource& resource, const framegen::GuideOrientation& orientation,
-    bool flipped) noexcept
+    const GuideDiagnostics::Resource& resource, bool regionValid,
+    const framegen::GuideOrientation& orientation, bool flipped) noexcept
 {
     if (OwnsDepthContract() || slot < 0 || static_cast<size_t>(slot) >= std::size(_passiveGuideReceipts))
         return;
 
     _passiveGuideReceipts[slot].RecordTag(isDepth, GuideDiagnostics::CurrentEvaluation().ordinal,
         sourceFrame, sourceGeneration, static_cast<uint32_t>(slot), reinterpret_cast<uintptr_t>(cmdList),
-        owner, token, resource, flipped, orientation.depthFlipY, orientation.motionFlipY,
+        owner, token, resource, regionValid, flipped, orientation.depthFlipY, orientation.motionFlipY,
         orientation.motionYInverted);
 }
 
@@ -438,7 +442,10 @@ void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int sl
             return;
 
         if (!GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire))
+        {
+            receipt.Invalidate();
             return;
+        }
 
         auto& observation = _guideObservations[slot];
         auto& snapshot = observation.snapshot;
@@ -454,9 +461,9 @@ void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int sl
             snapshot.depth = receipt.depth.resource;
             snapshot.motion = receipt.motion.resource;
             snapshot.providerFrame = receipt.depth.token;
-            snapshot.depthFlip = receipt.depth.depthFlipY;
-            snapshot.motionFlip = receipt.motion.motionFlipY;
-            snapshot.yNegated = receipt.motion.motionYInverted;
+            snapshot.depthFlip = receipt.DepthFlipRecorded();
+            snapshot.motionFlip = receipt.MotionFlipRecorded();
+            snapshot.yNegated = receipt.MotionYNegatedRecorded();
             snapshot.depthInverted = IsInvertedDepth();
             snapshot.scaleX = receipt.motion.resource.region.width
                 ? _mvScaleX[slot] / static_cast<float>(receipt.motion.resource.region.width) : 0.0f;
@@ -465,10 +472,27 @@ void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int sl
             snapshot.jitterX = _jitterX[slot];
             snapshot.jitterY = _jitterY[slot];
             snapshot.accepted = true;
-            snapshot.Set(GuideDiagnostics::Field::DepthBounds, 1, true, GuideDiagnostics::Origin::ActualCall);
-            snapshot.Set(GuideDiagnostics::Field::MotionBounds, 1, true, GuideDiagnostics::Origin::ActualCall);
-            PublishGuideObservation(slot, GuideDiagnostics::Stage::Recorded,
-                "generic dx11w12 depth/MV SDK tags accepted (passive observation); submission pending; preview/readback not authorized");
+            const bool depthBounds = receipt.DepthBoundsValid();
+            const bool motionBounds = receipt.MotionBoundsValid();
+            snapshot.Set(GuideDiagnostics::Field::DepthBounds, depthBounds ? 1.0 : 0.0, true,
+                GuideDiagnostics::Origin::ActualCall);
+            snapshot.Set(GuideDiagnostics::Field::MotionBounds, motionBounds ? 1.0 : 0.0, true,
+                GuideDiagnostics::Origin::ActualCall);
+
+            std::string reason =
+                "generic dx11w12 depth/MV SDK tags accepted (passive observation); submission pending; "
+                "preview/readback not authorized; pixel_orientation=UNKNOWN";
+            if (receipt.DepthFlipRequestedNotRecorded())
+                reason += "; depth_flip_requested_not_recorded";
+            if (receipt.MotionTransformRequestedNotRecorded())
+                reason += "; motion_transform_requested_not_recorded";
+            if (!depthBounds)
+                reason += "; depth_bounds_exceeded";
+            if (!motionBounds)
+                reason += "; motion_bounds_exceeded";
+
+            PublishGuideObservation(slot, GuideDiagnostics::Stage::Recorded, reason.c_str());
+            receipt.MarkRecordedPublished();
             return;
         }
 
@@ -499,7 +523,10 @@ void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int sl
         }
         PublishGuideObservation(slot, GuideDiagnostics::Stage::Rejected, reason);
     }
-    catch (...) {}
+    catch (...)
+    {
+        _passiveGuideReceipts[slot].Invalidate();
+    }
 }
 
 void DLSSG_Dx12::ObservePassiveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept
@@ -508,20 +535,24 @@ void DLSSG_Dx12::ObservePassiveGuideSubmission(UINT slot, ID3D12Fence* fence, UI
         !value || value == UINT64_MAX)
         return;
 
-    auto& receipt = _passiveGuideReceipts[slot];
-    auto& observation = _guideObservations[slot];
-    if (!receipt.CanSubmit(slot, reinterpret_cast<uintptr_t>(_uiCommandList[slot]),
-            observation.frame, observation.snapshot.epoch, CurrentPassiveGuideOwner()))
-        return;
+    try
+    {
+        auto& receipt = _passiveGuideReceipts[slot];
+        auto& observation = _guideObservations[slot];
+        if (!receipt.CanSubmit(slot, reinterpret_cast<uintptr_t>(_uiCommandList[slot]),
+                observation.frame, observation.snapshot.epoch, CurrentPassiveGuideOwner()))
+            return;
 
-    receipt.MarkSubmitted();
-    observation.fence = fence;
-    observation.value = value;
-    observation.submitted = true;
-    observation.snapshot.submission = value;
-    PublishGuideObservation(static_cast<int>(slot), GuideDiagnostics::Stage::Submitted,
-        "generic dx11w12 guide Execute returned and actual owner Signal succeeded; GPU pending");
-    try { _guidePendingCompletions[slot] = observation; } catch (...) {}
+        receipt.MarkSubmitted();
+        observation.fence = fence;
+        observation.value = value;
+        observation.submitted = true;
+        observation.snapshot.submission = value;
+        PublishGuideObservation(static_cast<int>(slot), GuideDiagnostics::Stage::Submitted,
+            "generic dx11w12 guide Execute returned and actual owner Signal succeeded; GPU pending");
+        _guidePendingCompletions[slot] = observation;
+    }
+    catch (...) {}
 }
 
 void DLSSG_Dx12::RequestGuideHooks()
