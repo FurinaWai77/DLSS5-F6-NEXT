@@ -412,6 +412,7 @@ struct GpuTimingSample
     uint64_t publishedMs = 0, dispatch = 0;
 };
 GpuTimingSample ReadGpuTiming(); // completed DX12 sample; empty after 5 seconds or reset
+GpuTimingSample ReadReconstructionGpuTiming();
 
 // What the white point meter last settled on, or 0 when it is not running. For the menu.
 

@@ -31,6 +31,7 @@ class DlssNrGpuTime
         std::array<double, IntervalCount> intervalsMs {};
         SceneHistory sceneHistory = SceneHistory::Absent;
         double sceneHistoryMs = 0.0; // subset of resolve_ms, not an extra partition
+        UINT64 recordedMs = 0;
     };
     struct Counters
     {
@@ -50,6 +51,7 @@ class DlssNrGpuTime
         ID3D12CommandList* commands = nullptr; // identity only
         UINT64 value = 0, frequency = 0, sequence = 0;
         UINT64 appFrame = 0, submissionEpoch = 0, dispatch = 0;
+        UINT64 recordedMs = 0;
         ID3D12CommandQueue* queue = nullptr; // identity only
         UINT64 reflexFrame = 0, timelineDevice = 0, calibrationGpu = 0, calibrationCpu = 0;
         bool deviceRemoved = false;
@@ -142,6 +144,7 @@ class DlssNrGpuTime
                     }
                     evidence.reflexFrame = s.reflexFrame;
                     evidence.timelineDevice = s.timelineDevice;
+                    evidence.recordedMs = s.recordedMs;
                     if (s.calibrationCpu && s.frequency)
                     {
                         evidence.beginQpcUs = GpuTimeline::GpuTicksToQpcUs(begin, s.calibrationGpu, s.calibrationCpu, s.frequency);
@@ -190,7 +193,8 @@ class DlssNrGpuTime
     }
 
     bool Start(ID3D12GraphicsCommandList* cmd, const DlssNrGpuLifetime::Use& lifetime,
-               UINT64 appFrame = 0, UINT64 submissionEpoch = 0, UINT64 dispatch = 0, UINT64 reflexFrame = 0)
+               UINT64 appFrame = 0, UINT64 submissionEpoch = 0, UINT64 dispatch = 0, UINT64 reflexFrame = 0,
+               UINT64 recordedMs = 0)
     {
         ++counters.attempts;
         if (recording >= 0) ++counters.abandoned; // held until the list reset; do not recycle GPU queries
@@ -224,6 +228,7 @@ class DlssNrGpuTime
             s.appFrame = appFrame;
             s.submissionEpoch = submissionEpoch;
             s.dispatch = dispatch;
+            s.recordedMs = recordedMs;
             const auto marker = GpuTimeline::Capture(reflexFrame);
             s.reflexFrame = marker.frame;
             s.timelineDevice = marker.device;
@@ -305,8 +310,11 @@ class DlssNrGpuTime
         return static_cast<int>(i);
     }
 
-    void Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists, uint64_t generation = 0)
+    void Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists, uint64_t generation = 0,
+                   ID3D12Fence* completionFence = nullptr, UINT64 completionTarget = 0)
     {
+        if ((completionFence || completionTarget) &&
+            (!completionFence || !completionTarget || completionTarget == UINT64_MAX || !generation || count != 1)) return;
         for (auto& s : samples)
         {
             if (!s.occupied || !s.ended || s.submitted || s.resetNotified) continue;
@@ -320,7 +328,10 @@ class DlssNrGpuTime
                     // Reuse its exact queue/fence/value instead of issuing one
                     // Signal per total/model/layer timer on every source frame.
                     if (const auto* execution = DlssNrGpuLifetime::ActualSubmission(s.lifetime, s.commands, queue))
-                    { s.fence = execution->fence; s.value = execution->target; }
+                    {
+                        s.fence = completionFence ? completionFence : execution->fence.Get();
+                        s.value = completionFence ? completionTarget : execution->target;
+                    }
                     if (!s.fence) { ++counters.missingReceipt; break; }
                     if (FAILED(queue->GetTimestampFrequency(&s.frequency)) || !s.frequency)
                     { s.frequency = 0; ++counters.frequencyFailed; }

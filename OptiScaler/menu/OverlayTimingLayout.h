@@ -26,6 +26,7 @@ struct IntervalRow
     std::size_t index;
     double beginMs;
     double endMs;
+    bool estimated = false;
 };
 
 struct DurationRow
@@ -76,5 +77,64 @@ Layout<Count> Build(double reportMs, const std::array<Sample, Count>& samples)
             return lhs.index < rhs.index;
         });
     return layout;
+}
+
+template<std::size_t Count, std::size_t Stages>
+double PlaceEstimates(Layout<Count>& layout, double frameMs, std::size_t gpuStage,
+                      const std::array<std::size_t, Stages>& sequence, std::size_t simulationStage)
+{
+    double range = std::isfinite(frameMs) && frameMs > 0.0 ? frameMs : 0.0;
+    double cursor = 0.0;
+    std::array<const IntervalRow*, Count> measured {};
+    for (std::size_t index = 0; index < layout.intervalCount; ++index)
+    {
+        const auto& row = layout.intervals[index];
+        measured[row.index] = &row;
+    }
+    std::array<std::optional<double>, Count> durations {};
+    for (std::size_t index = 0; index < layout.durationCount; ++index)
+        durations[layout.durations[index].index] = layout.durations[index].milliseconds;
+
+    if (durations[simulationStage])
+    {
+        const double end = *durations[simulationStage];
+        layout.intervals[layout.intervalCount++] = { simulationStage, 0.0, end, true };
+        range = (std::max)(range, end);
+        cursor = end;
+    }
+    if (measured[simulationStage])
+        cursor = measured[simulationStage]->endMs;
+    if (measured[gpuStage])
+        cursor = measured[gpuStage]->beginMs;
+    for (std::size_t index = 0; index < Stages;)
+    {
+        if (const auto* row = measured[sequence[index]])
+        {
+            cursor = row->endMs;
+            ++index;
+            continue;
+        }
+        const auto first = index;
+        double sum = 0.0;
+        while (index < Stages && !measured[sequence[index]])
+            sum += durations[sequence[index++]].value_or(0.0);
+        const double anchor = index < Stages ? measured[sequence[index]]->beginMs :
+            measured[gpuStage] ? measured[gpuStage]->endMs : range;
+        cursor = (std::max)(cursor, anchor - sum);
+        for (auto pos = first; pos < index; ++pos)
+        {
+            const auto stage = sequence[pos];
+            if (!durations[stage]) continue;
+            const double end = cursor + *durations[stage];
+            layout.intervals[layout.intervalCount++] = {stage, cursor, end, true};
+            cursor = end;
+            range = (std::max)(range, end);
+        }
+    }
+    std::sort(layout.intervals.begin(), layout.intervals.begin() + layout.intervalCount,
+        [](const auto& left, const auto& right) {
+            return left.beginMs == right.beginMs ? left.index < right.index : left.beginMs < right.beginMs;
+        });
+    return range;
 }
 }

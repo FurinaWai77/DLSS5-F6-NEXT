@@ -307,6 +307,58 @@ struct ZzzSourceClock
     bool succeeded = false, routeActive = false;
 };
 ZzzSourceClock zzzSource;
+
+bool ReconstructionFilterEnabled(const Config& cfg)
+{
+    return !cfg.DlssNrHoldFrame.value_or_default() && ZzzFinishedResidual::WantsFilter(
+        cfg.DlssNrReconstruction.value_or_default(), cfg.DlssNrApplyModel.value_or_default(),
+        cfg.DlssNrCompare.value_or_default() || cfg.DlssNrDebugView.value_or_default() ||
+            cfg.DlssNrShowSkinMask.value_or_default(), cfg.DlssNrReconstructionStrength.value_or_default(),
+        cfg.DlssNrReconstructionHistoryMs.value_or_default());
+}
+
+struct ReconstructionTiming
+{
+    std::unique_ptr<DlssNrGpuTime> timer;
+    PublishedNrGpuTiming published;
+    ZzzFinishedResidual::Source source;
+    uint64_t eligible = 0;
+
+    void Clear()
+    {
+        if (!source.ordinal) return;
+        source = {};
+        if (timer) timer->ClearLast();
+        published.Store(std::nullopt);
+    }
+
+    bool Track(const ZzzFinishedResidual::Source& current)
+    {
+        if (!current.AdjacentTo(source)) Clear();
+        source = current;
+        ++eligible;
+        return eligible <= 3 || eligible % 64 == 0;
+    }
+
+    void Poll()
+    {
+        if (!timer || !source.ordinal) return;
+        timer->ReadGpuTime(nullptr);
+        const auto fresh = timer->TakeFreshEvidence();
+        const auto& latest = timer->LatestEvidence();
+        if (fresh.empty() || !latest || fresh.back().sequence != latest->sequence) return;
+        const auto now = GetTickCount64();
+        if (latest->recordedMs && now >= latest->recordedMs && now - latest->recordedMs <= PublishedNrGpuTiming::MaxAgeMs)
+            published.Store(latest->milliseconds, latest->dispatch);
+    }
+} reconstructionTiming;
+
+struct ReconstructionTimingAttempt
+{
+    bool invalidate = false;
+    ~ReconstructionTimingAttempt() { if (invalidate) reconstructionTiming.Clear(); }
+};
+
 struct NativeFb16Observation
 {
     bool publish = false, packed = false;
@@ -453,6 +505,7 @@ void InvalidateZzzSource()
     zzzSourceCall = {};
     zzzPicture.ordinal = 0;
     zzzDisplay.published = {};
+    reconstructionTiming.Clear();
     ZzzFinishedResidual::status.store(ZzzFinishedResidual::Status::Off, std::memory_order_relaxed);
 }
 
@@ -901,6 +954,7 @@ void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool r
     // Defer before capture-slot allocation, guide copies or any NR recording.
     if (!dx11Bridge && IsZzzProcess() && !zzzPreparation.Observe(params, output, motion, depth, rr, source))
     {
+        reconstructionTiming.Clear();
         Say("Deferring ZZZ NR preparation until the SR source is stable.");
         return;
     }
@@ -1208,12 +1262,13 @@ void CompleteZzzFinishedPictureSource(uint64_t attempt, ID3D12GraphicsCommandLis
     {
         // Overlapping/nested source order is unknown; do not borrow a previous success.
         clock.succeeded = false;
+        Late::reconstructionTiming.Clear();
         Late::reset = true;
         return;
     }
     clock.completedAttempt = attempt;
     clock.succeeded = succeeded;
-    if (!succeeded) { Late::reset = true; return; }
+    if (!succeeded) { Late::reconstructionTiming.Clear(); Late::reset = true; return; }
     ++clock.ordinal; // successful SR only; capture readiness/Present cannot increment it
     auto* output = GetResource(params, NVSDK_NGX_Parameter_Output, "DLSSD.Output");
     const auto desc = output ? output->GetDesc() : D3D12_RESOURCE_DESC {};
@@ -1255,6 +1310,7 @@ void FinishedPictureResetCommandList(ID3D12CommandList* cmd)
     DlssNrGuideObservation::Poll();
     DlssNrCurrentOutput::Capture::Instance().Reset(DetailReuse::RealSubmittedCommands(cmd));
     if (g_gpuTime) g_gpuTime->ResetRecording(cmd);
+    if (Late::reconstructionTiming.timer) Late::reconstructionTiming.timer->ResetRecording(cmd);
     if (g_ngxTime) g_ngxTime->ResetRecording(cmd);
     for (auto& timer : g_layerTime) if (timer) timer->ResetRecording(cmd);
     // Reuse's coverage readbacks: a recording thrown away frees its slot, since no fence will ever be signalled for it.
@@ -1644,6 +1700,11 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     Late::finishedPictureOutcome.queue = DlssNrFgTrace::Identity(queue);
     Late::finishedPictureOutcome.producerQueue = DlssNrFgTrace::Identity(orderedProducerQueue);
     Late::finishedPictureOutcome.reason = FinishedPictureReason::InvalidEndpoint;
+    const bool nativeZzzSourcePresent = !dx11Bridge && SourcePresent::Scope::Active() && Late::IsZzzProcess();
+    auto& reconstructionTiming = Late::reconstructionTiming;
+    Late::ReconstructionTimingAttempt timingAttempt {nativeZzzSourcePresent &&
+        reconstructionTiming.source.endpoint == Late::finishedPictureOutcome.owner &&
+        Late::zzzSource.attempt != Late::zzzSource.claimedAttempt};
     // Physical quarantine outlives stage selection and is checked before any
     // current-color capture, native-return shortcut or later NR read.
     if (HoYoShade::ColorConsumers(swapchain) != HoYoShade::ConsumerAccess::Safe)
@@ -1713,13 +1774,9 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     }
     const auto& fb16Config = *Config::Instance();
     const auto& sourceClock = Late::zzzSource;
-    const bool observeNativeFb16 = !dx11Bridge && Late::IsZzzProcess() && SourcePresent::Scope::Active() &&
+    const bool observeNativeFb16 = nativeZzzSourcePresent &&
         ZzzFinishedResidual::SelectedRoute() == ZzzFinishedResidual::Route::NativeDx12 &&
-        !fb16Config.DlssNrHoldFrame.value_or_default() && ZzzFinishedResidual::WantsFilter(
-            fb16Config.DlssNrReconstruction.value_or_default(), fb16Config.DlssNrApplyModel.value_or_default(),
-            fb16Config.DlssNrCompare.value_or_default() || fb16Config.DlssNrDebugView.value_or_default() ||
-                fb16Config.DlssNrShowSkinMask.value_or_default(), fb16Config.DlssNrReconstructionStrength.value_or_default(),
-            fb16Config.DlssNrReconstructionHistoryMs.value_or_default());
+        Late::ReconstructionFilterEnabled(fb16Config);
     fb16Observation.queue = reinterpret_cast<uintptr_t>(Late::RealQueue(queue));
     const bool ownsNativeFb16Observation = Late::zzzPreparation.endpointKnown &&
         Late::zzzPreparation.endpoint == DlssNrFgTrace::Identity(swapchain) &&
@@ -1835,6 +1892,7 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     // caller continues the original SR/FG inputs and its normal Present sequence.
     if (nativeZzz && !Late::zzzPreparation.AtEndpoint(DlssNrFgTrace::Identity(swapchain), presentQueue, desc))
     {
+        if (nativeZzzSourcePresent) reconstructionTiming.Clear();
         fb16Observation.reason = Fb16Reason::Preparation;
         Late::finishedPictureOutcome.reason = FinishedPictureReason::InputNotReady;
         Late::reset = true;
@@ -2121,20 +2179,14 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     if (observeNativeFb16 && exactDisplayPicture) fb16Observation.publish = true;
     const auto zzzInterval = Config::Instance()->DlssNrDetailReuseInterval.value_or_default();
     const auto& reconstructionConfig = *Config::Instance();
-    const bool zzzReconstruction = displayRoute && !reconstructionConfig.DlssNrHoldFrame.value_or_default() &&
-        ZzzFinishedResidual::WantsFilter(
-        reconstructionConfig.DlssNrReconstruction.value_or_default(),
-        reconstructionConfig.DlssNrApplyModel.value_or_default(),
-        reconstructionConfig.DlssNrCompare.value_or_default() || reconstructionConfig.DlssNrDebugView.value_or_default() ||
-        reconstructionConfig.DlssNrShowSkinMask.value_or_default(),
-        reconstructionConfig.DlssNrReconstructionStrength.value_or_default(),
-        reconstructionConfig.DlssNrReconstructionHistoryMs.value_or_default());
+    const bool zzzReconstruction = displayRoute && Late::ReconstructionFilterEnabled(reconstructionConfig);
     if (!zzzReconstruction)
     {
         Late::zzzDisplay.published = {};
         ZzzFinishedResidual::status.store(ZzzFinishedResidual::Status::Off, std::memory_order_relaxed);
     }
     ZzzFinishedResidual::Source displaySource;
+    uint64_t reconstructionTimingGeneration = 0;
     bool displayRecorded = false, displayHistoryUsed = false, displayIncompleteCurrent = false;
     const bool observeZzzHistory = exactDisplayPicture && NrHistoryDebug::Wanted();
     NrHistoryDebug::Frame displayDebug;
@@ -2157,6 +2209,8 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     const bool bucketFormat = screenChoice.choice.encoding == DlssNrColourEncoding::Encoding::Srgb &&
         PresentFb16::Pass::SupportedFormat(desc.Format) && !(desc.Width & 1) && !(desc.Height & 1);
     const bool zzzDisplayRequest = zzzReconstruction && exactDisplayPicture && bucketFormat;
+    const bool measureReconstruction = observeNativeFb16 && zzzDisplayRequest;
+    timingAttempt.invalidate |= measureReconstruction;
     static const auto rejectionGame = GameRouting::IdentifyExecutable(Util::ExePath().native());
     using RejectionVariant = NrRejection::EndpointVariant;
     const auto rejectionVariant = NrRejection::SelectEndpoint(rejectionGame, zzzDisplayRequest, dx11Bridge);
@@ -2489,6 +2543,17 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
                 constants.FeedbackDeltaSeconds < constants.FeedbackStabilitySeconds && constants.FeedbackDeltaSeconds <= 0.54f;
             constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (measureReconstruction && constants.FeedbackHistoryValid && reconstructionTiming.Track(displaySource) &&
+                !stageCaptureRequested && !rejection.mode && !GuideCapture::PreviewWanted(GuideCapture::Stream::History) &&
+                !GuideCapture::OfflineWanted(GuideCapture::Stream::History))
+            {
+                if (!reconstructionTiming.timer)
+                    reconstructionTiming.timer = std::make_unique<DlssNrGpuTime>(Late::device.Get(), "FB16 reconstruction", false, true);
+                const auto recording = NrRecording(Late::device.Get(), cmd);
+                if (reconstructionTiming.timer->Start(cmd, recording, epoch, displaySource.guideEpoch,
+                        displaySource.ordinal, 0, GetTickCount64()))
+                    reconstructionTimingGeneration = recording->generation;
+            }
             Barrier(cmd, nrColor, colorState, srv);
             Barrier(cmd, currentRaw.Get(), uav, srv);
             auto* const pictureGuide = Late::pictureFlow->FinishedPictureGuide();
@@ -2561,6 +2626,9 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
                     displayDebug.history ? "mode101-reprojection-recorded" : "mode101-current-seed";
             }
             restoreAndWriteback();
+            if (reconstructionTimingGeneration &&
+                (!displayHistoryUsed || reconstructionTiming.timer->End(cmd, reconstructionTimingGeneration) < 0))
+                reconstructionTimingGeneration = 0;
             if (genshinRejection && displayRecorded && nrColor == color.Get() && colorState == D3D12_RESOURCE_STATE_PRESENT)
                 genshinExplanation = display.bucket.Explanation();
             else if (!genshinRejection && displayHistoryUsed && rejection.mode && display.bucket.Explanation())
@@ -2686,6 +2754,17 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
         Late::finishedPictureOutcome.result = FinishedPictureResult::FailedUncertain;
         Late::finishedPictureOutcome.reason = FinishedPictureReason::SubmissionFailed;
         return;
+    }
+    if (measureReconstruction && displayHistoryUsed && displayRecorded)
+    {
+        if (reconstructionTimingGeneration)
+        {
+            auto* realList = DetailReuse::RealSubmittedCommands(cmd);
+            reconstructionTiming.timer->Submitted(presentQueue, 1, &realList, reconstructionTimingGeneration,
+                slot.fence.Get(), slot.done);
+        }
+        reconstructionTiming.Poll();
+        timingAttempt.invalidate = false;
     }
     if (zzzReconstruction)
     {
@@ -2830,6 +2909,7 @@ FinishedPictureOutcome ApplyToFinishedPicture(IDXGISwapChain* swapchain, ID3D12C
 {
     std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
     if (UsesSourceOutput()) {
+        if (Late::IsZzzProcess()) Late::reconstructionTiming.Clear();
         // Physical/generated Presents cannot run a second source NR model.
         FinishedPictureOutcome result;
         result.reason = FinishedPictureReason::InvalidEndpoint;

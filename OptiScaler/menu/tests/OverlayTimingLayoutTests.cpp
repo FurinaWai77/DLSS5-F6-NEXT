@@ -73,5 +73,27 @@ int main()
     Check(roundoff.intervalCount == 1 && roundoff.intervals[0].endMs == 0.5,
         "Allow floating-point roundoff at the report edge without extending the axis");
 
-    std::cout << "OverlayTimingLayout: 12 checks passed\n";
+    const std::array mixed {
+        Sample { .sameReport = ReportSpan{0.25, 0.5} }, Sample { .durationMs = 1.0 },
+        Sample { .sameReport = ReportSpan{0.5, 0.1} }, Sample { .durationMs = 8.0 }, Sample {},
+    };
+    auto anchored = Build(20.0, mixed);
+    Check(PlaceEstimates(anchored, 20.0, 0, std::array<std::size_t, 3>{1, 2, 3}, 4) == 20.0 &&
+        anchored.intervalCount == 4, "Place independent stages without dropping measured stages");
+    Check(anchored.intervals[1].estimated && anchored.intervals[1].beginMs == 9.0 &&
+        !anchored.intervals[2].estimated && anchored.intervals[2].beginMs == 10.0 &&
+        anchored.intervals[3].beginMs == 12.0 && anchored.intervals[3].endMs == 20.0,
+        "Anchor estimates on either side of the measured SR without shifting its endpoints");
+    auto fallback = Build(0.0, mixed);
+    Check(PlaceEstimates(fallback, 5.0, 0, std::array<std::size_t, 3>{3, 1, 2}, 4) == 9.0 &&
+        fallback.intervalCount == 2 && fallback.intervals[0].index == 3 && fallback.intervals[1].beginMs == 8.0,
+        "Without Reflex allow pre-SR NR and extend the scale rather than clipping its duration");
+    auto sourceOnly = Build(0.0, std::array { Sample { .durationMs = 3.0 }, Sample {},
+        Sample { .durationMs = 2.0 }, Sample { .durationMs = 5.0 }, Sample { .durationMs = 1.0 } });
+    const auto sourceAxis = PlaceEstimates(sourceOnly, 16.0, 1, std::array<std::size_t, 3>{2, 3, 4}, 0);
+    Check(sourceAxis == 16.0 && sourceOnly.intervalCount == 4 && sourceOnly.intervals[0].beginMs == 0.0 &&
+        sourceOnly.intervals[0].endMs == 3.0 && sourceOnly.intervals[3].beginMs == 15.0 &&
+        sourceOnly.intervals[3].endMs == 16.0 && sourceOnly.intervals[3].estimated,
+        "Source simulation and completed endpoint reconstruction still have distinct bars without driver telemetry");
+    std::cout << "OverlayTimingLayout: 16 checks passed\n";
 }

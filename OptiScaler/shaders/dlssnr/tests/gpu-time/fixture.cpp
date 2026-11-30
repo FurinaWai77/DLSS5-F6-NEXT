@@ -125,6 +125,56 @@ void CheckEvidence(const DlssNrGpuTime::Evidence& e, Gpu& gpu, Recording& r, UIN
         Check(std::abs(sum - e.milliseconds) < 1e-8, "same-recording intervals exactly partition total");
     }
 }
+void FinishedPictureCases(Gpu& gpu) {
+    DlssNrGpuTime timer(gpu.device.Get(), "finished-picture reconstruction", false, true);
+    ComPtr<ID3D12Fence> completion, gate;
+    Hr(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completion)), "finished-picture fence");
+    Hr(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)), "finished-picture gate");
+    Recording picture(gpu.device.Get());
+    for (UINT64 target : {1ull, 2ull, 3ull, 4ull}) {
+        ID3D12CommandList* lists[] {picture.list.Get()};
+        picture.use = gpu.registry.Recording(gpu.device.Get(), picture.list.Get());
+        const auto recordedMs = GetTickCount64();
+        Check(timer.Start(picture.list.Get(), picture.use, 1000 + target, 2000 + target, target, 0, recordedMs),
+            "finished-picture interval records on its own generation");
+        const auto generation = picture.use->generation;
+        Check(timer.End(picture.list.Get(), generation) >= 0, "finished-picture query pair resolved");
+        Hr(picture.list->Close(), "close finished-picture recording");
+        gpu.queue->ExecuteCommandLists(1, lists);
+        gpu.registry.Submitted(gpu.queue.Get(), 1, lists);
+        gpu.Wait();
+        Check(picture.use->GpuComplete(), "actual execution already completed before the endpoint Signal");
+        if (target != 3) {
+            Hr(gpu.queue->Wait(gate.Get(), target), "delay the real endpoint Signal");
+            Hr(gpu.queue->Signal(completion.Get(), target), "signal existing finished-picture completion");
+            timer.Submitted(gpu.queue.Get(), 1, lists, generation, completion.Get(), target);
+        }
+        picture.Reset(timer, gpu.registry);
+        timer.ReadGpuTime(nullptr);
+        const bool publishedBeforeCompletion = !timer.TakeFreshEvidence().empty();
+        if (target == 2) timer.ClearLast();
+        Hr(gate->Signal(target), "release the endpoint signal for the test");
+        gpu.Wait();
+        Check(!publishedBeforeCompletion, "registry completion and reset are not finished-picture fence completion");
+        timer.ReadGpuTime(nullptr);
+        const auto fresh = timer.TakeFreshEvidence();
+        if (target == 2 || target == 3) {
+            Check(fresh.empty(), "invalidated or unbound endpoint cannot publish when GPU work completes");
+            if (target == 2) Check(!timer.LatestEvidence(), "invalidation prevents stale latest evidence");
+        }
+        else {
+            Check(fresh.size() == 1, "only the retired, bound endpoint publishes a sample");
+            const auto& sample = fresh.front();
+            Check(sample.dispatch == target && sample.recordedMs == recordedMs, "exact source ordinal and freshness stamp");
+            Check(sample.queue == reinterpret_cast<uintptr_t>(gpu.queue.Get()) &&
+                sample.fence == reinterpret_cast<uintptr_t>(completion.Get()) && sample.fenceTarget == target &&
+                sample.fenceCompleted >= target, "sample names the real finished-picture queue and fence target");
+            Check(timer.TakeFreshEvidence().empty(), "completed sample is not published again");
+        }
+        Check(timer.Status().pending == 0, "completed or discarded finished-picture timing slot retires");
+    }
+    Hr(picture.list->Close(), "close reset finished-picture recording");
+}
 void Cases(Gpu& gpu) {
     {
         DlssNrGpuTime timer(gpu.device.Get(), "overlapping external SR", false, true);
@@ -519,7 +569,7 @@ void LifetimeCases() {
 }
 int main() {
     try {
-        Gpu gpu; Cases(gpu); CheckMappedConstants(gpu); gpu.CheckMessages(); LifetimeCases(); SharedReceiptCases();
+        Gpu gpu; Cases(gpu); FinishedPictureCases(gpu); CheckMappedConstants(gpu); gpu.CheckMessages(); LifetimeCases(); SharedReceiptCases();
         std::printf("NR GPU timer: %u WARP checks, no SDK/game performance proof\n", checks);
         return 0;
     } catch (const std::exception& e) { std::fprintf(stderr, "FAIL NR GPU timer: %s (%u checks)\n", e.what(), checks); return 1; }

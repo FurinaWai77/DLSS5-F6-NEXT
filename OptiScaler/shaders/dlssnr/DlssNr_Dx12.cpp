@@ -642,16 +642,40 @@ struct PublishedNrGpuTiming
 {
     std::atomic<UINT64> version { 0 }, stamp { 0 }, dispatch { 0 };
     std::atomic<double> milliseconds { 0.0 };
+
+    static constexpr UINT64 MaxAgeMs = 5000;
+
+    void Store(std::optional<double> ms, UINT64 sampleDispatch = 0)
+    {
+        version.fetch_add(1);
+        milliseconds.store(ms.value_or(0.0));
+        dispatch.store(sampleDispatch);
+        stamp.store(ms.has_value() ? GetTickCount64() : 0);
+        version.fetch_add(1);
+    }
+
+    DlssNr::GpuTimingSample Read() const
+    {
+        for (unsigned attempt = 0; attempt < 3; ++attempt)
+        {
+            const auto before = version.load();
+            if (before & 1u) continue;
+            const DlssNr::GpuTimingSample sample { milliseconds.load(), stamp.load(), dispatch.load() };
+            if (before != version.load()) continue;
+            const auto now = GetTickCount64();
+            if (sample.publishedMs && now >= sample.publishedMs && now - sample.publishedMs <= MaxAgeMs &&
+                std::isfinite(sample.milliseconds) && sample.milliseconds >= 0.0)
+                return sample;
+            break;
+        }
+        return {};
+    }
 };
 PublishedNrGpuTiming g_nrGpuTiming;
 // Existing g_nrMutex serializes publishers; all fields remain atomic for UI readers.
 void PublishNrGpuTiming(std::optional<double> ms, UINT64 dispatch = 0)
 {
-    g_nrGpuTiming.version.fetch_add(1);
-    g_nrGpuTiming.milliseconds.store(ms.value_or(0.0));
-    g_nrGpuTiming.dispatch.store(dispatch);
-    g_nrGpuTiming.stamp.store(ms.has_value() ? GetTickCount64() : 0);
-    g_nrGpuTiming.version.fetch_add(1);
+    g_nrGpuTiming.Store(ms, dispatch);
 }
 
 // Writes matched before/after frames on request, so comparisons stop depending on video.
@@ -8180,20 +8204,16 @@ void CurrentModelSize(unsigned int& width, unsigned int& height)
 std::optional<double> LastGpuTime() { return g_lastGpuTime; }
 GpuTimingSample ReadGpuTiming()
 {
-    for (unsigned attempt = 0; attempt < 3; ++attempt)
-    {
-        const auto before = g_nrGpuTiming.version.load();
-        if (before & 1u) continue;
-        const GpuTimingSample sample { g_nrGpuTiming.milliseconds.load(),
-            g_nrGpuTiming.stamp.load(), g_nrGpuTiming.dispatch.load() };
-        if (before != g_nrGpuTiming.version.load()) continue;
-        const auto now = GetTickCount64();
-        if (sample.publishedMs != 0 && now >= sample.publishedMs && now - sample.publishedMs <= 5000 &&
-            std::isfinite(sample.milliseconds) && sample.milliseconds >= 0.0)
-            return sample;
+    return g_nrGpuTiming.Read();
+}
+
+GpuTimingSample ReadReconstructionGpuTiming()
+{
+    const auto sample = Late::reconstructionTiming.published.Read();
+    if (!sample.publishedMs || !Late::ReconstructionFilterEnabled(*Config::Instance()) ||
+        ZzzFinishedResidual::SelectedRoute() != ZzzFinishedResidual::Route::NativeDx12)
         return {};
-    }
-    return {};
+    return sample;
 }
 
 
@@ -8209,6 +8229,7 @@ bool CaptureInProgress() { return g_capture.isActive(); }
 void Shutdown()
 {
     std::lock_guard<std::recursive_mutex> nrLock(g_nrMutex);
+    Late::reconstructionTiming.Clear();
     DlssNrCurrentOutput::Capture::Instance().Shutdown();
     DlssNr::ModelScalars::Invalidate(DlssNr::ModelScalars::Consumer::Dx12);
     if (!DetailReuse::SafeToRelease() || !DetailHistory::SafeToRelease())
@@ -8460,6 +8481,7 @@ void Shutdown()
     g_nr.sceneModelContract = {};
     g_capture.release();
     g_gpuTime.reset();
+    Late::reconstructionTiming.timer.reset();
     {
         std::lock_guard timerLock(g_externalSrMutex);
         g_externalSrPublished.Reset();
