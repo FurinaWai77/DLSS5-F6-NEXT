@@ -707,43 +707,46 @@ void DLSSG_Dx12::CapturePassivePresentColour(UINT slot) noexcept
         GuideCapture::GetPreviewMode() != GuideCapture::PreviewMode::FgColour)
         return;
 
-    GuideCapture::SampleToken sample;
-    if (!GuideCapture::TryBeginSample(GuideCapture::Stream::Fg, sample))
-        return;
-    struct Cancel { GuideCapture::SampleToken& token; ~Cancel() { GuideCapture::CancelSample(token); } } cancel { sample };
-
     try
     {
+        if (!CanSubmitInputs() || _guideObservations[slot].frame != _frameCount ||
+            _guideObservations[slot].snapshot.epoch != _inputContinuity.SourceGeneration())
+            return;
+
+        ID3D12Resource* colour = nullptr;
+        D3D12_RESOURCE_STATES colourState = D3D12_RESOURCE_STATE_COMMON;
+        GuideDiagnostics::Rect colourRect {};
+        {
+            std::shared_lock resources(_resourceMutex[slot], std::try_to_lock);
+            if (!resources.owns_lock())
+                return;
+
+            const auto tagged = _frameResources[slot].find(FG_ResourceType::PresentColor);
+            const auto ready = _resourceReady[slot].find(FG_ResourceType::PresentColor);
+            if (tagged == _frameResources[slot].end() || ready == _resourceReady[slot].end() || !ready->second)
+                return;
+
+            auto* actual = &tagged->second;
+            colour = actual->GetResource();
+            if (!colour || !actual->width || !actual->height)
+                return;
+            colourState = actual->state;
+            colourRect = { actual->left, actual->top, static_cast<UINT>(actual->width), actual->height };
+        }
+
+        GuideCapture::SampleToken sample;
+        if (!GuideCapture::TryBeginSample(GuideCapture::Stream::Fg, sample))
+            return;
+        struct Cancel { GuideCapture::SampleToken& token; ~Cancel() { GuideCapture::CancelSample(token); } } cancel { sample };
+
         RequestGuideHooks();
         if (!TryOpenGuidePreviewRecording(slot))
             return;
 
-        std::shared_lock resources(_resourceMutex[slot], std::try_to_lock);
-        if (!resources.owns_lock())
-            return;
-
-        auto pickColour = [&](FG_ResourceType resType) -> Dx12Resource* {
-            const auto tagged = _frameResources[slot].find(resType);
-            const auto ready = _resourceReady[slot].find(resType);
-            if (tagged != _frameResources[slot].end() && ready != _resourceReady[slot].end() && ready->second &&
-                tagged->second.GetResource())
-                return &tagged->second;
-            return nullptr;
-        };
-
-        auto* actual = pickColour(FG_ResourceType::PresentColor);
-        if (!actual) actual = pickColour(FG_ResourceType::HudlessColor);
-        if (!actual)
-            return;
-
-        auto* colour = actual->GetResource();
-        if (!colour || !actual->width || !actual->height)
-            return;
-
         GuideCapture::Inputs inputs;
         inputs.colour = colour;
-        inputs.colourState = actual->state;
-        inputs.colourRect = { actual->left, actual->top, static_cast<UINT>(actual->width), actual->height };
+        inputs.colourState = colourState;
+        inputs.colourRect = colourRect;
         inputs.colourHdr = DlssNr::NativeInputColourSpace(_swapChain, colour->GetDesc().Format) !=
             DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
         inputs.independentRecording = true;
@@ -1292,6 +1295,65 @@ bool DLSSG_Dx12::SealDx11GuideInputs(bool tagsAccepted, ID3D12CommandQueue* sour
     _dx11GuideBorrowed[slot]=false;
     // The shared fence Signal was queued after the SDK's real snapshot read;
     // DX11 Wait now precedes every later source write. CPU waits for neither NR nor FG.
+    return true;
+}
+
+void DLSSG_Dx12::MarkPassiveDx11GuideBorrow(UINT slot, ID3D12Resource* depth, ID3D12Resource* motion) noexcept
+{
+    std::lock_guard continuityLock(_inputContinuityMutex);
+    if (OwnsDepthContract() || slot >= BUFFER_COUNT || (!depth && !motion))
+        return;
+    _dx11PassiveGuideInputs[slot][0] = depth;
+    _dx11PassiveGuideInputs[slot][1] = motion;
+    _dx11PassiveGuideBorrowed[slot] = true;
+}
+
+bool DLSSG_Dx12::SealPassiveDx11GuideInputs(ID3D12CommandQueue* sourceQueue)
+{
+    std::lock_guard continuityLock(_inputContinuityMutex);
+    if (OwnsDepthContract())
+        return true;
+
+    bool anyBorrowed = false;
+    for (UINT s = 0; s < BUFFER_COUNT; ++s)
+    {
+        if (_dx11PassiveGuideBorrowed[s])
+        {
+            anyBorrowed = true;
+            break;
+        }
+    }
+    if (!anyBorrowed)
+        return true;
+
+    const auto fail = [&] {
+        Dx11WithDx12::BlockFgGuideWrites();
+        _managedRetained = true;
+        Deactivate();
+        QuarantineFailedTeardown();
+        return false;
+    };
+
+    if (!CanSubmitInputs() || !dlssg::depth_contract::SameOwner(sourceQueue, _gameCommandQueue) ||
+        !dlssg::depth_contract::SameOwner(sourceQueue, Dx11WithDx12::GetD3D12CommandQueue()))
+        return fail();
+
+    for (UINT s = 0; s < BUFFER_COUNT; ++s)
+    {
+        if (!_dx11PassiveGuideBorrowed[s])
+            continue;
+        if (_uiCloseFailed[s])
+            return fail();
+        if (_uiCommandListResetted[s] && !SubmitUICommandList(s))
+            return fail();
+    }
+
+    if (!Dx11WithDx12::SyncDx12ToDx11(_gameCommandQueue))
+        return fail();
+
+    for (UINT s = 0; s < BUFFER_COUNT; ++s)
+        _dx11PassiveGuideBorrowed[s] = false;
+
     return true;
 }
 

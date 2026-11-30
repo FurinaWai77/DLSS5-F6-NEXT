@@ -394,6 +394,10 @@ bool IFeature_Dx11wDx12::ReleaseSharedResources(bool releaseProvider)
     if (lastFence != 0 && Dx12Fence != nullptr)
     {
         const auto completedBefore = HookCpuTiming::Call(HookCpuTiming::Stage::FenceQueryApi,[&]{return Dx12Fence->GetCompletedValue();},HookCpuTiming::ResultKind::Fence);
+        LOG_INFO("Dx11wDx12 release state: handle={} releaseProvider={} queue={:X} fence={:X} lastFence={} completedBefore={} retiredPending={}",
+                 Handle() ? Handle()->Id : 0, releaseProvider, reinterpret_cast<uintptr_t>(Dx12CommandQueue),
+                 reinterpret_cast<uintptr_t>(Dx12Fence), lastFence, completedBefore,
+                 Dx11WithDx12::PendingRetiredAllocationCount());
         if (completedBefore == UINT64_MAX)
         {
             LOG_ERROR("Dx11wDx12 release fence returned UINT64_MAX; retaining bridge resources, fence {}", lastFence);
@@ -1476,6 +1480,21 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
 
     // Covers refusals and recording failures after the filter already submitted.
     returnBeforeSr();
+    if (_frameCount < 3)
+    {
+        const UINT64 completedNow = Dx12Fence ? Dx12Fence->GetCompletedValue() : 0;
+        const UINT64 submittedTarget = (commandListExecuted && !submissionUnfenced)
+            ? Dx12CommandAllocatorFenceValue[commandFrame] : 0;
+        LOG_INFO("F6 bridge handle-switch frame: pid={} handle={} frame={} slot={} eval={} unfenced={} "
+                 "queue={:X} list={:X} fence={:X} fenceTarget={} completed={} "
+                 "render={}x{} depth={}x{} retiredPending={}",
+                 GetCurrentProcessId(), Handle() ? Handle()->Id : 0, _frameCount, commandFrame, evalResult, submissionUnfenced,
+                 reinterpret_cast<uintptr_t>(Dx12CommandQueue), reinterpret_cast<uintptr_t>(cmdList),
+                 reinterpret_cast<uintptr_t>(Dx12Fence), submittedTarget, completedNow,
+                 dx11Color.SourceDesc.Width, dx11Color.SourceDesc.Height,
+                 dx11Depth.SourceDesc.Width, dx11Depth.SourceDesc.Height,
+                 Dx11WithDx12::PendingRetiredAllocationCount());
+    }
     if (evalResult && !submissionUnfenced && bridgeSrSubmittedFence && bridgeSrSubmittedFence != UINT64_MAX &&
         IsCurrentBridgeSrSource(bridgeSrSource))
         bridgeSrPending[commandFrame] = { bridgeSrSubmittedFence, GetTickCount64() };

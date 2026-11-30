@@ -97,19 +97,164 @@ interop::SharedInputReadRef Dx11WithDx12::AcquireUpscalerInputRead(ID3D12Command
     } catch (...) { return {}; }
 }
 
+size_t Dx11WithDx12::PendingRetiredAllocationCount() noexcept
+{
+    std::lock_guard cacheLock(InputReadMutex);
+    return RetiredAllocations.size();
+}
+
+void Dx11WithDx12::CollectRetiredAllocationsLocked() noexcept
+{
+    for (auto it = RetiredAllocations.begin(); it != RetiredAllocations.end();)
+    {
+        if (!it->primaryFence || !it->primaryValue || it->primaryValue == UINT64_MAX ||
+            it->secondaryValue == UINT64_MAX)
+        {
+            ++it;
+            continue;
+        }
+        const auto primaryDone = it->primaryFence->GetCompletedValue();
+        if (primaryDone == UINT64_MAX || primaryDone < it->primaryValue)
+        {
+            ++it;
+            continue;
+        }
+        if (it->secondaryFence)
+        {
+            if (!it->secondaryValue)
+            {
+                ++it;
+                continue;
+            }
+            const auto secondaryDone = it->secondaryFence->GetCompletedValue();
+            if (secondaryDone == UINT64_MAX || secondaryDone < it->secondaryValue)
+            {
+                ++it;
+                continue;
+            }
+        }
+        it = RetiredAllocations.erase(it);
+    }
+}
+
+void Dx11WithDx12::RetireAllocationLocked(ID3D12Resource* dx12Resource, ID3D11Texture2D* dx11SharedTexture,
+                                          HANDLE ntHandle, std::unique_ptr<DepthTransfer_Dx11> dt) noexcept
+{
+    if (!dx12Resource && !dx11SharedTexture && ntHandle == NULL && !dt)
+        return;
+
+    RetiredSharedAllocation entry;
+    entry.dx12Resource.Attach(dx12Resource);
+    entry.dx11SharedTexture.Attach(dx11SharedTexture);
+    entry.dx11NtHandle = ntHandle;
+    entry.depthTransfer = std::move(dt);
+
+    try
+    {
+
+        const auto sameQueue = [](ID3D12CommandQueue* a, ID3D12CommandQueue* b) noexcept {
+            const auto ia = D3D12DeviceIdentity::ComIdentity(a);
+            return ia && ia == D3D12DeviceIdentity::ComIdentity(b);
+        };
+
+        if (Dx12Device && Dx12CommandQueue && !FgGuideWritesBlocked.load(std::memory_order_acquire))
+        {
+            if (!RetirementFence || !D3D12DeviceIdentity::Same(RetirementFenceDevice, Dx12Device) ||
+                !sameQueue(RetirementFenceQueue, Dx12CommandQueue))
+            {
+                RetirementFence.Reset();
+                RetirementFenceDevice = nullptr;
+                RetirementFenceQueue = nullptr;
+                RetirementFenceValue = 0;
+                Microsoft::WRL::ComPtr<ID3D12Fence> newFence;
+                if (SUCCEEDED(Dx12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&newFence))) && newFence)
+                {
+                    RetirementFence = std::move(newFence);
+                    RetirementFenceDevice = Dx12Device;
+                    RetirementFenceQueue = Dx12CommandQueue;
+                }
+            }
+
+            if (RetirementFence && RetirementFenceValue < UINT64_MAX - 1 &&
+                RetirementFence->GetCompletedValue() != UINT64_MAX)
+            {
+                const UINT64 target = ++RetirementFenceValue;
+                if (SUCCEEDED(Dx12CommandQueue->Signal(RetirementFence.Get(), target)))
+                {
+                    entry.primaryFence = RetirementFence;
+                    entry.primaryValue = target;
+                }
+            }
+
+            if (auto* fg12 = dynamic_cast<IFGFeature_Dx12*>(State::Instance().currentFG))
+            {
+                auto* fgQueue = fg12->GetCommandQueue();
+                if (fgQueue && !sameQueue(fgQueue, Dx12CommandQueue))
+                {
+                    Microsoft::WRL::ComPtr<ID3D12Device> fgQueueDevice;
+                    const bool sameDevice = SUCCEEDED(fgQueue->GetDevice(IID_PPV_ARGS(&fgQueueDevice))) &&
+                                            D3D12DeviceIdentity::Same(fgQueueDevice.Get(), Dx12Device);
+                    bool secondarySignalled = false;
+                    if (sameDevice)
+                    {
+                        if (!SecondaryRetirementFence || !D3D12DeviceIdentity::Same(SecondaryRetirementDevice, Dx12Device) ||
+                            !sameQueue(SecondaryRetirementQueue, fgQueue))
+                        {
+                            SecondaryRetirementFence.Reset();
+                            SecondaryRetirementDevice = nullptr;
+                            SecondaryRetirementQueue = nullptr;
+                            SecondaryRetirementValue = 0;
+                            Microsoft::WRL::ComPtr<ID3D12Fence> secFence;
+                            if (SUCCEEDED(Dx12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&secFence))) &&
+                                secFence)
+                            {
+                                SecondaryRetirementFence = std::move(secFence);
+                                SecondaryRetirementDevice = Dx12Device;
+                                SecondaryRetirementQueue = fgQueue;
+                            }
+                        }
+
+                        if (SecondaryRetirementFence && SecondaryRetirementValue < UINT64_MAX - 1 &&
+                            SecondaryRetirementFence->GetCompletedValue() != UINT64_MAX)
+                        {
+                            const UINT64 secTarget = ++SecondaryRetirementValue;
+                            if (SUCCEEDED(fgQueue->Signal(SecondaryRetirementFence.Get(), secTarget)))
+                            {
+                                entry.secondaryFence = SecondaryRetirementFence;
+                                entry.secondaryValue = secTarget;
+                                secondarySignalled = true;
+                            }
+                        }
+                    }
+                    if (!secondarySignalled)
+                        entry.secondaryValue = UINT64_MAX; // Unknown secondary reader queue state: retain permanently.
+                }
+            }
+        }
+
+        RetiredAllocations.push_back(std::move(entry));
+    }
+    catch (...)
+    {
+        // Retain leaked objects rather than freeing unretired GPU resources under OOM.
+        entry.dx12Resource.Detach();
+        entry.dx11SharedTexture.Detach();
+        entry.dx11NtHandle = HANDLE{nullptr};
+        (void)entry.depthTransfer.release();
+    }
+}
+
 void Dx11WithDx12::ReleaseSharedResource(D3D11_TEXTURE2D_RESOURCE_C* resource)
 {
     std::lock_guard cacheLock(InputReadMutex);
     if (FgGuideWritesBlocked.load(std::memory_order_acquire) || !CanWriteUpscalerInputs() || resource == nullptr)
         return;
 
-    SAFE_RELEASE(resource->Dx12Resource);
-
-    if (resource->Dx11Handle != NULL && resource->UsesNTHandle)
-        CloseHandle(resource->Dx11Handle);
-
-    if (resource->OwnsSharedTexture)
-        SAFE_RELEASE(resource->SharedTexture);
+    auto* dx12Res = std::exchange(resource->Dx12Resource, nullptr);
+    auto* dx11Tex = resource->OwnsSharedTexture ? std::exchange(resource->SharedTexture, nullptr) : nullptr;
+    const HANDLE ntHandle = (resource->Dx11Handle != NULL && resource->UsesNTHandle)
+        ? std::exchange(resource->Dx11Handle, HANDLE{nullptr})
+        : HANDLE{nullptr};
 
     resource->Desc = {};
     resource->SourceDesc = {};
@@ -124,6 +269,8 @@ void Dx11WithDx12::ReleaseSharedResource(D3D11_TEXTURE2D_RESOURCE_C* resource)
     resource->LastPreparedFrame = 0;
     resource->LastPreparedCopy = false;
     resource->LastPreparedDepth = false;
+
+    RetireAllocationLocked(dx12Res, dx11Tex, ntHandle, nullptr);
 }
 
 void Dx11WithDx12::ReleaseSyncResourcesLocked()
@@ -342,6 +489,7 @@ bool Dx11WithDx12::ResetUpscalerResourceCache(bool releaseSyncResources)
     ClearLastPreparedUpscalerFrameState();
     ResetUpscalerFrameId();
     InputRead.reset();
+    CollectRetiredAllocationsLocked();
     return true;
 }
 
@@ -473,6 +621,8 @@ bool Dx11WithDx12::Init(ID3D11Device* dx11Device, ID3D11DeviceContext* dx11Conte
 
     auto depthTransfer = std::make_unique<DepthTransfer_Dx11>("DT", newDx11Device.Get());
     if (!ResetUpscalerResourceCache(true)) return false;
+    if (DT)
+        RetireAllocationLocked(nullptr, nullptr, NULL, std::move(DT));
     DT = std::move(depthTransfer);
     DepthTransferSourceDesc = {};
     DepthTransferSourceDescValid = false;
@@ -578,7 +728,8 @@ bool Dx11WithDx12::CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTU
                 if (DT != nullptr && OutResource->SharedTexture == DT->Buffer())
                     ReleaseSharedResource(OutResource);
 
-                DT.reset();
+                if (DT)
+                    RetireAllocationLocked(nullptr, nullptr, NULL, std::move(DT));
                 DepthTransferSourceDesc = sourceDesc;
                 DepthTransferSourceDescValid = true;
             }
@@ -824,7 +975,8 @@ bool Dx11WithDx12::OpenHandle(std::string name, ID3D12Device* dx12Device, ID3D11
     if (shared->Dx12Resource == nullptr || shared->Dx12Handle != shared->Dx11Handle ||
         shared->OpenedDx12Device != dx12Device)
     {
-        SAFE_RELEASE(shared->Dx12Resource);
+        if (shared->Dx12Resource != nullptr)
+            RetireAllocationLocked(std::exchange(shared->Dx12Resource, nullptr), nullptr, NULL, nullptr);
         shared->Dx12Handle = NULL;
         shared->OpenedDx12Device = nullptr;
 
@@ -973,8 +1125,10 @@ Dx11WithDx12::PrepareResourcesResult Dx11WithDx12::PrepareUpscalerResources(cons
     // FG owns the outer execution interval everywhere it can call shared-input
     // synchronization. Keep that same FG -> cache -> sync order for writers.
     auto* guideOwner=dynamic_cast<DLSSG_Dx12*>(State::Instance().currentFG);
+    auto* passiveGuideOwner = (guideOwner && !guideOwner->OwnsUpscalerDepthContract()) ? guideOwner : nullptr;
     if (guideOwner && !guideOwner->OwnsUpscalerDepthContract()) guideOwner=nullptr;
-    auto readerGuard=guideOwner ? guideOwner->GuardExecution(FGExecutionScope::Lifecycle) : FGExecutionGuard{};
+    auto readerGuard=guideOwner ? guideOwner->GuardExecution(FGExecutionScope::Lifecycle) :
+        (passiveGuideOwner ? passiveGuideOwner->GuardExecution(FGExecutionScope::Lifecycle) : FGExecutionGuard{});
     std::lock_guard cacheLock(InputReadMutex);
 
     if (UpscalerContextInUse != (use && use->active) ||
@@ -996,6 +1150,8 @@ Dx11WithDx12::PrepareResourcesResult Dx11WithDx12::PrepareUpscalerResources(cons
     // Lifecycle locks serialization only; Inputs would advance StarRail's
     // admission before the old borrowed recording has been handed back.
     if (guideOwner && !guideOwner->SealDx11GuideInputs(true,Dx12CommandQueue)) return result;
+    if (passiveGuideOwner && !passiveGuideOwner->SealPassiveDx11GuideInputs(Dx12CommandQueue)) return result;
+    CollectRetiredAllocationsLocked();
 
     auto& cache = GetUpscalerResourceCache();
     const auto outputIndex = frameIndex % DX11_WITH_DX12_CACHED_FRAMES;

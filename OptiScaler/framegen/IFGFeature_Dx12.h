@@ -17,6 +17,8 @@
 #include <d3d12.h>
 #include <mutex>
 #include <utility>
+#include <vector>
+#include <wrl/client.h>
 
 enum class FGExecutionScope { Inputs, Present, Lifecycle };
 
@@ -137,6 +139,15 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     std::unordered_map<FG_ResourceType, Dx12Resource> _frameResources[BUFFER_COUNT] {};
     std::unordered_map<FG_ResourceType, ID3D12Resource*> _resourceCopy[BUFFER_COUNT] {};
     std::shared_mutex _resourceMutex[BUFFER_COUNT];
+
+    struct RetiredCopy
+    {
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        UINT64 fenceValue = 0;
+    };
+    std::vector<RetiredCopy> _retiredCopies;
+    void RetireBufferResource(ID3D12Resource* oldResource) noexcept;
+    void CollectRetiredCopies() noexcept;
 
     std::unique_ptr<RF_Dx12> _mvFlip;
     std::unique_ptr<RF_Dx12> _depthFlip;

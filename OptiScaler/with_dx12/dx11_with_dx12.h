@@ -11,6 +11,8 @@
 #include <atomic>
 #include <string>
 #include <array>
+#include <utility>
+#include <vector>
 
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_defs.h>
@@ -60,6 +62,69 @@ class Dx11WithDx12
     static void ReleaseSyncResourcesLocked();
     static bool EnsureSyncResourcesLocked();
     static bool OrderContextChangeLocked(ID3D11DeviceContext4* nextContext);
+
+    struct RetiredSharedAllocation
+    {
+        Microsoft::WRL::ComPtr<ID3D12Resource> dx12Resource;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> dx11SharedTexture;
+        HANDLE dx11NtHandle = NULL;
+        std::unique_ptr<DepthTransfer_Dx11> depthTransfer;
+        Microsoft::WRL::ComPtr<ID3D12Fence> primaryFence;
+        UINT64 primaryValue = 0;
+        Microsoft::WRL::ComPtr<ID3D12Fence> secondaryFence;
+        UINT64 secondaryValue = 0;
+
+        RetiredSharedAllocation() = default;
+        RetiredSharedAllocation(const RetiredSharedAllocation&) = delete;
+        RetiredSharedAllocation& operator=(const RetiredSharedAllocation&) = delete;
+        RetiredSharedAllocation(RetiredSharedAllocation&& other) noexcept
+            : dx12Resource(std::move(other.dx12Resource)),
+              dx11SharedTexture(std::move(other.dx11SharedTexture)),
+              dx11NtHandle(std::exchange(other.dx11NtHandle, HANDLE{nullptr})),
+              depthTransfer(std::move(other.depthTransfer)),
+              primaryFence(std::move(other.primaryFence)),
+              primaryValue(std::exchange(other.primaryValue, 0)),
+              secondaryFence(std::move(other.secondaryFence)),
+              secondaryValue(std::exchange(other.secondaryValue, 0))
+        {
+        }
+        RetiredSharedAllocation& operator=(RetiredSharedAllocation&& other) noexcept
+        {
+            if (this != &other)
+            {
+                if (dx11NtHandle != NULL)
+                    CloseHandle(dx11NtHandle);
+                dx12Resource = std::move(other.dx12Resource);
+                dx11SharedTexture = std::move(other.dx11SharedTexture);
+                dx11NtHandle = std::exchange(other.dx11NtHandle, HANDLE{nullptr});
+                depthTransfer = std::move(other.depthTransfer);
+                primaryFence = std::move(other.primaryFence);
+                primaryValue = std::exchange(other.primaryValue, 0);
+                secondaryFence = std::move(other.secondaryFence);
+                secondaryValue = std::exchange(other.secondaryValue, 0);
+            }
+            return *this;
+        }
+        ~RetiredSharedAllocation()
+        {
+            if (dx11NtHandle != NULL)
+                CloseHandle(dx11NtHandle);
+        }
+    };
+
+    inline static Microsoft::WRL::ComPtr<ID3D12Fence> RetirementFence;
+    inline static ID3D12Device* RetirementFenceDevice = nullptr;
+    inline static ID3D12CommandQueue* RetirementFenceQueue = nullptr;
+    inline static UINT64 RetirementFenceValue = 0;
+    inline static Microsoft::WRL::ComPtr<ID3D12Fence> SecondaryRetirementFence;
+    inline static ID3D12Device* SecondaryRetirementDevice = nullptr;
+    inline static ID3D12CommandQueue* SecondaryRetirementQueue = nullptr;
+    inline static UINT64 SecondaryRetirementValue = 0;
+    inline static std::vector<RetiredSharedAllocation> RetiredAllocations;
+
+    static void CollectRetiredAllocationsLocked() noexcept;
+    static void RetireAllocationLocked(ID3D12Resource* dx12Resource, ID3D11Texture2D* dx11SharedTexture,
+                                       HANDLE ntHandle, std::unique_ptr<DepthTransfer_Dx11> dt) noexcept;
 
   public:
     class UpscalerContextUse
@@ -178,6 +243,7 @@ class Dx11WithDx12
     static void ResetUpscalerFrameId();
 
     static void ReleaseSharedResource(D3D11_TEXTURE2D_RESOURCE_C* resource);
+    static size_t PendingRetiredAllocationCount() noexcept;
     static bool ResetUpscalerResourceCache(bool releaseSyncResources = false);
     static interop::SharedInputReadRef AcquireUpscalerInputRead(ID3D12CommandQueue*, ID3D12Fence*, uint64_t ready,
         uint64_t stream, uint64_t generation, uint64_t frame) noexcept;

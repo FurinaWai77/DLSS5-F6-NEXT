@@ -50,7 +50,7 @@ struct NativeSizing
 NativeSizing nativeSizing;
 bool freshColorActive = false;
 ComPtr<ID3D12Device> device;
-uint64_t serial = 0, successes = 0, stillRendering = 0;
+uint64_t serial = 0, lateCaptureAttempt = 0, successes = 0, stillRendering = 0;
 uint64_t sourceDiagnosticGeneration = 1; // passive calibration isolation across same-size resize attempts
 uint64_t nativeCaptureAttempt = 0, nativeCaptureAttemptEpoch = 0;
 bool loggedCrossQueue = false;
@@ -903,6 +903,7 @@ void PopulateNativeSceneContract(DlssNrFrameInfo& frame, const Slot& slot, uint6
                                  ID3D12CommandQueue* orderedProducer)
 {
     frame.SourceCaptureSerial = slot.serial;
+    frame.SourceAttemptSerial = slot.frame.SourceAttemptSerial;
     frame.SourceCaptureEpoch = slot.frame.SubmissionEpoch;
     frame.NativePresentQueueIdentity = presentQueue;
     frame.NativeBaseIdentityVerified = NativeCaptureIdentityMatches(slot, epoch,
@@ -944,6 +945,7 @@ void PopulateNativeSceneContract(DlssNrFrameInfo& frame, const Slot& slot, uint6
 void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool rr, bool dx11Bridge = false,
              unsigned retainedFlags = 0, bool retainedFlagsKnown = false, UpscaleSource source = {})
 {
+    const uint64_t lateAttempt = ++lateCaptureAttempt;
     const bool nativeCapture = dx11Bridge && (DirectDlssSceneBridgeEnabled() || IsStarRailProcess());
     const auto attempt = nativeCapture ? ++nativeCaptureAttempt : 0;
     if (nativeCapture) nativeCaptureAttemptEpoch = CaptureEpoch(dx11Bridge);
@@ -1003,6 +1005,7 @@ void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool r
     }
     slot.frame = {};
     auto& frame = slot.frame;
+    frame.SourceAttemptSerial = lateAttempt;
     frame.GuideObservationTick=GuideDiagnostics::Now();
     frame.SceneGuideOwner[0] = source.ngxHandle;
     frame.SceneGuideOwner[1] = reinterpret_cast<uintptr_t>(source.virtualContext);

@@ -3335,10 +3335,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     const bool jitterReset = frame.Reset || frame.FreshColorResetFallback || g_nr.reset || coordinateKeyChanged;
     const auto* jitterOwnerSrc = frame.NativePreSrRoute ? frame.NativePreSrOwner : frame.SceneGuideOwner;
     const DlssNr::MotionJitterCancellation::Identity jitterIdentity {
-        frame.SourceCaptureSerial,
+        frame.SourceAttemptSerial ? frame.SourceAttemptSerial : frame.SourceCaptureSerial,
         { jitterOwnerSrc[0], jitterOwnerSrc[1], jitterOwnerSrc[2] },
         frame.RenderSubrectWidth, frame.RenderSubrectHeight,
-        width, height,
+        frame.OutputWidth ? frame.OutputWidth : width,
+        frame.OutputHeight ? frame.OutputHeight : height,
         motionWidth, motionHeight,
         frame.MotionVectorsLowResolution
     };
@@ -7964,6 +7965,7 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
         // hide skipped sources and pair one-frame MV with older history.
         // Callers without a real source ordinal keep fresh NR.
         frame.SourceCaptureSerial = submissionEpoch;
+        frame.SourceAttemptSerial = submissionEpoch;
         frame.SourceCaptureEpoch = source.virtualGeneration;
         // DX11-on-12 supplies its actual producer queue. A native caller that
         // only has a global queue hint keeps fresh NR until it proves an owner.

@@ -135,6 +135,8 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     Microsoft::WRL::ComPtr<ID3D12Resource> _dx11GuideInputs[BUFFER_COUNT][2];
     bool _dx11GuideBorrowed[BUFFER_COUNT] {};
     UINT64 _dx11GuideSealedFrame[BUFFER_COUNT] {};
+    Microsoft::WRL::ComPtr<ID3D12Resource> _dx11PassiveGuideInputs[BUFFER_COUNT][2];
+    bool _dx11PassiveGuideBorrowed[BUFFER_COUNT] {};
     struct Dx11GuideSubmission
     {
         UINT64 frame=0,generation=0,value=0;
@@ -563,6 +565,8 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
         GuideTransport transport=GuideTransport::NativeDx12);
     // Called in the same Inputs guard after the actual shared-cache pair.
     bool SealDx11GuideInputs(bool tagsAccepted, ID3D12CommandQueue* sourceQueue);
+    void MarkPassiveDx11GuideBorrow(UINT slot, ID3D12Resource* depth, ID3D12Resource* motion) noexcept;
+    bool SealPassiveDx11GuideInputs(ID3D12CommandQueue* sourceQueue);
     UpscalerColourSourcePtr CurrentUpscalerColourSource();
     static bool AllowsHudless();
     void StageGameHudless(const UpscalerColourSourcePtr& source, ID3D12Resource* resource,

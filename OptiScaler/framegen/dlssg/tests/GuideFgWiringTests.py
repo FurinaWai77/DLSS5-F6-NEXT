@@ -296,6 +296,15 @@ assert "_teardownFence" in passive_teardown and "receipt.CanSubmitForTeardownDra
 assert "RequestGuideHooks();" in passive_capture and "GuideCapture::TryRecord(" in passive_capture
 assert "CapturePassivePresentColour(" in present and present.index("CapturePassivePresentColour(") < present.index("SubmitUICommandList(")
 assert "TryOpenGuidePreviewRecording(slot)" in passive_colour and "GuideCapture::TryRecord(" in passive_colour
+assert "HudlessColor" not in passive_colour
+assert passive_colour.index("FG_ResourceType::PresentColor") < passive_colour.index("TryOpenGuidePreviewRecording(slot)")
+assert "SealPassiveDx11GuideInputs(" in present
+dx11_cache = (ROOT / "with_dx12/dx11_with_dx12.cpp").read_text(encoding="utf-8-sig")
+assert "SealPassiveDx11GuideInputs(" in dx11_cache
+assert "RetireAllocationLocked(" in dx11_cache
+passive_seal = body("bool DLSSG_Dx12::SealPassiveDx11GuideInputs(")
+assert "SubmitUICommandList(" in passive_seal and "Dx11WithDx12::SyncDx12ToDx11(_gameCommandQueue)" in passive_seal
+assert "MarkPassiveDx11GuideBorrow(" in dx11_upscale_start
 lifetime = (ROOT / "framegen/dlssg/DLSSG_Dx12_Lifetime.cpp").read_text(encoding="utf-8-sig")
 drain_fn = lifetime[lifetime.index("bool DLSSG_Dx12::CompletePendingTeardown("):lifetime.index("bool DLSSG_Dx12::WaitForTeardownTarget(")]
 drain_signal = drain_fn.index("drain.queue->Signal(drain.fence.Get(), drain.value)")

@@ -2676,6 +2676,9 @@ bool DLSSG_Dx12::Present()
             // optional final-colour preview and ordinary Present recordings.
             if (!SubmitUICommandList(static_cast<UINT>(fIndex))) return failSubmission();
         }
+        if (!OwnsDepthContract() && _dx11PassiveGuideBorrowed[fIndex] &&
+            !SealPassiveDx11GuideInputs(_gameCommandQueue))
+            return failSubmission();
 
         if (!SubmitSCWork((UINT)fIndex)) return failSubmission();
     }

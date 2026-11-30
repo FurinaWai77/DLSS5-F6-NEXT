@@ -366,6 +366,8 @@ bool DLSSG_Dx12::CompletePendingTeardown()
             reinterpret_cast<uintptr_t>(drain.queue.Get()), reinterpret_cast<uintptr_t>(drain.fence.Get()),
             drain.value, completed);
     drain.phase = TeardownDrain::Phase::HostComplete;
+    for (UINT i = 0; i < BUFFER_COUNT; ++i)
+        _dx11PassiveGuideBorrowed[i] = false;
     if (_starRailRuntimeOwner && !_teardownOffAccepted)
     {
         // At HostComplete the old work is idle. A submitted warning permits
@@ -616,6 +618,7 @@ void DLSSG_Dx12::QuarantineFailedTeardown()
         work.backbuffer.Detach(); work.ui.Detach(); work.hudless.Detach();
         dlssgFence[i] = nullptr;
         _dx11GuideInputs[i][0].Detach(); _dx11GuideInputs[i][1].Detach();
+        _dx11PassiveGuideInputs[i][0].Detach(); _dx11PassiveGuideInputs[i][1].Detach();
         _gameHudlessReads[i].Detach(); // The real UI copy may still read its explicit source.
         _guideDepthScale[i].release(); // Preserve descriptors/constants/buffer after uncertain submission.
         _guideFlip[i][0].release();_guideFlip[i][1].release();
@@ -626,6 +629,8 @@ void DLSSG_Dx12::QuarantineFailedTeardown()
     _nativeGuideRecordings.clear(); // Intentional self-owners preserve the complete GPU graph.
     for (auto& frame:_nativeGuideFrames) frame=nullptr;
     _renderUI.release(); _hudlessCompare.release(); _mvFlip.release(); _depthFlip.release();
+    for (auto& entry : _retiredCopies)
+        entry.resource.Detach();
     _uiFence = nullptr; _scFence = nullptr;
     _teardownFence = nullptr; _teardownEvent = nullptr;
     LOG_ERROR("F5 FG terminal teardown quarantined; provider references kept until process exit; restart required");
@@ -681,6 +686,8 @@ bool DLSSG_Dx12::ReleaseObjectsChecked()
     if (_managedRetained || _inputContinuity.Held()) Deactivate();
     if (!CompletePendingTeardown()) return false;
     if (!PollSCWork()) return false;
+    CollectRetiredCopies();
+    _retiredCopies.clear();
     SAFE_RELEASE(_scFence);
     _scFenceValue = 0;
     // Outstanding frame receipts keep their own actual owners, including a
@@ -697,6 +704,8 @@ bool DLSSG_Dx12::ReleaseObjectsChecked()
         // Host drain and SDK free preceded release of these executable lists.
         _dx11GuideInputs[i][0].Reset(); _dx11GuideInputs[i][1].Reset();
         _dx11GuideBorrowed[i]=false; _dx11GuideSealedFrame[i]=0;
+        _dx11PassiveGuideInputs[i][0].Reset(); _dx11PassiveGuideInputs[i][1].Reset();
+        _dx11PassiveGuideBorrowed[i] = false;
         _dx11GuideSubmissions[i]={};
         _gameHudlessSources[i]={}; _gameHudlessReads[i].Reset(); _gameHudlessReadValues[i]=0;
 

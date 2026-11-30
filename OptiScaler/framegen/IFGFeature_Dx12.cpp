@@ -285,6 +285,8 @@ void IFGFeature_Dx12::NewFrame()
     if (_uiCommandListResetted[fIndex] && !SubmitUICommandList((UINT) fIndex))
         LOG_ERROR("Failed to submit pending UI command list for recycled slot {}", fIndex);
 
+    CollectRetiredCopies();
+
     std::unique_lock<std::shared_mutex> lock(_resourceMutex[fIndex]);
 
     LOG_DEBUG("_frameCount: {}, fIndex: {}", _frameCount, fIndex);
@@ -361,6 +363,43 @@ bool IFGFeature_Dx12::FlipResource(Dx12Resource* resource)
     return false;
 }
 
+void IFGFeature_Dx12::RetireBufferResource(ID3D12Resource* oldResource) noexcept
+{
+    if (oldResource == nullptr)
+        return;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> held;
+    held.Attach(oldResource);
+
+    try
+    {
+        const UINT64 target = (_uiFenceValue < UINT64_MAX - 1) ? (_uiFenceValue + 1) : 0;
+        _retiredCopies.push_back({ std::move(held), target });
+    }
+    catch (...)
+    {
+        held.Detach(); // On OOM, retain rather than releasing unretired GPU resource.
+    }
+}
+
+void IFGFeature_Dx12::CollectRetiredCopies() noexcept
+{
+    if (_retiredCopies.empty() || _uiFence == nullptr)
+        return;
+
+    const UINT64 completed = _uiFence->GetCompletedValue();
+    if (completed == UINT64_MAX)
+        return;
+
+    for (auto it = _retiredCopies.begin(); it != _retiredCopies.end();)
+    {
+        if (it->fenceValue != 0 && completed >= it->fenceValue)
+            it = _retiredCopies.erase(it);
+        else
+            ++it;
+    }
+}
+
 bool IFGFeature_Dx12::CreateBufferResourceWithSize(ID3D12Device* device, ID3D12Resource* source,
                                                    D3D12_RESOURCE_STATES state, ID3D12Resource** target, UINT width,
                                                    UINT height, bool UAV, bool depth)
@@ -383,7 +422,7 @@ bool IFGFeature_Dx12::CreateBufferResourceWithSize(ID3D12Device* device, ID3D12R
         if (bufDesc.Width != width || bufDesc.Height != height || bufDesc.Format != inDesc.Format ||
             bufDesc.Flags != inDesc.Flags)
         {
-            (*target)->Release();
+            RetireBufferResource(*target);
             (*target) = nullptr;
         }
         else
@@ -444,7 +483,7 @@ bool IFGFeature_Dx12::CreateBufferResource(ID3D12Device* device, ID3D12Resource*
         if (bufDesc.Width != inDesc.Width || bufDesc.Height != inDesc.Height || bufDesc.Format != inDesc.Format ||
             bufDesc.Flags != inDesc.Flags)
         {
-            (*target)->Release();
+            RetireBufferResource(*target);
             (*target) = nullptr;
         }
         else

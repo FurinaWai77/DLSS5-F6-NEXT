@@ -153,6 +153,21 @@ int main()
         const auto preSrChange = Compute(s, true, true, false, true, 0.3f, 0.3f, false, -1280.0f, -800.0f, nextId(preSrOwner, 109));
         Require(!preSrChange.active, "pre-SR owner change suppresses cancellation");
 
+        // Pre-SR with MVLowRes=false: NGX output is 2560x1600 while NR target (=render) is 1280x800;
+        // outputW/outputH must reflect actual NGX output (2560x1600) so ratio=2.0x, not 1.0x.
+        const Identity preSrFullMv { 300, { 10, 20, 30 }, 1280, 800, 2560, 1600, 2560, 1600, false };
+        State sPreFull;
+        const auto pf0 = Compute(sPreFull, true, true, false, true, 0.25f, -0.375f, false, -2560.0f, -1600.0f, nextId(preSrFullMv, 300));
+        const auto pf1 = Compute(sPreFull, true, true, false, true, -0.375f, 0.25f, false, -2560.0f, -1600.0f, nextId(preSrFullMv, 301));
+        Require(!pf0.active && pf1.active, "pre-SR full-res MV consecutive frames activate cancellation");
+        Require(std::abs(pf1.rawOffsetX * (-2560.0f) - 2.0f * (-0.375f - 0.25f)) < 1e-6f &&
+                std::abs(pf1.rawOffsetY * (-1600.0f) - 2.0f * (0.25f - (-0.375f))) < 1e-6f,
+                "pre-SR full-res MV uses actual NGX output dimensions for 2x scaling");
+
+        // Skipped source attempt: monotonic attempt serial jumps (e.g. 10 -> 12) must suppress cancellation.
+        const auto pfSkipped = Compute(sPreFull, true, true, false, true, 0.1f, -0.1f, false, -2560.0f, -1600.0f, nextId(preSrFullMv, 303));
+        Require(!pfSkipped.active, "skipped source attempt serial gap suppresses cancellation");
+
         Identity resized = preSrOwner;
         resized.motionW = 1920; resized.motionH = 1080;
         const auto sizeChange = Compute(s, true, true, false, true, 0.2f, 0.2f, false, -1280.0f, -800.0f, nextId(resized, 110));

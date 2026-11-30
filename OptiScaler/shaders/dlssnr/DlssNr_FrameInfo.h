@@ -88,6 +88,7 @@ struct DlssNrFrameInfo
     bool NativeBaseIdentityVerified = false;
     bool NativeCurrentDepthVerified = false;
     uint64_t SourceCaptureSerial = 0;
+    uint64_t SourceAttemptSerial = 0; // strictly monotonic capture/source attempt counter (includes skipped/unqualified frames)
     uint64_t SourceCaptureEpoch = 0; // actual capture epoch; never the model submission token
     ID3D12CommandQueue* NativePresentQueueIdentity = nullptr; // identity only, valid during Dispatch
     bool NativeFeatureFlagsKnown = false;

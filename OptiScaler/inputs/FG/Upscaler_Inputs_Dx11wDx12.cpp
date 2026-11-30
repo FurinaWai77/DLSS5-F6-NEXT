@@ -253,88 +253,94 @@ void UpscalerInputsDx11wDx12::UpscaleStart(NVSDK_NGX_Parameter* InParameters, IF
         ? guideOwner->BeginPassiveUpscalerGuideObservation(static_cast<IFeature*>(feature), InParameters,
               Dx11WithDx12::GetLastPreparedUpscalerFrameId(), cmdList)
         : 0;
-    struct PassiveGuideScope
     {
-        DLSSG_Dx12* owner;
-        uint64_t serial;
-        int slot;
-        ~PassiveGuideScope() { if (owner && serial) owner->EndPassiveUpscalerGuideObservation(serial, slot); }
-    } finishPassive { guideOwner, passiveScope, passiveSlot };
-    if (paramVelocity != nullptr)
-    {
-        Dx12Resource setResource {};
-        setResource.type = FG_ResourceType::Velocity;
-        setResource.preparedRasterGuides = preparedRaster;
-        setResource.cmdList = cmdList;
-        setResource.resource = paramVelocity;
-        setResource.state = (D3D12_RESOURCE_STATES) Config::Instance()->MVResourceBarrier.value_or(
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        setResource.validity = FG_ResourceValidity::ValidNow;
-
-        if (feature->LowResMV())
+        struct PassiveGuideScope
         {
-            setResource.width = feature->RenderWidth();
-            setResource.height = feature->RenderHeight();
-        }
-        else
-        {
-            setResource.width = feature->TargetWidth();
-            setResource.height = feature->TargetHeight();
-        }
-
-        fg->SetResource(&setResource);
-    }
-
-    if (paramDepth != nullptr)
-    {
-        auto done = false;
-
-        if (Config::Instance()->FGEnableDepthScale.value_or_default())
-        {
-            if (DepthScaleDx11wDx12 == nullptr)
-                DepthScaleDx11wDx12 = new DS_Dx12("Depth Scale Dx11wDx12", _dx12Device);
-
-            if (DepthScaleDx11wDx12->CreateBufferResource(_dx12Device, paramDepth, feature->DisplayWidth(),
-                                                          feature->DisplayHeight(),
-                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS) &&
-                DepthScaleDx11wDx12->Buffer() != nullptr)
-            {
-                DepthScaleDx11wDx12->SetBufferState(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-
-                if (DepthScaleDx11wDx12->Dispatch(cmdList, paramDepth, DepthScaleDx11wDx12->Buffer()))
-                {
-                    Dx12Resource setResource {};
-                    setResource.type = FG_ResourceType::Depth;
-        setResource.preparedRasterGuides = preparedRaster;
-                    setResource.cmdList = cmdList;
-                    setResource.resource = DepthScaleDx11wDx12->Buffer();
-                    setResource.width = feature->RenderWidth();
-                    setResource.height = feature->RenderHeight();
-                    setResource.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                    setResource.validity = FG_ResourceValidity::UntilPresent;
-
-                    fg->SetResource(&setResource);
-                    done = true;
-                }
-            }
-        }
-
-        if (!done)
+            DLSSG_Dx12* owner;
+            uint64_t serial;
+            int slot;
+            ~PassiveGuideScope() { if (owner && serial) owner->EndPassiveUpscalerGuideObservation(serial, slot); }
+        } finishPassive { guideOwner, passiveScope, passiveSlot };
+        if (guideOwner && (paramDepth || paramVelocity) && passiveSlot >= 0)
+            guideOwner->MarkPassiveDx11GuideBorrow(static_cast<UINT>(passiveSlot), paramDepth, paramVelocity);
+        if (paramVelocity != nullptr)
         {
             Dx12Resource setResource {};
-            setResource.type = FG_ResourceType::Depth;
-        setResource.preparedRasterGuides = preparedRaster;
+            setResource.type = FG_ResourceType::Velocity;
+            setResource.preparedRasterGuides = preparedRaster;
             setResource.cmdList = cmdList;
-            setResource.resource = paramDepth;
-            setResource.width = feature->RenderWidth();
-            setResource.height = feature->RenderHeight();
-            setResource.state = (D3D12_RESOURCE_STATES) Config::Instance()->DepthResourceBarrier.value_or(
+            setResource.resource = paramVelocity;
+            setResource.state = (D3D12_RESOURCE_STATES) Config::Instance()->MVResourceBarrier.value_or(
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             setResource.validity = FG_ResourceValidity::ValidNow;
 
+            if (feature->LowResMV())
+            {
+                setResource.width = feature->RenderWidth();
+                setResource.height = feature->RenderHeight();
+            }
+            else
+            {
+                setResource.width = feature->TargetWidth();
+                setResource.height = feature->TargetHeight();
+            }
+
             fg->SetResource(&setResource);
         }
+
+        if (paramDepth != nullptr)
+        {
+            auto done = false;
+
+            if (Config::Instance()->FGEnableDepthScale.value_or_default())
+            {
+                if (DepthScaleDx11wDx12 == nullptr)
+                    DepthScaleDx11wDx12 = new DS_Dx12("Depth Scale Dx11wDx12", _dx12Device);
+
+                if (DepthScaleDx11wDx12->CreateBufferResource(_dx12Device, paramDepth, feature->DisplayWidth(),
+                                                              feature->DisplayHeight(),
+                                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS) &&
+                    DepthScaleDx11wDx12->Buffer() != nullptr)
+                {
+                    DepthScaleDx11wDx12->SetBufferState(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+                    if (DepthScaleDx11wDx12->Dispatch(cmdList, paramDepth, DepthScaleDx11wDx12->Buffer()))
+                    {
+                        Dx12Resource setResource {};
+                        setResource.type = FG_ResourceType::Depth;
+            setResource.preparedRasterGuides = preparedRaster;
+                        setResource.cmdList = cmdList;
+                        setResource.resource = DepthScaleDx11wDx12->Buffer();
+                        setResource.width = feature->RenderWidth();
+                        setResource.height = feature->RenderHeight();
+                        setResource.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        setResource.validity = FG_ResourceValidity::UntilPresent;
+
+                        fg->SetResource(&setResource);
+                        done = true;
+                    }
+                }
+            }
+
+            if (!done)
+            {
+                Dx12Resource setResource {};
+                setResource.type = FG_ResourceType::Depth;
+            setResource.preparedRasterGuides = preparedRaster;
+                setResource.cmdList = cmdList;
+                setResource.resource = paramDepth;
+                setResource.width = feature->RenderWidth();
+                setResource.height = feature->RenderHeight();
+                setResource.state = (D3D12_RESOURCE_STATES) Config::Instance()->DepthResourceBarrier.value_or(
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                setResource.validity = FG_ResourceValidity::ValidNow;
+
+                fg->SetResource(&setResource);
+            }
+        }
     }
+    if (guideOwner)
+        guideOwner->SealPassiveDx11GuideInputs(_dx12CommandQueue);
 
     LOG_DEBUG("(FG Dx11wDx12) D3D11 input preparation done, frame: {}", fg->FrameCount());
 }
