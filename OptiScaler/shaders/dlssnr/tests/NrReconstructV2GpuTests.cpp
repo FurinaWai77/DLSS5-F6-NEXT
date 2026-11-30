@@ -14,6 +14,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <dlssnr/NrCpuJob.h>
 
 #include <shaders/dlssnr/DlssNr_Reconstruct.h>
 
@@ -280,7 +281,7 @@ void Check(bool ok, const char* msg)
     }
 }
 
-void RunQualitySuite(TestDevice& dev)
+void RunQualitySuite(TestDevice& dev, ID3D12Device* otherDevice)
 {
     constexpr uint32_t W = 64, H = 64;
     auto rawTex   = dev.CreateTex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -590,6 +591,28 @@ void RunQualitySuite(TestDevice& dev)
         for (const float correction : {0.f, edit})
         {
             DlssNr::ReconstructV2::Engine engine;
+            DlssNr::ReconstructV2::Engine alternatives[4];
+            std::function<void()> late, stale;
+            unsigned scheduled = 0;
+            alternatives[0].RequestPrewarm(dev.device.Get(), [&](auto job) { stale = job; return true; });
+            alternatives[0].CancelPrewarm();
+            stale();
+            const auto complete = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            auto prewarm = [&](auto job) {
+                ++scheduled;
+                return DlssNr::CpuJobs::Submit([job, complete]() noexcept { job(); SetEvent(complete); });
+            };
+            if (!complete) { Check(false, "prewarm test event creation"); return; }
+            alternatives[0].RequestPrewarm(dev.device.Get(), prewarm);
+            alternatives[0].RequestPrewarm(dev.device.Get(), prewarm);
+            if (WaitForSingleObject(complete, 10000) != WAIT_OBJECT_0)
+            { Check(false, "prewarm worker did not finish"); return; }
+            CloseHandle(complete);
+            Check(scheduled == 1 && !alternatives[0].HasAllocatedTextures(), "one pipeline warmup without frame textures");
+            alternatives[1].RequestPrewarm(dev.device.Get(), [&](auto job) { late = job; return true; });
+            alternatives[2].RequestPrewarm(dev.device.Get(), [](auto) { return false; });
+            if (otherDevice)
+                alternatives[3].RequestPrewarm(otherDevice, [](auto job) { job(); return true; });
             for (unsigned frame = 0; frame < 2; ++frame)
             {
                 for (unsigned row = 0; row < H; ++row)
@@ -616,6 +639,29 @@ void RunQualitySuite(TestDevice& dev)
                     "FinishedPicture V2 records both fresh and submitted-history paths");
                 if (!reconstructed) continue;
                 const auto pixels = dev.ReadbackHalf4(reconstructed, W, H);
+                const char* paths[] = {"prewarmed", "sync-not-ready", "sync-after-failure", "cold"};
+                for (unsigned variant = 0; variant < (otherDevice ? 4u : 3u); ++variant)
+                {
+                    auto& alternate = alternatives[variant];
+                    dev.Begin();
+                    auto* other = alternate.Execute(in);
+                    const auto otherStatus = alternate.Status();
+                    dev.Flush();
+                    alternate.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+                    Check(other && otherStatus.active && otherStatus.spatialPasses == status.spatialPasses &&
+                          otherStatus.historyValid == status.historyValid, "prewarm preserves first frame and submitted history");
+                    Check(alternate.Startup().ordinal == 1 && std::strcmp(alternate.Startup().path, paths[variant]) == 0,
+                          "first-use pipeline path matches actual adoption or fallback");
+                    if (other)
+                    {
+                        const auto comparison = dev.ReadbackHalf4(other, W, H);
+                        Check(comparison.size() == W * H && comparison.size() == pixels.size() &&
+                              std::equal(comparison.begin(), comparison.end(), pixels.begin(), [](const auto& lhs, const auto& rhs) {
+                                  return lhs.r == rhs.r && lhs.g == rhs.g && lhs.b == rhs.b && lhs.a == rhs.a;
+                              }), "prewarm and synchronous paths have identical RGBA pixels");
+                    }
+                }
+                if (frame == 0 && late) late();
                 float maxError = 0;
                 bool alpha = true;
                 for (size_t index = 0; index < pixels.size(); ++index)
@@ -1724,8 +1770,12 @@ void RunHardwareBenchmark(TestDevice& dev)
 int main(int argc, char** argv)
 {
     bool runHardware = false;
+    bool checkDeviceSwitch = false;
     for (int i = 1; i < argc; ++i)
+    {
         if (std::strcmp(argv[i], "--hardware") == 0) runHardware = true;
+        if (std::strcmp(argv[i], "--device-switch") == 0) checkDeviceSwitch = true;
+    }
 
     TestDevice warp;
     if (!warp.Init(false))
@@ -1734,7 +1784,17 @@ int main(int argc, char** argv)
         return 1;
     }
     std::printf("=== ReconstructV2 Quality Suite (D3D12 WARP) ===\n");
-    RunQualitySuite(warp);
+    std::function<void()> afterShutdown;
+    {
+        DlssNr::ReconstructV2::Engine retiring;
+        retiring.RequestPrewarm(warp.device.Get(), [&](auto job) { afterShutdown = job; return true; });
+    }
+    if (!afterShutdown) return 1;
+    afterShutdown();
+    TestDevice other;
+    if (checkDeviceSwitch && (!other.Init(true) || other.device.Get() == warp.device.Get()))
+    { std::puts("Two distinct D3D12 devices required for --device-switch"); return 1; }
+    RunQualitySuite(warp, other.device.Get());
 
     if (runHardware)
     {

@@ -1143,6 +1143,19 @@ void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool r
     // Physical/generated output clocks cannot certify its current NGX capture.
     frame.SubmissionEpoch = dx11Bridge ? CaptureEpoch(true) : State::Instance().frameCount;
     Arm(slot, cmd);
+    const auto& warmConfig = *Config::Instance();
+    if (g_reconstructV2.NeedsPrewarm(device.Get()) && warmConfig.DlssNrReconstruction.value_or_default() && ComposeOnGameFg() &&
+        warmConfig.DlssNrApplyModel.value_or_default() && !warmConfig.DlssNrHoldFrame.value_or_default() &&
+        State::Instance().api != Vulkan && State::Instance().swapchainApi != Vulkan &&
+        State::Instance().swapchainInteropApi != SwapchainInteropApi::VkwDx12)
+        g_reconstructV2.RequestPrewarm(device.Get(), [](auto work) {
+            if (!ModuleLifetime::CleanupAllowed()) return false;
+            return DlssNr::CpuJobs::Submit([work = std::move(work)]() noexcept {
+                if (!ModuleLifetime::CleanupAllowed()) return;
+                PrivateGraphics::Scope scope;
+                work();
+            });
+        });
     GuideDiagnostics::ObserveConsumers([&] {
     auto observation=DlssNrGuideObservation::Source(frame);
     observation.colour=DlssNrGuideObservation::Resource(output,{0,0,frame.OutputWidth,frame.OutputHeight});

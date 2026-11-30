@@ -77,6 +77,7 @@
 #include <dlssnr/NrCaptureTrigger.h>
 #include <dlssnr/NrCpuJob.h>
 #include <runtime/ModuleLifetime.h>
+#include <runtime/PrivateGraphicsScope.h>
 
 #include <Config.h>
 #include <State.h>
@@ -6503,7 +6504,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             };
 
             if (g_gpuTime) g_gpuTime->MarkSceneHistory(cmdList);
+            const auto startupOrdinal = g_reconstructV2.Startup().ordinal;
             ID3D12Resource* reconstructed = g_reconstructV2.Execute(reconIn, retainFn, parkFn, acquireSlotFn);
+            const auto startup = g_reconstructV2.Startup();
+            if (startup.ordinal != startupOrdinal)
+                LOG_INFO("NR V2 pipeline startup: path={} caller_pso_ms={:.3f}", startup.path, startup.callerMs);
             if (g_gpuTime)
                 g_gpuTime->MarkSceneHistory(cmdList, reconstructed != nullptr
                     ? DlssNrGpuTime::SceneHistory::Reconstruction
@@ -8445,6 +8450,7 @@ void Shutdown()
 {
     std::lock_guard<std::recursive_mutex> nrLock(g_nrMutex);
     captureTrigger.Reset();
+    g_reconstructV2.CancelPrewarm();
     Late::reconstructionTiming.Clear();
     DlssNrCurrentOutput::Capture::Instance().Shutdown();
     DlssNr::ModelScalars::Invalidate(DlssNr::ModelScalars::Consumer::Dx12);

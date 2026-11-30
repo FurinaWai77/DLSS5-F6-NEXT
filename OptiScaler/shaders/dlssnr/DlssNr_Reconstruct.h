@@ -10,10 +10,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 
 #include "precompile/dlssnr_reconstruct_v2_Shader.h"
 
@@ -191,6 +194,20 @@ inline DXGI_FORMAT ReadableSrvFormat(DXGI_FORMAT fmt) noexcept
 
 class Engine
 {
+    struct Pipelines
+    {
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> temporal, spatial;
+    };
+    enum class Phase { Queued, Building, Ready, Failed, Closed };
+    struct Ticket
+    {
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
+        Pipelines objects;
+        std::atomic<Phase> phase{Phase::Queued};
+    };
+    std::shared_ptr<Ticket> warmup_;
+
   public:
     static constexpr uint32_t kSrvCount = 9;
     static constexpr uint32_t kUavCount = 6;
@@ -206,6 +223,42 @@ class Engine
     using AcquireSlotFn = std::function<int(uint32_t slotCount, uint32_t& cursor)>;
 
     ~Engine() { Release(nullptr); }
+
+    struct StartupSample { uint64_t ordinal = 0; const char* path = "cold"; double callerMs = 0; };
+    StartupSample Startup() const noexcept { return startup_; }
+
+    bool NeedsPrewarm(ID3D12Device* device) const noexcept
+    {
+        return device && device_ != device && (!warmup_ || warmup_->device.Get() != device);
+    }
+
+    void CancelPrewarm() noexcept
+    {
+        if (warmup_) warmup_->phase.store(Phase::Closed, std::memory_order_release);
+        warmup_.reset();
+    }
+
+    template<class Schedule> void RequestPrewarm(ID3D12Device* device, Schedule&& schedule) noexcept
+    {
+        if (!NeedsPrewarm(device)) return;
+        CancelPrewarm();
+        try
+        {
+            auto ticket = std::make_shared<Ticket>();
+            ticket->device = device;
+            warmup_ = ticket;
+            if (schedule([ticket]() noexcept {
+                auto expected = Phase::Queued;
+                if (!ticket->phase.compare_exchange_strong(expected, Phase::Building)) return;
+                const bool ready = BuildPipelines(ticket->device.Get(), ticket->objects);
+                expected = Phase::Building;
+                if (!ticket->phase.compare_exchange_strong(expected, ready ? Phase::Ready : Phase::Failed))
+                    ticket->objects = {};
+            })) return;
+        }
+        catch (...) {}
+        if (warmup_) warmup_->phase.store(Phase::Failed, std::memory_order_release);
+    }
 
     void ResetHistory() noexcept
     {
@@ -291,6 +344,7 @@ class Engine
 
     void Release(const ParkFn& park)
     {
+        CancelPrewarm();
         ReleaseTextures(park);
 
         if (cbMapped_ && cbUpload_)
@@ -565,13 +619,8 @@ class Engine
         return static_cast<int>(slot);
     }
 
-    bool EnsurePipelines(ID3D12Device* device, const ParkFn& park)
+    static bool BuildPipelines(ID3D12Device* device, Pipelines& objects) noexcept
     {
-        if (device_ == device && rootSig_ && temporalPso_ && spatialPso_ && descriptorHeap_ && cbUpload_)
-            return true;
-        if (device_ != nullptr && device_ != device)
-            Release(park);
-
         D3D12_DESCRIPTOR_RANGE ranges[2] {};
         ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         ranges[0].NumDescriptors = kSrvCount;
@@ -609,18 +658,41 @@ class Engine
         Microsoft::WRL::ComPtr<ID3DBlob> blob;
         if (FAILED(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) ||
             FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
-                                               IID_PPV_ARGS(&rootSig_))))
+                                               IID_PPV_ARGS(&objects.root))))
             return false;
 
         D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc {};
-        psoDesc.pRootSignature = rootSig_.Get();
+        psoDesc.pRootSignature = objects.root.Get();
         psoDesc.CS = { dlssnr_reconstruct_v2_temporal_cso, sizeof(dlssnr_reconstruct_v2_temporal_cso) };
-        if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&temporalPso_))))
+        if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&objects.temporal))))
             return false;
 
         psoDesc.CS = { dlssnr_reconstruct_v2_spatial_cso, sizeof(dlssnr_reconstruct_v2_spatial_cso) };
-        if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&spatialPso_))))
+        return SUCCEEDED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&objects.spatial)));
+    }
+
+    bool EnsurePipelines(ID3D12Device* device, const ParkFn& park)
+    {
+        if (device_ == device && rootSig_ && temporalPso_ && spatialPso_ && descriptorHeap_ && cbUpload_)
+            return true;
+        auto ticket = std::move(warmup_);
+        const auto phase = ticket ? ticket->phase.exchange(Phase::Closed) : Phase::Closed;
+        if (device_ != nullptr && device_ != device) Release(park);
+        const auto begin = std::chrono::steady_clock::now();
+        Pipelines objects;
+        const bool sameDevice = ticket && ticket->device.Get() == device;
+        const bool adopted = sameDevice && phase == Phase::Ready;
+        if (adopted) objects = std::move(ticket->objects);
+        if (sameDevice) warmup_ = std::move(ticket);
+        const bool ready = adopted || BuildPipelines(device, objects);
+        startup_ = { startup_.ordinal + 1, adopted ? "prewarmed" : !sameDevice ? "cold" :
+            phase == Phase::Failed ? "sync-after-failure" : "sync-not-ready",
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count() };
+        if (!ready)
             return false;
+        rootSig_ = std::move(objects.root);
+        temporalPso_ = std::move(objects.temporal);
+        spatialPso_ = std::move(objects.spatial);
 
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc {};
         heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -651,6 +723,7 @@ class Engine
 
         descriptorStride_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         device_ = device;
+        warmup_.reset();
         return true;
     }
 
@@ -815,6 +888,7 @@ class Engine
             cmd->ResourceBarrier(count, barriers);
     }
 
+    StartupSample startup_ {};
     ID3D12Device* device_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> temporalPso_;
