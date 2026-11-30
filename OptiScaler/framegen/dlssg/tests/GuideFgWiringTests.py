@@ -234,8 +234,37 @@ assert "_upscalerFinalColours[slot].reset()" not in join
 nr = present_hook.index("const auto finishedPicture = DlssNr::ApplyToFinishedPicture(This, gameQueue)")
 assert present_hook.index("const auto colourSource=colourOwner") < nr
 assert nr < present_hook.index("colourOwner->JoinUpscalerFinalColour(colourSource,This,gameQueue,finishedPicture)")
-assert "copiedValue==_lastInteropCopyFenceValue" in bridge
+assert "native::nrfilter::FinalCopyReceiptValid(copiedValue, _lastInteropCopyFenceValue)" in bridge
 copy = bridge.index("bool Dx11wDx12SC::_CopyDx11SharedToDx12FGBackBuffer(")
 copy_body = bridge[copy:bridge.index("void Dx11wDx12SC::_ApplyNativeInputToFGBackBuffer",copy)]
 assert copy_body.index("colorQueue->Signal(_copyFence, signalValue)") < copy_body.index("*copiedColour=fgBackBuffer.Get()")
+
+# Generic DX11-w-DX12 -> DLSSG passive diagnostics: demand-gated, never touches
+# _guideTags or FG admission, merges exact dual-side tokens, and binds submission.
+dx11_upscale_start = dx11[dx11.index("void UpscalerInputsDx11wDx12::UpscaleStart("):
+                          dx11.index("void UpscalerInputsDx11wDx12::UpscaleEnd(")]
+assert dx11_upscale_start.index("if (directInputs) return;") < dx11_upscale_start.index("BeginPassiveUpscalerGuideObservation(")
+assert "EndPassiveUpscalerGuideObservation(" in dx11_upscale_start
+assert "GetLastPreparedUpscalerFrameId(), cmdList)" in dx11_upscale_start
+
+passive_begin = body("uint64_t DLSSG_Dx12::BeginPassiveUpscalerGuideObservation(")
+passive_record = body("void DLSSG_Dx12::RecordPassiveGuideTag(")
+passive_end = body("void DLSSG_Dx12::EndPassiveUpscalerGuideObservation(")
+passive_submit = body("void DLSSG_Dx12::ObservePassiveGuideSubmission(")
+for fn in (passive_begin, passive_record, passive_end, passive_submit):
+    assert "_guideTags" not in fn
+    assert "!OwnsDepthContract()" in fn or "OwnsDepthContract()" in fn
+    for forbidden in ("->Signal(", "->Wait(", "ExecuteCommandLists(", "WaitForSingleObject(", "->Reset("):
+        assert forbidden not in fn
+assert "GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire)" in passive_begin
+assert "GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire)" in passive_end
+assert "GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire)" in set_resource
+assert "acceptedToken = static_cast<uint32_t>(*frameToken);" in set_resource
+assert set_resource.index("StreamlineProxy::SetTagForFrame()") < set_resource.index("acceptedToken = static_cast<uint32_t>(*frameToken);")
+assert set_resource.index("acceptedToken = static_cast<uint32_t>(*frameToken);") < set_resource.index("RecordPassiveGuideTag(")
+assert "fResource->GetResource()->GetDesc()" in set_resource
+assert "passivePublicationOwner == CurrentPassiveGuideOwner()" in set_resource
+assert receipt < ui_submit.index("ObservePassiveGuideSubmission(index,_uiFence")
+assert "fence != _uiFence" in passive_submit
+assert "receipt.CanSubmit(" in passive_submit
 print("FG guide diagnostic wiring verified; no compiler/SDK/game was invoked")

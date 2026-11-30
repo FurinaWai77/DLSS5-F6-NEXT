@@ -10,6 +10,7 @@
 #include "ZzzFrameScope.h"
 #include "FgColourJoin.h"
 #include "NativeGuideListInterest.h"
+#include "PassiveFgGuideReceipt.h"
 #include <dlssnr/FinishedPictureOutcome.h>
 #include <framegen/FinalOutputEndpoint.h>
 #include <mutex>
@@ -167,6 +168,14 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void PublishGuideObservation(int slot, GuideDiagnostics::Stage stage, const char* reason) noexcept;
     void PollGuideObservations() noexcept;
     void ObserveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept;
+    dlssg::passive_guide::SlotReceipt _passiveGuideReceipts[BUFFER_COUNT] {};
+    uint64_t _passiveGuideScopeSerial = 0;
+    dlssg::passive_guide::OwnerKey CurrentPassiveGuideOwner() const noexcept;
+    void RecordPassiveGuideTag(int slot, bool isDepth, const dlssg::passive_guide::OwnerKey& owner,
+        UINT64 sourceFrame, UINT64 sourceGeneration, ID3D12GraphicsCommandList* cmdList, uint32_t token,
+        const GuideDiagnostics::Resource& resource, const framegen::GuideOrientation& orientation,
+        bool flipped) noexcept;
+    void ObservePassiveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept;
     void RequestGuideHooks();
     void ResetCompletedGuideRecordings() noexcept;
     void RecordDx11GuideSubmission(UINT slot) noexcept;
@@ -557,6 +566,9 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void ObserveUpscalerGuideSource(IFeature* feature, const NVSDK_NGX_Parameter* parameters,
         UINT64 sourceFrame, const GuideDiagnostics::Resource& colour = {},
         std::shared_ptr<const GuideSourceMetadata::Descriptor> rawSource = {});
+    uint64_t BeginPassiveUpscalerGuideObservation(IFeature* feature, const NVSDK_NGX_Parameter* parameters,
+        UINT64 sourceFrame, ID3D12GraphicsCommandList* cmdList) noexcept;
+    void EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int slot) noexcept;
     // Existing native Execute/Reset hooks only; no alternate producer or queue.
     bool TracksNativeGuides() const noexcept { return _nativeGuideTracking.load(std::memory_order_acquire); }
     UINT64 NativeGuidesSubmitting(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <runtime/GuideDiagnostics.h>
+#include <framegen/dlssg/PassiveFgGuideReceipt.h>
 #include <cstdio>
 #include <stdexcept>
 #include <thread>
@@ -165,5 +166,86 @@ int main(){try{
         check(cadence.Read(tick).known&&cadence.Read(tick).lastNs==tick);
     }
     check(cadence.Read(tick).hz==20);
+
+    // Passive generic DX11-w-DX12 -> DLSSG receipt invariants.
+    {
+        using namespace dlssg::passive_guide;
+        const OwnerKey ownA{0x100, 0x200, 0x300, 1};
+        const OwnerKey ownB{0x100, 0x201, 0x300, 2};
+        const GuideDiagnostics::Resource depthRes{true, 45, 1920, 1080, {0, 0, 1920, 1080}};
+        const GuideDiagnostics::Resource mvRes{true, 10, 1920, 1080, {0, 0, 1920, 1080}};
+
+        // 1. Matching Velocity + Depth -> AcceptedPair, single CanSubmit, MarkSubmitted prevents reuse.
+        SlotReceipt r;
+        r.Begin(10, 55, 500, 12602, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 55, 12602, 4, 2, 0xABCD, ownA, 12602, mvRes, false, false, false, false));
+        check(r.RecordTag(true, 55, 12602, 4, 2, 0xABCD, ownA, 12602, depthRes, false, true, false, true));
+        check(r.Finish(10, 55, 12602, 4, 2, ownA) == FinalizeResult::AcceptedPair);
+        check(r.pairAccepted && r.depth.accepted && r.motion.accepted && r.depth.token == 12602);
+        check(r.CanSubmit(2, 0xABCD, 12602, 4, ownA));
+        r.MarkSubmitted();
+        check(!r.CanSubmit(2, 0xABCD, 12602, 4, ownA));
+
+        // 2. Single-side only (Velocity only / Depth only / neither) -> Incomplete*, CanSubmit == false.
+        r.Begin(11, 56, 501, 12603, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 56, 12603, 4, 2, 0xABCD, ownA, 12603, mvRes, false, false, false, false));
+        check(r.Finish(11, 56, 12603, 4, 2, ownA) == FinalizeResult::IncompleteMissingDepth);
+        check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12603, 4, ownA));
+
+        r.Begin(12, 57, 502, 12604, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(true, 57, 12604, 4, 2, 0xABCD, ownA, 12604, depthRes, false, false, false, false));
+        check(r.Finish(12, 57, 12604, 4, 2, ownA) == FinalizeResult::IncompleteMissingMotion);
+        check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12604, 4, ownA));
+
+        r.Begin(13, 58, 503, 12605, 4, 2, 0xABCD, ownA);
+        check(r.Finish(13, 58, 12605, 4, 2, ownA) == FinalizeResult::IncompleteNeither);
+        check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12605, 4, ownA));
+
+        // 3. Token mismatch between Velocity and Depth -> MismatchedPair.
+        r.Begin(14, 59, 504, 12606, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 59, 12606, 4, 2, 0xABCD, ownA, 12606, mvRes, false, false, false, false));
+        check(r.RecordTag(true, 59, 12606, 4, 2, 0xABCD, ownA, 12607, depthRes, false, false, false, false));
+        check(r.Finish(14, 59, 12606, 4, 2, ownA) == FinalizeResult::MismatchedPair);
+        check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12606, 4, ownA));
+
+        // 4. Command list mismatch -> RecordTag returns false.
+        r.Begin(15, 60, 505, 12607, 4, 2, 0xABCD, ownA);
+        check(!r.RecordTag(false, 60, 12607, 4, 2, 0xABCE, ownA, 12607, mvRes, false, false, false, false));
+        check(r.RecordTag(true, 60, 12607, 4, 2, 0xABCD, ownA, 12607, depthRes, false, false, false, false));
+        check(r.Finish(15, 60, 12607, 4, 2, ownA) == FinalizeResult::IncompleteMissingMotion);
+
+        // 5. Cross-frame or slot mismatch -> RecordTag returns false.
+        r.Begin(16, 61, 506, 12608, 4, 2, 0xABCD, ownA);
+        check(!r.RecordTag(false, 61, 12609, 4, 2, 0xABCD, ownA, 12608, mvRes, false, false, false, false));
+        check(!r.RecordTag(false, 61, 12608, 4, 1, 0xABCD, ownA, 12608, mvRes, false, false, false, false));
+        check(r.Finish(16, 61, 12608, 4, 2, ownA) == FinalizeResult::IncompleteNeither);
+
+        // 6. Owner / generation / epoch change (reentry) -> InvalidatedReentry.
+        r.Begin(17, 62, 507, 12609, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 62, 12609, 4, 2, 0xABCD, ownA, 12609, mvRes, false, false, false, false));
+        check(!r.RecordTag(true, 62, 12609, 5, 2, 0xABCD, ownA, 12609, depthRes, false, false, false, false));
+        check(!r.RecordTag(true, 62, 12609, 4, 2, 0xABCD, ownB, 12609, depthRes, false, false, false, false));
+        check(r.Finish(17, 62, 12609, 4, 2, ownB) == FinalizeResult::InvalidatedReentry);
+        check(!r.pairAccepted && !r.CanSubmit(2, 0xABCD, 12609, 4, ownA));
+
+        // 7. Evaluate ordinal mismatch -> RecordTag false and Finish InvalidatedReentry.
+        r.Begin(18, 63, 508, 12610, 4, 2, 0xABCD, ownA);
+        check(!r.RecordTag(false, 64, 12610, 4, 2, 0xABCD, ownA, 12610, mvRes, false, false, false, false));
+        check(r.Finish(18, 64, 12610, 4, 2, ownA) == FinalizeResult::InvalidatedReentry);
+
+        // 8. Recording after Finish -> false; 9. CanSubmit rejects mismatched fields.
+        r.Begin(19, 65, 509, 12611, 4, 2, 0xABCD, ownA);
+        check(r.RecordTag(false, 65, 12611, 4, 2, 0xABCD, ownA, 12611, mvRes, false, false, false, false));
+        check(r.RecordTag(true, 65, 12611, 4, 2, 0xABCD, ownA, 12611, depthRes, false, false, false, false));
+        check(!r.RecordTag(true, 65, 12611, 4, 2, 0xABCD, ownA, 12611, depthRes, false, false, false, false));
+        check(r.Finish(19, 65, 12611, 4, 2, ownA) == FinalizeResult::AcceptedPair);
+        check(!r.RecordTag(true, 65, 12611, 4, 2, 0xABCD, ownA, 12611, depthRes, false, false, false, false));
+        check(!r.CanSubmit(1, 0xABCD, 12611, 4, ownA));
+        check(!r.CanSubmit(2, 0xABCE, 12611, 4, ownA));
+        check(!r.CanSubmit(2, 0xABCD, 12612, 4, ownA));
+        check(!r.CanSubmit(2, 0xABCD, 12611, 5, ownA));
+        check(!r.CanSubmit(2, 0xABCD, 12611, 4, ownB));
+    }
+
     std::printf("GuideDiagnostics: %u checks passed\n",checks);return 0;
 }catch(const std::exception& e){std::fprintf(stderr,"GuideDiagnostics: %s\n",e.what());return 1;}}

@@ -248,6 +248,18 @@ void UpscalerInputsDx11wDx12::UpscaleStart(NVSDK_NGX_Parameter* InParameters, IF
     }
 
     if (directInputs) return; // The FG route changed while evaluating this source.
+    const auto passiveSlot = fg->GetIndex();
+    const uint64_t passiveScope = guideOwner
+        ? guideOwner->BeginPassiveUpscalerGuideObservation(static_cast<IFeature*>(feature), InParameters,
+              Dx11WithDx12::GetLastPreparedUpscalerFrameId(), cmdList)
+        : 0;
+    struct PassiveGuideScope
+    {
+        DLSSG_Dx12* owner;
+        uint64_t serial;
+        int slot;
+        ~PassiveGuideScope() { if (owner && serial) owner->EndPassiveUpscalerGuideObservation(serial, slot); }
+    } finishPassive { guideOwner, passiveScope, passiveSlot };
     if (paramVelocity != nullptr)
     {
         Dx12Resource setResource {};

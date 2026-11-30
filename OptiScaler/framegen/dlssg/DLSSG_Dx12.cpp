@@ -481,8 +481,10 @@ UINT64 DLSSG_Dx12::StartNewFrame()
         _nativeGuideFailed=true; _managedRetained=true; Deactivate();
         return _frameCount;
     }
+    const auto previousFrame = _frameCount;
     const auto generation = _inputContinuity.SourceGeneration();
     const auto frame = IFGFeature::StartNewFrame();
+    if (frame != previousFrame) _passiveGuideReceipts[GetIndex()].Reset();
     if (IsStarRailContinuousOwner())
     {
         // NewFrame may call vendor code recursively. A clock change during it
@@ -1368,6 +1370,7 @@ bool DLSSG_Dx12::SubmitUICommandList(UINT index)
         if (FAILED(_gameCommandQueue->Signal(_uiFence,_uiAllocatorFenceValues[index]))) return false;
         RecordDx11GuideSubmission(index);
         ObserveGuideSubmission(index,_uiFence,_uiAllocatorFenceValues[index]);
+        ObservePassiveGuideSubmission(index,_uiFence,_uiAllocatorFenceValues[index]);
         return true;
     }
     if (index >= BUFFER_COUNT || !_uiCommandListResetted[index]) return true;
@@ -1388,6 +1391,7 @@ bool DLSSG_Dx12::SubmitUICommandList(UINT index)
     }
     RecordDx11GuideSubmission(index);
     ObserveGuideSubmission(index,_uiFence,_uiAllocatorFenceValues[index]);
+    ObservePassiveGuideSubmission(index,_uiFence,_uiAllocatorFenceValues[index]);
     return true;
 }
 
@@ -2757,6 +2761,7 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
     const bool checkedGuide=OwnsDepthContract() &&
         (type==FG_ResourceType::Depth || type==FG_ResourceType::Velocity);
     const auto publicationOwner=CurrentInputOwner();
+    const auto passivePublicationOwner=CurrentPassiveGuideOwner();
     if (checkedGuide)
     {
         if (!_upscalerGuidePublication || inputResource!=_upscalerGuidePublication->resource)
@@ -3031,6 +3036,7 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
             indexDiff += BUFFER_COUNT;
 
         // We will us UI color later with Render UI
+        uint32_t acceptedToken = 0;
         {
             auto frameId = nativeSource ? nativeSource.sdkFrame : static_cast<uint32_t>(_frameCount - indexDiff);
 
@@ -3077,6 +3083,7 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
 
                 return false;
             }
+            acceptedToken = static_cast<uint32_t>(*frameToken);
             // Map retention is not SDK tag acceptance. Observe only the exact
             // leased HUDless input after its real successful SetTagForFrame.
             }
@@ -3108,6 +3115,21 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
             // The SDK token clock remains separate from the Evaluate/cache ID.
             _guideObservations[fIndex].snapshot.providerFrame=nativeSource ?
                 nativeSource.sdkFrame : static_cast<uint32_t>(sourceFrame);
+        }
+        else if ((type == FG_ResourceType::Depth || type == FG_ResourceType::Velocity) &&
+                 GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire) &&
+                 !OwnsDepthContract() && CanSubmitInputs() && sourceFrame == _frameCount &&
+                 sourceGeneration == _inputContinuity.SourceGeneration() &&
+                 publicationOwner == CurrentInputOwner() &&
+                 passivePublicationOwner == CurrentPassiveGuideOwner())
+        {
+            const auto actualDesc = fResource->GetResource()->GetDesc();
+            const GuideDiagnostics::Resource actual {
+                true, static_cast<UINT>(actualDesc.Format), actualDesc.Width, actualDesc.Height,
+                { fResource->left, fResource->top, static_cast<UINT>(fResource->width), fResource->height }
+            };
+            RecordPassiveGuideTag(fIndex, type == FG_ResourceType::Depth, passivePublicationOwner,
+                sourceFrame, sourceGeneration, fResource->cmdList, acceptedToken, actual, orientation, flipped);
         }
         if ((type==FG_ResourceType::HudlessColor || type==FG_ResourceType::UIColor) &&
             sourceFrame==_frameCount && sourceGeneration==_inputContinuity.SourceGeneration() &&
@@ -3157,6 +3179,8 @@ void DLSSG_Dx12::SetCommandQueue(FG_ResourceType type, ID3D12CommandQueue* queue
         }
         ++_inputOwnerEpoch;
         _inputContinuity.Clear();
+        for (auto& receipt : _passiveGuideReceipts)
+            receipt.Reset();
     }
     _gameCommandQueue = queue;
 }

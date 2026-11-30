@@ -485,6 +485,7 @@ bool DLSSG_Dx12::CompletePendingTeardown()
         _uiAllocatorFenceValues[i] = 0; // Host queue completion covers every submitted slot.
         _scAllocatorFenceValues[i] = 0;
         _scWork[i] = {};
+        _passiveGuideReceipts[i].Reset();
     }
     _scFailed = false;
     _starRailUiFailed = false; // Only after Off, real host completion, free and list recovery.
