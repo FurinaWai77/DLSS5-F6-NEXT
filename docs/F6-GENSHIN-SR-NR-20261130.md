@@ -6,6 +6,8 @@
 
 成片 NR 开启，`WorkingScale=0.77`，周期样本显示工作图 `1968×1232`，部分模型调用为 `1584×992`。这不是 DLSS 输出分辨率。回执不能代替同帧像素：对同构图的 mode 101 ROI 捕获，`Analyze-F6NrMode101Roi.py` 的 `sameFrameSpatialDetail.preNrPicture` 以进入 NR 前的成片相邻亮度差为参照，分别计算 fresh 和 corrected 的有符号投影。值 1 表示沿原边缘方向的对比度不变，接近 0 表示该方向细节消失；原图无梯度则返回 null。它不等同于主观清晰度，也不能判定某一张成片使用了哪种 SR。PID 3264 没有可比较的同帧像素，不把合成夹具或 GPU 回执当实机画质验收。
 
+同一 PID 的 Neo 桥日志确认两次创建均选择 Balanced、实际加载 DLSS 310.9.16；其保留的 22 个抽样回执均为 `DISPATCH_OK copy_enqueued=1`。该局 `Transfer=2` 对应 NVIDIA 残差（旧版日志误报 classic）；FB16 `status=1` 指仅保留当前帧，不是成功重投影。旧 mode 101 ROI 工具只分析该路径实际产生的样本，不适用于未激活的端点。实机优先使用 NR「对比 → 划线」，保持相同模型、镜头和倍率，在同一帧移动分割线越过文字或建筑纹理。若原画侧已糊，单独关闭 BeforeSR 滤镜复核；若只在 NR 侧出现，再追成片模型和合成，不必先切 DLSS 后端。
+
 ## 仅 SR 截图：PID 58936
 
 `20261130-052159_YuanShen_58936` 的启动日志记录 `c7e5e8c7`；不要把启动时的 FG/NR 配置当成截图时的状态。05:23:32 新建 DLSS feature 时，NGX 记录应用提示 Preset K。05:23:47（含）至 05:23:57（不含），`FGHooks::FGPresent flags: 0, Frametime:` 共 987 个间隔：均值 10.127 ms（98.75 FPS）、中位 9.873 ms、P95 13.156 ms。同期有 985 次 `1536x960 -> 2560x1600` 参数记录和 985 次 RCAS 调度记录，没有 DLSSG dispatch 成功记录或成片 mode 101 周期记录。该窗口包含 `!FGEnabled`，仍出现 FG 帧环推进与隐藏 DX11 链到可见 DX12 链的复制。这不是 FG 在生成帧。

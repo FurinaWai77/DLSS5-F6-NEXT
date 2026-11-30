@@ -6601,6 +6601,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             unsigned int debugView;
             unsigned int compareMode;
             unsigned int residual;
+            unsigned int reversibleMode;
             unsigned int workW;
             unsigned int workH;
             unsigned int passes;
@@ -6621,6 +6622,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                                          resolveParams.DebugView,
                                          resolveParams.CompareMode,
                                          resolveParams.Transfer,
+                                         resolveParams.ReversibleMode,
                                          g_nr.workWidth,
                                          g_nr.workHeight,
                                          effectivePasses,
@@ -6632,17 +6634,19 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             loggedCompose.passthrough != composeNow.passthrough ||
             loggedCompose.debugView != composeNow.debugView ||
             loggedCompose.compareMode != composeNow.compareMode ||
-            loggedCompose.residual != composeNow.residual || loggedCompose.workW != composeNow.workW ||
+            loggedCompose.residual != composeNow.residual || loggedCompose.reversibleMode != composeNow.reversibleMode ||
+            loggedCompose.workW != composeNow.workW ||
             loggedCompose.workH != composeNow.workH || loggedCompose.passes != composeNow.passes ||
             loggedCompose.passFeedback != composeNow.passFeedback)
         {
             loggedCompose = composeNow;
             LOG_INFO("DLSS-NR composition: paper white {:.2f}x, detail {:.2f}, colour {:.2f}, guard "
-                     "{:.1f}x, colour transform {}, transfer {}, model {}x{}, passes {} (feedback {:.2f}), "
+                     "{:.1f}x, colour transform {}, transfer {} ({}), reversible mode {}, model {}x{}, passes {} (feedback {:.2f}), "
                      "debug view {}, compare {}",
                      composeNow.whitePoint, composeNow.transfer, composeNow.colour, composeNow.maxRatio,
                      composeNow.passthrough != 0 ? "off (frame already tone mapped)" : "on (linear HDR)",
-                     composeNow.residual == 1 ? "matched residual" : "classic", composeNow.workW,
+                     composeNow.residual == 2 ? "NVIDIA residual" : composeNow.residual >= 1 ? "matched residual" : "classic",
+                     composeNow.residual, composeNow.reversibleMode, composeNow.workW,
                      composeNow.workH, composeNow.passes, composeNow.passFeedback, composeNow.debugView,
                      composeNow.compareMode);
         }

@@ -12,6 +12,7 @@
 #include <shaders/dlssnr/DlssNr_Look.h>
 #include <shaders/dlssnr/DlssNr_SurfaceFormats.h>
 #include <shaders/dlssnr/DlssNr_HistoryExposure.h>
+#include <shaders/dlssnr/DlssNr_Spatial.h>
 #pragma warning(pop)
 #include <fstream>
 #include <iterator>
@@ -68,6 +69,13 @@ bool Near(float a, float b)
 bool Near(Pixel a, Pixel b)
 {
     return Near(a.r, b.r) && Near(a.g, b.g) && Near(a.b, b.b) && Near(a.a, b.a);
+}
+
+float RgbError(Pixel actual, Pixel expected)
+{
+    if (!std::isfinite(actual.r) || !std::isfinite(actual.g) || !std::isfinite(actual.b))
+        return std::numeric_limits<float>::infinity();
+    return std::max({std::abs(actual.r - expected.r), std::abs(actual.g - expected.g), std::abs(actual.b - expected.b)});
 }
 
 class Checks
@@ -219,7 +227,7 @@ Pixel Unpack(const void* data, DXGI_FORMAT format)
 class Fixture
 {
 public:
-    Fixture(const std::string& source = {}, bool footprintOnly = false)
+    Fixture(const std::string& source = {}, bool basicColourOnly = false)
     {
         D3D_FEATURE_LEVEL level {};
         RequireHr(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
@@ -244,7 +252,7 @@ public:
         // first dispatch; these are the same mode-14 and resolve pixel paths.
         for (unsigned mode : {0u, 1u, 2u, 12u, 14u, 15u, 16u, 18u, 20u, 21u})
         {
-            if (footprintOnly && mode > 2u) continue;
+            if (basicColourOnly && mode > 2u) continue;
             const auto modePath = mode >= 15u ? shaderPath.parent_path() / "dlssnr_scene_history.hlsl" : shaderPath;
             auto specialized = text;
             if (mode >= 15u)
@@ -280,9 +288,38 @@ public:
 
     DispatchResult Run(const Inputs& inputs, const Constants& constants, const TextureStorage& storage = {})
     {
+        return RunPass(inputs, constants, constants.Mode, constants.Width, constants.Height,
+            shaders.at(constants.Mode).Get(), storage,
+            constants.Mode == DlssNrMode_Encode || constants.Mode == DlssNrMode_HistoryScene);
+    }
+
+    DispatchResult RunSpatial(const Inputs& inputs, const DlssNr::Spatial::Constants& constants,
+                              const TextureStorage& storage)
+    {
+        if (!spatialShader)
+        {
+            const auto path = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                "precompile/dlssnr_spatial.hlsl";
+            ComPtr<ID3DBlob> code, errors;
+            const auto result = D3DCompileFromFile(path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                "CSMain", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+            if (FAILED(result) && errors) std::cerr << static_cast<const char*>(errors->GetBufferPointer());
+            RequireHr(result, "Compile production spatial HLSL");
+            RequireHr(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                &spatialShader), "Create production spatial shader");
+        }
+        return RunPass(inputs, constants, constants.mode, constants.width, constants.height,
+            spatialShader.Get(), storage, constants.mode >= 102u);
+    }
+
+private:
+    template<class PassConstants>
+    DispatchResult RunPass(const Inputs& inputs, const PassConstants& constants, unsigned mode, UINT width,
+                           UINT height, ID3D11ComputeShader* shader, const TextureStorage& storage, bool readSecond)
+    {
         if (!reportedFirstDispatch)
         {
-            std::cout << "First production dispatch, mode=" << constants.Mode << std::endl;
+            std::cout << "First production dispatch, mode=" << mode << std::endl;
             reportedFirstDispatch = true;
         }
         std::array<ComPtr<ID3D11Texture2D>, std::tuple_size_v<Inputs>> textures;
@@ -303,7 +340,7 @@ public:
             rawViews[i] = views[i].Get();
         }
 
-        auto desc = TextureDesc(constants.Width, constants.Height);
+        auto desc = TextureDesc(width, height);
         desc.Format = storage.output;
         desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
         std::array<ComPtr<ID3D11Texture2D>, 2> outputs;
@@ -327,12 +364,12 @@ public:
         RequireHr(device->CreateBuffer(&bufferDesc, &bufferData, &buffer), "Create constants buffer");
         auto* rawBuffer = buffer.Get();
         auto* rawSampler = sampler.Get();
-        context->CSSetShader(shaders.at(constants.Mode).Get(), nullptr, 0);
+        context->CSSetShader(shader, nullptr, 0);
         context->CSSetConstantBuffers(0, 1, &rawBuffer);
         context->CSSetSamplers(0, 1, &rawSampler);
         context->CSSetShaderResources(0, static_cast<UINT>(rawViews.size()), rawViews.data());
         context->CSSetUnorderedAccessViews(0, static_cast<UINT>(rawUavs.size()), rawUavs.data(), nullptr);
-        context->Dispatch((constants.Width + 7) / 8, (constants.Height + 7) / 8, 1);
+        context->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
         context->ClearState();
 
         if (storage.copyback)
@@ -346,12 +383,11 @@ public:
 
         DispatchResult result;
         result.primary = Readback(outputs[0].Get());
-        if (constants.Mode == DlssNrMode_Encode || constants.Mode == DlssNrMode_HistoryScene)
+        if (readSecond)
             result.colourDepth = Readback(outputs[1].Get());
         return result;
     }
 
-private:
     static D3D11_TEXTURE2D_DESC TextureDesc(UINT width, UINT height)
     {
         D3D11_TEXTURE2D_DESC desc {};
@@ -388,6 +424,7 @@ private:
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     std::array<ComPtr<ID3D11ComputeShader>, DlssNrMode_LightVisibilityInspect + 1> shaders;
+    ComPtr<ID3D11ComputeShader> spatialShader;
     ComPtr<ID3D11SamplerState> sampler;
     bool reportedFirstDispatch = false;
 };
@@ -612,6 +649,148 @@ void HdrRangeIdentity(Fixture& f, Checks& checks)
         }
     }
 }
+
+void FinishedPictureReducedResolve(Fixture& fixture, Checks& checks)
+{
+    constexpr UINT width = 2560, height = 1600;
+    constexpr float scale = .77f, edit = .0625f;
+    DlssNr::Spatial::Settings settings;
+    settings.enabled = true;
+    settings.centerX = settings.centerY = 58;
+    settings.workX = settings.workY = 80.5f;
+    const auto layout = DlssNr::Spatial::Build(settings, width, height, scale);
+    checks.Expect(layout.active && layout.ordinaryW == 1968 && layout.ordinaryH == 1232 &&
+        layout.modelW == 1584 && layout.modelH == 992, "reported source, work and model extents");
+
+    Image source({}, width, height);
+    for (UINT row = 0; row < height; ++row)
+        for (UINT col = 0; col < width; ++col)
+        {
+            const bool dark = (col + row) % 2 == 0;
+            const float alpha = dark ? .375f : .875f;
+            const float gray = dark ? .25f : .5f;
+            source.At(col, row) = col < width / 2 ? Pixel{gray, gray, gray, alpha} :
+                dark ? Pixel{.5625f, .25f, .375f, alpha} : Pixel{.25f, .34375f, .375f, alpha};
+        }
+    TextureStorage half;
+    half.inputs[0] = half.inputs[1] = half.inputs[2] = half.output = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    auto constants = Settings(0, true);
+    constants.Mode = DlssNrMode_Encode;
+    constants.Width = width;
+    constants.Height = height;
+    const auto encoded = fixture.Run({source}, constants, half);
+    const auto pack = DlssNr::Spatial::MakeConstants(layout, 100, {}, 1, 1);
+    const auto unpack = DlssNr::Spatial::MakeConstants(layout, 102, {}, 1, 1);
+    const auto packed = fixture.RunSpatial({encoded.primary}, pack, half).primary;
+    auto model = packed;
+    for (auto& pixel : model.pixels)
+        pixel = {pixel.r + edit, pixel.g + edit, pixel.b + edit, 1};
+    const auto unedited = fixture.RunSpatial({packed, packed}, unpack, half);
+    const auto edited = fixture.RunSpatial({packed, model}, unpack, half);
+    checks.ImageExact(unedited.colourDepth, unedited.primary, "identity model has no edit after packed resampling");
+
+    constants.Mode = DlssNrMode_Resolve;
+    constants.ModelWorkScale = scale;
+    constants.Transfer = 1;
+    constants.LookMode = 0;
+    const auto resolve = [&](const DispatchResult& pair, bool copyback) {
+        half.copyback = copyback;
+        constants.OriginalIsGameColour = copyback;
+        return fixture.Run({pair.primary, pair.colourDepth, copyback ? source : encoded.colourDepth},
+            constants, half).primary;
+    };
+    const auto checkIdentity = [&](const Image& picture, const std::string& name) {
+        float maxError = 0;
+        bool exactAlpha = true;
+        for (size_t index = 0; index < source.pixels.size(); ++index)
+        {
+            const auto& base = source.pixels[index];
+            const auto& actual = picture.pixels[index];
+            maxError = std::max(maxError, RgbError(actual, base));
+            exactAlpha &= actual.a == base.a;
+        }
+        checks.Expect(maxError <= .00049f && exactAlpha, name + " preserves native RGB and exact alpha at zero edit");
+        return maxError;
+    };
+    const auto chromaContrast = [&](const Image& picture) {
+        const UINT edgeCol = width - 32, edgeRow = height / 2;
+        return std::abs(picture.At(edgeCol, edgeRow).r - picture.At(edgeCol + 1, edgeRow).r);
+    };
+    const auto checkLook = [&](const DispatchResult& pair, const auto& target, const std::string& name) {
+        constants.LookMode = 1;
+        constants.LookStrength = .5f;
+        const auto positive = resolve(pair, false);
+        checks.ImageExact(positive, resolve(pair, true), name + " UAV resolve matches exact-format copyback");
+        float maxError = 0;
+        bool exactAlpha = true;
+        for (UINT row = 0; row < height; ++row)
+            for (UINT col = 0; col < width; ++col)
+            {
+                const auto& base = source.At(col, row);
+                const auto& actual = positive.At(col, row);
+                exactAlpha &= actual.a == base.a;
+                if (col + 32 >= width / 2) continue;
+                const float expected = std::sqrt(base.r * target(base.r));
+                maxError = std::max(maxError, RgbError(actual, {expected, expected, expected, base.a}));
+            }
+        checks.Expect(maxError < .001f && exactAlpha, name + " keeps native detail and applies the configured Look");
+        constants.LookMode = 0;
+        return maxError;
+    };
+    const auto unchanged = resolve(unedited, false);
+    const float matchedError = checkIdentity(unchanged, "Transfer=1");
+    const float matchedLookError = checkLook(edited, [](float base) { return base + edit; }, "Transfer=1");
+
+    constants.Transfer = 2;
+    constexpr float gain = 1.25f;
+    float oklabContrast = 0;
+    float oklabIdentityError = 0;
+    float oklabLookError = 0;
+    {
+        const auto oklab = resolve(unedited, false);
+        oklabContrast = chromaContrast(oklab);
+        oklabIdentityError = checkIdentity(oklab, "Transfer=2 (OkLab)");
+        model = packed;
+        for (auto& pixel : model.pixels)
+            pixel = {pixel.r * gain, pixel.g * gain, pixel.b * gain, 1};
+        const auto gained = fixture.RunSpatial({packed, model}, unpack, half);
+        oklabLookError = checkLook(gained, [](float base) { return base * gain; }, "Transfer=2 (OkLab)");
+        constants.Transfer = 1;
+        const auto wrongTransfer = resolve(gained, false);
+        const auto rawPixel = source.At(32, height / 2).r;
+        checks.Expect(std::abs(wrongTransfer.At(32, height / 2).r - rawPixel * gain) > .01f,
+            "linear RGB residual cannot satisfy the OkLab multiplicative oracle");
+    }
+
+    constants.Transfer = 0;
+    const auto classic = resolve(unedited, false);
+    const auto lumaContrast = [&](const Image& picture) {
+        return std::abs(picture.At(32, height / 2).r - picture.At(33, height / 2).r);
+    };
+    checks.Expect(chromaContrast(classic) < .25f * chromaContrast(source),
+        "negative control: Classic can lose native fine chroma even with no model edit");
+
+    constants.Transfer = 1;
+    constants.ReversibleMode = 2;
+    constants.ReplaceDetailStrength = .5f;
+    auto replaceUnpack = unpack;
+    replaceUnpack.mode = 103;
+    auto down = constants;
+    down.Mode = DlssNrMode_Downsample;
+    down.Width = layout.ordinaryW;
+    down.Height = layout.ordinaryH;
+    const auto reference = fixture.Run({encoded.primary}, down, half).primary;
+    const auto replacePair = fixture.RunSpatial({packed, packed, reference}, replaceUnpack, half);
+    const auto replacement = resolve(replacePair, false);
+    checks.Expect(lumaContrast(replacement) < .95f * lumaContrast(source),
+        "negative control: configured Replace cannot fully retain the native luma edge");
+    std::cout << "Reduced FinishedPicture, native/Matched/OkLab/Classic chroma=" << chromaContrast(source) << '/'
+              << chromaContrast(unchanged) << '/' << oklabContrast << '/' << chromaContrast(classic)
+              << ", native/Replace luma=" << lumaContrast(source) << '/' << lumaContrast(replacement)
+              << ", Matched/OkLab zero-edit max error=" << matchedError << '/' << oklabIdentityError
+              << ", Matched/OkLab Look max error=" << matchedLookError << '/' << oklabLookError << '\n';
+}
+
 // Compile the actual output descriptor ownership and resolve bindings, then
 // run production HLSL. Source permissions must never stand in for output flags.
 bool ProductionResolveUav(bool sourceUav, bool separateInput, bool outputUav, bool cropColor)
@@ -1530,7 +1709,13 @@ int main(int argc, char** argv)
             source.replace(start, good.size(), "ApplyNonNeutralLook(base, restored, uv, 1.0, true)");
             std::cout << "NEGATIVE CONTROL: old encoded-domain layer math restored in production CSMain\n";
         }
-        Fixture current(source);
+        const bool finishedPictureOnly = argc > 1 && std::string(argv[1]) == "--finished-picture-reduced";
+        Fixture current(source, finishedPictureOnly);
+        if (finishedPictureOnly)
+        {
+            FinishedPictureReducedResolve(current, checks);
+            return checks.Finish();
+        }
         if (argc>1 && std::string(argv[1])=="--exposure-history")
         {
             ExposureIndependentHistory(current,checks);return checks.Finish();
@@ -1558,6 +1743,7 @@ int main(int argc, char** argv)
             LayerFinalParity(current, checks);
             CurrentSourceResolve(current, checks);
             HdrRangeIdentity(current, checks);
+            FinishedPictureReducedResolve(current, checks);
             if (argc > 1)
             {
                 Fixture baseline(ReadSource(argv[1]));

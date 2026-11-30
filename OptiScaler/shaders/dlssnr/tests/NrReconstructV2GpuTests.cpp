@@ -581,6 +581,63 @@ void RunQualitySuite(TestDevice& dev)
         Check(maxHudErr < 0.01f, "Zero HUD ghosting on FinishedPicture under rapid 3D motion");
     }
 
+    {
+        constexpr float edit = .0625f;
+        std::vector<Float4> proxy(W * H), answer(W * H);
+        std::vector<float> depth(W * H, .5f), motion(W * H * 2, 0.f);
+        dev.UploadTexture(depthTex.Get(), depth.data(), 4, W, H);
+        dev.UploadTexture(mvTex.Get(), motion.data(), 8, W, H);
+        for (const float correction : {0.f, edit})
+        {
+            DlssNr::ReconstructV2::Engine engine;
+            for (unsigned frame = 0; frame < 2; ++frame)
+            {
+                for (unsigned row = 0; row < H; ++row)
+                    for (unsigned col = 0; col < W; ++col)
+                    {
+                        const auto index = row * W + col;
+                        const float texture = (col + row + frame) % 2 ? .375f : .3125f;
+                        proxy[index] = {texture, texture - .0625f, texture + .0625f, .75f};
+                        answer[index] = {texture + correction, texture - .0625f + correction,
+                            texture + .0625f + correction, .75f};
+                    }
+                dev.UploadTexture(rawTex.Get(), PackHalf4(proxy).data(), 8, W, H);
+                dev.UploadTexture(freshTex.Get(), PackHalf4(answer).data(), 8, W, H);
+                dev.Begin();
+                auto in = makeBaseInputs(51.0 + frame / 60.0, frame == 0);
+                in.isFinishedPicture = true;
+                in.spatialStrength = 1.f;
+                in.colorTolerance = .5f;
+                auto* reconstructed = engine.Execute(in);
+                const auto status = engine.Status();
+                dev.Flush();
+                engine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+                Check(reconstructed && status.active && status.historyValid == (frame != 0),
+                    "FinishedPicture V2 records both fresh and submitted-history paths");
+                if (!reconstructed) continue;
+                const auto pixels = dev.ReadbackHalf4(reconstructed, W, H);
+                float maxError = 0;
+                bool alpha = true;
+                for (size_t index = 0; index < pixels.size(); ++index)
+                {
+                    const auto& actual = pixels[index];
+                    const auto& expected = answer[index];
+                    if (!std::isfinite(actual.r) || !std::isfinite(actual.g) || !std::isfinite(actual.b))
+                    {
+                        maxError = 1.f;
+                        break;
+                    }
+                    maxError = std::max({maxError, std::abs(actual.r - expected.r),
+                        std::abs(actual.g - expected.g), std::abs(actual.b - expected.b)});
+                    alpha &= actual.a == expected.a;
+                }
+                Check(maxError <= .0005f && alpha, correction == 0.f
+                    ? "V2 zero NR edit preserves the current proxy, not the inverted prior pixels"
+                    : "V2 retains the same-frame proxy and a stable nonzero NR residual");
+            }
+        }
+    }
+
     // --- Test 7: Broad Illumination Flicker + No-Depth Fallback + Reset ---
     {
         std::printf("\n[Test 7] Broad Illumination Flicker Suppression & No-Depth / Reset\n");
