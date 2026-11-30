@@ -1,5 +1,11 @@
 # 原神：仅 SR 基线与成片 NR 闪烁分开验收
 
+## 画面变糊：PID 3264
+
+`20261130-105029_YuanShen_3264` 加载 `32c4aaef`。以会话指定的完整配置日志为准，首次创建和重建时 NGX 均记录应用提示 Preset K，符合该局 `RenderPresetForAll=11`。共 19,102 条 DLSS Evaluate 尺寸记录，均为 `1536×960 → 2560×1600`；19,102 条桥回执均为 `current_output_ordered` 且 NGX 成功。它证明 DLSS 将当帧输出提交给原始目标，不能证明后续合成、NR 或插帧后的显示器像素。不要因为画面变糊就强切后端或修改该局预设。
+
+成片 NR 开启，`WorkingScale=0.77`，周期样本显示工作图 `1968×1232`，部分模型调用为 `1584×992`。这不是 DLSS 输出分辨率。回执不能代替同帧像素：对同构图的 mode 101 ROI 捕获，`Analyze-F6NrMode101Roi.py` 的 `sameFrameSpatialDetail.preNrPicture` 以进入 NR 前的成片相邻亮度差为参照，分别计算 fresh 和 corrected 的有符号投影。值 1 表示沿原边缘方向的对比度不变，接近 0 表示该方向细节消失；原图无梯度则返回 null。它不等同于主观清晰度，也不能判定某一张成片使用了哪种 SR。PID 3264 没有可比较的同帧像素，不把合成夹具或 GPU 回执当实机画质验收。
+
 ## 仅 SR 截图：PID 58936
 
 `20261130-052159_YuanShen_58936` 的启动日志记录 `c7e5e8c7`；不要把启动时的 FG/NR 配置当成截图时的状态。05:23:32 新建 DLSS feature 时，NGX 记录应用提示 Preset K。05:23:47（含）至 05:23:57（不含），`FGHooks::FGPresent flags: 0, Frametime:` 共 987 个间隔：均值 10.127 ms（98.75 FPS）、中位 9.873 ms、P95 13.156 ms。同期有 985 次 `1536x960 -> 2560x1600` 参数记录和 985 次 RCAS 调度记录，没有 DLSSG dispatch 成功记录或成片 mode 101 周期记录。该窗口包含 `!FGEnabled`，仍出现 FG 帧环推进与隐藏 DX11 链到可见 DX12 链的复制。这不是 FG 在生成帧。

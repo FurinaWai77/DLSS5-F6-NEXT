@@ -260,6 +260,22 @@ class Mode101RoiTest(unittest.TestCase):
         self.assertIsNone(stats[3]['freshMinusRawEdit']['signedProjection'])
         self.assertEqual(stats[1]['correctionGradientRms'], 0)
 
+    def test_pre_nr_edges_distinguish_model_loss_from_correction_loss(self):
+        flat = shade(120) * 256
+        edges = (shade(60) + shade(180)) * 128
+        half_edges = (shade(90) + shade(150)) * 128
+        for slot, (raw, fresh, corrected) in enumerate(((edges, half_edges, half_edges),
+                                                        (edges, edges, flat), (flat, edges, edges))):
+            self.sample(20 + slot, slot=slot, stages=dict(raw=raw, fresh=fresh, corrected=corrected))
+        self.burst(20, 21, 22)
+        stages = [row['sameFrameSpatialDetail']['preNrPicture'] for row in analyze([self.root])['frames']]
+        self.assertAlmostEqual(stages[0]['freshSignedProjection'], 0.5)
+        self.assertAlmostEqual(stages[0]['correctedSignedProjection'], 0.5)
+        self.assertAlmostEqual(stages[1]['freshSignedProjection'], 1.0)
+        self.assertAlmostEqual(stages[1]['correctedSignedProjection'], 0.0)
+        self.assertIsNone(stages[2]['freshSignedProjection'])
+        self.assertIsNone(stages[2]['correctedSignedProjection'])
+
     def test_small_roi_has_pixel_comparison_but_no_block_statistic(self):
         before = self.sample(20, extent=(8, 16))
         after = self.sample(21, slot=1, extent=(8, 16))

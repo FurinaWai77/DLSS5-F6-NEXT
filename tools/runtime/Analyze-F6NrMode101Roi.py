@@ -293,6 +293,7 @@ def measure_spatial_detail(luminance, width, height):
     raw, fresh, corrected = (luminance[name] for name in STAGES)
     energy = [0.0, 0.0]
     cross = [0.0, 0.0]
+    raw_energy = raw_fresh_cross = raw_corrected_cross = 0.0
     change = 0.0
     count = 0
     for stride, rows, columns in ((1, height, width - 1), (width, height - 1, width)):
@@ -303,6 +304,9 @@ def measure_spatial_detail(luminance, width, height):
                 fresh_edge = fresh[end] - fresh[start]
                 output_edge = corrected[end] - corrected[start]
                 edit_edge = fresh_edge - raw_edge
+                raw_energy += raw_edge * raw_edge
+                raw_fresh_cross += fresh_edge * raw_edge
+                raw_corrected_cross += output_edge * raw_edge
                 energy[0] += fresh_edge * fresh_edge
                 energy[1] += edit_edge * edit_edge
                 cross[0] += output_edge * fresh_edge
@@ -313,6 +317,9 @@ def measure_spatial_detail(luminance, width, height):
         return dict(referenceGradientRms=math.sqrt(energy[index] / count) if count else None,
                     signedProjection=cross[index] / energy[index] if energy[index] else None)
     return dict(edgePairs=count, freshPicture=metric(0), freshMinusRawEdit=metric(1),
+                preNrPicture=dict(referenceGradientRms=math.sqrt(raw_energy / count) if count else None,
+                                  freshSignedProjection=raw_fresh_cross / raw_energy if raw_energy else None,
+                                  correctedSignedProjection=raw_corrected_cross / raw_energy if raw_energy else None),
                 correctionGradientRms=math.sqrt(change / count) if count else None)
 
 
