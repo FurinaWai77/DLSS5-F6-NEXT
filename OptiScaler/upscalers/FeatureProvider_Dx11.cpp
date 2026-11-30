@@ -195,15 +195,19 @@ bool FeatureProvider_Dx11::ChangeFeature(ID3D11Device* device, ID3D11DeviceConte
     State& state = State::Instance();
     Config& cfg = *Config::Instance();
 
+    const auto requestRevision = BackendSelection::Dx11Revision();
+    const bool awaitingApply = contextData->changeBackendCounter == 1 && !contextData->rebuildBackend;
+    if (awaitingApply && requestRevision == contextData->rebuildRequestRevision)
+        return false;
+
     // A pending menu selection is not an Apply. Snapshot the committed request
     // before Retire; a newer Apply can supersede a queued fallback, and will be
     // replayed after an already-started rebuild has finished initialization.
-    if (contextData->changeBackendCounter == 0)
+    if (contextData->changeBackendCounter == 0 || awaitingApply)
     {
-        const auto revision = BackendSelection::Dx11Revision();
-        if (revision != contextData->rebuildRequestRevision)
+        if (requestRevision != contextData->rebuildRequestRevision)
             contextData->rebuildBackend.reset();
-        contextData->rebuildRequestRevision = revision;
+        contextData->rebuildRequestRevision = requestRevision;
     }
     if (!contextData->rebuildBackend)
     {
@@ -232,37 +236,68 @@ bool FeatureProvider_Dx11::ChangeFeature(ID3D11Device* device, ID3D11DeviceConte
         LOG_ERROR("Invalid upscaler rebuild phase: {}", contextData->changeBackendCounter);
         return false;
     }
-    FeatureLifecycleTrace lifecycle(contextData->changeBackendCounter == 1 ? "DX11 ChangeFeature retire" :
-        contextData->changeBackendCounter == 2 ? "DX11 ChangeFeature construct" : "DX11 ChangeFeature initialize",
+    FeatureLifecycleTrace lifecycle(contextData->changeBackendCounter == 1 ? "DX11 ChangeFeature select" :
+        contextData->changeBackendCounter == 2 ? "DX11 ChangeFeature construct and retire" : "DX11 ChangeFeature initialize",
         handleId);
 
-    // first release everything
     if (phase == FeatureTransition::Phase::Retire)
     {
-        if (contextData->feature != nullptr)
+        if (!contextData->feature)
         {
-            LOG_INFO("changing backend to {0}", UpscalerDisplayName(target));
+            LOG_ERROR("can't find handle {0} in Dx11Contexts!", handleId);
+            contextData->rebuildBackend.reset();
+            state.changeBackend[handleId] = false;
+            contextData->ClearCreateParams();
+            contextData->changeBackendCounter = 0;
+            return false;
+        }
+        return true;
+    }
 
-            const bool isPassthrough = target == Upscaler::DLSSD || target == Upscaler::DLSS ||
-                                       target == Upscaler::DLSS_on12;
-            auto retired = FeatureTransition::Prepare(*contextData, parameters, isPassthrough,
-                []() -> ContextData<IFeature_Dx11>::ParameterOwner {
-                    return { GetNGXParameters(API::DX11, false),
-                        [](NVSDK_NGX_Parameter* p) { delete static_cast<NVNGX_Parameters*>(p); } };
-                }, [](auto& table, auto& feature) { FeatureTransition::CopyRecipe(table, feature); });
-            if (!retired)
-            {
-                LOG_ERROR("Cannot prepare upscaler replacement; current feature retained");
-                contextData->changeBackendCounter = 0;
-                contextData->rebuildBackend.reset();
-                return false;
-            }
+    if (phase == FeatureTransition::Phase::Construct)
+    {
+        LOG_INFO("Creating new {} upscaler", UpscalerDisplayName(target));
 
+        const auto cancelReplacement = [&] {
+            const bool canEvaluate = contextData->feature->IsInited();
+            contextData->changeBackendCounter = canEvaluate ? 0 : 1;
+            contextData->rebuildBackend.reset();
+            state.changeBackend[handleId] = !canEvaluate ||
+                BackendSelection::Dx11Revision() != contextData->rebuildRequestRevision;
+            return false;
+        };
+
+        const bool isPassthrough = target == Upscaler::DLSSD || target == Upscaler::DLSS ||
+                                   target == Upscaler::DLSS_on12;
+        auto retired = FeatureTransition::Prepare(*contextData, parameters, isPassthrough,
+            []() -> ContextData<IFeature_Dx11>::ParameterOwner {
+                return { GetNGXParameters(API::DX11, false),
+                    [](NVSDK_NGX_Parameter* table) { delete static_cast<NVNGX_Parameters*>(table); } };
+            }, [](auto& table, auto& feature) { FeatureTransition::CopyRecipe(table, feature); });
+        if (!retired)
+        {
+            LOG_ERROR("Cannot prepare upscaler replacement; current feature retained");
+            return cancelReplacement();
+        }
+
+        if (!GetFeature(target, handleId, contextData->createParams, &contextData->feature, preserveDx12Fallback))
+        {
+            LOG_ERROR("Upscaler construction failed; current feature retained");
+            contextData->feature.reset();
+            contextData->ClearCreateParams();
+            contextData->createParamsOwner = std::move(retired->createParamsOwner);
+            contextData->createParams = retired->createParams;
+            contextData->feature = std::move(retired->feature);
+            return cancelReplacement();
+        }
+
+        if (state.currentFeature == retired->feature.get())
+        {
             if (!native::OpticalFgNrEnabled() && state.currentFG && state.activeFgInput == FGInput::Upscaler)
             {
                 auto* old = dynamic_cast<DLSSFeatureDx11on12*>(retired->feature.get());
                 if (old && old->requestedExposureRebuild && target == Upscaler::DLSS_on12 &&
-                    ActiveBackend(device) == target && !state.fgChanged && state.currentFeature == old)
+                    ActiveBackend(device) == target && !state.fgChanged)
                 {
                     auto revision = std::make_shared<const uint64_t>(contextData->rebuildRequestRevision);
                     if (FGHooks::HoldStarRailExposureRebuild(device, revision))
@@ -271,46 +306,12 @@ bool FeatureProvider_Dx11::ChangeFeature(ID3D11Device* device, ID3D11DeviceConte
                 if (!contextData->exposureRebuild) state.fgChanged = true;
                 state.clearCapturedHudlesses = true;
             }
-            ForgetFeature(retired->feature.get()); // CPU selection ends here; GPU owners still retire normally.
-            State::Instance().currentFeature = nullptr;
-            // The feature destructor still owns its existing GPU drain contract.
-            // Its exact initialization table survives alongside it.
-            Util::DelayedDestroy(std::move(retired));
+            state.currentFeature = nullptr;
         }
-        else
-        {
-            LOG_ERROR("can't find handle {0} in Dx11Contexts!", handleId);
-
-            contextData->rebuildBackend.reset();
-            state.changeBackend[handleId] = false;
-
-            contextData->ClearCreateParams();
-
-            contextData->changeBackendCounter = 0;
-
-            return false;
-        }
-
-        return true;
-    }
-
-    if (phase == FeatureTransition::Phase::Construct)
-    {
-        LOG_INFO("Creating new {} upscaler", UpscalerDisplayName(target));
-
-        contextData->feature.reset();
-
-        if (!GetFeature(target, handleId, contextData->createParams, &contextData->feature,
-                        preserveDx12Fallback))
-        {
-            LOG_ERROR("Upscaler can't created");
-            contextData->feature.reset();
-            contextData->ClearCreateParams();
-            contextData->changeBackendCounter = 0;
-            contextData->rebuildBackend.reset();
-            state.changeBackend[handleId] = false;
-            return false;
-        }
+        ForgetFeature(retired->feature.get()); // CPU selection ends here; GPU owners still retire normally.
+        // The feature destructor still owns its existing GPU drain contract.
+        // Its exact initialization table survives alongside it.
+        Util::DelayedDestroy(std::move(retired));
 
         return true;
     }

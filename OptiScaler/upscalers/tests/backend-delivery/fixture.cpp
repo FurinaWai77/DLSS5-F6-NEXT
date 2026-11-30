@@ -88,7 +88,18 @@ void* GetProcessWindow() { return nullptr; }
 template<class T> void DelayedDestroy(std::unique_ptr<T> owner) { owner.reset(); }
 }
 struct RestoreGuard { void Restore() {} };
-struct Timing { template<class T> void End(T*) {} template<class... T> void Start(T...) {} };
+struct Timing
+{
+    template<class Command> void End(Command*) {}
+    template<class... Args> void Start(Args...) {}
+    bool StartRecordingSlot(ID3D12GraphicsCommandList*, unsigned) { return false; }
+    void EndRecordingSlot(ID3D12GraphicsCommandList*, unsigned) {}
+};
+namespace DlssNr
+{
+uint64_t BeginExternalSrTiming(ID3D11Device*, ID3D12GraphicsCommandList*) { return 0; }
+void EndExternalSrTiming(ID3D12GraphicsCommandList*, uint64_t) {}
+}
 struct Pass
 {
     void* inputBuffer = reinterpret_cast<void*>(1);
@@ -99,6 +110,7 @@ struct Delivery
 {
     FeatureEvaluation nextEvaluation = FeatureEvaluation::OutputRecorded;
     bool failPass = false, outputChainComplete = true, outputGridPasses = true;
+    bool externalSrTiming = false;
     unsigned dispatches = 0, evaluations = 0, _frameCount = 0;
     std::unique_ptr<Menu> Imgui;
     std::recursive_mutex ImguiMutex;
@@ -131,7 +143,19 @@ struct Delivery
 #include "Dx11DeliveryProduction.inl"
     }
     enum class OutputPolicy { Observe, RequireCompleteChain };
-    struct Context { ID3D12Resource** recordedOutput; OutputPolicy outputPolicy; bool isolatePassResources = false; std::optional<unsigned> recordingSlot; };
+    struct BridgeSr
+    {
+        std::optional<unsigned> slot;
+        bool resolved = false;
+    };
+    struct Context
+    {
+        ID3D12Resource** recordedOutput;
+        OutputPolicy outputPolicy;
+        bool isolatePassResources = false;
+        std::optional<unsigned> recordingSlot;
+        BridgeSr* bridgeSr = nullptr;
+    };
     bool Dx12(ID3D12GraphicsCommandList* InCommandList, Parameters* InParameters,
               ID3D12Resource* paramOutput, ID3D12Resource** recordedOutput,
               OutputPolicy policy = OutputPolicy::Observe)
@@ -166,6 +190,8 @@ struct IFeature_Dx11
     Upscaler backend;
     bool initialized = false, initializeSucceeds = true;
     explicit IFeature_Dx11(Upscaler target) : backend(target) {}
+    virtual ~IFeature_Dx11() = default;
+    bool IsInited() const { return initialized; }
     bool ModuleLoaded() const { return true; }
     Upscaler GetUpscalerType() const { return backend; }
     unsigned GetFeatureFlags() const { return 0; }
@@ -175,6 +201,14 @@ struct IFeature_Dx11
     unsigned DisplayHeight() const { return 720; }
     int PerfQualityValue() const { return 2; }
 };
+struct DLSSFeatureDx11on12 : IFeature_Dx11
+{
+    bool requestedExposureRebuild = false;
+};
+namespace FGHooks
+{
+bool HoldStarRailExposureRebuild(ID3D11Device*, std::shared_ptr<const uint64_t>) { return false; }
+}
 struct State
 {
     API api = API::DX11;
@@ -342,6 +376,8 @@ NVSDK_NGX_Parameter* GetNGXParameters(API, bool) { return new Parameters; }
 struct FeatureProvider_Dx11
 {
     static inline bool nextInitSucceeds = true;
+    static inline bool nextConstructionSucceeds = true;
+    static inline unsigned constructionAttempts = 0;
     static Upscaler ResolveBackend(std::optional<Upscaler> requested, bool taaInput,
         std::optional<Upscaler> dx12, bool capable, bool ready)
     { return BackendSelection::ResolveDx11(requested, taaInput, dx12, capable, ready); }
@@ -349,14 +385,16 @@ struct FeatureProvider_Dx11
     static bool GetFeature(Upscaler target, unsigned, NVSDK_NGX_Parameter*,
         std::unique_ptr<IFeature_Dx11>* feature, bool)
     {
+        ++constructionAttempts;
         *feature = std::make_unique<IFeature_Dx11>(target);
         (*feature)->initializeSucceeds = nextInitSucceeds;
         nextInitSucceeds = true;
-        return true;
+        return std::exchange(nextConstructionSucceeds, true);
     }
     static bool InitializeFeature(IFeature_Dx11* feature, ID3D11Device*, ID3D11DeviceContext*, NVSDK_NGX_Parameter*)
     { return feature->initialized = feature->initializeSucceeds; }
     static void ForgetFeature(IFeature_Dx11*) {}
+    static std::optional<Upscaler> ActiveBackend(ID3D11Device*) { return {}; }
     static bool ChangeFeature(ID3D11Device*, ID3D11DeviceContext*, unsigned,
         NVSDK_NGX_Parameter*, ContextData<IFeature_Dx11>*, bool);
 };
@@ -545,6 +583,50 @@ int main()
     Check(step(queued,4) && step(queued,4) && step(queued,4) && queued.feature->GetUpscalerType()==U::XeSS_on12, "same-choice Apply retries requested provider");
     state.newBackend = U::DLSS; // uncommitted combo selection
     Check(step(queued,4) && step(queued,4) && queued.feature->GetUpscalerType()==U::XeSS_on12 && step(queued,4), "unapplied menu draft cannot redirect an internal rebuild");
+
+    ContextData<IFeature_Dx11> active, unrelated, uninitialized;
+    active.feature = std::make_unique<IFeature_Dx11>(U::DLSS);
+    active.feature->initialized = true;
+    active.OwnCreateParams({new Parameters, [](NVSDK_NGX_Parameter* table) { delete static_cast<Parameters*>(table); }});
+    auto* const activeFeature = active.feature.get();
+    auto* const activeParameters = active.createParams;
+    state.currentFeature = activeFeature;
+    state.currentFG = &state;
+    state.activeFgInput = FGInput::Upscaler;
+    state.changeBackend[5] = true;
+    FeatureProvider_Dx11::nextConstructionSucceeds = false;
+    Check(step(active,5) && !step(active,5), "module lookup failure cancels a replacement of a live provider");
+    Check(active.feature.get() == activeFeature && state.currentFeature == activeFeature && activeFeature->IsInited(),
+          "failed construction retains the exact initialized provider and publication");
+    Check(active.createParams == activeParameters && active.createParamsOwner.get() == activeParameters,
+          "failed construction restores the provider's owned creation table");
+    Check(!state.changeBackend[5] && active.changeBackendCounter == 0 && !state.fgChanged && !state.clearCapturedHudlesses,
+          "the live provider resumes evaluation without a pending retry or FG disruption");
+
+    unrelated.feature = std::make_unique<IFeature_Dx11>(U::DLSS);
+    Check(step(unrelated,6) && step(unrelated,6), "unrelated provider reaches retirement");
+    Check(state.currentFeature == activeFeature && !state.fgChanged && !state.clearCapturedHudlesses,
+          "retiring an unrelated provider preserves current publication and FG");
+    ApplyMenu(U::XeSS_on12,U::DLSS);
+    Check(step(active,5) && step(active,5), "the retained provider accepts a subsequent rebuild");
+    Check(!state.currentFeature && state.fgChanged && state.clearCapturedHudlesses,
+          "retiring the selected provider still invalidates its publication and FG");
+    Check(step(active,5) && active.feature->GetUpscalerType() == U::XeSS_on12,
+          "replacement initializes the requested provider after recovery");
+    state.currentFG = nullptr;
+    state.activeFgInput = FGInput::None;
+
+    uninitialized.feature = std::make_unique<IFeature_Dx11>(U::DLSS);
+    state.changeBackend[7] = true;
+    FeatureProvider_Dx11::nextConstructionSucceeds = false;
+    Check(step(uninitialized,7) && !step(uninitialized,7), "construction can fail when no initialized provider exists");
+    const auto attempts = FeatureProvider_Dx11::constructionAttempts;
+    Check(state.changeBackend[7] && !step(uninitialized,7) && FeatureProvider_Dx11::constructionAttempts == attempts,
+          "an uninitialized provider stays out of evaluation without repeating the unavailable constructor");
+    ApplyMenu(U::XeSS_on12,U::DLSS);
+    Check(step(uninitialized,7) && step(uninitialized,7) && uninitialized.feature->IsInited(),
+          "a new Apply can recover the existing handle when module construction becomes available");
+
     state.changeBackend.clear();
     ContextData<IFeature_Dx11> early, idle;
     early.feature = std::make_unique<IFeature_Dx11>(U::DLSS);
