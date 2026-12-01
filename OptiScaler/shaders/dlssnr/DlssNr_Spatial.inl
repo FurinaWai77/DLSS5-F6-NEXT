@@ -297,11 +297,9 @@ uint64_t SignatureOf(DXGI_FORMAT colour, DXGI_FORMAT depthFormat, unsigned int d
 // Decides this frame. Returns whether the picture is packed. resetHistory is set when the packed picture is a different
 // one from last frame's.
 bool Begin(const Config& cfg, unsigned int width, unsigned int height, float scale, bool proxyBackend,
-           uint64_t signature, bool& resetHistory, bool gameFgInput, bool suppressedByMultiFrame = false)
+           uint64_t signature, bool& resetHistory, bool gameFgInput)
 {
-    Sp::Settings settings = Sp::ReadSettings(cfg);
-    if (suppressedByMultiFrame)
-        settings.enabled = false;
+    const Sp::Settings settings = Sp::ReadSettings(cfg);
     const Sp::Tracker::Frame frame = tracker.Begin(settings, width, height, scale, true, proxyBackend, signature, gameFgInput);
     const Sp::Layout& next = tracker.layout();
 

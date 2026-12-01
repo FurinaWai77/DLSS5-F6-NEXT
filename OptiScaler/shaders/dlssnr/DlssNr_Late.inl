@@ -1333,7 +1333,6 @@ void FinishedPictureResetCommandList(ID3D12CommandList* cmd)
     DetailReuse::ResetRecording(cmd);
     DetailHistory::ResetRecording(cmd);
     g_reconstructV2.OnReset(DetailReuse::RealSubmittedCommands(cmd));
-    g_asyncNr.OnMainReset(DetailReuse::RealSubmittedCommands(cmd));
     SceneCut::ResetRecording(cmd); // the scene-cut flag's readbacks, the same way
     if (!Late::tracking.load()) return;
     for (auto& slot : Late::slots)
@@ -1623,7 +1622,6 @@ static void FinishedPictureSubmittedReal(ID3D12CommandQueue* queue, UINT count, 
     DetailHistory::Submitted(queue, count, lists);
     g_reconstructV2.OnSubmitted(Late::RealQueue(queue), count, lists,
         [](ID3D12CommandList* l) { return DetailReuse::RealSubmittedCommands(l); });
-    g_asyncNr.OnMainSubmitted(Late::RealQueue(queue), count, lists);
     SceneCut::Submitted(queue, count, lists); // the scene-cut flag's readbacks, the same way
     if (!Late::tracking.load()) return;
     for (auto& slot : Late::slots)

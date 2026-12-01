@@ -321,11 +321,6 @@ class Config
     CustomOptional<float, NoDefault> DlssNrReconstructionMotionTolerance;
     CustomOptional<float, NoDefault> DlssNrReconstructionColourTolerance;
     CustomOptional<uint32_t> DlssNrReconstructionHistoryMs { 100 };
-    // Multi-frame sub-resolution jittered amortization under NR Reconstruction:
-    // 0 = Off (1:1 model == recon), 1 = Balanced 2x (0.71x, ~50% px),
-    // 2 = Performance 3x (0.58x, ~33% px), 3 = Ultra 4x (0.50x, 25% px).
-    CustomOptional<uint32_t> DlssNrReconstructionMultiFrame { 1 };
-    CustomOptional<bool> DlssNrReconstructionAsync { true };
     CustomOptional<bool> DlssNrPresentedTemporalDetail { false }; // opt-in, current-picture D3D12 history only
     // Zero disables long-detail carry. Positive milliseconds control its decay;
     // the separate final stabilizer may run with long-detail duration set to zero.
@@ -344,6 +339,10 @@ class Config
     CustomOptional<bool> DlssNrMotionYInverted { false };
     CustomOptional<bool> DlssNrDepthTextureFlipY { false };
     CustomOptional<bool> DlssNrMotionTextureFlipY { false };
+    // 0 = Auto (apply NGX MVJittered cancellation), 1 = Off, 2 = Inverted sign
+    CustomOptional<uint32_t> DlssNrMotionJitterCancelMode { 0 };
+    // Non-spatial nvngx_dlssnr MVecScale units: 0 = MVecSubrect (default), 1 = ModelSize (workWidth x workHeight)
+    CustomOptional<uint32_t> DlssNrModelMvScaleMode { 0 };
     // Number of rendered frames between full NR model evaluations. 1 means every frame
     // (detail reuse is effectively disabled); 2..8 reuse the saved detail in between.
     CustomOptional<uint32_t> DlssNrDetailReuseInterval { 3 };

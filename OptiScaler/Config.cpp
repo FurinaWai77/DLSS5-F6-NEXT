@@ -462,10 +462,6 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrReconstructionHistoryMs.set_from_config(readUInt("DlssNr", "ReconstructionHistoryMs"));
             if (DlssNrReconstructionHistoryMs.has_value())
                 DlssNrReconstructionHistoryMs = std::clamp(DlssNrReconstructionHistoryMs.value(), 16u, 250u);
-            DlssNrReconstructionMultiFrame.set_from_config(readUInt("DlssNr", "ReconstructionMultiFrame"));
-            if (DlssNrReconstructionMultiFrame.has_value())
-                DlssNrReconstructionMultiFrame = std::clamp(DlssNrReconstructionMultiFrame.value(), 0u, 3u);
-            DlssNrReconstructionAsync.set_from_config(readBool("DlssNr", "ReconstructionAsync"));
             DlssNrReconstructionStrength.set_from_config(readFloat("DlssNr", "ReconstructionStrength"));
             const auto rejectionGame = GameRouting::IdentifyExecutable(Util::ExePath().native());
             if (const auto section = NrRejection::Section(rejectionGame))
@@ -521,6 +517,12 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrMotionYInverted.set_from_config(readBool("DlssNr", "MotionYInverted"));
             DlssNrDepthTextureFlipY.set_from_config(readBool("DlssNr", "DepthTextureFlipY"));
             DlssNrMotionTextureFlipY.set_from_config(readBool("DlssNr", "MotionTextureFlipY"));
+            DlssNrMotionJitterCancelMode.set_from_config(readUInt("DlssNr", "MotionJitterCancelMode"));
+            if (DlssNrMotionJitterCancelMode.has_value())
+                DlssNrMotionJitterCancelMode = std::min(DlssNrMotionJitterCancelMode.value(), 2u);
+            DlssNrModelMvScaleMode.set_from_config(readUInt("DlssNr", "ModelMvScaleMode"));
+            if (DlssNrModelMvScaleMode.has_value())
+                DlssNrModelMvScaleMode = std::min(DlssNrModelMvScaleMode.value(), 1u);
             DlssNrGameMotionReuse.set_from_config(readBool("DlssNr", "GameMotionReuse"));
             DlssNrDetailReuseInterval.set_from_config(readUInt("DlssNr", "DetailReuseInterval"));
             if (DlssNrDetailReuseInterval.has_value())
@@ -1833,8 +1835,6 @@ void Config::WriteSettings(Sink& target)
     target.SetValue("DlssNr", "ReconstructionMotionTolerance", GetFloatValue(this->DlssNrReconstructionMotionTolerance.value_for_config()).c_str());
     target.SetValue("DlssNr", "ReconstructionColourTolerance", GetFloatValue(this->DlssNrReconstructionColourTolerance.value_for_config()).c_str());
     target.SetValue("DlssNr", "ReconstructionHistoryMs", GetIntValue(this->DlssNrReconstructionHistoryMs.value_for_config()).c_str());
-    target.SetValue("DlssNr", "ReconstructionMultiFrame", GetIntValue(this->DlssNrReconstructionMultiFrame.value_for_config()).c_str());
-    target.SetValue("DlssNr", "ReconstructionAsync", GetBoolValue(this->DlssNrReconstructionAsync.value_for_config()).c_str());
     target.SetValue("DlssNr", "PresentedTemporalDetail", GetBoolValue(this->DlssNrPresentedTemporalDetail.value_for_config()).c_str());
     target.SetValue("DlssNr", "PresentedTemporalDurationMs", GetIntValue(this->DlssNrPresentedTemporalDurationMs.value_for_config()).c_str());
     target.SetValue("DlssNr", "PresentedTemporalMaxAgeMs", GetIntValue(this->DlssNrPresentedTemporalMaxAgeMs.value_for_config()).c_str());
@@ -1846,6 +1846,8 @@ void Config::WriteSettings(Sink& target)
     target.SetValue("DlssNr", "MotionYInverted", GetBoolValue(this->DlssNrMotionYInverted.value_for_config()).c_str());
     target.SetValue("DlssNr", "DepthTextureFlipY", GetBoolValue(this->DlssNrDepthTextureFlipY.value_for_config()).c_str());
     target.SetValue("DlssNr", "MotionTextureFlipY", GetBoolValue(this->DlssNrMotionTextureFlipY.value_for_config()).c_str());
+    target.SetValue("DlssNr", "MotionJitterCancelMode", GetIntValue(this->DlssNrMotionJitterCancelMode.value_for_config()).c_str());
+    target.SetValue("DlssNr", "ModelMvScaleMode", GetIntValue(this->DlssNrModelMvScaleMode.value_for_config()).c_str());
     target.SetValue("DlssNr", "GameMotionReuse", GetBoolValue(this->DlssNrGameMotionReuse.value_for_config()).c_str());
     target.SetValue("DlssNr", "DetailReuseInterval", GetIntValue(this->DlssNrDetailReuseInterval.value_for_config()).c_str());
 

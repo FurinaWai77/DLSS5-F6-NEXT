@@ -2674,6 +2674,31 @@ static void RenderOptionsPage(Config* config, float menuResScale, const NrCommon
                 config->DlssNrMotionTextureFlipY = motionFlip;
         }
         HelpMarker("在有效区域内翻转实际 NR 输入的纹理行，供深度或运动图与当前画面上下相反时使用。独立于向量 Y 分量反号、倒置 Z、仅预览翻转；不改变颜色或历史画面的方向。切换实际映射仅清空一次 NR 历史。当前原生呈现路径会暂停未验证运动翻转采样相位的跨帧复用；深度翻转是独立选项。默认关闭。D3D12 路径专用。");
+
+        int jitterCancelMode = static_cast<int>(std::min(config->DlssNrMotionJitterCancelMode.value_or_default(), 2u));
+        const char* jitterCancelLabels[] = {
+            NextgenUi::English() ? "Auto" : "自动",
+            NextgenUi::English() ? "Off" : "关闭",
+            NextgenUi::English() ? "Inverted" : "反号"
+        };
+        if (MenuText::Segmented(NextgenUi::English() ? "Jitter MV cancellation" : "Jitter MV 抵消",
+                                &jitterCancelMode, jitterCancelLabels, IM_ARRAYSIZE(jitterCancelLabels)))
+            config->DlssNrMotionJitterCancelMode = static_cast<uint32_t>(std::clamp(jitterCancelMode, 0, 2));
+        HelpMarker(NextgenUi::English()
+            ? "Controls frame-to-frame jitter delta cancellation when MVJittered is declared. Try Off or Inverted if static surfaces show micro-jitter or sharp reprojection shimmer."
+            : "仅对声明了 MVJittered 的游戏生效。若静止画面出现微抖动或「锐利重投影」全屏闪烁，可切换为关闭或反号以排查。");
+
+        int modelMvScaleMode = static_cast<int>(std::min(config->DlssNrModelMvScaleMode.value_or_default(), 1u));
+        const char* mvScaleLabels[] = {
+            "MVecSubrect (默认)",
+            "ModelSize (工作分辨率)"
+        };
+        if (MenuText::Segmented(NextgenUi::English() ? "Non-spatial MVecScale units" : "非压缩 MVecScale 单位",
+                                &modelMvScaleMode, mvScaleLabels, IM_ARRAYSIZE(mvScaleLabels)))
+            config->DlssNrModelMvScaleMode = static_cast<uint32_t>(std::clamp(modelMvScaleMode, 0, 1));
+        HelpMarker(NextgenUi::English()
+            ? "Used only when Edge Compression is off: compare whether nvngx_dlssnr interprets MVecScale in MVecSubrect or Model working resolution pixels."
+            : "仅在关闭边缘压缩时生效：切换 nvngx_dlssnr 接收的 MVecScale 是按运动子矩形还是模型工作尺寸解释，用于排查移动过程整屏发白。");
     }
     RenderSceneCutToggle(config);
     // Keep failure details in the log without displaying changing kernel counters in the menu.
@@ -2728,28 +2753,6 @@ static void RenderReusePage(Config* config, float menuResScale)
         : "在 NR 模型工作分辨率下直接复用 NR 自身的深度和运动矢量进行时空残差重构（不运行光流），抑制 NR 噪点式生成、细节跳变和大尺度光照闪烁，同时保持游戏原画锐度与界面清晰。");
     if (reconstruction)
     {
-        int mfMode = static_cast<int>(std::min(config->DlssNrReconstructionMultiFrame.value_or_default(), 3u));
-        const char* mfLabels[] = {
-            NextgenUi::English() ? "Off (1:1)" : "关闭 (1:1)",
-            NextgenUi::English() ? "2x Balanced (0.71x)" : "2x 均衡 (0.71x)",
-            NextgenUi::English() ? "3x Perf (0.58x)" : "3x 性能 (0.58x)",
-            NextgenUi::English() ? "4x Ultra (0.50x)" : "4x 极限 (0.50x)"
-        };
-        if (MenuText::Segmented(NextgenUi::English() ? "Multi-frame amortization (P95)" : "多帧摊销（降 P95）",
-                                &mfMode, mfLabels, IM_ARRAYSIZE(mfLabels)))
-            config->DlssNrReconstructionMultiFrame = static_cast<uint32_t>(std::clamp(mfMode, 0, 3));
-        HelpMarker(NextgenUi::English()
-            ? "Runs the NR model uniformly every frame at a jittered sub-resolution (50%/33%/25% pixels) and accumulates full-resolution NR detail over 4 balanced sub-pixel phases via Joint-Bilateral Reconstruction. Overrides Edge Compression when enabled."
-            : "每帧均匀以亚像素抖动低分网格运行模型（50%/33%/25% 像素），由全分辨率联合双边时空重构在 4 个零质心相位内累积恢复完整锐度。开启时会自动接管边缘压缩。");
-
-        bool asyncQueue = config->DlssNrReconstructionAsync.value_or_default();
-        if (MenuText::Checkbox(NextgenUi::English() ? "Decoupled async NR queue (zero Present stall)"
-                                                    : "异步解耦队列（后台多帧 NR，零阻塞呈现）",
-                               &asyncQueue))
-            config->DlssNrReconstructionAsync = asyncQueue;
-        HelpMarker(NextgenUi::English()
-            ? "Runs nvngx_dlssnr on a dedicated background D3D12 queue so the main Present queue never waits for neural inference. Intervening frames warp history cleanly via multi-step motion chaining and absorb completed residuals smoothly."
-            : "将 nvngx_dlssnr 放入独立后台 D3D12 队列异步执行，呈现主队列零同步等待；过渡帧通过多步运动链重投影历史并平滑吸收完成残差，可与 2x/3x/4x 叠加大幅降低 P95 帧延迟。");
         float amount = config->DlssNrReconstructionStrength.value_or_default();
         if (MenuText::SliderFloat("重构强度", &amount, 0.0f, 1.0f, "%.2f"))
             config->DlssNrReconstructionStrength = amount;
@@ -2781,17 +2784,7 @@ static void RenderReusePage(Config* config, float menuResScale)
         const auto gpu = DlssNr::ReadReconstructionGpuTiming();
         if (v2.active)
         {
-            if (v2.subResActive)
-            {
-                const unsigned pct = (v2.workWidth && v2.workHeight)
-                    ? static_cast<unsigned>(std::lround(100.0 * (double(v2.modelWidth) * double(v2.modelHeight)) /
-                                                        (double(v2.workWidth) * double(v2.workHeight))))
-                    : 100u;
-                MenuText::Text("NR多帧重构：重构 %ux%u <- 模型 %ux%u (%u%% 像素) | %s | %u 步空间",
-                    v2.workWidth, v2.workHeight, v2.modelWidth, v2.modelHeight, pct,
-                    v2.hasDepth ? "NR 深度+运动" : "NR 运动", v2.spatialPasses);
-            }
-            else if (gpu.publishedMs)
+            if (gpu.publishedMs)
                 MenuText::Text("NR重构：%ux%u | %s | %u 步空间 | GPU %.2f ms",
                     v2.workWidth, v2.workHeight,
                     v2.hasDepth ? "NR 深度+运动" : "NR 运动",
@@ -2801,27 +2794,6 @@ static void RenderReusePage(Config* config, float menuResScale)
                     v2.workWidth, v2.workHeight,
                     v2.hasDepth ? "NR 深度+运动" : "NR 运动",
                     v2.spatialPasses, v2.historyValid ? "时域已锁稳" : "首帧种子");
-
-            if (v2.spatialSuperseded)
-                MenuText::TextDisabled("  边缘压缩：已由多帧摊销接管");
-            else if (mfMode > 0 && !v2.subResActive)
-                MenuText::TextDisabled("  多帧档位未激活（%s）", v2.mfReason ? v2.mfReason : "unknown");
-
-            if (v2.asyncRequested)
-            {
-                if (v2.asyncActive)
-                    MenuText::Text("  异步队列：运行中 | 平均跨 %.1f 帧 | 注入 %llu / 重投影 %llu",
-                        v2.asyncAvgStride > 0.0 ? v2.asyncAvgStride : 1.0,
-                        v2.asyncInjected, v2.asyncReprojected);
-                else
-                    MenuText::TextDisabled("  异步队列：%s", v2.asyncReason ? v2.asyncReason : "off");
-            }
-
-            if (v2.latencySamples > 0)
-            {
-                MenuText::TextDisabled("实测 GPU（近 %u 帧）：模型 P50 %.2f / P95 %.2f ms | 重构 P50 %.2f / P95 %.2f ms",
-                    v2.latencySamples, v2.modelP50Ms, v2.modelP95Ms, v2.reconP50Ms, v2.reconP95Ms);
-            }
         }
         else
             MenuText::TextWrapped("NR重构：等待当前 NR 输入（%s）", v2.reason ? v2.reason : "inactive");
