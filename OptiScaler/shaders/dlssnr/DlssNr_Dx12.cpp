@@ -6944,7 +6944,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                     if (reconstructed != nullptr)
                         g_asyncNr.MarkConsumed(completedAsync, recording);
                     else
-                        g_asyncNr.DiscardCompleted();
+                        g_asyncNr.DiscardAfterMainRead(completedAsync, recording);
                 }
                 else
                 {
@@ -9079,7 +9079,11 @@ void Shutdown()
         LOG_WARN("DLSS-NR shutdown deferred: model/Look submission is in flight or completion is unknown");
         return;
     }
-    g_asyncNr.Shutdown();
+    if (!g_asyncNr.Shutdown())
+    {
+        LOG_WARN("DLSS-NR shutdown deferred: async NR queue work is still in flight or quarantined");
+        return;
+    }
     DeferredSr::Shutdown();
     CalibrationShutdown();
     EdgeCompression::Shutdown();

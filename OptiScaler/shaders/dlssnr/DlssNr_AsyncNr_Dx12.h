@@ -14,7 +14,17 @@
 
 #include "NrGpuExecutionLifetime.h"
 #include <runtime/PrivateGraphicsScope.h>
+
+#ifndef DLSSNR_ASYNC_NO_LOGGER
 #include <logger.h>
+#else
+#ifndef LOG_INFO
+#define LOG_INFO(...) ((void)0)
+#endif
+#ifndef LOG_WARN
+#define LOG_WARN(...) ((void)0)
+#endif
+#endif
 
 namespace DlssNr::AsyncNr
 {
@@ -24,11 +34,22 @@ struct StatsSnapshot
     bool available = false;
     bool inFlight = false;
     bool hasCompleted = false;
+    bool quarantined = false;
     uint64_t launched = 0;
     uint64_t injected = 0;
     uint64_t reprojected = 0;
     uint64_t discarded = 0;
     double avgStride = 0.0;
+};
+
+struct TestHooks
+{
+    void (*onAllocatorReset)(ID3D12CommandAllocator* allocator, void* ctx) noexcept = nullptr;
+    void (*onResourceRelease)(ID3D12Resource* resource, void* ctx) noexcept = nullptr;
+    HRESULT (*overrideAsyncSignal)(ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t val, void* ctx) noexcept = nullptr;
+    HRESULT (*overrideMainSignal)(ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t val, void* ctx) noexcept = nullptr;
+    bool (*overrideFenceValue)(ID3D12Fence* fence, uint64_t& outValue, void* ctx) noexcept = nullptr;
+    void* ctx = nullptr;
 };
 
 struct Slot
@@ -38,7 +59,8 @@ struct Slot
         Idle = 0,
         PendingMainSubmit,
         InFlight,
-        Completed
+        Completed,
+        Quarantined
     };
 
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
@@ -111,7 +133,13 @@ class Executor
   public:
     static constexpr uint32_t kSlotCount = 2;
 
-    ~Executor() { Shutdown(); }
+    ~Executor()
+    {
+        if (!Shutdown(2000))
+            DetachUnprovenObjects();
+    }
+
+    void SetTestHooks(const TestHooks& hooks) noexcept { hooks_ = hooks; }
 
     template <class ParkFn>
     bool EnsureDevice(ID3D12Device* device, const ParkFn& park)
@@ -119,10 +147,16 @@ class Executor
         if (!device)
             return false;
         if (device_ == device && asyncQueue_ && inputReadyFence_ && asyncDoneFence_)
-            return true;
+            return !failed_ && !quarantined_;
         if (device_ != nullptr && device_ != device)
-            Shutdown();
-        if (failed_)
+        {
+            if (!Shutdown(2000))
+            {
+                failed_ = true;
+                return false;
+            }
+        }
+        if (failed_ || quarantined_)
             return false;
 
         D3D12_COMMAND_QUEUE_DESC qDesc {};
@@ -150,29 +184,14 @@ class Executor
     }
 
     // Must be called every frame from the NR render path (under g_nrMutex).
-    // Performs ONLY non-blocking GetCompletedValue() checks; zero CPU waits.
+    // Performs ONLY non-blocking fence checks; zero CPU waits.
     void PollAndAdvanceStep() noexcept
     {
-        if (asyncDoneFence_)
+        PollFenceOnly();
+        for (auto& s : slots_)
         {
-            const uint64_t completed = asyncDoneFence_->GetCompletedValue();
-            for (auto& s : slots_)
-            {
-                if (s.state == Slot::State::InFlight && completed >= s.doneFenceValue)
-                {
-                    if (s.generation < minValidGeneration_)
-                    {
-                        s.state = Slot::State::Idle;
-                        ++stats_.discarded;
-                    }
-                    else
-                    {
-                        s.state = Slot::State::Completed;
-                    }
-                }
-                if (s.state == Slot::State::InFlight || s.state == Slot::State::Completed)
-                    ++s.stepsElapsed;
-            }
+            if (s.state == Slot::State::InFlight || s.state == Slot::State::Completed)
+                ++s.stepsElapsed;
         }
         if (hasLaunchedOnce_)
             ++stepsSinceLastLaunch_;
@@ -185,9 +204,13 @@ class Executor
 
     bool HasInFlight() const noexcept
     {
+        if (quarantined_)
+            return true;
         for (const auto& s : slots_)
         {
-            if (s.state == Slot::State::PendingMainSubmit || s.state == Slot::State::InFlight)
+            if (s.state == Slot::State::PendingMainSubmit ||
+                s.state == Slot::State::InFlight ||
+                s.state == Slot::State::Quarantined)
                 return true;
         }
         return false;
@@ -203,6 +226,7 @@ class Executor
         return nullptr;
     }
 
+    // Discards a Completed slot BEFORE PrepareSlotForMainRead touches it on any command list.
     void DiscardCompleted() noexcept
     {
         for (auto& s : slots_)
@@ -215,37 +239,73 @@ class Executor
         }
     }
 
+    // Discards a Completed slot AFTER PrepareSlotForMainRead/FinishSlotMainRead recorded main-list barriers.
+    // Always retains slot resources on consumeUse so reuse waits for real GPU retirement.
+    void DiscardAfterMainRead(Slot* slot, const DlssNrGpuLifetime::Use& consumeUse) noexcept
+    {
+        if (!slot)
+            return;
+        if (!consumeUse)
+        {
+            QuarantineSlot(*slot, "async discard-after-read missing main recording token");
+            return;
+        }
+        if (!consumeUse->Retain(slot->asyncOutput) || !consumeUse->Retain(slot->snapProxy))
+        {
+            QuarantineSlot(*slot, "async discard-after-read failed to retain main recording");
+            return;
+        }
+        slot->mainConsumeUse = consumeUse;
+        slot->state = Slot::State::Idle;
+        ++stats_.discarded;
+    }
+
     bool CanLaunch() const noexcept
     {
-        if (!asyncQueue_ || !inputReadyFence_ || !asyncDoneFence_ || failed_)
+        if (!asyncQueue_ || !inputReadyFence_ || !asyncDoneFence_ || failed_ || quarantined_ || IsAsyncFenceDeviceLost())
             return false;
         if (HasInFlight())
             return false;
-        const uint64_t doneVal = asyncDoneFence_->GetCompletedValue();
+        const uint64_t doneVal = EffectiveCompletedFence();
         for (const auto& s : slots_)
         {
-            if (s.state != Slot::State::Idle)
-                continue;
-            if (s.doneFenceValue > doneVal)
-                continue;
-            if (s.mainCopyUse && !s.mainCopyUse->Complete())
-                continue;
-            if (s.mainConsumeUse && !s.mainConsumeUse->Complete())
-                continue;
-            return true;
+            if (SlotReadyForReuse(s, doneVal))
+                return true;
         }
         return false;
     }
 
+    bool SafeToRelease() const noexcept
+    {
+        if (quarantined_ || IsAsyncFenceDeviceLost())
+            return false;
+        const uint64_t doneVal = EffectiveCompletedFence();
+        if (asyncDoneFence_ && nextDoneFenceValue_ > 0 && doneVal < nextDoneFenceValue_)
+            return false;
+        for (const auto& s : slots_)
+        {
+            if (s.state == Slot::State::PendingMainSubmit ||
+                s.state == Slot::State::InFlight ||
+                s.state == Slot::State::Quarantined)
+                return false;
+            if (s.doneFenceValue > doneVal)
+                return false;
+            if (s.mainCopyUse && !s.mainCopyUse->Complete())
+                return false;
+            if (s.mainConsumeUse && !s.mainConsumeUse->Complete())
+                return false;
+        }
+        return true;
+    }
+
     // Records:
-    //  1) Snapshot copy on mainCmdList into an idle slot (resting COMMON <-> COPY_DEST)
-    //  2) Model evaluation on slot.cmdList (resting COMMON -> NPSR/UAV -> eval -> COMMON), then Close()
-    // Does NOT call asyncQueue_->ExecuteCommandLists yet; OnMainSubmitted triggers that right after
-    // realQueue->ExecuteCommandLists(main) + realQueue->Signal(inputReadyFence_) to guarantee zero deadlock.
+    //  1) Async command list evaluation FIRST into slot.cmdList (leaving mainCmdList untouched if this fails)
+    //  2) Retains slot snapshot resources on p.mainRecording BEFORE touching p.mainCmdList
+    //  3) Records snapshot copy barriers/regions onto mainCmdList
     template <class ParkFn, class EvalFn>
     bool RecordLaunch(const LaunchParams& p, const ParkFn& park, EvalFn&& evalFn)
     {
-        if (!p.device || !p.mainCmdList || !p.srcProxy || !p.srcMotion ||
+        if (!p.device || !p.mainCmdList || !p.srcProxy || !p.srcMotion || !p.mainRecording ||
             p.modelWidth == 0 || p.modelHeight == 0)
             return false;
         if (!EnsureDevice(p.device, park) || HasInFlight())
@@ -258,18 +318,42 @@ class Executor
         if (!EnsureSlotResources(*chosen, p, park))
             return false;
 
+        // Record & validate async list BEFORE mutating mainCmdList.
+        if (hooks_.onAllocatorReset)
+            hooks_.onAllocatorReset(chosen->allocator.Get(), hooks_.ctx);
         if (FAILED(chosen->allocator->Reset()) ||
             FAILED(chosen->cmdList->Reset(chosen->allocator.Get(), nullptr)))
             return false;
 
-        // 1. Main list: copy current model inputs into dedicated slot snapshots.
-        if (p.mainRecording)
+        ID3D12GraphicsCommandList* const aCmd = chosen->cmdList.Get();
+        TransitionBatch(aCmd, { chosen->snapProxy, chosen->snapMotion, chosen->snapDepth },
+                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        TransitionOne(aCmd, chosen->asyncOutput,
+                      D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        const bool evalOk = evalFn(aCmd, chosen->snapProxy, chosen->snapDepth, chosen->snapMotion, chosen->asyncOutput);
+
+        TransitionBatch(aCmd, { chosen->snapProxy, chosen->snapMotion, chosen->snapDepth },
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        TransitionOne(aCmd, chosen->asyncOutput,
+                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+        const HRESULT closeHr = aCmd->Close();
+        if (!evalOk || FAILED(closeHr))
         {
-            p.mainRecording->Retain(chosen->snapProxy);
-            p.mainRecording->Retain(chosen->snapMotion);
-            if (chosen->snapDepth)
-                p.mainRecording->Retain(chosen->snapDepth);
+            chosen->state = Slot::State::Idle;
+            return false;
         }
+
+        // Bind real main-list ownership BEFORE writing any copy commands onto mainCmdList.
+        if (!p.mainRecording->Retain(chosen->snapProxy) ||
+            !p.mainRecording->Retain(chosen->snapMotion) ||
+            (chosen->snapDepth && !p.mainRecording->Retain(chosen->snapDepth)))
+        {
+            chosen->state = Slot::State::Idle;
+            return false;
+        }
+        chosen->mainCopyUse = p.mainRecording;
 
         const auto srcProxyDesc = p.srcProxy->GetDesc();
         const auto srcMotionDesc = p.srcMotion->GetDesc();
@@ -308,29 +392,8 @@ class Executor
                         { chosen->snapProxy, chosen->snapMotion, chosen->snapDepth },
                         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
 
-        // 2. Async command list: evaluate nvngx_dlssnr against snapshot inputs into asyncOutput.
-        ID3D12GraphicsCommandList* const aCmd = chosen->cmdList.Get();
-        TransitionBatch(aCmd, { chosen->snapProxy, chosen->snapMotion, chosen->snapDepth },
-                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        TransitionOne(aCmd, chosen->asyncOutput,
-                      D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-
-        const bool evalOk = evalFn(aCmd, chosen->snapProxy, chosen->snapDepth, chosen->snapMotion, chosen->asyncOutput);
-
-        TransitionBatch(aCmd, { chosen->snapProxy, chosen->snapMotion, chosen->snapDepth },
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        TransitionOne(aCmd, chosen->asyncOutput,
-                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-
-        if (FAILED(aCmd->Close()) || !evalOk)
-        {
-            chosen->state = Slot::State::Idle;
-            return false;
-        }
-
         chosen->pendingMainCmdList = p.realMainCmdList ? p.realMainCmdList : static_cast<ID3D12CommandList*>(p.mainCmdList);
         chosen->expectedMainQueue = p.expectedMainQueue;
-        chosen->mainCopyUse = p.mainRecording;
         chosen->generation = ++generation_;
         chosen->contractHash = p.contractHash;
         chosen->inputReadyValue = ++nextInputReadyValue_;
@@ -369,6 +432,7 @@ class Executor
             if (!matched)
                 continue;
 
+            // Even if pre-async submit checks fail, mainCopyUse stays bound on realLists until its fence retires!
             if (s.expectedMainQueue != nullptr && realQueue != s.expectedMainQueue)
             {
                 s.pendingMainCmdList = nullptr;
@@ -376,7 +440,10 @@ class Executor
                 continue;
             }
 
-            if (FAILED(realQueue->Signal(inputReadyFence_.Get(), s.inputReadyValue)))
+            const HRESULT mainSigHr = hooks_.overrideMainSignal
+                ? hooks_.overrideMainSignal(realQueue, inputReadyFence_.Get(), s.inputReadyValue, hooks_.ctx)
+                : realQueue->Signal(inputReadyFence_.Get(), s.inputReadyValue);
+            if (FAILED(mainSigHr))
             {
                 s.pendingMainCmdList = nullptr;
                 s.state = Slot::State::Idle;
@@ -394,10 +461,13 @@ class Executor
             ID3D12CommandList* lists[] = { s.cmdList.Get() };
             asyncQueue_->ExecuteCommandLists(1, lists);
             const uint64_t doneVal = ++nextDoneFenceValue_;
-            if (FAILED(asyncQueue_->Signal(asyncDoneFence_.Get(), doneVal)))
+            const HRESULT asyncSigHr = hooks_.overrideAsyncSignal
+                ? hooks_.overrideAsyncSignal(asyncQueue_.Get(), asyncDoneFence_.Get(), doneVal, hooks_.ctx)
+                : asyncQueue_->Signal(asyncDoneFence_.Get(), doneVal);
+            if (FAILED(asyncSigHr))
             {
-                s.pendingMainCmdList = nullptr;
-                s.state = Slot::State::Idle;
+                // ExecuteCommandLists ALREADY ran on asyncQueue_: never treat the slot as Idle!
+                QuarantineSlot(s, "asyncQueue_->Signal failed after ExecuteCommandLists");
                 continue;
             }
             s.doneFenceValue = doneVal;
@@ -416,7 +486,7 @@ class Executor
             if (s.state == Slot::State::PendingMainSubmit && s.pendingMainCmdList == realList)
             {
                 s.pendingMainCmdList = nullptr;
-                s.mainCopyUse.reset();
+                // Keep s.mainCopyUse intact: DlssNrGpuLifetime::Token::Complete() alone settles on ResetRecording.
                 s.state = Slot::State::Idle;
             }
         }
@@ -438,10 +508,15 @@ class Executor
     {
         if (!slot)
             return;
-        if (consumeUse)
+        if (!consumeUse)
         {
-            consumeUse->Retain(slot->asyncOutput);
-            consumeUse->Retain(slot->snapProxy);
+            QuarantineSlot(*slot, "async MarkConsumed missing main recording token");
+            return;
+        }
+        if (!consumeUse->Retain(slot->asyncOutput) || !consumeUse->Retain(slot->snapProxy))
+        {
+            QuarantineSlot(*slot, "async MarkConsumed failed to retain main recording");
+            return;
         }
         slot->mainConsumeUse = consumeUse;
         slot->state = Slot::State::Idle;
@@ -467,6 +542,7 @@ class Executor
         minValidGeneration_ = generation_ + 1u;
         hasLaunchedOnce_ = false;
         stepsSinceLastLaunch_ = 0;
+        const uint64_t completedVal = EffectiveCompletedFence();
         for (auto& s : slots_)
         {
             if (s.state == Slot::State::Completed || s.state == Slot::State::PendingMainSubmit)
@@ -474,69 +550,179 @@ class Executor
                 s.pendingMainCmdList = nullptr;
                 s.state = Slot::State::Idle;
             }
-            if (s.state == Slot::State::Idle)
+            if (SlotReadyForReuse(s, completedVal))
             {
-                if (park)
+                if constexpr (!std::is_null_pointer_v<std::decay_t<ParkFn>>)
                 {
-                    park(s.snapProxy);
-                    park(s.snapMotion);
-                    park(s.snapDepth);
-                    park(s.asyncOutput);
+                    if (park)
+                    {
+                        park(s.snapProxy);
+                        park(s.snapMotion);
+                        park(s.snapDepth);
+                        park(s.asyncOutput);
+                        s.proxyW = s.proxyH = 0;
+                        s.motionW = s.motionH = 0;
+                        s.depthW = s.depthH = 0;
+                        s.outputW = s.outputH = 0;
+                    }
                 }
-                s.proxyW = s.proxyH = 0;
-                s.motionW = s.motionH = 0;
-                s.depthW = s.depthH = 0;
-                s.outputW = s.outputH = 0;
             }
         }
     }
 
-    void Shutdown() noexcept
+    // Returns true ONLY when every GPU use and fence has provably retired and resources were released.
+    bool Shutdown(uint32_t waitMs = 2000) noexcept
     {
-        if (asyncDoneFence_ && nextDoneFenceValue_ > 0)
+        PollFenceOnly();
+        if (!quarantined_ && asyncDoneFence_ && nextDoneFenceValue_ > 0 &&
+            EffectiveCompletedFence() < nextDoneFenceValue_ && waitMs > 0)
         {
-            const uint64_t completed = asyncDoneFence_->GetCompletedValue();
-            if (completed < nextDoneFenceValue_)
+            HANDLE evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (evt)
             {
-                HANDLE evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                if (evt)
-                {
-                    if (SUCCEEDED(asyncDoneFence_->SetEventOnCompletion(nextDoneFenceValue_, evt)))
-                        WaitForSingleObject(evt, 2000);
-                    CloseHandle(evt);
-                }
+                if (SUCCEEDED(asyncDoneFence_->SetEventOnCompletion(nextDoneFenceValue_, evt)))
+                    WaitForSingleObject(evt, waitMs);
+                CloseHandle(evt);
             }
+            PollFenceOnly();
+        }
+        if (!SafeToRelease())
+        {
+            LOG_WARN("DLSS-NR Async: shutdown deferred; GPU completion not proven (quarantined={})", quarantined_);
+            return false;
         }
         ReleaseAllInternal([](ID3D12Resource*& r) {
             if (r) { r->Release(); r = nullptr; }
         });
         failed_ = false;
+        quarantined_ = false;
+        return true;
     }
 
     StatsSnapshot Stats() const noexcept
     {
         StatsSnapshot s = stats_;
-        s.available = (asyncQueue_ != nullptr && !failed_);
+        s.available = (asyncQueue_ != nullptr && !failed_ && !quarantined_);
         s.inFlight = HasInFlight();
+        s.quarantined = quarantined_;
         for (const auto& slot : slots_)
             if (slot.state == Slot::State::Completed) s.hasCompleted = true;
         return s;
     }
 
+    Slot::State SlotStateForTest(uint32_t idx) const noexcept
+    {
+        return idx < kSlotCount ? slots_[idx].state : Slot::State::Idle;
+    }
+
+    bool SlotHasResourcesForTest(uint32_t idx) const noexcept
+    {
+        if (idx >= kSlotCount) return false;
+        const auto& s = slots_[idx];
+        return s.snapProxy != nullptr || s.snapMotion != nullptr ||
+               s.asyncOutput != nullptr || s.allocator != nullptr;
+    }
+
+    ID3D12CommandAllocator* SlotAllocatorForTest(uint32_t idx) const noexcept
+    {
+        return idx < kSlotCount ? slots_[idx].allocator.Get() : nullptr;
+    }
+
   private:
+    uint64_t ReadRawAsyncFenceValue() const noexcept
+    {
+        if (!asyncDoneFence_)
+            return 0u;
+        uint64_t v = 0u;
+        if (hooks_.overrideFenceValue && hooks_.overrideFenceValue(asyncDoneFence_.Get(), v, hooks_.ctx))
+            return v;
+        return asyncDoneFence_->GetCompletedValue();
+    }
+
+    bool IsAsyncFenceDeviceLost() const noexcept
+    {
+        return asyncDoneFence_ && ReadRawAsyncFenceValue() == UINT64_MAX;
+    }
+
+    uint64_t EffectiveCompletedFence() const noexcept
+    {
+        const uint64_t v = ReadRawAsyncFenceValue();
+        return (v == UINT64_MAX) ? 0u : v;
+    }
+
+    void PollFenceOnly() noexcept
+    {
+        if (!asyncDoneFence_)
+            return;
+        const uint64_t completed = EffectiveCompletedFence();
+        for (auto& s : slots_)
+        {
+            if (s.state == Slot::State::InFlight && completed >= s.doneFenceValue)
+            {
+                if (s.generation < minValidGeneration_)
+                {
+                    s.state = Slot::State::Idle;
+                    ++stats_.discarded;
+                }
+                else
+                {
+                    s.state = Slot::State::Completed;
+                }
+            }
+        }
+    }
+
+    static bool SlotReadyForReuse(const Slot& s, uint64_t doneVal) noexcept
+    {
+        if (s.state != Slot::State::Idle)
+            return false;
+        if (s.doneFenceValue > doneVal)
+            return false;
+        if (s.mainCopyUse && !s.mainCopyUse->Complete())
+            return false;
+        if (s.mainConsumeUse && !s.mainConsumeUse->Complete())
+            return false;
+        return true;
+    }
+
+    void QuarantineSlot(Slot& s, const char* why) noexcept
+    {
+        (void)why;
+        s.pendingMainCmdList = nullptr;
+        s.state = Slot::State::Quarantined;
+        quarantined_ = true;
+        failed_ = true;
+        LOG_WARN("DLSS-NR Async: quarantining slot without retirement proof ({})", why);
+    }
+
+    void DetachUnprovenObjects() noexcept
+    {
+        for (auto& s : slots_)
+        {
+            s.cmdList.Detach();
+            s.allocator.Detach();
+            s.snapProxy = nullptr;
+            s.snapMotion = nullptr;
+            s.snapDepth = nullptr;
+            s.asyncOutput = nullptr;
+            s.pendingMainCmdList = nullptr;
+            s.expectedMainQueue = nullptr;
+        }
+        asyncDoneFence_.Detach();
+        inputReadyFence_.Detach();
+        asyncQueue_.Detach();
+        device_ = nullptr;
+    }
+
     Slot* AcquireIdleSlot() noexcept
     {
-        const uint64_t doneVal = asyncDoneFence_ ? asyncDoneFence_->GetCompletedValue() : 0u;
+        if (quarantined_)
+            return nullptr;
+        const uint64_t doneVal = EffectiveCompletedFence();
         for (uint32_t n = 0; n < kSlotCount; ++n)
         {
             Slot& s = slots_[(slotCursor_ + n) % kSlotCount];
-            if (s.state != Slot::State::Idle)
-                continue;
-            if (s.doneFenceValue > doneVal)
-                continue;
-            if (s.mainCopyUse && !s.mainCopyUse->Complete())
-                continue;
-            if (s.mainConsumeUse && !s.mainConsumeUse->Complete())
+            if (!SlotReadyForReuse(s, doneVal))
                 continue;
             slotCursor_ = (slotCursor_ + n + 1u) % kSlotCount;
             return &s;
@@ -664,21 +850,18 @@ class Executor
     {
         for (auto& s : slots_)
         {
-            if (park)
+            auto releaseOne = [&](ID3D12Resource*& res)
             {
-                park(s.snapProxy);
-                park(s.snapMotion);
-                park(s.snapDepth);
-                park(s.asyncOutput);
-            }
-            else
-            {
-                if (s.snapProxy) s.snapProxy->Release();
-                if (s.snapMotion) s.snapMotion->Release();
-                if (s.snapDepth) s.snapDepth->Release();
-                if (s.asyncOutput) s.asyncOutput->Release();
-                s.snapProxy = s.snapMotion = s.snapDepth = s.asyncOutput = nullptr;
-            }
+                if (!res) return;
+                if (hooks_.onResourceRelease)
+                    hooks_.onResourceRelease(res, hooks_.ctx);
+                if (park) park(res);
+                else { res->Release(); res = nullptr; }
+            };
+            releaseOne(s.snapProxy);
+            releaseOne(s.snapMotion);
+            releaseOne(s.snapDepth);
+            releaseOne(s.asyncOutput);
             s.cmdList.Reset();
             s.allocator.Reset();
             s.mainCopyUse.reset();
@@ -748,8 +931,10 @@ class Executor
     uint32_t stepsSinceLastLaunch_ = 0;
     bool hasLaunchedOnce_ = false;
     bool failed_ = false;
+    bool quarantined_ = false;
 
     StatsSnapshot stats_ {};
+    TestHooks hooks_ {};
 };
 
 } // namespace DlssNr::AsyncNr

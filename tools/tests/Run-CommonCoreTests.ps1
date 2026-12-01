@@ -102,6 +102,7 @@ $suites = @(
     @{ Name = 'NrHistoryDebug'; Source = 'OptiScaler/runtime/tests/NrHistoryDebugTests.cpp' },
     @{ Name = 'NrDetailHistoryWarp'; Source = 'OptiScaler/runtime/tests/NrDetailHistoryWarpTests.cpp'; Libraries = 'd3d11.lib d3dcompiler.lib' },
     @{ Name = 'NrReconstructV2Warp'; Source = 'OptiScaler/shaders/dlssnr/tests/NrReconstructV2GpuTests.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
+    @{ Name = 'NrAsyncExecutorWarp'; Source = 'OptiScaler/shaders/dlssnr/tests/nr_async_executor_test.cpp'; AdditionalSource = 'OptiScaler/shaders/dlssnr/NrGpuExecutionLifetime.cpp'; Libraries = 'd3d12.lib dxgi.lib' },
     @{ Name = 'NrMultiFramePolicy'; Source = 'OptiScaler/dlssnr/tests/nr_multiframe_policy.cpp' },
     @{ Name = 'NrCaptureTrigger'; Source = 'OptiScaler/dlssnr/tests/NrCaptureTriggerTests.cpp' },
     @{ Name = 'NrDetailHistoryRuntime'; Source = 'OptiScaler/shaders/dlssnr/tests/detail-history-runtime/fixture.cpp'; AdditionalSource = 'OptiScaler/shaders/dlssnr/NrGpuExecutionLifetime.cpp'; CompilerFlags = '/DDLSSNR_LIFETIME_TEST_SEAM'; StubInclude = 'OptiScaler/shaders/dlssnr/tests/detail-history-runtime/stubs'; Libraries = 'd3d12.lib dxgi.lib' },
