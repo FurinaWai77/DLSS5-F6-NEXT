@@ -282,12 +282,35 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
 {
     if (!source || !f.stream || !Selected(Stage::BeforeSr))
         return false;
+    auto &state = Get();
+    struct WallReport
+    {
+        using Clock = std::chrono::steady_clock;
+        const Diagnostics::Report sample;
+        const uint64_t stream;
+        const Clock::time_point begin = sample.emit ? Clock::now() : Clock::time_point{};
+        Reason reason = Reason::UnsupportedApi;
+        const char *waitResult = "not-polled";
+        double waitMs = 0.0;
+        bool applied = false;
+
+        ~WallReport() noexcept
+        {
+            if (!sample.emit) return;
+            try {
+                const auto wallMs = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+                LOG_INFO("HoYoShade external BeforeSR wall report_count={} stream={} status={} applied={} wall_ms={:.3f} retirement_wait_ms={:.3f} wait_result={}",
+                    sample.count, stream, Text(reason), applied, wallMs, waitMs, waitResult);
+            } catch (...) {}
+        }
+    } wall{state.executionReports.Next(Diagnostics::ExecutionStream::ExternalBeforeSrWall), f.stream};
     try
     {
         const auto canonical = ExternalIdentity::Resolve<NativeList>(source);
         auto *list = canonical.Get();
         if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
             return false;
+        wall.reason = Reason::DeviceMismatch;
         Microsoft::WRL::ComPtr<ID3D12Device> device;
         if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !device)
             return false;
@@ -295,7 +318,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         if (!ResTrack_Dx12::HookLateNrQueue(device.Get()))
             return false;
 #endif
-        auto &state = Get();
+        wall.reason = Reason::SelectionPending;
         std::unique_lock lock(state.executionMutex);
         if (stageActive || inCallback || ownedOperation || !Selected(Stage::BeforeSr))
             return false;
@@ -326,12 +349,14 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         {
             const LatestStageStatus &status;
             const ExternalSrInput &input;
+            WallReport &wall;
             unsigned blockingBindingSlot = 0;
             bool replayableOwner = false;
             unsigned laneIndex = 0;
             const char *selectionStep = "capture";
             ~Report()
             {
+                wall.reason = status.reason;
                 try
                 {
                     static Diagnostics::ChangeReports<std::pair<Reason, unsigned>> changes;
@@ -359,7 +384,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                 {
                 }
             }
-        } report{status, f};
+        } report{status, f, wall};
         if (!state.accepted.load(std::memory_order_acquire) || !state.soleRuntime.load() || !state.api.recordExternalList)
         {
             status.reason = Reason::NoRuntime;
@@ -470,6 +495,17 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             const auto waited = OwnedRuntime::WaitForExternalGpuIdle(bindingCopy, 16);
             const auto waitMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - waitStart).count();
+            if (wall.sample.emit) {
+                using WaitResult = OwnedRuntime::ExternalWaitResult;
+                switch (waited) {
+                case WaitResult::NoPending: wall.waitResult = "no-pending"; break;
+                case WaitResult::Replayable: wall.waitResult = "replayable"; break;
+                case WaitResult::Idle: wall.waitResult = "idle"; break;
+                case WaitResult::TimedOut: wall.waitResult = "timed-out"; break;
+                case WaitResult::ReplayableSubmitted: wall.waitResult = "replayable-submitted"; break;
+                }
+                wall.waitMs = waitMs;
+            }
             report.replayableOwner = waited == OwnedRuntime::ExternalWaitResult::Replayable;
             if (waited == OwnedRuntime::ExternalWaitResult::Idle || waited == OwnedRuntime::ExternalWaitResult::TimedOut)
                 PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::BeforeSrWait, waitMs);
@@ -822,10 +858,12 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                          n, f.stream, f.width, f.height, unsigned(d.Format), depth, unsigned(transform),
                          effects.techniques, report.laneIndex);
         }
+        wall.applied = applied;
         return applied;
     }
     catch (...)
     {
+        wall.reason = Reason::InternalFailure;
         return false;
     }
 }

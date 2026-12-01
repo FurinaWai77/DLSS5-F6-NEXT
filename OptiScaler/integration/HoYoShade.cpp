@@ -5361,10 +5361,10 @@ void NotifyNativeSubmit(ID3D12CommandQueue* queue, UINT count,
                         ID3D12CommandList* const* lists) noexcept
 {
     try {
-        if (!queue || !lists || !count || !Get().accepted.load(std::memory_order_acquire)) return;
+        if (ownedOperation || !queue || !lists || !count || !Get().accepted.load(std::memory_order_acquire)) return;
         // Disable/transition cannot strand existing leases or GPU readers.
         std::unique_lock lifetime(Get().executionMutex, std::try_to_lock);
-        if (!lifetime.owns_lock() || ownedOperation) return; // collection is also polled at the next render boundary
+        if (!lifetime.owns_lock()) return; // collection is also polled at the next render boundary
         OwnedOperation collection;
         // OwnedRuntime::Lease::Submit already flushes the SDK immediate list
         // and signals the same native queue. This hook is collection-only;

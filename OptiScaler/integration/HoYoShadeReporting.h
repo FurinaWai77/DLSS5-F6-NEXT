@@ -46,7 +46,7 @@ class ChangeReports
 // Logging only: callers must execute GPU work/collection before consulting this.
 enum class ExecutionStream : unsigned {
     OwnedSubmit, BeforeSrEffectSubmit, NativeSubmit, BeforeSrDlssOutput, BeforeSrBatchWait, BeforeSrBatchWaitMiss,
-    BeforeSrGpu, Count
+    BeforeSrGpu, ExternalBeforeSrWall, Count
 };
 class ExecutionReports
 {

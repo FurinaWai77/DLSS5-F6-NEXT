@@ -8,6 +8,7 @@
 #include "HoYoShadeColorContract.h"
 #include "HoYoShadeTypedCreationOwner.h"
 #include <runtime/PrivateGraphicsScope.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -38,6 +39,7 @@ struct Entry
 {
     Phase phase = Phase::Free;
     bool active = false, retiring = false, exclusiveRuntime = false, headless = false, untaggedColor = false, creationFailed = false;
+    bool completionPending = false;
     unsigned lane = 0, externalLaneCount = 1;
     unsigned resourceReservations = 0; // skips runtime teardown while resize holds an exact pin
     uint64_t token = 0, owner = 0, generation = 0, fenceValue = 0;
@@ -415,6 +417,7 @@ bool ReleasePayloads(Entry& e)
     if (!ReleaseRetiredResources(e)) return false;
     e.sdkList = nullptr;
     e.nativeList.Reset();
+    e.completionPending = false;
     return true;
 }
 
@@ -712,6 +715,7 @@ Status Lease::Submit(Completion& completion, Detail* detail, const WarmupTrace* 
         if (FAILED(signalHr))
         { report.Code(CodeKind::HResult, static_cast<uint32_t>(signalHr)); Quarantine(*e); return report.Result(Status::SignalFailed); }
         ++e->fenceValue;
+        e->completionPending = true;
         if (e->lastArmedExternal) {
             e->lastArmedExternal->Prepared(e->fence.Get(), e->fenceValue);
             e->lastArmedExternal.reset();
@@ -891,7 +895,7 @@ Status AcquireForRenderLane(const Binding& b, unsigned lane, HMODULE loadedCore,
                 if (e.runtime || !NativeObjectsCurrent(e,ownerHr) ||
                     FAILED(Signal(e, 1))) { Quarantine(e); return report.Result(Status::CreateFailed); }
                 std::lock_guard lock(pool.mutex);
-                e.fenceValue = 1; e.creationFailed = true; e.phase = Phase::Live;
+                e.fenceValue = 1; e.completionPending = true; e.creationFailed = true; e.phase = Phase::Live;
                 if (e.externalLaneCount == 1)
                 {
                     e.retiring = true;
@@ -1146,6 +1150,10 @@ Collection TryCollect() noexcept
             if (e.phase == Phase::Free) continue;
             if (e.active || e.phase == Phase::Creating || e.phase == Phase::Collecting) { ++result.active; continue; }
             if (e.phase == Phase::Quarantined) { ++result.quarantined; continue; }
+            if (!e.completionPending && !e.retiring &&
+                std::none_of(e.resources.begin(), e.resources.end(), [](const auto& resource) {
+                    return resource.released && resource.released->load(std::memory_order_acquire);
+                })) continue;
             // Even resource-only collection is serialized with all SDK calls.
             e.phase = Phase::Collecting;
         }

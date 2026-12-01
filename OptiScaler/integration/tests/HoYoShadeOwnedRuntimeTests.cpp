@@ -12,6 +12,8 @@ namespace External = HoYoShade::ExternalBatch;
 namespace
 {
 unsigned checks = 0;
+unsigned completionPolls = 0;
+ID3D12Fence* completionGate = nullptr;
 void Check(bool passed, const char* context)
 {
     ++checks;
@@ -79,6 +81,25 @@ HRESULT RejectSignal(ID3D12CommandQueue*, ID3D12Fence*, uint64_t)
 {
     return E_FAIL;
 }
+uint64_t CountCompletion(ID3D12Fence* fence)
+{
+    ++completionPolls;
+    return fence->GetCompletedValue();
+}
+HRESULT GateCompletionSignal(ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t value)
+{
+    const auto waited = queue->Wait(completionGate, 2);
+    return FAILED(waited) ? waited : queue->Signal(fence, value);
+}
+struct TestResource final : Resource
+{
+    explicit TestResource(unsigned& destroyed) : destroyed(destroyed) {}
+    void DestroyGpuObjects(reshade::api::device* device) noexcept override
+    {
+        if (device) ++destroyed;
+    }
+    unsigned& destroyed;
+};
 }
 
 int wmain(int argc, wchar_t** argv)
@@ -247,11 +268,36 @@ int wmain(int argc, wchar_t** argv)
     TryCollect();
     Check(acquire(next, 0, primary) == Status::Ready && primary.Receipt() != primaryReceipt && primary.Receipt() != siblingReceipt,
         "new binding only starts after old exclusive lanes retire; receipts cannot alias");
+    unsigned resourcesDestroyed = 0;
+    std::unique_ptr<Resource> pendingResource = std::make_unique<TestResource>(resourcesDestroyed);
+    std::shared_ptr<Resource> resourceOwner;
+    Check(primary.AdoptResource(pendingResource, resourceOwner) && resourceOwner,
+        "adopt a resource whose CPU owner outlives the submitted batch");
+    hooks = {};
+    hooks.signal = GateCompletionSignal;
+    completionGate = gate.Get();
+    Testing::SetHooks(hooks);
     Check(primary.Submit(prepPrimary) == Status::Ready, "fence replacement binding");
     primary = {};
+    completionGate = nullptr;
+    hooks = {};
+    hooks.completed = CountCompletion;
+    Testing::SetHooks(hooks);
+    Check(TryCollect().pending == 1 && completionPolls == 1 && resourcesDestroyed == 0,
+        "collector checks the actual pending submission and retains its resources");
+    Check(SUCCEEDED(gate->Signal(2)), "release replacement binding completion gate");
     Wait(prepPrimary);
+    Check(TryCollect().pending == 0 && completionPolls == 2 && resourcesDestroyed == 0,
+        "completion does not retire a still-owned resource");
+    Check(TryCollect().pending == 0 && TryCollect().pending == 0 && completionPolls == 2,
+        "idle native collection makes no repeated fence queries");
+    resourceOwner.reset();
+    Check(resourcesDestroyed == 0 && TryCollect().pending == 0 && completionPolls == 3 && resourcesDestroyed == 1,
+        "late CPU owner release re-enables fence-gated resource collection");
     Retire(next.owner, next.generation);
-    Check(TryCollect().destroyed == 1 && ObservationOwnersIdle(), "all lane ownership collected");
+    Check(TryCollect().destroyed == 1 && completionPolls == 4 && ObservationOwnersIdle(),
+        "idle retirement re-enables fence-gated runtime destruction");
+    Testing::SetHooks({});
 
     ++next.generation;
     next.externalLaneCount = 2;
