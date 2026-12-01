@@ -2606,6 +2606,7 @@ CompileResult CompilePlan(const CompileRequest& request)
     catch (const detail::CompileFailure& e) { return {nullptr, {e.diagnostic}}; }
     catch (const std::exception& e) { return {nullptr, {{DiagnosticCode::Io, {}, e.what()}}}; }
 }
+#endif
 
 bool QualifyApmiDispatch(const Plan& plan, std::vector<bool>& roots, Diagnostic& failure)
 {
@@ -2796,7 +2797,6 @@ bool QualifyApmiRaster(const Plan& plan, std::vector<bool>& rasterChecks, Diagno
     rasterChecks = std::move(admitted);
     return true;
 }
-#endif
 
 std::pair<const OverrideSpec*, std::size_t> Plan::Candidates(std::uint64_t hash, bool shader) const noexcept
 {
