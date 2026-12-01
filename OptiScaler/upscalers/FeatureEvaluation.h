@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <cstdint>
 
 // Call-local provider result. A successful rebuild request has no current
 // picture. OutputRecorded means commands were recorded on the supplied context
@@ -9,4 +10,9 @@ enum class FeatureEvaluation
     Failed,
     NoOutput,
     OutputRecorded,
+};
+
+struct BridgeOutputRegion
+{
+    uint32_t sourceX, sourceY, width, height, targetX, targetY;
 };

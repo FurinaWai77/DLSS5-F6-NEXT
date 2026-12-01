@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <atomic>
+#include <optional>
 #include <string>
 #include <array>
 #include <utility>
@@ -17,6 +18,7 @@
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_defs.h>
 #include "SharedInputRead.h"
+#include <upscalers/FeatureEvaluation.h>
 
 namespace taa { class SharedInputsDx11; }
 
@@ -264,6 +266,9 @@ class Dx11WithDx12
         ID3D11Resource* target = nullptr;
         ID3D11Texture2D* shared = nullptr;
         ID3D12Resource* source = nullptr;
+        std::optional<BridgeOutputRegion> finalRegion;
+        bool subrectCopy = false;
+        bool trace = false;
     };
     static bool CopyUpscalerOutputToDx11(const OutputCopy& expected, bool writeTarget);
 

@@ -1,6 +1,7 @@
 #include <pch.h>
 
 #include "dx11_with_dx12.h"
+#include "BridgeOutputCopy.h"
 #include "with_dx12.h"
 #include <upscalers/CallerCpuTrace.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
@@ -1304,6 +1305,58 @@ bool Dx11WithDx12::ReturnUpscalerInputReadToDx11(const interop::SharedInputReadR
     return read->ReturnedAfterGpuWait();
 }
 
+static void IssueUpscalerOutputCopy(const Dx11WithDx12::OutputCopy& expected,
+                                    const Dx11WithDx12::D3D11_TEXTURE2D_RESOURCE_C& output)
+{
+    using namespace BridgeOutputCopy;
+    if (!expected.subrectCopy && !expected.trace)
+    {
+        Issue(expected.context, expected.target, expected.shared, nullptr);
+        return;
+    }
+
+    const auto plan = Inspect(output.Desc, output.SourceDesc,
+        output.OwnsSharedTexture && output.SourceTexture && output.SourceTexture != output.SharedTexture, expected.finalRegion);
+    const bool subrect = expected.subrectCopy && plan.eligibility == Eligibility::Eligible;
+    const auto* region = subrect ? &*expected.finalRegion : nullptr;
+    if (!expected.trace)
+    {
+        Issue(expected.context, expected.target, expected.shared, region);
+        return;
+    }
+
+    struct Bucket { uint64_t commands = 0, knownBytes = 0, unknownCommands = 0, timingDrops = 0; };
+    static Bucket buckets[2][static_cast<unsigned>(Eligibility::Count)];
+    static auto* timer = new GpuTimer;
+    const auto path = [](bool partial) { return partial ? "region" : "full"; };
+    timer->Collect(expected.context, [&](const Stamp& stamp, std::optional<double> milliseconds) {
+        if (milliseconds)
+            LOG_INFO("F6 bridge output copy GPU: pid={} context={:X} frame={} path={} eligibility={} command_bytes={} gpu_ms={:.5f}",
+                GetCurrentProcessId(), reinterpret_cast<uintptr_t>(expected.context), stamp.frame, path(stamp.subrect),
+                Name(stamp.eligibility), stamp.bytes, *milliseconds);
+        else
+            ++buckets[stamp.subrect][static_cast<unsigned>(stamp.eligibility)].timingDrops;
+    });
+
+    auto& bucket = buckets[subrect][static_cast<unsigned>(plan.eligibility)];
+    const auto bytes = subrect ? plan.regionBytes : plan.fullBytes;
+    ++bucket.commands;
+    bucket.knownBytes += bytes;
+    bucket.unknownCommands += bytes == 0;
+    const bool sample = bytes && (bucket.commands - 1) % 32 == 0;
+    const auto query = sample ? timer->Begin(expected.context, {expected.cacheFrame, bytes, plan.eligibility, subrect}) : -1;
+    Issue(expected.context, expected.target, expected.shared, region);
+    timer->End(query);
+    bucket.timingDrops += sample && query < 0;
+
+    if (bucket.commands == 1 || bucket.commands % 240 == 0)
+        LOG_INFO("F6 bridge output copy: pid={} frame={} path={} eligibility={} commands={} known_command_bytes_total={} "
+                 "unknown_byte_commands={} timing_drops={} last_command_bytes={} format={} texture={}x{}",
+            GetCurrentProcessId(), expected.cacheFrame, path(subrect), Name(plan.eligibility), bucket.commands,
+            bucket.knownBytes, bucket.unknownCommands, bucket.timingDrops, bytes, unsigned(output.Desc.Format),
+            output.Desc.Width, output.Desc.Height);
+}
+
 bool Dx11WithDx12::CopyUpscalerOutputToDx11(const OutputCopy& expected, bool writeTarget)
 {
     std::lock_guard cacheLock(InputReadMutex);
@@ -1336,7 +1389,7 @@ bool Dx11WithDx12::CopyUpscalerOutputToDx11(const OutputCopy& expected, bool wri
         return false;
     }
 
-    if (writeTarget) Dx11DeviceContext->CopyResource(expected.target, expected.shared);
+    if (writeTarget) IssueUpscalerOutputCopy(expected, output);
     Dx11DeviceContext->Flush();
     return true;
 }

@@ -3,7 +3,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <vector>
+#include <upscalers/FeatureEvaluation.h>
 using UINT = unsigned;
 using UINT64 = uint64_t;
 struct ID3D11Resource {};
@@ -51,6 +53,10 @@ public:
     static bool SyncDx12ToDx11(ID3D12CommandQueue* queue) { commands.push_back(1); signalled=queue; return syncOk; }
     static bool CopyUpscalerOutputToDx11(const OutputCopy& expected, bool writeTarget);
 };
+static void IssueUpscalerOutputCopy(const Dx11WithDx12::OutputCopy& expected, const Dx11WithDx12::Output&)
+{
+    expected.context->CopyResource(expected.target, expected.shared);
+}
 #include "Dx11OutputCopyProduction.inl"
 namespace
 {
@@ -89,6 +95,8 @@ int main()
     Check(commands==std::vector<unsigned>{1,2,3} && D::signalled==&queue &&
           context.target==&target && context.source==&shared,"actual queue handoff precedes exact target copy and flush");
     expected=Reset();
+    expected.finalRegion = BridgeOutputRegion {2,1,3,2,1,2};
+    expected.subrectCopy = expected.trace = true;
     Check(D::CopyUpscalerOutputToDx11(expected,false),"unproven output still returns submitted reads");
     Check(commands==std::vector<unsigned>{1,3} && !context.target,"unproven output waits and flushes without stale copy");
     expected=Reset(); D::syncOk=false;
@@ -108,8 +116,20 @@ int main()
     Reject("output not prepared",[](auto&){D::LastPreparedUpscalerMask=D::ResourceMask::None;});
     Reject("old output generation",[](auto&){D::resourceCache.Output[1].LastPreparedFrame=41;});
     Reject("provider resource rebound",[](auto&){D::resourceCache.Output[1].Dx12Resource=&otherSource;});
+    Reject("rect proof cannot authenticate a stale binding",[](auto& expected){
+        expected.finalRegion = BridgeOutputRegion {2,1,3,2,1,2};
+        expected.subrectCopy = true;
+        D::resourceCache.Output[1].Dx12Resource = &otherSource;
+    });
     Reject("shared resource rebound",[](auto&){D::resourceCache.Output[1].SharedTexture=&otherTexture;});
     Reject("target resource rebound",[](auto&){D::resourceCache.ParamOutput[1]=&otherTexture;});
+    Check(BridgeDelivery::CanDescribeRegion(true, true, 0, &source, &source), "direct writer can attest its region");
+    Check(!BridgeDelivery::CanDescribeRegion(false, true, 0, &source, &source), "do not ask for a proof when not requested");
+    Check(!BridgeDelivery::CanDescribeRegion(true, true, 1, &source, &source), "RCAS or scaling cannot inherit the direct region");
+    Check(!BridgeDelivery::CanDescribeRegion(true, false, 0, &source, &source), "failed pass setup cannot attest a region");
+    Check(!BridgeDelivery::CanDescribeRegion(true, true, 0, &otherSource, &source), "different final target cannot inherit the direct region");
+    Check(BridgeDelivery::CanPublishRegion(true, false) && !BridgeDelivery::CanPublishRegion(true, true),
+          "the inline overlay invalidates the direct region");
     // A provider can complete Evaluate without writing a new output.
     // Only copy or publish when the recorded destination is this handoff's source.
     for (bool sourceOutputNr : {false, true})

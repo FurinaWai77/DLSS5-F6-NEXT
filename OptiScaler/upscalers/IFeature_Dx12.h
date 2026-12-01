@@ -32,6 +32,7 @@ class IFeature_Dx12 : public virtual IFeature
     };
     bool externalSrTiming = false;
     bool bridgeOwned = false;
+    bool dx11BridgeOwned = false;
     // Immutable, call-local context: no member/TLS slot can survive a failed
     // Evaluate, exception, early return or a nested un-slotted call.
     struct EvaluateContext
@@ -43,11 +44,13 @@ class IFeature_Dx12 : public virtual IFeature
         ID3D12Resource** recordedOutput = nullptr;
         OutputPolicy outputPolicy = OutputPolicy::Observe;
         BridgeSrRecording* bridgeSr = nullptr;
+        std::optional<BridgeOutputRegion>* finalRegion = nullptr;
     };
     bool EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters,
                              const EvaluateContext& context);
-    bool EvaluateForBridgeSrTiming(ID3D12GraphicsCommandList* commandList, NVSDK_NGX_Parameter* parameters,
-                                   ID3D12Resource** recordedOutput, OutputPolicy policy, BridgeSrRecording& timing);
+    bool EvaluateForDx11Bridge(ID3D12GraphicsCommandList* commandList, NVSDK_NGX_Parameter* parameters,
+                               ID3D12Resource** recordedOutput, OutputPolicy policy, BridgeSrRecording* timing,
+                               std::optional<BridgeOutputRegion>* finalRegion);
     std::optional<double> ReadBridgeSrTime(UINT slot, UINT64 completedFence, UINT64 targetFence, UINT64 frequency);
 
     struct ShaderPass
@@ -82,12 +85,14 @@ class IFeature_Dx12 : public virtual IFeature
 
     virtual bool InitInternal(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters) = 0;
     virtual FeatureEvaluation EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters) = 0;
+    virtual std::optional<BridgeOutputRegion> DirectOutputRegion(const NVSDK_NGX_Parameter*) const { return {}; }
+    bool IsDx11BridgeOwned() const { return dx11BridgeOwned; }
 
   public:
     // A caller retaining the complete feature must honor failure before any
     // context/parameter destruction. Existing backends keep their lifecycle.
     virtual NVSDK_NGX_Result TryRelease() { return NVSDK_NGX_Result_Success; }
-    void MarkBridgeOwned() { bridgeOwned = true; }
+    void MarkBridgeOwned(bool dx11 = false) { bridgeOwned = true; dx11BridgeOwned = dx11; }
     bool Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
     bool Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters,
                   ID3D12Resource** recordedOutput = nullptr, OutputPolicy outputPolicy = OutputPolicy::Observe);

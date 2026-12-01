@@ -1156,6 +1156,8 @@ bool Config::Reload(std::filesystem::path iniPath)
         {
             Dx11DelayedInit.set_from_config(readInt("Dx11withDx12", "UseDelayedInit"));
             DontUseNTShared.set_from_config(readBool("Dx11withDx12", "DontUseNTShared"));
+            BridgeOutputSubrectCopy.set_from_config(readBool("Dx11withDx12", "OutputSubrectCopy"));
+            BridgeOutputCopyTrace.set_from_config(readBool("Dx11withDx12", "OutputCopyTrace"));
         }
 
         // NvApi
@@ -2364,6 +2366,10 @@ void Config::WriteSettings(Sink& target)
     {
         target.SetValue("Dx11withDx12", "DontUseNTShared",
                      GetBoolValue(this->DontUseNTShared.value_for_config()).c_str());
+        target.SetValue("Dx11withDx12", "OutputSubrectCopy",
+                     GetBoolValue(this->BridgeOutputSubrectCopy.value_for_config()).c_str());
+        target.SetValue("Dx11withDx12", "OutputCopyTrace",
+                     GetBoolValue(this->BridgeOutputCopyTrace.value_for_config()).c_str());
     }
 
     // Logging

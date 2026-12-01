@@ -138,6 +138,7 @@ $suites = @(
     @{ Name = 'Dx11BackendBinding'; Source = 'OptiScaler/upscalers/tests/backend-binding/fixture.cpp'; StubInclude = 'build/common-core-tests'; Libraries = 'd3d11.lib' },
     @{ Name = 'NgxDx12ResourceView'; Source = 'OptiScaler/upscalers/tests/NgxDx12ResourceViewTests.cpp' },
     @{ Name = 'Dx11OutputCopy'; Source = 'OptiScaler/with_dx12/tests/output-copy/fixture.cpp'; StubInclude = 'build/common-core-tests' },
+    @{ Name = 'Dx11OutputCopyWarp'; Source = 'OptiScaler/with_dx12/tests/output-copy/warp.cpp'; Libraries = 'd3d11.lib' },
     @{ Name = 'InteropSwapchainPolicy'; Source = 'OptiScaler/with_dx12/tests/InteropSwapchainPolicyTests.cpp' },
     @{ Name = 'InteropSwapchainWarp'; Source = 'OptiScaler/with_dx12/tests/InteropSwapchainWarpTests.cpp'; Libraries = 'd3d11.lib d3d12.lib dxgi.lib user32.lib' },
     @{ Name = 'NativeProducerCpuTiming'; Source = 'OptiScaler/runtime/tests/NativeProducerCpuTimingTests.cpp' },

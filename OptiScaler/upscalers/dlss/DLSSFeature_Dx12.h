@@ -11,6 +11,8 @@ class DLSSFeatureDx12 : public DLSSFeature, public IFeature_Dx12
     bool _routedRelease = false;
     bool _calledProvider = false;
     NgxInput::NativeFeatureRelease _nativeRelease;
+    unsigned _bridgeOutputWidth = 0, _bridgeOutputHeight = 0;
+    std::optional<BridgeOutputRegion> DirectOutputRegion(const NVSDK_NGX_Parameter* parameters) const override;
   protected:
     bool InitDLSS(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
 

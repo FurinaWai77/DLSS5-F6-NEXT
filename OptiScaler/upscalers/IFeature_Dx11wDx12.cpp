@@ -1,4 +1,4 @@
-#include <pch.h>
+﻿#include <pch.h>
 #include <inputs/taa/TaaSourceOutput.h>
 #include <inputs/taa/TaaSharedInputsDx11.h>
 #include <native/OpticalFgNrPolicy.h>
@@ -747,7 +747,7 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
     }
     DlssNr::FinishedPictureResetCommandList(Dx12CommandList[0]);
     CallerCpuTrace::Scope providerInitCpu(CallerCpuTrace::Op::ProviderInit, this, Handle() ? Handle()->Id : 0, _frameCount);
-    dx12Feature->MarkBridgeOwned();
+    dx12Feature->MarkBridgeOwned(true);
     const bool initialised = dx12Feature->Init(BridgeWorkDevice(), Dx12CommandList[0], InParameters);
     providerInitCpu.Finish();
     const HRESULT closed = Dx12CommandList[0]->Close();
@@ -1053,6 +1053,8 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
 
         outputCopy = { resourceFrame, Dx11WithDx12::GetLastPreparedUpscalerFrameId(), Dx11DeviceContext.Get(),
                        Dx12CommandQueue, restoreParamOutput, dx11Out.SharedTexture, dx11Out.Dx12Resource };
+        outputCopy.subrectCopy = Config::Instance()->BridgeOutputSubrectCopy.value_or_default();
+        outputCopy.trace = Config::Instance()->BridgeOutputCopyTrace.value_or_default();
         commandListRecording = true;
 
 
@@ -1334,8 +1336,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                     inputTexture(NVSDK_NGX_Parameter_Depth), inputTexture(NVSDK_NGX_Parameter_MotionVectors) };
             }
             return HookCpuTiming::Call(HookCpuTiming::Stage::ProviderEvaluate, [&] {
-                if (!usesBridgeSrTiming) return dx12Feature->Evaluate(cmdList, InParameters, &recordedOutput, policy);
-                if (bridgeSrTimestampFrequency && bridgeSrSource && Config::Instance()->ShowFps.value_or_default())
+                if (usesBridgeSrTiming && bridgeSrTimestampFrequency && bridgeSrSource && Config::Instance()->ShowFps.value_or_default())
                 {
                     const auto now = GetTickCount64();
                     if (PipelineTiming::BridgeSrSampleDue(now, bridgeSrLastAttempt) && IsCurrentBridgeSrSource(bridgeSrSource))
@@ -1344,8 +1345,10 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                         bridgeSrLastAttempt = now;
                     }
                 }
-                return dx12Feature->EvaluateForBridgeSrTiming(cmdList, InParameters, &recordedOutput, policy,
-                                                              bridgeSrRecording);
+                auto* finalRegion = (outputCopy.subrectCopy || outputCopy.trace) && !sourceOutputNr
+                    ? &outputCopy.finalRegion : nullptr;
+                return dx12Feature->EvaluateForDx11Bridge(cmdList, InParameters, &recordedOutput, policy,
+                    usesBridgeSrTiming ? &bridgeSrRecording : nullptr, finalRegion);
             }, HookCpuTiming::ResultKind::Boolean);
         };
         dx12EvalResult = evaluateProvider();
@@ -1370,9 +1373,12 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                  recordedOutput == outputCopy.source && Config::Instance()->DlssNrEnabled.value_or_default())
         {
             if (!bridgeFinishedNr)
+            {
+                outputCopy.finalRegion.reset();
                 DlssNr::EvaluateAfterUpscale(cmdList, InParameters, Dx12CommandQueue,
                                          dx12Feature->GetUpscalerType() == Upscaler::DLSSD,
                                          _frameCount, nrSource);
+            }
 
             // Asked only after the D3D12 path has had its turn. Probing first would have made a D3D11
             // init the very first thing to ever touch the snippet, and if that had left its core

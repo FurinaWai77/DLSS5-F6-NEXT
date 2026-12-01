@@ -1170,6 +1170,8 @@ class Config
     // dx11wdx12
     CustomOptional<bool> Dx11DelayedInit { false };
     CustomOptional<bool> DontUseNTShared { true };
+    CustomOptional<bool> BridgeOutputSubrectCopy { false };
+    CustomOptional<bool> BridgeOutputCopyTrace { false };
 
     // vulkanwdx12
     CustomOptional<bool> VulkanUseCopyForInputs { false };

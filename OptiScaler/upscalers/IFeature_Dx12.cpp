@@ -72,12 +72,12 @@ bool IFeature_Dx12::EvaluateForRecordingSlot(ID3D12GraphicsCommandList* InComman
     return EvaluateWithContext(InCommandList, InParameters, context);
 }
 
-bool IFeature_Dx12::EvaluateForBridgeSrTiming(ID3D12GraphicsCommandList* commandList, NVSDK_NGX_Parameter* parameters,
-                                             ID3D12Resource** recordedOutput, OutputPolicy policy,
-                                             BridgeSrRecording& timing)
+bool IFeature_Dx12::EvaluateForDx11Bridge(ID3D12GraphicsCommandList* commandList, NVSDK_NGX_Parameter* parameters,
+                                        ID3D12Resource** recordedOutput, OutputPolicy policy, BridgeSrRecording* timing,
+                                        std::optional<BridgeOutputRegion>* finalRegion)
 {
-    timing.resolved = false;
-    const EvaluateContext context { this, commandList, std::nullopt, false, recordedOutput, policy, &timing };
+    if (timing) timing->resolved = false;
+    const EvaluateContext context { this, commandList, std::nullopt, false, recordedOutput, policy, timing, finalRegion };
     return EvaluateWithContext(commandList, parameters, context);
 }
 
@@ -107,6 +107,7 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
                                        NVSDK_NGX_Parameter* InParameters, const EvaluateContext& context)
 {
     if (context.recordedOutput) *context.recordedOutput = nullptr;
+    if (context.finalRegion) context.finalRegion->reset();
     // Validate before any parameter, resource, descriptor or upload mutation.
     // The synchronous pass lambdas borrow this stack context only until return;
     // scope exit/unwinding discards it without installing any ambient slot state.
@@ -378,6 +379,8 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
     else if (bridgeSlot && UpscalerTime)
         bridgeTimingStarted = UpscalerTime->StartRecordingSlot(InCommandList, *bridgeSlot);
 
+    const auto directRegion = context.finalRegion && outputGridPasses && passCount == 0 && currentTarget == paramOutput
+        ? DirectOutputRegion(InParameters) : std::nullopt;
     const auto evaluation = EvaluateInternal(InCommandList, InParameters);
 
     if (externalSrTiming)
@@ -422,7 +425,8 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
     // OverlayMenu changes after the check above. The next call acquires the
     // global dependency for that newly selected route.
     // imgui
-    if (!context.isolatePassResources && !Config::Instance()->OverlayMenu.value_or_default() && _frameCount > 30)
+    const bool inlineMenu = !context.isolatePassResources && !Config::Instance()->OverlayMenu.value_or_default() && _frameCount > 30;
+    if (inlineMenu)
     {
         std::lock_guard lock(ImguiMutex);
 
@@ -449,7 +453,10 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
         ID3D12Resource* restoredOutput = nullptr;
         if (InParameters->Get(NVSDK_NGX_Parameter_Output, &restoredOutput) == NVSDK_NGX_Result_Success &&
             restoredOutput == paramOutput)
+        {
             *context.recordedOutput = paramOutput;
+            if (context.finalRegion && !inlineMenu) *context.finalRegion = directRegion;
+        }
     }
 
     return true;

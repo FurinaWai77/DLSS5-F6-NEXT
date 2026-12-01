@@ -42,10 +42,19 @@ bool DLSSFeatureDx12::InitDLSS(ID3D12GraphicsCommandList* InCommandList, NVSDK_N
     }
 
     LOG_INFO("Creating DLSS feature");
+    _bridgeOutputWidth = _bridgeOutputHeight = 0;
 
     if (NVNGXProxy::D3D12_CreateFeature() != nullptr)
     {
         ProcessInitParams(InParameters);
+        int enableOutputSubrects = 0;
+        unsigned outputWidth = 0, outputHeight = 0;
+        const bool bridgeSubrectContract = IsDx11BridgeOwned() &&
+            InParameters->Get(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, &enableOutputSubrects) == NVSDK_NGX_Result_Success &&
+            enableOutputSubrects == 1 &&
+            InParameters->Get(NVSDK_NGX_Parameter_OutWidth, &outputWidth) == NVSDK_NGX_Result_Success &&
+            InParameters->Get(NVSDK_NGX_Parameter_OutHeight, &outputHeight) == NVSDK_NGX_Result_Success &&
+            outputWidth == DisplayWidth() && outputHeight == DisplayHeight();
 
         // Routed acquisition starts empty. The legacy inline placeholder is
         // not evidence that native Create ever acquired a feature.
@@ -71,6 +80,11 @@ bool DLSSFeatureDx12::InitDLSS(ID3D12GraphicsCommandList* InCommandList, NVSDK_N
         else
         {
             LOG_INFO("_CreateFeature result: NVSDK_NGX_Result_Success");
+            if (bridgeSubrectContract)
+            {
+                _bridgeOutputWidth = outputWidth;
+                _bridgeOutputHeight = outputHeight;
+            }
         }
     }
     else
@@ -84,6 +98,16 @@ bool DLSSFeatureDx12::InitDLSS(ID3D12GraphicsCommandList* InCommandList, NVSDK_N
     _calledProvider = false;
     SetInit(true);
     return true;
+}
+
+std::optional<BridgeOutputRegion> DLSSFeatureDx12::DirectOutputRegion(const NVSDK_NGX_Parameter* parameters) const
+{
+    unsigned baseX = 0, baseY = 0;
+    if (!_bridgeOutputWidth || !_bridgeOutputHeight ||
+        parameters->Get(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, &baseX) != NVSDK_NGX_Result_Success ||
+        parameters->Get(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, &baseY) != NVSDK_NGX_Result_Success)
+        return std::nullopt;
+    return BridgeOutputRegion {baseX, baseY, _bridgeOutputWidth, _bridgeOutputHeight, baseX, baseY};
 }
 
 FeatureEvaluation DLSSFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters)
