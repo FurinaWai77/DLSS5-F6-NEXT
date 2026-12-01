@@ -1024,6 +1024,7 @@ class Config
     /// 3 +Upscaler Time, 4 +Frame Time Graph, 5 +Upscaler Time Graph
     /// 6 +Reflex timings
     CustomOptional<FpsOverlay> FpsOverlayType { FpsOverlay_JustFPS };
+    CustomOptional<bool> FpsOverlayCpuLatency { false };
     CustomOptional<int> FpsShortcutKey { VK_PRIOR };
     CustomOptional<int> FpsCycleShortcutKey { VK_NEXT };
     CustomOptional<bool> FpsOverlayHorizontal { false };

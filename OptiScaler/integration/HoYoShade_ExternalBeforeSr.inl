@@ -288,7 +288,8 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         using Clock = std::chrono::steady_clock;
         const Diagnostics::Report sample;
         const uint64_t stream;
-        const Clock::time_point begin = sample.emit ? Clock::now() : Clock::time_point{};
+        const bool publish = sample.count % 8 == 1;
+        const Clock::time_point begin = sample.emit || publish ? Clock::now() : Clock::time_point{};
         Reason reason = Reason::UnsupportedApi;
         const char *waitResult = "not-polled";
         double waitMs = 0.0;
@@ -296,9 +297,11 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
 
         ~WallReport() noexcept
         {
-            if (!sample.emit) return;
+            if (!sample.emit && !publish) return;
             try {
                 const auto wallMs = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+                if (publish) PipelineTiming::PublishStage(PipelineTiming::Stage::BeforeSrCpu, wallMs);
+                if (!sample.emit) return;
                 LOG_INFO("HoYoShade external BeforeSR wall report_count={} stream={} status={} applied={} wall_ms={:.3f} retirement_wait_ms={:.3f} wait_result={}",
                     sample.count, stream, Text(reason), applied, wallMs, waitMs, waitResult);
             } catch (...) {}

@@ -958,6 +958,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             FpsShortcutKey.set_from_config(readInt("Menu", "FpsShortcutKey"));
             FpsCycleShortcutKey.set_from_config(readInt("Menu", "FpsCycleShortcutKey"));
             FpsOverlayHorizontal.set_from_config(readBool("Menu", "FpsOverlayHorizontal"));
+            FpsOverlayCpuLatency.set_from_config(readBool("Menu", "FpsOverlayCpuLatency"));
 
             if (auto setting = readFloat("Menu", "FpsOverlayAlpha"); setting.has_value())
                 FpsOverlayAlpha.set_from_config(std::clamp(setting.value(), 0.0f, 1.0f));
@@ -2214,6 +2215,7 @@ void Config::WriteSettings(Sink& target)
 
         target.SetValue("Menu", "FpsOverlayPos", GetIntValue(this->FpsOverlayPosition.value_for_config()).c_str());
         target.SetValue("Menu", "FpsOverlayType", GetIntValue(this->FpsOverlayType.value_for_config()).c_str());
+        target.SetValue("Menu", "FpsOverlayCpuLatency", GetBoolValue(this->FpsOverlayCpuLatency.value_for_config()).c_str());
         target.SetValue("Menu", "FpsOverlayHorizontal",
                      GetBoolValue(this->FpsOverlayHorizontal.value_for_config()).c_str());
         target.SetValue("Menu", "FpsOverlayAlpha", GetFloatValue(this->FpsOverlayAlpha.value_for_config()).c_str());

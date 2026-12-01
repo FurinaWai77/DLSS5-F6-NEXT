@@ -81,6 +81,7 @@ $suites = @(
     @{ Name = 'FrameLimitTimer'; Source = 'OptiScaler/runtime/tests/FrameLimitTimerTests.cpp' },
     @{ Name = 'LowLatencyOutput'; Source = 'OptiScaler/menu/tests/LowLatencyOutputTests.cpp' },
     @{ Name = 'OverlayTimingLayout'; Source = 'OptiScaler/menu/tests/OverlayTimingLayoutTests.cpp' },
+    @{ Name = 'FgSourceCpuLatency'; Source = 'OptiScaler/framegen/tests/FgSourceCpuLatencyTests.cpp' },
     @{ Name = 'NrVitSplit'; Source = 'OptiScaler/dlssnr/tests/nr_vit_split.cpp' },
     @{ Name = 'NrLayerResolution'; Source = 'OptiScaler/dlssnr/tests/NrLayerResolutionTests.cpp'; StubInclude = 'external/vulkan/include' },
     @{ Name = 'DlssPresetMenu'; Source = 'OptiScaler/menu/tests/DlssPresetMenuTests.cpp' },

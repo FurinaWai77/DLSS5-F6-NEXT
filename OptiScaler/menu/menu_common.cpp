@@ -37,6 +37,7 @@
 #include <framegen/dlssg/DlssgTelemetry.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
 #include <framegen/dlssg/DlssgSourceSimulation.h>
+#include <framegen/FgSourceCpuLatency.h>
 #include <framegen/FgRuntimeStatus.h>
 #include <framegen/FgProviderIdentity.h>
 #include <framegen/GuideOrientation.h>
@@ -2580,6 +2581,101 @@ struct OverlayTimingReport
     std::optional<double> bridgeGpuMs, nrGpuMs, gpuActiveMs;
 };
 
+static void RenderOverlaySourceCpuLatency()
+{
+    using namespace framegen::sourcecpu;
+    const bool en = NextgenUi::English();
+    const auto tr = [en](const char* cn, const char* eng) { return en ? eng : cn; };
+    const auto sample = FGHooks::ObserveSourceCpuLatency();
+    const auto now = GetTickCount64();
+    ImGui::Separator();
+    MenuText::TextUnformatted(tr("源帧 CPU 延迟 · 按实测顺序", "Source-frame CPU latency · measured order"));
+    if (sample.sequence && Fresh(now, sample.capturedMs))
+    {
+        MenuText::TextDisabled(tr("DLSSG 源 Present #%llu · 线程 %u · %llu ms 前",
+                                  "DLSSG source Present #%llu · thread %u · %llu ms ago"),
+                               sample.sequence, sample.thread, now - sample.capturedMs);
+        if (sample.result != 0)
+            MenuText::TextDisabled(tr("呈现返回 0x%08X", "Present returned 0x%08X"), sample.result);
+        if (ImGui::BeginTable("##SourceCpuLatency", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg))
+        {
+            ImGui::TableSetupColumn(tr("CPU 阶段", "CPU stage"));
+            ImGui::TableSetupColumn(tr("经过时间", "Wall time"));
+            ImGui::TableHeadersRow();
+            const auto draw = [&](Stage stage, const char* label, bool nested = false) {
+                const auto row = sample.At(stage);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                if (nested) ImGui::Indent(ImGui::GetFontSize());
+                MenuText::TextUnformatted(label);
+                if (nested) ImGui::Unindent(ImGui::GetFontSize());
+                ImGui::TableSetColumnIndex(1);
+                if (row.observation == Observation::Measured)
+                    MenuText::Text("%.2f ms", PipelineTiming::QpcDeltaMs(row.interval.begin, row.interval.end));
+                else
+                    MenuText::TextDisabled("%s", row.observation == Observation::NotCalled
+                        ? tr("未调用", "Not called") : tr("未知", "Unknown"));
+            };
+            draw(Stage::Simulation, tr("睡眠结束 → 首次提交（模拟估计）", "Sleep end → first submit (simulation estimate)"));
+            draw(Stage::SdkPresent, tr("SDK Present 调用", "SDK Present call"));
+            draw(Stage::PostSdk, tr("SDK 返回 → 标记阶段结束", "SDK return → marker phase end"));
+            draw(Stage::PresentEndMarker, tr("其中：PresentEnd 标记", "Included: PresentEnd marker"), true);
+            draw(Stage::Cleanup, tr("呈现后清理", "Post-Present cleanup"));
+            draw(Stage::Unlock, tr("节奏决策与释放锁", "Pacing decision and unlock"));
+            draw(Stage::ReflexSleep, tr("释放锁后：Reflex Sleep 调用", "After unlock: Reflex Sleep call"));
+            draw(Stage::FrameLimiter, tr("释放锁后：F6 限帧调用", "After unlock: F6 limiter call"));
+            ImGui::EndTable();
+        }
+    }
+    else
+    {
+        const auto nativeSample = native::lowlatency::ReadSourceCpuTiming();
+        const auto tick = PipelineTiming::QpcNow();
+        if (nativeSample.frame && nativeSample.presentStart && nativeSample.presentStart < nativeSample.presentEnd &&
+            tick >= nativeSample.presentEnd && PipelineTiming::QpcDeltaMs(nativeSample.presentEnd, tick) <= FreshnessMs)
+        {
+            MenuText::TextDisabled(tr("原生源帧 #%llu · 独立 QPC 记录", "Native source frame #%llu · separate QPC record"), nativeSample.frame);
+            if (nativeSample.simulationStart && nativeSample.simulationStart < nativeSample.simulationEnd && nativeSample.simulationEnd <= nativeSample.presentStart)
+                MenuText::Text(tr("睡眠结束 → 首次提交（模拟估计）：%.2f ms", "Sleep end → first submit (simulation estimate): %.2f ms"),
+                               PipelineTiming::QpcDeltaMs(nativeSample.simulationStart, nativeSample.simulationEnd));
+            else
+                MenuText::TextDisabled("%s", tr("模拟阶段：未知", "Simulation: unknown"));
+            MenuText::Text(tr("原生源 Present：%.2f ms", "Native source Present: %.2f ms"),
+                           PipelineTiming::QpcDeltaMs(nativeSample.presentStart, nativeSample.presentEnd));
+        }
+        else
+            MenuText::TextDisabled("%s", tr("暂无可用的同次源 Present CPU 样本", "No fresh source Present CPU sample"));
+    }
+    MenuText::TextDisabled("%s", tr("MI / BeforeSR / SR / NR：未与此源帧对齐（未知）",
+                                    "MI / BeforeSR / SR / NR: not joined to this source frame (unknown)"));
+    MenuText::TextDisabled("%s", tr("CPU 端经过时间；不含独立 GPU 计时。“其中”行不相加。",
+                                    "CPU wall time; no GPU timings. Do not add included rows."));
+    const auto mod = State::Instance().swapchainApi == DX12 && zzmi::requested.load(std::memory_order_relaxed)
+        ? PipelineTiming::ReadStage(PipelineTiming::Stage::ModCpu) : PipelineTiming::StageSample {};
+    const auto beforeSr = PipelineTiming::ReadStage(PipelineTiming::Stage::BeforeSrCpu);
+    const auto beforeSrWait = PipelineTiming::ReadBlock(PipelineTiming::BlockSource::BeforeSrWait);
+    if (mod.fresh || beforeSr.fresh || beforeSrWait.fresh)
+    {
+        const auto readAt = GetTickCount64();
+        MenuText::TextDisabled("%s", tr("独立近期样本（不与上表对齐）", "Separate recent samples (not joined to the table)"));
+        if (mod.fresh && readAt >= mod.updatedTickMs)
+            MenuText::Text(tr("ZZMI CPU %.2f ms（跨线程经过时间之和，%llu ms 前）",
+                              "ZZMI CPU %.2f ms (sum of elapsed times across threads, %llu ms ago)"),
+                           mod.lastMs, readAt - mod.updatedTickMs);
+        if (beforeSr.fresh && readAt >= beforeSr.updatedTickMs)
+            MenuText::Text(tr("BeforeSR CPU 整次调用 %.2f ms（%llu ms 前）",
+                              "BeforeSR CPU full call %.2f ms (%llu ms ago)"),
+                           beforeSr.lastMs, readAt - beforeSr.updatedTickMs);
+        if (beforeSrWait.fresh && readAt >= beforeSrWait.updatedTickMs)
+            MenuText::Text(tr("BeforeSR CPU 围栏等待 %.2f ms（独立，%llu ms 前）",
+                              "BeforeSR CPU fence wait %.2f ms (independent, %llu ms ago)"),
+                           beforeSrWait.lastMs, readAt - beforeSrWait.updatedTickMs);
+        if (beforeSr.fresh && beforeSrWait.fresh)
+            MenuText::TextDisabled("%s", tr("整次调用与围栏等待可能重叠，不相加。",
+                                            "Full call and fence wait may overlap; do not add."));
+    }
+}
+
 static void RenderOverlayTimingBars(float maxWidth, double sourceFrameMs, const OverlayTimingReport& report, bool nrEnabled,
                                     const OverlayGpuDuration& nrDuration, const OverlayPipelineBreakdown& pipe)
 {
@@ -3210,6 +3306,8 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     MenuText::TextDisabled(en ? "Press %s to close this page" : "按 %s 关闭此页面", keyName.c_str());
                 }
             }
+            if (config->FpsOverlayCpuLatency.value_or_default())
+                RenderOverlaySourceCpuLatency();
         }
 
         // Restore the style
@@ -7915,6 +8013,11 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
 
             ImGui::EndCombo();
         }
+
+        bool showCpuLatency = config->FpsOverlayCpuLatency.value_or_default();
+        if (MenuText::Checkbox("显示源帧 CPU 延迟表", &showCpuLatency))
+            config->FpsOverlayCpuLatency = showCpuLatency;
+        ShowHelpMarker("独立于 Reflex 图表。只显示同次源 Present 的实测 CPU 顺序，无法对齐的阶段保留为未知。不需要改动插帧、限帧或低延迟设置。");
 
         if (MenuText::TreeNode("外观与缩放"))
         {

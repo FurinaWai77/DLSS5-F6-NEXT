@@ -5,6 +5,7 @@
 #include "Hook_Utils.h"
 
 namespace dlssg::simulation { struct Sample; }
+namespace framegen::sourcecpu { struct Sample; }
 
 class FGHooks
 {
@@ -29,6 +30,7 @@ class FGHooks
     static void ObserveDlssgSourceSubmit(const void* queue, void* caller,
                                         IUnknown* drawDevice = nullptr, IUnknown* drawAlias = nullptr);
     static dlssg::simulation::Sample ReadDlssgSourceSimulation();
+    static framegen::sourcecpu::Sample ObserveSourceCpuLatency() noexcept;
     static bool HoldStarRailExposureRebuild(ID3D11Device* source, const std::shared_ptr<const uint64_t>& revision);
 
     // Registers a plain/external DX12 presenting swapchain used by DX11->DX12 interop fallback.

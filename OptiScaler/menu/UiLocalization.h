@@ -20,6 +20,8 @@
 namespace MenuText
 {
 inline const std::pair<const char*, const char*> Dictionary[] = {
+    { "显示源帧 CPU 延迟表", "Show source-frame CPU latency table" },
+    { "独立于 Reflex 图表。只显示同次源 Present 的实测 CPU 顺序，无法对齐的阶段保留为未知。不需要改动插帧、限帧或低延迟设置。", "Independent of the Reflex chart. Shows measured CPU ordering for one source Present; unaligned stages stay unknown. Does not require changing frame generation, frame limit or low-latency settings." },
     { "ZZMI CPU  %.2f ms / 源帧", "ZZMI CPU  %.2f ms / source frame" },
     { "源帧 %llu，各线程的 CPU 端经过时间之和", "Source frame %llu, sum of elapsed CPU time across threads" },
     { "录制 %.2f ms   描述符 %.2f ms", "Recording %.2f ms   descriptors %.2f ms" },

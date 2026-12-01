@@ -22,6 +22,7 @@ enum class Stage : unsigned
     SrGpu,           // Upscaler (DX11 / DX12 / VK) hardware GPU timestamps
     NrGpu,           // DLSS-NR hardware GPU timestamps
     FgPresentCpu,    // FG SDK Present QPC duration
+    BeforeSrCpu,
     Count
 };
 
@@ -50,6 +51,7 @@ inline const char* StageName(Stage stage, bool english = false) noexcept
     case Stage::SrGpu:        return english ? "SR GPU" : "SR GPU";
     case Stage::NrGpu:        return english ? "NR GPU" : "NR GPU";
     case Stage::FgPresentCpu: return english ? "FG Present" : "FG Present";
+    case Stage::BeforeSrCpu:  return english ? "BeforeSR CPU" : "BeforeSR CPU";
     default:                  return "?";
     }
 }

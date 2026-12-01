@@ -9,6 +9,7 @@
 #include <runtime/D3D12DeviceIdentity.h>
 #include <runtime/ComIdentity.h>
 #include <framegen/FinalOutputEndpoint.h>
+#include <framegen/FgSourceCpuLatency.h>
 #include <framegen/FgSourcePacing.h>
 #include <upscalers/CallerCpuTrace.h>
 #include <hooks/Streamline_Hooks.h>
@@ -63,6 +64,16 @@ thread_local dlssg::simulation::SourceThread dlssgSimulation;
 std::mutex dlssgSimulationMutex;
 dlssg::simulation::Ticket dlssgSimulationOwner;
 dlssg::simulation::Sample dlssgSimulationSample;
+std::atomic<uint64_t> sourceCpuRequestedAt { 0 }, sourceCpuSwapchainEpoch { 0 };
+std::atomic_flag sourceCpuSampleBusy = ATOMIC_FLAG_INIT;
+struct FgSourceCpuReceipt
+{
+    const void* chain = nullptr;
+    const void* provider = nullptr;
+    uint64_t epoch = 0;
+    framegen::sourcecpu::Sample sample {};
+};
+FgSourceCpuReceipt sourceCpuReceipt;
 
 bool DlssgSoftwareSimulationEnabled()
 {
@@ -959,6 +970,8 @@ HRESULT FGHooks::SetFGSwapchain(IDXGISwapChain* pSwapChain, HWND hWnd)
         _dx12InteropPresentHwnd = nullptr;
     }
 
+    if (State::Instance().currentFGSwapchain != pSwapChain)
+        sourceCpuSwapchainEpoch.fetch_add(1, std::memory_order_release);
     State::Instance().currentFGSwapchain = pSwapChain;
     State::Instance().currentSwapchain = pSwapChain;
 
@@ -1848,6 +1861,24 @@ dlssg::simulation::Sample FGHooks::ReadDlssgSourceSimulation()
     return dlssgSimulationSample;
 }
 
+framegen::sourcecpu::Sample FGHooks::ObserveSourceCpuLatency() noexcept
+{
+    using framegen::sourcecpu::Fresh;
+    const auto& state = State::Instance();
+    if (state.isShuttingDown || state.externalFrameGeneration || state.activeFgInput != FGInput::Upscaler ||
+        state.activeFgOutput != FGOutput::DLSSG || !state.currentFGSwapchain || SwapchainHookStatus() != S_OK)
+        return {};
+    const auto now = GetTickCount64();
+    sourceCpuRequestedAt.store(now, std::memory_order_relaxed);
+    if (sourceCpuSampleBusy.test_and_set(std::memory_order_acquire)) return {};
+    const auto receipt = sourceCpuReceipt;
+    sourceCpuSampleBusy.clear(std::memory_order_release);
+    if (receipt.chain != state.currentFGSwapchain || receipt.provider != state.currentFG ||
+        receipt.epoch != sourceCpuSwapchainEpoch.load(std::memory_order_acquire) || !Fresh(now, receipt.sample.capturedMs))
+        return {};
+    return receipt.sample;
+}
+
 HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                            const DXGI_PRESENT_PARAMETERS* pPresentParameters)
 {
@@ -2476,11 +2507,19 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     const bool sampleSourcePacing=sourcePacingScope.Owns() &&
         (!lastSourcePacingSample || sourcePacingNow-lastSourcePacingSample>=5000);
     if(sampleSourcePacing)lastSourcePacingSample=sourcePacingNow;
+    static thread_local uint64_t lastSourceCpuSample = 0;
+    const bool sampleSourceCpu = sourcePacingScope.Owns() &&
+        framegen::sourcecpu::Fresh(sourcePacingNow, sourceCpuRequestedAt.load(std::memory_order_relaxed)) &&
+        framegen::sourcecpu::Due(sourcePacingNow, lastSourceCpuSample);
+    if (sampleSourceCpu) lastSourceCpuSample = sourcePacingNow;
+    const auto sourceCpuEpoch = sampleSourceCpu ? sourceCpuSwapchainEpoch.load(std::memory_order_acquire) : 0;
+    framegen::sourcecpu::Interval sourceCpuSdk, sourceCpuMarker;
+    bool sourceCpuMarkerCalled = false;
     const auto sourceCallSequence = sourcePacingScope.Sequence();
     const auto* sourcePacingProvider = sampleSourcePacing ? dynamic_cast<DLSSG_Dx12*>(fg) : nullptr;
     const auto sourceProviderIdentity = sourcePacingProvider
         ? sourcePacingProvider->PacingOwner() : dlssg::options::ProviderOwner{};
-    const auto sourcePacingTick=[&]() noexcept {return sampleSourcePacing?HookCpuTiming::Tick():int64_t{0};};
+    const auto sourcePacingTick=[&]() noexcept {return sampleSourcePacing || sampleSourceCpu ? HookCpuTiming::Tick() : int64_t{0};};
     int64_t sourceSdkBegin=0,sourceSdkEnd=0,sourceReflexBegin=0,sourceReflexEnd=0,
         sourceLimiterBegin=0,sourceLimiterEnd=0;
     bool sourceReflexCalled=false,sourceLimiterCalled=false;
@@ -2517,6 +2556,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                     : o_FGSCPresent1((IDXGISwapChain1*) This, SyncInterval, Flags, effectivePresentParameters);
                 const auto apiLastError = GetLastError();
                 const auto fgPresentEnd = PipelineTiming::QpcNow();
+                if (sampleSourceCpu) sourceCpuSdk = { fgPresentBegin, fgPresentEnd };
                 fgPresentWallMs = PipelineTiming::QpcDeltaMs(fgPresentBegin, fgPresentEnd);
                 if (sourceSimulation.end && apiResult == S_OK)
                 {
@@ -2689,7 +2729,13 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                 markerStamp.markerFrame=static_cast<uint64_t>(*localToken);markerStamp.markerFrameKnown=true;
             }
             HookCpuTiming::Scope markerTiming(HookCpuTiming::Stage::FgPclMarker,collectStarRailPacing);
+            if (sampleSourceCpu)
+            {
+                sourceCpuMarkerCalled = true;
+                sourceCpuMarker.begin = static_cast<uint64_t>(HookCpuTiming::Tick());
+            }
             const auto markerResult=StreamlineProxy::PCLSetMarker()(sl::PCLMarker::ePresentEnd, *localToken);
+            if (sampleSourceCpu) sourceCpuMarker.end = static_cast<uint64_t>(HookCpuTiming::Tick());
             if (sourcePacing) sourcePacingEndCalled=markerResult==sl::Result::eOk;
             const auto markerWall=markerTiming.Finish();
             if(collectStarRailPacing){
@@ -2941,9 +2987,9 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         sourceReflex.Pace();
     }
 
+    const auto sourceTailEnd = sourcePacingTick();
     if(sampleSourcePacing)
     {
-        const auto sourceTailEnd=sourcePacingTick();
         const auto savedError=GetLastError();LARGE_INTEGER hz{};
         const bool frequencyKnown=QueryPerformanceFrequency(&hz)!=FALSE && hz.QuadPart>0;
         const auto wallMs=[&](int64_t begin,int64_t end) {
@@ -2963,12 +3009,14 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     }
     LOG_DEBUG("Present finished");
 
+    dlssg::simulation::Sample boundSimulation;
     if (sourceSimulation.start || (simulationTicket.reflexDevice && sourceSleepSucceeded))
     {
         const auto savedError = GetLastError();
         if (sourceSimulation.start)
         {
-            const auto sample = sourceSimulation.Bind(simulationTicket, sourceSimulationPresentStart, sourceSimulationPresentEnd);
+            boundSimulation = sourceSimulation.Bind(simulationTicket, sourceSimulationPresentStart, sourceSimulationPresentEnd);
+            const auto& sample = boundSimulation;
             {
                 std::lock_guard lock(dlssgSimulationMutex);
                 dlssgSimulationOwner = simulationTicket;
@@ -2992,6 +3040,27 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         }
         if (simulationTicket.chain == state.currentFGSwapchain && DlssgSoftwareSimulationEnabled())
             dlssgSimulation.AfterSleep(simulationTicket, sourceSleepSucceeded, PipelineTiming::QpcNow());
+        SetLastError(savedError);
+    }
+    if (sampleSourceCpu && !sourceCpuSampleBusy.test_and_set(std::memory_order_acquire))
+    {
+        const auto savedError = GetLastError();
+        if (sourceCallSequence > sourceCpuReceipt.sample.sequence &&
+            sourceCpuEpoch == sourceCpuSwapchainEpoch.load(std::memory_order_acquire))
+        {
+            const framegen::sourcecpu::Present pacing {
+                .sequence = sourceCallSequence, .capturedMs = GetTickCount64(), .thread = GetCurrentThreadId(),
+                .result = starRailSdkResult, .sdkCalled = sdkPresentReturned, .markerCalled = sourceCpuMarkerCalled,
+                .reflexCalled = sourceReflexCalled, .limiterCalled = sourceLimiterCalled,
+                .simulation = { boundSimulation.simulationStart, boundSimulation.simulationEnd }, .sdk = sourceCpuSdk,
+                .marker = sourceCpuMarker, .reflex = { static_cast<uint64_t>(sourceReflexBegin), static_cast<uint64_t>(sourceReflexEnd) },
+                .limiter = { static_cast<uint64_t>(sourceLimiterBegin), static_cast<uint64_t>(sourceLimiterEnd) },
+                .markerEnd = static_cast<uint64_t>(sourceMarkerEnd), .cleanupEnd = static_cast<uint64_t>(sourceCleanupEnd),
+                .unlockEnd = static_cast<uint64_t>(sourceUnlockEnd), .tailEnd = static_cast<uint64_t>(sourceTailEnd)
+            };
+            sourceCpuReceipt = { This, fg, sourceCpuEpoch, framegen::sourcecpu::Build(pacing) };
+        }
+        sourceCpuSampleBusy.clear(std::memory_order_release);
         SetLastError(savedError);
     }
     return result;
