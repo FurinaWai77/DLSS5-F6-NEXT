@@ -2,16 +2,42 @@
 import argparse
 from collections import Counter, defaultdict
 import json
+import math
 from pathlib import Path
 import re
 import statistics
 import time
+
+PRESENT = re.compile(rb'FGHooks::FGPresent flags: ([\da-fA-F]+), Frametime: ([\d.eE+-]+)')
+FIELDS = re.compile(rb'\b(\w+)=([^\s,]+)')
+NR_PARTITION = (b'total_ms', b'before_encode_ms', b'encode_ms', b'model_prepare_ms', b'model_ms',
+                b'history_ms', b'resolve_ms', b'finish_ms')
+NR_DETAIL = (b'scene_history_ms', b'prior_to_resolve_dispatch_ms', b'resolve_dispatch_ms', b'target_copyback_ms')
+
+
+def nonnegative(fields, key):
+    value = float(fields.get(key, -1))
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def describe(values):
+    ordered = sorted(values)
+    return {'n': len(ordered), 'mean': round(statistics.mean(ordered), 3),
+            'median': round(statistics.median(ordered), 3),
+            'p95': round(ordered[int((len(ordered) - 1) * .95)], 3),
+            'p99': round(ordered[int((len(ordered) - 1) * .99)], 3),
+            'over50': len(ordered) - sum(value <= 50 for value in ordered),
+            'over100': len(ordered) - sum(value <= 100 for value in ordered)}
 
 
 def summarize(log, windows, pid, commit):
     samples = [defaultdict(list) for _ in windows]
     counts = [Counter() for _ in windows]
     states = [Counter() for _ in windows]
+    reflex_seen = [set() for _ in windows]
+    nr_completed = [set() for _ in windows]
+    nr_values = [defaultdict(dict) for _ in windows]
+    cpu_windows = [dict() for _ in windows]
     identity = set()
     commits = set()
     stat = log.stat()
@@ -57,12 +83,13 @@ def summarize(log, windows, pid, commit):
                     tally['errors'] += 1
                 if b'DLSS-NR NVFP4:' in line and b'needs an RTX 50 series GPU' in line:
                     tally['nvfp4_incompatible_kernel_messages'] += 1
-                if b'FGHooks::FGPresent flags: 0, Frametime: ' in line:
-                    duration = float(line.split(b'Frametime: ', 1)[1].split()[0])
-                    if duration > 0:
+                if b'FGHooks::FGPresent flags: ' in line and (present := PRESENT.search(line)):
+                    flags, duration = int(present[1], 16), float(present[2])
+                    if not flags & 1 and math.isfinite(duration) and duration > 0:
                         metrics['non_test_present_interval_ms'].append(duration)
+                        state[f'source_present_flags=0x{flags:X}'] += 1
                 if b'F6 source pacing: ' in line or b'R858 Reflex raw: ' in line:
-                    fields = dict(re.findall(rb'\b(\w+)=([^\s,]+)', line))
+                    fields = dict(FIELDS.findall(line))
                     identity.add(int(fields[b'pid']))
                     for key in ('gpu_ms', 'before_gpu_ms', 'sdk_wall_ms', 'reflex_wall_ms', 'limiter_wall_ms'):
                         value = float(fields.get(key.encode(), -1))
@@ -71,6 +98,46 @@ def summarize(log, windows, pid, commit):
                     if b'fg_active' in fields:
                         state['fg_active=' + fields[b'fg_active'].decode() + ',generated_setting=' +
                               fields[b'applied_generated_snapshot'].decode()] += 1
+                    if fields.get(b'fg_active') == b'true' and fields.get(b'sdk_call_known') == b'true':
+                        for metric, field, called in (
+                            ('pacing_sdk_present_call_ms', b'sdk_wall_ms', None),
+                            ('pacing_reflex_wait_ms', b'reflex_wall_ms', b'reflex_called'),
+                            ('pacing_explicit_limiter_wait_ms', b'limiter_wall_ms', b'limiter_called'),
+                        ):
+                            value = nonnegative(fields, field)
+                            if value is not None and (called is None or fields.get(called) == b'true'):
+                                metrics[metric].append(value)
+                    if fields.get(b'report_frame_valid') == fields.get(b'gpu_active_valid') == b'true':
+                        key = tuple(fields.get(item) for item in (b'frame', b'report_device', b'report_device_generation',
+                                                                 b'report_begin_us', b'report_end_us'))
+                        value = nonnegative(fields, b'gpu_active_ms')
+                        if None not in key and key not in reflex_seen[window] and value is not None:
+                            reflex_seen[window].add(key)
+                            metrics['reflex_gpu_active_valid_dedup_ms'].append(value)
+                if b'F6 NR GPU ' in line and any(phrase in line for phrase in (b'partition:', b'scene history:', b'resolve detail:')):
+                    fields = dict(FIELDS.findall(line))
+                    key = tuple(fields.get(item) for item in (b'sampleDispatch', b'sampleEpoch', b'queue', b'list', b'fenceTarget'))
+                    if None not in key and fields.get(b'same_recording') == b'true':
+                        if b'partition:' in line:
+                            target, completed = int(fields[b'fenceTarget']), int(fields.get(b'fenceCompleted', 0))
+                            if 0 < target <= completed < (1 << 64) - 1:
+                                nr_completed[window].add(key)
+                                names = NR_PARTITION
+                            else:
+                                names = ()
+                        else:
+                            names = NR_DETAIL
+                        for name in names:
+                            value = nonnegative(fields, name)
+                            if value is not None:
+                                nr_values[window][key].setdefault(name, value)
+                if b'CallerCPU window op=' in line:
+                    fields = dict(FIELDS.findall(line))
+                    identity.add(int(fields[b'pid']))
+                    key = tuple(fields[item] for item in (b'tid', b'op', b'kind', b'qpcBegin', b'qpcEnd'))
+                    calls, wall = int(fields[b'calls']), nonnegative(fields, b'wallMs')
+                    if calls > 0 and wall is not None and 0 < int(key[3]) < int(key[4]):
+                        cpu_windows[window].setdefault(key, (calls, wall))
                 if b'EndFrame health ' in line:
                     for focus in (b'yes', b'no'):
                         if b'focused:' + focus + b' ' in line:
@@ -79,11 +146,28 @@ def summarize(log, windows, pid, commit):
         raise RuntimeError('log changed during sampling')
     if identity != {pid} or commits != {commit}:
         raise ValueError(f'unexpected pid/build: {identity}, {commits}')
-    return [{
-        'start': bounds[0].decode(), 'end': bounds[1].decode(), 'counts': counts[index],
-        'sampled_states': states[index], 'metrics': {key: {'n': len(values), 'mean': round(statistics.mean(values), 3),
-        'median': round(statistics.median(values), 3)} for key, values in samples[index].items()},
-    } for index, bounds in enumerate(windows)]
+    output = []
+    for index, bounds in enumerate(windows):
+        metrics = samples[index]
+        for key in nr_completed[index]:
+            for name, value in nr_values[index][key].items():
+                metrics['nr_gpu_' + name.decode()].append(value)
+        stages = defaultdict(lambda: [0, 0, 0.0])
+        for (thread, op, kind, _, _), (calls, wall) in cpu_windows[index].items():
+            sums = stages[(int(thread), op.decode(), kind.decode())]
+            sums[0] += 1
+            sums[1] += calls
+            sums[2] += wall
+        intervals = metrics.get('non_test_present_interval_ms')
+        output.append({
+            'start': bounds[0].decode(), 'end': bounds[1].decode(), 'counts': counts[index],
+            'sampled_states': states[index], 'metrics': {key: describe(values) for key, values in metrics.items()},
+            'mean_source_fps': round(1000 / statistics.mean(intervals), 3) if intervals else None,
+            'caller_cpu_windows': [{'tid': thread, 'op': op, 'kind': kind, 'windows': count, 'calls': calls,
+                                    'wall_ms': round(wall, 3), 'mean_ms': round(wall / calls, 3)}
+                                   for (thread, op, kind), (count, calls, wall) in sorted(stages.items())],
+        })
+    return output
 
 
 if __name__ == '__main__':
