@@ -13,6 +13,9 @@ FIELDS = re.compile(rb'\b(\w+)=([^\s,]+)')
 NR_PARTITION = (b'total_ms', b'before_encode_ms', b'encode_ms', b'model_prepare_ms', b'model_ms',
                 b'history_ms', b'resolve_ms', b'finish_ms')
 NR_DETAIL = (b'scene_history_ms', b'prior_to_resolve_dispatch_ms', b'resolve_dispatch_ms', b'target_copyback_ms')
+AUDIT_COUNTERS = ('calls', 'samples', 'wall_ticks', 'original_calls', 'original_samples', 'original_ticks',
+                  'before_ticks', 'after_ticks', 'wrapper_ticks', 'positive', 'negative', 'pending', 'clock_failed')
+FOLDED_INPUT = re.compile(rb'\bfoldedModePoll:(\d+)')
 
 
 def nonnegative(fields, key):
@@ -30,6 +33,23 @@ def describe(values):
             'over100': len(ordered) - sum(value <= 100 for value in ordered)}
 
 
+def audit_row(key, snapshots):
+    first_clock, first_hz, first = snapshots[0]
+    last_clock, last_hz, last = snapshots[-1]
+    result = {'tid': key[0], 'item': key[1], 'path': key[2], 'first_snapshot': first_clock.decode(),
+              'last_snapshot': last_clock.decode(), 'last_cumulative': last, 'observed_delta': None}
+    if first_clock >= last_clock or first_hz != last_hz or last_hz <= 0:
+        return result
+    delta = {field: last[field] - first[field] for field in AUDIT_COUNTERS}
+    if min(delta.values()) < 0:
+        return result
+    for field, denominator in (('wall', 'samples'), ('original', 'original_samples'), ('wrapper', 'original_samples')):
+        samples = delta[denominator]
+        delta[field + '_mean_ms'] = round(delta[field + '_ticks'] * 1000 / last_hz / samples, 6) if samples else None
+    result['observed_delta'] = delta
+    return result
+
+
 def summarize(log, windows, pid, commit):
     samples = [defaultdict(list) for _ in windows]
     counts = [Counter() for _ in windows]
@@ -38,6 +58,7 @@ def summarize(log, windows, pid, commit):
     nr_completed = [set() for _ in windows]
     nr_values = [defaultdict(dict) for _ in windows]
     cpu_windows = [dict() for _ in windows]
+    audit_endpoints = [dict() for _ in windows]
     identity = set()
     commits = set()
     stat = log.stat()
@@ -138,6 +159,18 @@ def summarize(log, windows, pid, commit):
                     calls, wall = int(fields[b'calls']), nonnegative(fields, b'wallMs')
                     if calls > 0 and wall is not None and 0 < int(key[3]) < int(key[4]):
                         cpu_windows[window].setdefault(key, (calls, wall))
+                if b'F6 common CPU audit: ' in line:
+                    fields = dict(FIELDS.findall(line))
+                    identity.add(int(fields[b'pid']))
+                    key = (int(fields[b'tid']), fields[b'item'].decode(), fields[b'path'].decode())
+                    values = {field: int(fields[field.encode()]) for field in AUDIT_COUNTERS}
+                    snapshot = (clock, int(fields[b'qpc_hz']), values)
+                    endpoints = audit_endpoints[window].setdefault(key, [snapshot, snapshot])
+                    endpoints[-1] = snapshot
+                if b' health frame:' in line and b' mode:' in line:
+                    tally['input_health_debug_lines'] += 1
+                    if match := FOLDED_INPUT.search(line):
+                        tally['input_health_folded_mode_poll_changes'] += int(match[1])
                 if b'EndFrame health ' in line:
                     for focus in (b'yes', b'no'):
                         if b'focused:' + focus + b' ' in line:
@@ -166,6 +199,7 @@ def summarize(log, windows, pid, commit):
             'caller_cpu_windows': [{'tid': thread, 'op': op, 'kind': kind, 'windows': count, 'calls': calls,
                                     'wall_ms': round(wall, 3), 'mean_ms': round(wall / calls, 3)}
                                    for (thread, op, kind), (count, calls, wall) in sorted(stages.items())],
+            'common_cpu_audit': [audit_row(key, endpoints) for key, endpoints in sorted(audit_endpoints[index].items())],
         })
     return output
 

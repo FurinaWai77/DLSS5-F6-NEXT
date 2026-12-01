@@ -57,6 +57,36 @@ class PresentWindowsTests(unittest.TestCase):
         self.assertEqual({'tid': 12, 'op': 'srVendorEvaluate', 'kind': 'inclusive_call', 'windows': 2,
                           'calls': 4, 'wall_ms': 10.0, 'mean_ms': 2.5}, stages)
 
+    def test_common_audit_deltas_and_health_noise(self):
+        common = 'F6 common CPU audit: pid=42 tid=12 item={} path={} qpc_hz=1000000 '
+
+        def row(item, path, multiplier):
+            counters = (64, 1, 500, 64, 1, 300, 100, 100, 200, 0, 0, 0, 0)
+            return common.format(item, path) + ' '.join(f'{field}={value * multiplier}'
+                                                        for field, value in zip(MEASURE.AUDIT_COUNTERS, counters))
+
+        records = [
+            ('19:00:00', 'OptiScaler vF6 (abcdef12) loaded'),
+            ('19:00:01', row('ExecuteCommandLists', 'tracking_off', 9)),
+            ('19:00:03', 'OptiInput::LogInputHealthSnapshotLocked EndFrame health frame:600 mode:none foldedModePoll:10'),
+            ('19:00:04', row('ExecuteCommandLists', 'tracking_off', 10)),
+            ('19:00:05', row('ExecuteGuideBefore', 'stage', 1)),
+            ('19:00:07', row('ExecuteCommandLists', 'tracking_off', 11)),
+        ]
+        with TemporaryDirectory() as temporary:
+            log = Path(temporary) / 'session.log'
+            log.write_text(''.join(f'[{clock}.000000] [I] {message}\n' for clock, message in records), encoding='utf8')
+            result, = MEASURE.summarize(log, [(b'19:00:02', b'19:00:08')], 42, 'abcdef12')
+        execute, guide = result['common_cpu_audit']
+        self.assertEqual(704, execute['last_cumulative']['calls'])
+        self.assertEqual(64, execute['observed_delta']['calls'])
+        self.assertEqual(0.5, execute['observed_delta']['wall_mean_ms'])
+        self.assertEqual(0.3, execute['observed_delta']['original_mean_ms'])
+        self.assertEqual(0.2, execute['observed_delta']['wrapper_mean_ms'])
+        self.assertIsNone(guide['observed_delta'])
+        self.assertEqual(1, result['counts']['input_health_debug_lines'])
+        self.assertEqual(10, result['counts']['input_health_folded_mode_poll_changes'])
+
 
 if __name__ == '__main__':
     unittest.main()
