@@ -167,6 +167,8 @@ match_usage = default
 match_format = r8_typeless
 [TextureOverrideHash]
 hash = 12345678
+match_first_index = 0
+match_index_count = 3
 )ini";
         Check(static_cast<bool>(source), "Write real descriptor program fixture");
     }
@@ -239,6 +241,85 @@ hash = 12345678
     resource.descriptorGeneration = 0;
     Check(!gimi::PrepareTextureDescriptorMatches(plan, generation, resource, view).ready,
           "Unidentified descriptor cannot publish a production texture match");
+
+    constexpr std::uint64_t vertexShaderHash = 0x19b6e569c3b53ae0;
+    gimi::LayoutRequest layout;
+    layout.contract = 53;
+    layout.vertexShaderHash = vertexShaderHash;
+    layout.elements = {{"POSITION", 0, 0, 0, DXGI_FORMAT_R32G32B32_FLOAT}};
+    layout.strides[0] = 12;
+    auto historyLayout = layout;
+    historyLayout.elements.push_back({"TEXCOORD", 3, 3, 24, DXGI_FORMAT_R32G32_FLOAT});
+    Check(!gimi::CompileLayout(historyLayout), "Ordinary layout still requires a stride for each declared slot");
+    historyLayout.unboundSlots = 1u << 3;
+    const auto unboundHistory = gimi::CompileLayout(historyLayout);
+    Check(unboundHistory && unboundHistory.layout->Slots() == 9 && unboundHistory.layout->Strides()[3] == 0 &&
+          unboundHistory.layout->Ends()[3] == 32, "Unbound history preserves the actual slot and minimum replacement stride");
+    historyLayout.strides[3] = 40;
+    Check(!gimi::CompileLayout(historyLayout), "A native stride cannot be registered as an unbound history slot");
+    historyLayout.strides[3] = 0;
+    historyLayout.elements.back().offset = D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES;
+    Check(!gimi::CompileLayout(historyLayout), "Unbound history does not bypass the input element bound");
+    historyLayout.elements.pop_back();
+    Check(!gimi::CompileLayout(historyLayout), "Unbound history cannot invent a slot absent from the native layout");
+    const auto layoutResult = gimi::CompileLayout(layout);
+    Check(static_cast<bool>(layoutResult), "Compile the original APMI draw layout");
+    gimi::DrawCache cache(compiled.plan, layoutResult.layout, buffers, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, generation);
+    gimi::IndexedDrawSnapshot draw;
+    draw.immediate = draw.drawIndexed = true;
+    draw.draw.physicalCall = gimi::PhysicalDrawCall::DrawIndexed;
+    draw.draw.indexCount = 3;
+    draw.epochs = {generation, 5, 7, 7, 11};
+    draw.topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    draw.layout = {gimi::Knowledge::Known, 61, layout.contract, 7};
+    draw.vertexShader = {gimi::Knowledge::Known, vertexShaderHash, 67, 7};
+    draw.indexBinding = {41, 0, 7, 0, 0, DXGI_FORMAT_R16_UINT, 6};
+    auto& index = draw.indexIdentity;
+    index = resource;
+    index.kind = gimi::IdentityKind::Buffer;
+    index.descriptorGeneration = 13;
+    index.contentGeneration = 17;
+    index.hashKnown = index.contentKnown = true;
+    index.upstreamHash = 0x12345678;
+    index.buffer = {6, D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
+    draw.indices = {true, 41, 17, 0, 0, 3, 0, 2, DXGI_FORMAT_R16_UINT};
+    draw.vertices[0] = {71, 0, 7, 12, 0, 0, 36};
+    auto& vertex = draw.vertexIdentities[0];
+    vertex = index;
+    vertex.object = 71;
+    vertex.hashKnown = vertex.contentKnown = false;
+    vertex.buffer = {36, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
+    gimi::MatchSubject subject{{gimi::TargetKind::IndexBuffer, 0}, draw.indexBinding, index};
+    const auto check = [&](gimi::DrawCache::CheckMode mode) {
+        std::array<gimi::Id, 4> matches{};
+        std::uint32_t count = 0;
+        const auto valid = cache.CopyTextureMatches(true, draw, subject, matches.data(),
+            static_cast<std::uint32_t>(matches.size()), count, mode);
+        const auto hash = plan.Candidates(0x12345678, false);
+        return valid && count == 2 && hash.second == 1 && matches[0] == hash.first[0].program &&
+            matches[1] == plan.BufferDescriptorCandidates().first[0].program;
+    };
+    using Mode = gimi::DrawCache::CheckMode;
+    Check(!check(Mode::Package), "Ordinary package Check still requires the native vertex proof");
+    Check(check(Mode::ApmiOriginalIndex), "APMI checks the exact original index rule with a GPU-only native vertex buffer");
+    Check(cache.Lookup(true, draw, subject).status == gimi::MatchStatus::Unknown,
+          "APMI Check does not publish ordinary raster eligibility");
+    ++draw.indices.contentGeneration;
+    Check(!check(Mode::ApmiOriginalIndex), "APMI cannot inherit a stale index window");
+    --draw.indices.contentGeneration;
+    ++subject.resource.contentGeneration;
+    Check(!check(Mode::ApmiOriginalIndex), "APMI cannot match a different content revision on the same index binding");
+    --subject.resource.contentGeneration;
+    ++draw.draw.firstIndex;
+    ++draw.indices.first;
+    Check(!check(Mode::ApmiOriginalIndex), "APMI checks the host index bounds before returning overrides");
+    --draw.draw.firstIndex;
+    --draw.indices.first;
+    ++subject.binding.offset;
+    Check(!check(Mode::ApmiOriginalIndex), "A different binding cannot use the original APMI index window");
+    --subject.binding.offset;
+    draw.draw.physicalCall = gimi::PhysicalDrawCall::Unknown;
+    Check(!check(Mode::ApmiOriginalIndex), "Unknown draw type cannot enter the APMI index lane");
 }
 }
 

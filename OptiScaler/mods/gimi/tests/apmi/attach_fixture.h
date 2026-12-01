@@ -62,7 +62,7 @@ struct ApmiTapeQueries
     }
 };
 
-void CheckInstalledApmiAttach(ID3D11Device* device, ID3D11DeviceContext* context)
+void CheckInstalledApmiAttachShape(ID3D11Device* device, ID3D11DeviceContext* context, bool rawPose)
 {
     wchar_t path[32768]{};
     const auto length = GetEnvironmentVariableW(L"F6_TEST_APMI_ATTACH_HLSL", path, static_cast<DWORD>(std::size(path)));
@@ -156,6 +156,7 @@ endif
     desc.ByteWidth = sizeof(pose);
     desc.Usage = D3D11_USAGE_IMMUTABLE;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (rawPose) desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     D3D11_SUBRESOURCE_DATA data{pose.data(), 0, 0};
     ComPtr<ID3D11Buffer> original, callerBuffer, staging;
     Hr(device->CreateBuffer(&desc, &data, &original));
@@ -164,6 +165,12 @@ endif
     view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
     view.Buffer.FirstElement = prefix;
     view.Buffer.NumElements = copiedFloats;
+    if (rawPose)
+    {
+        view.Format = DXGI_FORMAT_R32_TYPELESS;
+        view.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+        view.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+    }
     ComPtr<ID3D11ShaderResourceView> originalView;
     Hr(device->CreateShaderResourceView(original.Get(), &view, &originalView));
     palette.buffer->GetDesc(&desc);
@@ -197,7 +204,15 @@ endif
     std::vector<std::uint8_t> admitted(compiled.plan->Programs().size(), gimi::SelectDependency);
     admitted[entry.program] = gimi::SelectPackageDispatch;
     gimi::Dx11ApmiDispatch packet;
-    ApmiTapeQueries live{device, originalView.Get(), {100, 101, 1, 0, 0, DXGI_FORMAT_R32_FLOAT, sizeof(pose)}, packet};
+    ApmiTapeQueries live{device, originalView.Get(), {100, 101, 1, 0, 0, UINT(view.Format), sizeof(pose)}, packet};
+    if (rawPose)
+    {
+        auto incomplete = live.original;
+        incomplete.byteSize -= sizeof(float);
+        gimi::Binding destination;
+        Check(!packet.AddCopy(device, {gimi::TargetKind::ComputeTexture, 2}, 0, incomplete, originalView.Get(), 501, destination) &&
+            packet.Copies().empty(), "Refuse a RAW pose whose captured backing length differs from the live source");
+    }
     gimi::CommandQueries queries;
     queries.context = &live; queries.readBinding = ApmiTapeQueries::Read; queries.readMetadataBinding = ApmiTapeQueries::Read;
     queries.filterIndex = ApmiTapeQueries::Filter; queries.prepareBufferCopy = ApmiTapeQueries::Copy;
@@ -217,7 +232,9 @@ endif
     {
         auto target = std::make_shared<gimi::Dx11ApmiCopyTarget>();
         const auto& source = packet.Copies()[index].source;
-        Check(source.Bytes() == copiedFloats * sizeof(float) && source.Allocate(device, *target), "Allocate exact view window");
+        Check(source.Allocate(device, *target), "Allocate private copy target");
+        if (!rawPose || packet.Copies()[index].slot.index != 2)
+            Check(source.Bytes() == copiedFloats * sizeof(float), "Non-pose RAW copies and typed inputs retain the native window");
         Check(packet.SetCopyTarget(index, std::move(target)), "Stage the owned copy in the dispatch packet");
     }
     ApmiCallerDispatch caller{sentinelShader.Get(), originalView.Get(), callerUav.Get(), palette.buffer, staging.Get()};
@@ -273,13 +290,22 @@ endif
     for (UINT index = 0; index < desc.ByteWidth / sizeof(float); ++index)
     {
         const UINT slot = index / boneFloats, lane = index % boneFloats;
-        const float expected = slot == 2 ? pose[prefix + lane] : slot == 0 ? pose[prefix + boneFloats + lane] : sentinel[0];
+        const float expected = slot == 2 ? pose[prefix + lane] : slot == 0 ? pose[prefix + boneFloats + lane] :
+            rawPose && slot == 1 ? pose[prefix + 3 * boneFloats + lane] : sentinel[0];
         exact &= values[index] == expected;
     }
     context->Unmap(staging.Get(), 0);
-    Check(exact, "At the original boundary the installed Attach has mapped complete bones only and preserved other rows");
+    Check(exact, rawPose ? "PRE RAW pose must expose the complete tail bone at cs-t10, starting after the prefix" :
+        "At the original boundary the installed Attach has mapped complete bones only and preserved other rows");
     const auto deadline = GetTickCount64() + 10000;
     while (fence->GetCompletedValue() < 1 && GetTickCount64() < deadline) SwitchToThread();
     Check(fence->GetCompletedValue() == 1, "Keep all PRE dispatch owners through actual queue completion");
+}
+
+void CheckInstalledApmiAttach(ID3D11Device* device, ID3D11DeviceContext* context)
+{
+    if (!GetEnvironmentVariableW(L"F6_TEST_APMI_ATTACH_HLSL", nullptr, 0)) return;
+    CheckInstalledApmiAttachShape(device, context, false);
+    CheckInstalledApmiAttachShape(device, context, true);
     std::cout << "PASS APMI installed Attach.hlsl PRE dispatch: filtered copies, rejected suffix/hazard, exact palette and one restored caller\n";
 }

@@ -89,7 +89,7 @@ UINT WordAt(const StaticResource& file, std::size_t index) noexcept
     return value;
 }
 
-bool ReadSkinData(BufferComputeLibrary& library) noexcept
+bool ReadSkinWeights(BufferComputeLibrary& library) noexcept
 {
     const auto& files = library.skinFiles->Resources();
     for (const auto& program : library.plan->Programs())
@@ -102,19 +102,13 @@ bool ReadSkinData(BufferComputeLibrary& library) noexcept
         {
             if (command.op != CommandOp::Reference || command.sourceTarget.kind != TargetKind::Resource) continue;
             const auto slot = ApmiSkinSlot(command.destination);
-            if (slot != 1 && slot != 5) continue;
+            if (slot != 1) continue;
             const auto& file = files[command.sourceTarget.index];
             auto& data = library.skinData[command.sourceTarget.index];
             const auto words = file.bytes.size() / sizeof(UINT);
             if (!words || file.bytes.size() % sizeof(UINT) || file.viewFormat != DXGI_FORMAT_R32_UINT ||
                 file.buffer.Usage != D3D11_USAGE_IMMUTABLE) return false;
-            if (slot == 5 && !data.sourceIds)
-            {
-                for (std::size_t index = 0; index < words; ++index)
-                    data.maxSourceId = (std::max)(data.maxSourceId, WordAt(file, index));
-                data.sourceIds = true;
-            }
-            else if (slot == 1 && !data.weights)
+            if (!data.weights)
             {
                 if (words % 8) return false;
                 for (std::size_t index = 0; index < words; index += 8)
@@ -149,11 +143,11 @@ bool AttachCoverage(const Dx11StaticResources& statics, const Dx11ApmiAttachShad
     {
         const auto bone = WordAt(file, index * words);
         const auto local = words == 1 ? index : WordAt(file, index * words + 1);
-        if (local >= poseBytes / 64 || bone >= palette.binding.byteSize / 64 || bone >= write.bones.size() || write.bones[bone])
-            return false;
+        if (local >= poseBytes / 64 || bone >= palette.binding.byteSize / 64) continue;
+        if (bone >= write.bones.size() || write.bones[bone]) return false;
         write.bones[bone] = true;
     }
-    return write.bones.any();
+    return true;
 }
 
 bool Number(std::string_view text, UINT& value) noexcept
@@ -897,7 +891,7 @@ const char* Dx11ApmiSkin::Prepare(ID3D11DeviceContext* context, const BufferComp
             dispatch.morph_ = source.ApmiMorph(binding);
             if (!dispatch.morph_ || !OnDevice(dispatch.morph_->srv.Get(), device.Get())) return "APMI Skin live morph has no current producer";
             const auto window = Dx11ApmiCopySource::Raw(device.Get(), dispatch.morph_->srv.Get());
-            if (!window || window.Bytes() != binding.byteSize || binding.byteSize % ApmiVertexStride)
+            if (!window || window.Bytes() != binding.byteSize)
                 return "APMI Skin live morph range";
             dispatch.inputs_[slot] = dispatch.morph_->srv;
             continue;
@@ -923,12 +917,7 @@ const char* Dx11ApmiSkin::Prepare(ID3D11DeviceContext* context, const BufferComp
     if (!vertices || elements[0] % 10 || elements[1] != std::uint64_t(vertices) * shader.blocks_ * 8 || weights.weights != elements[1] ||
         elements[2] % 4 || action.count != (vertices + 63) / 64)
         return "APMI Skin input shapes or dispatch coverage";
-    if (shader.morph_)
-    {
-        const auto& morphIds = library.skinData[ids[5]];
-        if (elements[5] != vertices || !morphIds.sourceIds || elements[4] % 10 ||
-            (dispatch.morph_ && morphIds.maxSourceId > elements[4] / 10)) return "APMI Skin morph input shapes";
-    }
+    if (shader.morph_ && (elements[5] != vertices || elements[4] % 10)) return "APMI Skin morph input shapes";
     ApmiBoneMask written;
     if (!source.ApmiPalette(ids[2], written) || !written.any() || (weights.bones & ~written).any())
         return "APMI Skin palette is not covered by current-frame Attach";
@@ -1044,7 +1033,7 @@ bool Dx11ApmiDispatch::AddCopy(ID3D11Device* device, Target slot, Id resource, B
     if (context_ || copyCount_ == CopyCapacity || resource == InvalidId ||
         slot.kind != TargetKind::ComputeTexture || (slot.index != 0 && slot.index != 2) ||
         !original.object || !original.view || !original.generation || !object || object == original.object) return false;
-    const auto source = Dx11ApmiCopySource::Raw(device, view);
+    const auto source = slot.index == 2 ? Dx11ApmiCopySource::Pose(device, view, original.byteSize) : Dx11ApmiCopySource::Raw(device, view);
     if (!source || source.Bytes() > original.byteSize) return false;
     destination = {object, object, original.generation, 4, 0, DXGI_FORMAT_R32_TYPELESS, source.Bytes()};
     copies_[copyCount_++] = {slot, resource, original, destination, {}, source, view, {}};
@@ -1068,7 +1057,7 @@ const char* Dx11ApmiDispatch::Prepare(ID3D11DeviceContext* context, const BatchV
     std::vector<Step> steps;
     steps.reserve((std::min)(batch.count, CopyCapacity * 2));
     std::array<Binding, 3> bindings{};
-    unsigned copied = 0, populated = 0, attaches = 0;
+    unsigned copied = 0, populated = 0, attaches = 0, writes = 0;
     bool executed = false;
     for (UINT index = 0; index < batch.count; ++index)
     {
@@ -1131,8 +1120,10 @@ const char* Dx11ApmiDispatch::Prepare(ID3D11DeviceContext* context, const BatchV
                 return "APMI attach reflection, binding range, or hazard refused";
             if (library.skinFiles)
             {
-                if (library.skinFiles != statics.Files() || !AttachCoverage(statics, kernel, map, palette, pose->source.Bytes(), writes_[attaches]))
+                ApmiPaletteWrite write;
+                if (library.skinFiles != statics.Files() || !AttachCoverage(statics, kernel, map, palette, pose->source.Bytes(), write))
                     return "APMI Attach cannot prove its exact palette bone writes";
+                if (write.bones.any()) writes_[writes++] = write;
             }
             ++attaches; executed = true;
             break;
@@ -1141,7 +1132,7 @@ const char* Dx11ApmiDispatch::Prepare(ID3D11DeviceContext* context, const BatchV
             if (index + 1 != batch.count || populated || copied != copyCount_ || action.skipOriginal)
                 return "APMI attach must restore state before the unique original dispatch";
             steps_ = std::move(steps); context_ = context; callerGroups_ = callerGroups; ready_ = true;
-            writeCount_ = library.skinFiles ? attaches : 0;
+            writeCount_ = writes;
             return nullptr;
         default: return "unsupported APMI dispatch action";
         }
@@ -1187,7 +1178,7 @@ std::shared_ptr<const BufferComputeLibrary> CreateBufferComputeLibrary(
         {
             if (!files || files->PlanOwner() != plan) throw std::runtime_error("APMI Skin requires its exact preloaded immutable data owners");
             library->skinFiles = std::move(files); library->skinData.resize(plan->Resources().size());
-            if (!ReadSkinData(*library)) throw std::runtime_error("APMI Skin weights or morph index data are unsupported");
+            if (!ReadSkinWeights(*library)) throw std::runtime_error("APMI Skin weights are unsupported");
         }
         std::size_t total=0;
         for (Id n=0; n<library->shaders.size(); ++n)

@@ -7,6 +7,7 @@
 #include "GimiIniParams.h"
 #include <wrl/client.h>
 #include <atomic>
+#include <optional>
 
 namespace gimi
 {
@@ -141,8 +142,10 @@ class Dx11ApmiCopySource final
     Microsoft::WRL::ComPtr<ID3D11Buffer> buffer_;
     UINT firstByte_ = 0, bytes_ = 0;
     ResourceKind destination_ = ResourceKind::Alias;
+    static Dx11ApmiCopySource RawWindow(ID3D11Device*, ID3D11ShaderResourceView*, std::optional<UINT> poseBackingBytes) noexcept;
 public:
     static Dx11ApmiCopySource Raw(ID3D11Device*, ID3D11ShaderResourceView*) noexcept;
+    static Dx11ApmiCopySource Pose(ID3D11Device*, ID3D11ShaderResourceView*, UINT capturedBackingBytes) noexcept;
     static Dx11ApmiCopySource Vertex(ID3D11Device*, ID3D11Buffer*, ID3D11UnorderedAccessView*, UINT producedBytes) noexcept;
     explicit operator bool() const noexcept { return bytes_ != 0; }
     UINT Bytes() const noexcept { return bytes_; }

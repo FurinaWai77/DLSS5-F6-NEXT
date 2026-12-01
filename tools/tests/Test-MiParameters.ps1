@@ -5,7 +5,8 @@ param(
     [string]$ApmiAttachShader,
     [string]$ApmiSkinShaders,
     [string]$DevCmd = 'D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat',
-    [string]$ApmiSceneSkinShaders
+    [string]$ApmiSceneSkinShaders,
+    [string]$ApmiBodyMeshes
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -13,6 +14,7 @@ $PSNativeCommandUseErrorActionPreference=$false
 $shaderPath = $null
 $skinPath = $null
 $sceneSkinPath = $null
+$bodyMeshPath = $null
 $skinInputs = @()
 if ($ApmiSkinShaders) {
     $skinPath = (Get-Item -LiteralPath $ApmiSkinShaders).FullName
@@ -23,6 +25,7 @@ if ($ApmiSkinShaders) {
 }
 if ($ApmiSceneSkinShaders) {
     if (!$skinPath) { throw 'Scene2 Skin fixtures also require -ApmiSkinShaders for the original Attach shader' }
+    $skinInputs += [pscustomobject]@{Name='AttachRigid.hlsl';SHA256=(Get-FileHash -LiteralPath (Join-Path $skinPath 'AttachRigid.hlsl')).Hash}
     $sceneSkinPath = (Get-Item -LiteralPath $ApmiSceneSkinShaders).FullName
     $skinInputs += @(foreach ($name in 'Skin.hlsl','Skin_12.hlsl') {
         [pscustomobject]@{Name=$name;SHA256=(Get-FileHash -LiteralPath (Join-Path $sceneSkinPath $name)).Hash}
@@ -32,6 +35,13 @@ if ($ApmiAttachShader) {
     $shaderPath = (Get-Item -LiteralPath $ApmiAttachShader).FullName
     $hash = (Get-FileHash -LiteralPath $shaderPath -Algorithm SHA256).Hash
     if ($hash -ne '2FB53677D54911D3E49F4444AF7C04C54834BB171922731E15D54C87815066E8') { throw 'Not the verified APMI attachment fixture shader' }
+}
+if ($ApmiBodyMeshes) {
+    if (!$skinPath) { throw 'Body morph fixtures require -ApmiSkinShaders' }
+    $bodyMeshPath = (Get-Item -LiteralPath $ApmiBodyMeshes).FullName
+    $skinInputs += @(foreach ($name in '9c811314_0_10638_SourceId.buf','9c811314_0_10638_Captured.buf','9c811314_0_10638_Index.buf') {
+        [pscustomobject]@{Name=$name;SHA256=(Get-FileHash -LiteralPath (Join-Path $bodyMeshPath $name)).Hash}
+    })
 }
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $output=if($OutputRoot){[IO.Path]::GetFullPath($OutputRoot)}else{Join-Path $root 'build/mi-parameter-tests'}
@@ -58,13 +68,15 @@ foreach($driver in @('warp','hardware')){
     $previousShader = $env:F6_TEST_APMI_ATTACH_HLSL
     $previousSkin = $env:F6_TEST_APMI_SKIN_SHADERS
     $previousSceneSkin = $env:F6_TEST_APMI_SCENE_SKIN_SHADERS
+    $previousBodyMeshes = $env:F6_TEST_APMI_BODY_MESHES
     try {
         $env:F6_TEST_APMI_ATTACH_HLSL = $shaderPath
         $env:F6_TEST_APMI_SKIN_SHADERS = $skinPath
         $env:F6_TEST_APMI_SCENE_SKIN_SHADERS = $sceneSkinPath
+        $env:F6_TEST_APMI_BODY_MESHES = $bodyMeshPath
         $process=Start-Process -FilePath $exe -ArgumentList @($driver) -WorkingDirectory $work -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput (Join-Path $case 'stdout.log') -RedirectStandardError (Join-Path $case 'stderr.log')
-    } finally { $env:F6_TEST_APMI_ATTACH_HLSL = $previousShader; $env:F6_TEST_APMI_SKIN_SHADERS = $previousSkin; $env:F6_TEST_APMI_SCENE_SKIN_SHADERS = $previousSceneSkin }
+    } finally { $env:F6_TEST_APMI_ATTACH_HLSL = $previousShader; $env:F6_TEST_APMI_SKIN_SHADERS = $previousSkin; $env:F6_TEST_APMI_SCENE_SKIN_SHADERS = $previousSceneSkin; $env:F6_TEST_APMI_BODY_MESHES = $previousBodyMeshes }
     $null=$process.Handle
     $finished=$process.WaitForExit(60000)
     if(!$finished){$process.Kill();$process.WaitForExit()}
@@ -79,6 +91,7 @@ foreach($driver in @('warp','hardware')){
         $passed = $passed -and $stdout.Contains('PASS APMI installed Scene2 Skin kernel blocks=1 vertices=65') -and
             $stdout.Contains('PASS APMI installed Scene2 Skin kernel blocks=3 vertices=113511')
     }
+    if ($bodyMeshPath) { $passed = $passed -and $stdout.Contains('PASS original body morph tables: 113511 vertices, 28 high IDs, short and long live windows, indexed high-ID vertex') }
     $results+=[pscustomobject]@{Driver=$driver;Passed=$passed;Pid=$process.Id;ExitCode=$process.ExitCode;TimedOut=!$finished;Output=$stdout.Trim();Directory=$case}
     Write-Output "$driver passed=$passed $($stdout.Trim())"
 }

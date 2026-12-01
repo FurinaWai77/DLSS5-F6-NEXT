@@ -30,7 +30,7 @@ void Require(bool condition, const std::vector<gimi::Diagnostic>& diagnostics, c
 }
 
 void CheckOriginalBodyPacket(ID3D11Device*, ID3D11DeviceContext*, gimi::CommandState&,
-    const std::shared_ptr<const gimi::Dx11StaticResources>&, const std::shared_ptr<const gimi::BufferComputeLibrary>&);
+    const std::shared_ptr<const gimi::Dx11StaticResources>&, const std::shared_ptr<const gimi::BufferComputeLibrary>&, bool);
 
 void CheckOriginalPackage(ID3D11Device* device, ID3D11DeviceContext* context, const std::filesystem::path& original,
     const std::filesystem::path& backing)
@@ -79,7 +79,8 @@ void CheckOriginalPackage(ID3D11Device* device, ID3D11DeviceContext* context, co
     std::cout << "PASS unchanged full Rocket card: " << plan.plan->Programs().size() << " programs, " << plan.plan->Resources().size()
         << " resource declarations, " << library->shaders.size() << " compute stages, " << library->materials.size()
         << " material scopes, checked dispatch/raster/Present; device preload only\n";
-    CheckOriginalBodyPacket(device, context, state, resources.resources, library);
+    CheckOriginalBodyPacket(device, context, state, resources.resources, library, false);
+    CheckOriginalBodyPacket(device, context, state, resources.resources, library, true);
 }
 
 ComPtr<ID3DBlob> ShaderCode(const char* source, const char* entry, const char* model)

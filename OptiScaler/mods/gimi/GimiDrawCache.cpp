@@ -175,11 +175,15 @@ struct LayoutCompiler
                 return bad("Unsupported layout semantic/slot/APPEND offset");
             element.semantic = LowerAscii(element.semantic);
             const auto bytes = FormatElementBytes(element.format);
-            if (!bytes || std::uint64_t(element.offset) + bytes > request.strides[element.slot])
+            const auto unbound = (request.unboundSlots & (1u << element.slot)) != 0;
+            const auto stride = request.strides[element.slot];
+            const auto end = std::uint64_t(element.offset) + bytes;
+            if (!bytes || (unbound ? stride || end > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES : end > stride))
                 return bad("Unsupported layout format or element exceeds exact vertex stride");
             contract->ends_[element.slot] = (std::max)(contract->ends_[element.slot], element.offset + bytes);
             contract->slots_ |= 1u << element.slot;
         }
+        if (request.unboundSlots & ~contract->slots_) return bad("Unbound slot is not declared by the layout");
         contract->request_ = std::move(request);
         return {std::move(contract), {}};
     }
@@ -297,7 +301,7 @@ struct DrawCache::Storage
 
     explicit Storage(const BufferDescriptorTable& descriptors) : bufferDescriptors(descriptors) {}
 
-    MatchStatus Qualify(const IndexedDrawSnapshot& d) const noexcept
+    MatchStatus Qualify(const IndexedDrawSnapshot& d, bool requireNativeVertices = true) const noexcept
     {
         if (!d.immediate || d.drawIndexed != d.draw.drawIndexed || d.internal || (!d.draw.instanced && (d.draw.instanceCount != 1 || d.draw.firstInstance)) ||
             (d.draw.instanced && !d.drawIndexed &&
@@ -331,6 +335,7 @@ struct DrawCache::Storage
             last = std::uint64_t(d.draw.firstVertex) + d.draw.vertexCount - 1;
             if (last > UINT32_MAX) return MatchStatus::Unsupported;
         }
+        if (!requireNativeVertices) return MatchStatus::Matched;
         for (unsigned slot = 0; slot < GimiVertexSlots; ++slot)
             if (layout->Slots() & (1u << slot))
             {
@@ -345,7 +350,8 @@ struct DrawCache::Storage
     {
         DrawMatches result;
         const bool metadataQuery = query != Query::Raster;
-        const bool textureCheck = query == Query::Check || query == Query::PackageCheck;
+        const bool apmiIndexCheck = query == Query::ApmiIndexCheck;
+        const bool textureCheck = query == Query::Check || query == Query::PackageCheck || apmiIndexCheck;
         // Metadata queries are not raster eligibility. The executor still
         // authenticates the current pipeline/getter and preflights every draw.
         // The public Lookup used by root selection retains full qualification.
@@ -401,6 +407,8 @@ struct DrawCache::Storage
             queryHash = r.hashKnown && (r.contentKnown || r.gpuOrdered ||
                 (textureFilter && r.creationHashKnown) || creationMatch);
             if (!queryHash && (!metadataQuery || textureFilter)) { result.status = MatchStatus::Unknown; return result; }
+            if (apmiIndexCheck && (!queryHash || r.contentGeneration != draw.indexIdentity.contentGeneration))
+            { result.status = MatchStatus::Unknown; return result; }
             const bool output = subject.target.kind == TargetKind::RenderTarget || subject.target.kind == TargetKind::DepthTarget;
             if (output && textureDescriptorRules)
             {
@@ -454,7 +462,7 @@ struct DrawCache::Storage
         }
         if (queryHash && textureCheck)
         {
-            result.status = Qualify(draw);
+            result.status = Qualify(draw, !apmiIndexCheck);
             if (result.status != MatchStatus::Matched) return result;
         }
         const auto candidates = queryHash ? plan->Candidates(hash, shader) : std::pair<const OverrideSpec*, std::size_t>{nullptr, 0};
@@ -532,12 +540,16 @@ const DrawMatches& DrawCache::LookupQuery(bool enabled, const IndexedDrawSnapsho
     return entry.result;
 }
 bool DrawCache::CopyTextureMatches(bool enabled, const IndexedDrawSnapshot& draw, const MatchSubject& subject,
-    Id* output, std::uint32_t capacity, std::uint32_t& count, bool packageCheck) noexcept
+    Id* output, std::uint32_t capacity, std::uint32_t& count, CheckMode mode) noexcept
 {
     count = 0;
     if (!enabled) return false;
     if (subject.target.kind == TargetKind::VertexShader || subject.target.kind == TargetKind::PixelShader) return false;
-    const auto& result = LookupQuery(enabled, draw, subject, packageCheck ? Query::PackageCheck : Query::Check);
+    const bool originalIndex = mode == CheckMode::ApmiOriginalIndex && subject.target == Target{TargetKind::IndexBuffer, 0} &&
+        subject.binding.object && subject.binding == draw.indexBinding && ApmiSkinIndexed(draw.draw);
+    const auto query = originalIndex ? Query::ApmiIndexCheck :
+        mode != CheckMode::Standard ? Query::PackageCheck : Query::Check;
+    const auto& result = LookupQuery(enabled, draw, subject, query);
     if ((result.status != MatchStatus::Matched && result.status != MatchStatus::NoMatch) ||
         result.count > capacity || (result.count && !output)) return false;
     if (result.count) std::copy_n(result.programs.data(), result.count, output);
@@ -603,9 +615,10 @@ bool DrawQueryAdapter::TextureQuery(void* context, const Plan& plan, const Match
     count = 0;
     MatchSubject subject;
     const auto& package = self.package_;
+    const auto mode = package.apmiOriginalIndex ? DrawCache::CheckMode::ApmiOriginalIndex :
+        package.programFlags ? DrawCache::CheckMode::Package : DrawCache::CheckMode::Standard;
     if (!self.Subject(plan, query, subject) ||
-        !self.cache_->CopyTextureMatches(self.enabled_, *self.draw_, subject, output, capacity, count,
-                                        package.programFlags != nullptr)) return false;
+        !self.cache_->CopyTextureMatches(self.enabled_, *self.draw_, subject, output, capacity, count, mode)) return false;
     if (count && package.usesInput && package.programFlags && !package.usesInput(package.drawInputs, query.target))
         count = static_cast<std::uint32_t>(std::remove_if(output, output + count, [&](Id program) {
             return (package.programFlags[program] & SelectPackageCheck) != 0;

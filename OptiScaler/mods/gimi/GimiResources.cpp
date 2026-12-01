@@ -476,6 +476,16 @@ bool SameApmiDevice(ID3D11Device* expected, ID3D11DeviceChild* child) noexcept
 
 Dx11ApmiCopySource Dx11ApmiCopySource::Raw(ID3D11Device* device, ID3D11ShaderResourceView* source) noexcept
 {
+    return RawWindow(device, source, std::nullopt);
+}
+
+Dx11ApmiCopySource Dx11ApmiCopySource::Pose(ID3D11Device* device, ID3D11ShaderResourceView* source, UINT capturedBackingBytes) noexcept
+{
+    return RawWindow(device, source, capturedBackingBytes);
+}
+
+Dx11ApmiCopySource Dx11ApmiCopySource::RawWindow(ID3D11Device* device, ID3D11ShaderResourceView* source, std::optional<UINT> poseBackingBytes) noexcept
+{
     if (!SameApmiDevice(device, source)) return {};
     Microsoft::WRL::ComPtr<ID3D11Resource> resource;
     source->GetResource(resource.GetAddressOf());
@@ -506,6 +516,13 @@ Dx11ApmiCopySource Dx11ApmiCopySource::Raw(ID3D11Device* device, ID3D11ShaderRes
         begin >= buffer.ByteWidth || bytes > buffer.ByteWidth - begin) return {};
     window.firstByte_ = static_cast<UINT>(begin);
     window.bytes_ = static_cast<UINT>(bytes);
+    if (poseBackingBytes && view.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX)
+    {
+        if (*poseBackingBytes != buffer.ByteWidth) return {};
+        const UINT suffix = buffer.ByteWidth - window.firstByte_;
+        if (suffix % 4 || suffix > ApmiCopyByteLimit) return {};
+        window.bytes_ = suffix;
+    }
     window.destination_ = ResourceKind::RawCopyBuffer;
     return window;
 }

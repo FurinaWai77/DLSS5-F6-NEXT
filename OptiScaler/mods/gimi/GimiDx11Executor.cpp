@@ -2004,7 +2004,7 @@ struct Dx11ExecutionLease::Storage
             if (!vb.buffer)
                 return Fail(Dx11ExecutionError::VertexBounds, "input vertex buffer missing", slot);
             const auto requiredStride = vb.identity.origin == ResourceOrigin::Custom ? elementEnd : layout.Strides()[slot];
-            if (stride < requiredStride || (vb.identity.origin != ResourceOrigin::Custom && stride != requiredStride))
+            if (!requiredStride || stride < requiredStride || (vb.identity.origin != ResourceOrigin::Custom && stride != requiredStride))
                 return Fail(Dx11ExecutionError::VertexBounds, "input vertex stride incompatible with layout", slot, stride);
             const auto end = std::uint64_t(vb.binding.offset) + maximum * stride + elementEnd;
             const auto begin = std::uint64_t(vb.binding.offset) + minimum * stride;

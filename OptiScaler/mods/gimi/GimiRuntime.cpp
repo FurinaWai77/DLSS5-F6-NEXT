@@ -915,6 +915,7 @@ struct PipelineKey
     std::array<std::uint32_t, GimiVertexSlots> strides{};
     D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     std::uint64_t gs = 0;
+    std::uint32_t unboundSlots = 0;
     bool operator==(const PipelineKey&) const noexcept = default;
 };
 struct PipelineKeyHash
@@ -930,6 +931,7 @@ struct PipelineKeyHash
         mix(key.ps);
         mix(key.gs);
         mix(key.topology);
+        mix(key.unboundSlots);
         for (const auto stride : key.strides) mix(stride);
         return hash;
     }
@@ -4010,6 +4012,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
             actual.push_back({element.semantic.c_str(), element.semanticIndex, element.format, element.slot, element.offset,
                 D3D11_INPUT_PER_VERTEX_DATA, 0});
         layout.strides = request.key.strides;
+        layout.unboundSlots = request.key.unboundSlots;
         auto compiled = CompileLayout(std::move(layout));
         if (!compiled) { report.DiagnosticMessage(compiled.diagnostics); return {}; }
         auto qualified = compiled.layout->Qualify(request.layout->id, captureGeneration, actual.data(),
@@ -4844,6 +4847,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
             return SrmiFallback("input-contract", rejected);
         }
         std::array<UINT, GimiVertexSlots> strides{};
+        std::uint32_t unboundSlots = 0;
         const auto vertexSlots = ReadVertexSlots(*gameLayout, vertex.get());
         const bool apmiLayout = packageSelection && !observing && mesh && apmiShaders &&
             plan->Touches().apmiSkin && ApmiSkinIndexed(snapshot.draw) && ApmiFrame();
@@ -4879,9 +4883,11 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
                 ++root.observation.unknown; return SrmiFallback("vertex-binding", 0, slot);
             }
             strides[slot] = binding.stride;
+            if (apmiLayout && !gs && slot == DispatchHistoryVertexSlot && binding == Binding{})
+                unboundSlots |= 1u << slot;
         }
         const PipelineKey key{gameLayout->id, vertex->identity.object, pixel ? pixel->identity.object : 0,
-            strides, snapshot.topology, geometry ? geometry->identity.object : 0};
+            strides, snapshot.topology, geometry ? geometry->identity.object : 0, unboundSlots};
         const auto use = observing ? PipelineUse::Observer :
             streamProbe ? PipelineUse::StreamProducer : PipelineUse::Replacement;
         const auto* entry = pipelines.Find(key, use, invocation);
@@ -5003,7 +5009,8 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
         const bool skipOnlyUnderPressure = !rasterSlot && useRasterBatch && indexed && mesh;
         if (!rasterSlot && !useRasterBatch) return packetBusy();
         const auto packageScope = packageSelection && !observing
-            ? PackageTextureCheckScope{&packageInputs, &PackageDrawInputs::UsesInput, selectionPrograms.data()}
+            ? PackageTextureCheckScope{&packageInputs, &PackageDrawInputs::UsesInput, selectionPrograms.data(),
+                apmiLayout && useRasterBatch && !gs}
             : PackageTextureCheckScope{};
         DrawQueryAdapter queries(*currentPipeline->cache, *plan, snapshot,
             {this, &Read, &Identity, &ShaderQuery, &ShaderFilter, &OutputDescriptors, &ReadConstant, &DrawNativeValue}, true, packageScope);
@@ -7090,6 +7097,7 @@ struct DispatchQueries
     const Capture& capture;
     DispatchPacket& packet;
     bool filtered = false;
+    const char* copyFailure = nullptr;
 
     void CaptureInputs(UINT first, UINT count) const noexcept
     {
@@ -7194,16 +7202,60 @@ struct DispatchQueries
     static bool PrepareCopy(void* state, Target slot, Binding original, Id destination, Binding& next) noexcept
     {
         auto& self = *static_cast<DispatchQueries*>(state);
-        if (!self.packet.apmi || !self.filtered || slot.kind != TargetKind::ComputeTexture || (slot.index != 0 && slot.index != 2) ||
-            !original.object || !Same(original, self.packet.inputBindings[slot.index])) return false;
+        const auto refuse = [&](const char* reason) { self.copyFailure = reason; return false; };
+        if (!self.packet.apmi || !self.filtered) return refuse("no qualifying APMI filter");
+        if (slot.kind != TargetKind::ComputeTexture || (slot.index != 0 && slot.index != 2) ||
+            !original.object || !Same(original, self.packet.inputBindings[slot.index])) return refuse("copy binding mismatch");
         const auto& actual = self.packet.inputs[slot.index];
         const auto owner = FindGameView(actual.Get(), self.capture.generation);
-        if (!owner || owner->resource->Unavailable()) return false;
+        if (!owner) return refuse("no current view ownership");
+        if (owner->resource->Mapped()) return refuse("source is mapped");
+        if (owner->resource->CoverageUnknown()) return refuse("source write coverage lost");
         try
         {
-            return self.packet.apmi->AddCopy(self.capture.device.Get(), slot, destination, original, actual.Get(), Ids(), next);
+            if (self.packet.apmi->AddCopy(self.capture.device.Get(), slot, destination, original, actual.Get(), Ids(), next)) return true;
+            return refuse("source range or copy packet rejected");
         }
-        catch (...) { return false; }
+        catch (...) { return refuse("copy preparation exception"); }
+    }
+    void ReportCopySource(Target slot) const noexcept
+    {
+        if (slot.kind != TargetKind::ComputeTexture || (slot.index != 0 && slot.index != 2) || !packet.inputCaptured[slot.index]) return;
+        const auto& actual = packet.inputs[slot.index];
+        const auto viewOwner = FindGameTag<GameView>(actual.Get(), ViewTag);
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+        D3D11_BUFFER_DESC buffer{};
+        std::shared_ptr<GameResource> owner;
+        UINT first = 0, count = 0, flags = 0;
+        if (actual)
+        {
+            actual->GetDesc(&view);
+            if (view.ViewDimension == D3D11_SRV_DIMENSION_BUFFER)
+            {
+                first = view.Buffer.FirstElement;
+                count = view.Buffer.NumElements;
+            }
+            else if (view.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX)
+            {
+                first = view.BufferEx.FirstElement;
+                count = view.BufferEx.NumElements;
+                flags = view.BufferEx.Flags;
+            }
+            ComPtr<ID3D11Resource> resource; actual->GetResource(&resource);
+            owner = FindGameTag<GameResource>(resource.Get(), ResourceTag);
+            ComPtr<ID3D11Buffer> input;
+            if (resource && SUCCEEDED(resource.As(&input))) input->GetDesc(&buffer);
+        }
+        const auto compatible = slot.index == 2 ? Dx11ApmiCopySource::Pose(capture.device.Get(), actual.Get(), buffer.ByteWidth) :
+            Dx11ApmiCopySource::Raw(capture.device.Get(), actual.Get());
+        const auto* reason = copyFailure ? copyFailure : !actual ? "no bound SRV" : !viewOwner ? "view not tracked" :
+            viewOwner->resource->readGeneration != capture.generation ? "view generation mismatch" :
+            viewOwner->resource->Mapped() ? "source is mapped" : "copy source binding rejected";
+        LOG_INFO("APMI copy source refused: pid={} capture={} slot={} reason={} viewTracked={} resourceTracked={} viewGeneration={} "
+            "dimension={} format={} first={} count={} viewFlags=0x{:X} byteWidth={} stride={} usage={} bind=0x{:X} misc=0x{:X} cpu=0x{:X} validWindowBytes={}",
+            GetCurrentProcessId(), capture.generation, slot.index, reason, bool(viewOwner), bool(owner), viewOwner ? viewOwner->resource->readGeneration : 0,
+            unsigned(view.ViewDimension), unsigned(view.Format), first, count, flags, buffer.ByteWidth, buffer.StructureByteStride,
+            unsigned(buffer.Usage), buffer.BindFlags, buffer.MiscFlags, buffer.CPUAccessFlags, compatible.Bytes());
     }
 };
 
@@ -7338,6 +7390,12 @@ bool Session::DispatchApmi(ID3D11DeviceContext* context, std::array<UINT, 3> gro
                     GetCurrentProcessId(), capture->generation, generation, meshFrame, shaderHash, unsigned(prepared.error),
                     unsigned(prepared.failedBinding.kind), prepared.failedBinding.index, prepared.program, prepared.command,
                     location ? PathUtf8(location->file) : std::string{}, location ? location->line : 0);
+                if (prepared.error == ExecutionError::UnknownBinding && prepared.program < plan->Programs().size())
+                {
+                    const auto& ops = plan->Programs()[prepared.program].commands[static_cast<unsigned>(prepared.phase)];
+                    if (prepared.command < ops.size() && ops[prepared.command].op == CommandOp::CopyBuffer &&
+                        ops[prepared.command].sourceTarget == prepared.failedBinding) state.ReportCopySource(prepared.failedBinding);
+                }
             }
         }
         return false;

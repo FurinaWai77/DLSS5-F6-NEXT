@@ -622,8 +622,18 @@ struct CommandState::Storage
                 case ExprOp::ResourceProperty:
                 {
                     Binding binding;
-                    if (!MetadataBinding(token.target,binding) || !queries->resourceProperty ||
-                        !queries->resourceProperty(queries->context,ResolveThis(token.target),binding,static_cast<ResourceProperty>(token.index),v))
+                    const auto target = ResolveThis(token.target);
+                    const auto property = static_cast<ResourceProperty>(token.index);
+                    if (!MetadataBinding(target, binding)) return Error(ExecutionError::QueryUnavailable);
+                    if (property == ResourceProperty::Format &&
+                        (target.kind == TargetKind::RenderTarget || target.kind == TargetKind::DepthTarget))
+                    {
+                        if (binding == Binding{}) v = -2.0f;
+                        else if (binding.object && !binding.IsOriginalBinding() && binding.generation && binding.view && binding.format)
+                            v = static_cast<float>(binding.format);
+                        else return UnknownBinding(target);
+                    }
+                    else if (!queries->resourceProperty || !queries->resourceProperty(queries->context, target, binding, property, v))
                         return Error(ExecutionError::QueryUnavailable);
                     break;
                 }

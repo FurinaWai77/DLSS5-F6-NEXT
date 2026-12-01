@@ -168,8 +168,7 @@ struct BufferComputeLibrary
     struct SkinData
     {
         ApmiBoneMask bones;
-        UINT weights = 0, maxSourceId = 0;
-        bool sourceIds = false;
+        UINT weights = 0;
     };
     std::shared_ptr<const Plan> plan;
     std::shared_ptr<const ResourceFiles> skinFiles;

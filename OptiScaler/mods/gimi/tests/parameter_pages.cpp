@@ -171,7 +171,10 @@ int main(int argc, char** argv)
         const auto length = GetEnvironmentVariableW(L"F6_TEST_APMI_SKIN_SHADERS", shaders, static_cast<DWORD>(std::size(shaders)));
         Check(length && length < std::size(shaders), "Supply the original installed APMI shader directory");
         CheckInstalledApmiSkin(device.Get(), context.Get(), shaders, {}, 1, true);
-        CheckInstalledApmiSkin(device.Get(), context.Get(), shaders, {}, 3, true);
+        wchar_t bodyMeshes[32768]{};
+        const auto meshLength = GetEnvironmentVariableW(L"F6_TEST_APMI_BODY_MESHES", bodyMeshes, static_cast<DWORD>(std::size(bodyMeshes)));
+        Check(meshLength < std::size(bodyMeshes), "Valid optional body mesh path");
+        CheckInstalledApmiSkin(device.Get(), context.Get(), shaders, {}, 3, true, true, bodyMeshes);
         wchar_t sceneShaders[32768]{};
         const auto sceneLength = GetEnvironmentVariableW(L"F6_TEST_APMI_SCENE_SKIN_SHADERS", sceneShaders, static_cast<DWORD>(std::size(sceneShaders)));
         Check(sceneLength < std::size(sceneShaders), "Valid APMI Scene2 shader directory path");

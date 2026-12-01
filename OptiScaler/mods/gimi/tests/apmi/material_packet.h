@@ -15,7 +15,7 @@ struct MaterialPacketOwner final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceP
     ComPtr<ID3D11Buffer> assembled;
     ComPtr<ID3D11ShaderResourceView> firstTexture;
     unsigned calls = 0, originalCalls = 0, reservations = 0;
-    bool internal = false, exact = true, submitted = false;
+    bool internal = false, exact = true, submitted = false, historyUnbound = false;
 
     std::uint64_t ApmiFrame() const noexcept override { return 1; }
     std::uint64_t ApmiPresentedFrame() const noexcept override { return 0; }
@@ -65,6 +65,14 @@ struct MaterialPacketOwner final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceP
         immediate->VSGetConstantBuffers(2, 1, &vs);
         immediate->PSGetConstantBuffers(2, 1, &ps);
         exact &= pending && internal && vs == ps;
+        if (historyUnbound)
+        {
+            ComPtr<ID3D11Buffer> history;
+            UINT stride = 0, offset = 0;
+            immediate->IAGetVertexBuffers(gimi::DispatchHistoryVertexSlot, 1, &history, &stride, &offset);
+            exact &= !offset && (command.originalBoundary ? !history && !stride :
+                history.Get() == vertices[1].value.buffer && stride == gimi::ApmiVertexStride);
+        }
         if (command.originalBoundary)
         {
             ++originalCalls;
@@ -86,7 +94,8 @@ struct MaterialPacketOwner final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceP
 };
 
 void CheckOriginalBodyPacket(ID3D11Device* device, ID3D11DeviceContext* context, gimi::CommandState& state,
-    const std::shared_ptr<const gimi::Dx11StaticResources>& statics, const std::shared_ptr<const gimi::BufferComputeLibrary>& library)
+    const std::shared_ptr<const gimi::Dx11StaticResources>& statics, const std::shared_ptr<const gimi::BufferComputeLibrary>& library,
+    bool historyUnbound)
 {
     using namespace gimi;
     const auto& plan = *library->plan;
@@ -102,7 +111,7 @@ void CheckOriginalBodyPacket(ID3D11Device* device, ID3D11DeviceContext* context,
     Dx11LeaseView output;
     Require(statics->Get(found->output, output), "original body scalar output missing");
     MaterialPacketOwner owner;
-    owner.device = device; owner.context = context; owner.statics = statics;
+    owner.device = device; owner.context = context; owner.statics = statics; owner.historyUnbound = historyUnbound;
     Require(statics->Get(id(plan.Resources(), "resource\\apmi_77ef0c30c6fe\\_9c811314_0_10638_index"), owner.index), "original Body index missing");
     const auto source = Dx11ApmiCopySource::Vertex(device, output.buffer, output.uav, output.binding.byteSize);
     for (unsigned index = 0; index < owner.vertices.size(); ++index)
@@ -123,17 +132,26 @@ void CheckOriginalBodyPacket(ID3D11Device* device, ID3D11DeviceContext* context,
     constexpr char vsSource[] = R"(
 struct V { float4 p:SV_Position; float4 a:TEXCOORD0; float4 b:TEXCOORD1; float4 c:TEXCOORD2;
 float4 d:TEXCOORD3; float4 e:TEXCOORD4; float4 f:TEXCOORD5; float4 g:TEXCOORD7; float4 h:TEXCOORD10; float4 i:TEXCOORD8; };
-V main(float x:POSITION) { V v; v.p=float4(2,2,2,1); v.a=v.b=v.c=v.d=v.e=v.f=v.g=v.h=v.i=x; return v; }
+#ifdef APMI_TEST_HISTORY
+V main(float position:POSITION,float previous:PREVIOUS) { float value = position + previous;
+#else
+V main(float position:POSITION) { float value = position;
+#endif
+V v; v.p=float4(2,2,2,1); v.a=v.b=v.c=v.d=v.e=v.f=v.g=v.h=v.i=value; return v; }
 )";
-    const auto vsCode = ShaderCode(vsSource, "main", "vs_5_0");
+    const auto historySource = std::string("#define APMI_TEST_HISTORY\n") + vsSource;
+    const auto vsCode = ShaderCode(historyUnbound ? historySource.c_str() : vsSource, "main", "vs_5_0");
     const auto psCode = ShaderCode("float4 main():SV_Target0{return 0;}", "main", "ps_5_0");
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11InputLayout> layout;
-    constexpr D3D11_INPUT_ELEMENT_DESC elements[]{{"POSITION", 0, DXGI_FORMAT_R32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0}};
+    constexpr D3D11_INPUT_ELEMENT_DESC elements[]{
+        {"POSITION", 0, DXGI_FORMAT_R32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"PREVIOUS", 0, DXGI_FORMAT_R32_FLOAT, DispatchHistoryVertexSlot, 36, D3D11_INPUT_PER_VERTEX_DATA, 0}};
+    const UINT elementCount = historyUnbound ? 2 : 1;
     Require(SUCCEEDED(device->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &vs)) &&
         SUCCEEDED(device->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &ps)) &&
-        SUCCEEDED(device->CreateInputLayout(elements, 1, vsCode->GetBufferPointer(), vsCode->GetBufferSize(), &layout)), "create synthetic native pipeline");
+        SUCCEEDED(device->CreateInputLayout(elements, elementCount, vsCode->GetBufferPointer(), vsCode->GetBufferSize(), &layout)), "create synthetic native pipeline");
     constexpr std::uint64_t vsHash = 0x4943, psHash = 0x3412d778adf96887;
     const auto material = std::find_if(library->materials.begin(), library->materials.end(), [](const auto& entry) { return entry.Matches(psHash, 2); });
     Require(material != library->materials.end(), "find original CameraAux material");
@@ -163,6 +181,11 @@ V main(float x:POSITION) { V v; v.p=float4(2,2,2,1); v.a=v.b=v.c=v.d=v.e=v.f=v.g
     LayoutRequest layoutRequest;
     layoutRequest.contract = 1; layoutRequest.vertexShaderHash = vsHash; layoutRequest.strides[0] = ApmiVertexStride;
     layoutRequest.elements = {{"POSITION", 0, 0, 0, DXGI_FORMAT_R32_FLOAT}};
+    if (historyUnbound)
+    {
+        layoutRequest.unboundSlots = 1u << DispatchHistoryVertexSlot;
+        layoutRequest.elements.push_back({"PREVIOUS", 0, DispatchHistoryVertexSlot, 36, DXGI_FORMAT_R32_FLOAT});
+    }
     const auto contract = CompileLayout(std::move(layoutRequest));
     Require(bool(contract), "qualify synthetic Body input layout");
     const ProgramInvocation invocation{body, {}};
@@ -171,11 +194,11 @@ V main(float x:POSITION) { V v; v.p=float4(2,2,2,1); v.a=v.b=v.c=v.d=v.e=v.f=v.g
     Dx11ExecutionRequest request;
     request.enabled = true; request.device = device; request.context = context; request.commands = &state;
     request.programs = &invocation; request.programCount = 1; request.requiredProgram = body;
-    request.draw.indexCount = 3; request.draw.physicalCall = PhysicalDrawCall::DrawIndexed;
+    request.draw.indexCount = historyUnbound ? 0 : 3; request.draw.physicalCall = PhysicalDrawCall::DrawIndexed;
     request.pipeline.owner = std::make_shared<MaterialPipelineOwner>(); request.pipeline.layout = contract.layout;
     request.pipeline.inputLayout = layout.Get(); request.pipeline.vertexShader = vs.Get(); request.pipeline.pixelShader = ps.Get();
     request.pipeline.vertexIdentity = {Knowledge::Known, vsHash, 8, 1}; request.pipeline.pixelIdentity = {Knowledge::Known, psHash, 9, 1};
-    request.pipeline.qualified = contract.layout->Qualify(10, 1, elements, 1, request.pipeline.vertexIdentity);
+    request.pipeline.qualified = contract.layout->Qualify(10, 1, elements, elementCount, request.pipeline.vertexIdentity);
     request.pipeline.epochs = {1,1,1,1,1}; request.pipeline.vertexInputs = &vsInputs; request.pipeline.pixelInputs = &psInputs;
     request.pipeline.topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST; request.pipeline.iniParameterSlotUnused = true;
     request.statics = statics; request.resources = &owner; request.owner = &owner; request.apmiShaders = library; request.apmi = &owner;
@@ -213,6 +236,13 @@ V main(float x:POSITION) { V v; v.p=float4(2,2,2,1); v.a=v.b=v.c=v.d=v.e=v.f=v.g
     ComPtr<ID3D11ShaderResourceView> restored;
     context->PSGetShaderResources(0, 1, &restored);
     Require(!restored, "restore native PS texture after Body scope");
+    if (historyUnbound)
+    {
+        ComPtr<ID3D11Buffer> history;
+        UINT stride = 0, offset = 0;
+        context->IAGetVertexBuffers(DispatchHistoryVertexSlot, 1, &history, &stride, &offset);
+        Require(!history && !stride && !offset, "restore initially unbound vb3 after original Body tape");
+    }
     const auto busy = execute();
     Require(busy.error == Dx11ExecutionError::Busy && !busy.consumed, "do not reuse a submitted Body material flight");
     ComPtr<ID3D11Device5> device5;
@@ -231,5 +261,6 @@ V main(float x:POSITION) { V v; v.p=float4(2,2,2,1); v.a=v.b=v.c=v.d=v.e=v.f=v.g
     Require(exact && fence->GetCompletedValue() == 1, "Body material matches defaults after actual queue retirement");
     owner.pending.reset();
     context->ClearState();
-    std::cout << "PASS original Body tape: 8 indexed subdraws, PS/CB/DDS scope, native restore, hash/MRT rejection and queue retirement (synthetic native pipeline)\n";
+    std::cout << (historyUnbound ? "PASS original Body tape: 8 real subdraws bind previous pose at vb3 and restore the native null slot (synthetic native pipeline)\n" :
+        "PASS original Body tape: 8 indexed subdraws, PS/CB/DDS scope, native restore, hash/MRT rejection and queue retirement (synthetic native pipeline)\n");
 }

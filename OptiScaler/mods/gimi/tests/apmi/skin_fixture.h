@@ -7,7 +7,7 @@ struct ApmiSkinFixture final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceProvi
     ID3D11Device* device = nullptr;
     ID3D11DeviceContext* context = nullptr;
     std::shared_ptr<const gimi::Dx11StaticResources> statics;
-    gimi::Dx11LeaseView nativeIndex, nativeVertex;
+    gimi::Dx11LeaseView nativeIndex, replacementIndex, nativeVertex;
     std::array<gimi::Dx11RetainedBinding, 4> pool;
     std::vector<gimi::Dx11RetainedBinding> aliases;
     std::shared_ptr<const gimi::Dx11ApmiCopyTarget> morph;
@@ -19,7 +19,8 @@ struct ApmiSkinFixture final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceProvi
     std::shared_ptr<const gimi::Dx11ExecutionLease> pending;
     std::array<ComPtr<ID3D11Buffer>, 2> drawn;
     unsigned flight = 0, calls = 0, reservations = 0;
-    bool internal = false, restoredCompute = false;
+    bool internal = false, restoredCompute = false, usedReplacementIndex = false;
+    bool historyUnbound = false;
     ID3D11ComputeShader* originalCs = nullptr;
     ID3D11ShaderResourceView* originalSrv = nullptr;
     ID3D11UnorderedAccessView* originalUav = nullptr;
@@ -55,8 +56,9 @@ struct ApmiSkinFixture final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceProvi
     bool CurrentBinding(gimi::Target target, gimi::Binding& out) const noexcept override
     {
         if (target == gimi::Target{gimi::TargetKind::IndexBuffer, 0}) { out = nativeIndex.binding; return true; }
-        if (target == gimi::Target{gimi::TargetKind::VertexBuffer, 0} ||
-            target == gimi::Target{gimi::TargetKind::VertexBuffer, 3}) { out = nativeVertex.binding; return true; }
+        if (target == gimi::Target{gimi::TargetKind::VertexBuffer, 0}) { out = nativeVertex.binding; return true; }
+        if (target == gimi::Target{gimi::TargetKind::VertexBuffer, gimi::DispatchHistoryVertexSlot})
+        { out = historyUnbound ? gimi::Binding{} : nativeVertex.binding; return true; }
         return false;
     }
     bool CurrentConstantIdentity(gimi::Target target, std::uint64_t& object) const noexcept override
@@ -119,6 +121,11 @@ struct ApmiSkinFixture final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceProvi
     {
         ++calls;
         restoredCompute = CheckCs();
+        ComPtr<ID3D11Buffer> actualIndex;
+        DXGI_FORMAT format{};
+        UINT offset = UINT_MAX;
+        immediate->IAGetIndexBuffer(actualIndex.GetAddressOf(), &format, &offset);
+        usedReplacementIndex = actualIndex.Get() == replacementIndex.buffer && format == DXGI_FORMAT_R32_UINT && !offset;
         immediate->IAGetVertexBuffers(0, 1, drawn[0].ReleaseAndGetAddressOf(), nullptr, nullptr);
         immediate->IAGetVertexBuffers(3, 1, drawn[1].ReleaseAndGetAddressOf(), nullptr, nullptr);
         command.InvokeOriginal(immediate);
@@ -128,17 +135,21 @@ struct ApmiSkinFixture final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceProvi
                       gimi::Id* ids, UINT capacity, UINT& count) noexcept
     {
         const auto& self = *static_cast<ApmiSkinFixture*>(state);
-        if (query.target != gimi::Target{gimi::TargetKind::IndexBuffer, 0} || query.binding != self.nativeIndex.binding || !capacity) return false;
+        if (query.target != gimi::Target{gimi::TargetKind::IndexBuffer, 0}) return false;
+        if (query.binding == self.replacementIndex.binding) { count = 0; return true; }
+        if (query.binding != self.nativeIndex.binding || !capacity) return false;
         ids[0] = self.rule; count = 1;
         return true;
     }
 };
 
 void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, const std::filesystem::path& shaders,
-                           const std::filesystem::path& sceneShaders, unsigned blocks, bool morph)
+                           const std::filesystem::path& sceneShaders, unsigned blocks, bool morph, bool historyUnbound = false,
+                           const std::filesystem::path& bodyMeshes = {})
 {
     using namespace gimi;
     const UINT vertices = blocks == 1 ? 65u : 113511u;
+    const bool rawPoseWindow = blocks == 3 && morph;
     const auto directory = std::filesystem::current_path() / ((morph ? "morph-" : "scene-") + std::to_string(blocks));
     std::filesystem::create_directories(directory);
     std::filesystem::copy_file(shaders / "Attach.hlsl", directory / "Attach.hlsl");
@@ -155,7 +166,8 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     std::vector<std::uint32_t> weights(std::size_t(vertices) * blocks * 8), sourceIds(vertices);
     for (UINT index = 0; index < vertices; ++index)
     {
-        sourceIds[index] = index % 2;
+        constexpr std::array<UINT, 3> ids{0, 1, 3};
+        sourceIds[index] = ids[index % ids.size()];
         for (unsigned block = 0; block < blocks; ++block)
         {
             const auto word = (std::size_t(index) * blocks + block) * 8;
@@ -163,8 +175,36 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
             weights[word + 4] = block;
         }
     }
+    std::vector<std::array<float, 10>> captured(1, restVertex);
+    std::array<UINT, 3> replacementIndices{0, 1, 2};
+    if (!bodyMeshes.empty())
+    {
+        const auto read = [&](const char* name, auto& values) {
+            std::ifstream file(bodyMeshes / name, std::ios::binary);
+            Check(file.read(reinterpret_cast<char*>(values.data()), sizeof(values.front()) * values.size()) &&
+                file.peek() == std::char_traits<char>::eof(), "Read exact original body morph asset");
+        };
+        captured.resize(2008);
+        read("9c811314_0_10638_SourceId.buf", sourceIds);
+        read("9c811314_0_10638_Captured.buf", captured);
+        const auto highId = [&](UINT id) { return id > captured.size(); };
+        Check(std::count_if(sourceIds.begin(), sourceIds.end(), highId) == 28 &&
+            *std::max_element(sourceIds.begin(), sourceIds.end()) == 10813, "Exercise the original body's 28 sparse high-ID vertices");
+        std::ifstream indices(bodyMeshes / "9c811314_0_10638_Index.buf", std::ios::binary);
+        indices.seekg(24747 * sizeof(UINT));
+        Check(indices.read(reinterpret_cast<char*>(replacementIndices.data()), sizeof(replacementIndices)) &&
+            replacementIndices == std::array<UINT, 3>{4519, 4520, 4521} && sourceIds[4519] == 9395 && sourceIds[4521] == 9395,
+            "Use the actual first Body subdraw triangle referencing a guarded high source ID");
+    }
     write("rest.buf", rest); write("weights.buf", weights); write("source.buf", sourceIds);
-    write("captured.buf", restVertex); write("map.buf", std::array<UINT, 3>{0, 1, 2});
+    write("captured.buf", captured); write("draw-index.buf", replacementIndices);
+    const bool rigidMap = !morph;
+    if (rigidMap)
+    {
+        std::filesystem::copy_file(shaders / "AttachRigid.hlsl", directory / "AttachRigid.hlsl");
+        write("map.buf", std::array<UINT, 12>{0, 0, 1, 1, 2, 2, UINT_MAX, 0, 3, 3, 3, UINT_MAX});
+    }
+    else write("map.buf", std::array<UINT, 4>{0, 1, 2, 3});
     write("index.buf", std::array<std::uint16_t, 3>{0, 1, 2});
     write("native.buf", std::array{restVertex, restVertex, restVertex});
     {
@@ -183,10 +223,11 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
             ini << "[Resource" << name << "]\ntype=Buffer\nformat=" << format << "\nfilename=" << file << ".buf\n";
         };
         data("Rest", "R32_FLOAT", "rest"); data("Weights", "R32_UINT", "weights"); data("Ids", "R32_UINT", "source");
-        data("Captured", "R32_FLOAT", "captured"); data("Map", "R32_UINT", "map"); data("Index", "R16_UINT", "index");
+        data("Captured", "R32_FLOAT", "captured"); data("Map", rigidMap ? "R32G32_UINT" : "R32_UINT", "map"); data("Index", "R16_UINT", "index");
+        data("DrawIndex", "R32_UINT", "draw-index");
         ini << "[ResourceNative]\ntype=Buffer\nstride=40\nfilename=native.buf\n";
-        ini << "[ResourcePalette]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=12\nbind_flags=shader_resource unordered_access\n"
-               "[CustomShaderAttach]\ncs=Attach.hlsl\nResourcePose=copy cs-t2\ncs-t10=ResourcePose\ncs-t14=ResourceMap\n"
+        ini << "[ResourcePalette]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=16\nbind_flags=shader_resource unordered_access\n"
+               "[CustomShaderAttach]\ncs=" << (rigidMap ? "AttachRigid.hlsl" : "Attach.hlsl") << "\nResourcePose=copy cs-t2\ncs-t10=ResourcePose\ncs-t14=ResourceMap\n"
                "cs-u2=ResourcePalette\ndispatch=1,1,1\ncs-u2=null\ncs-t14=null\ncs-t10=null\n"
                "[ShaderOverrideCaller]\nhash=10749e66a6e6de89\nif cs-t2 == 8830182\n"
                "run=CustomShaderAttach\nResourceMorph=copy cs-t0\nendif\n"
@@ -201,8 +242,8 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
                "ResourceCurrentCB=ref vs-cb0\n$same=@vs-cb0!=0 && @vs-cb0==@ps-cb2\n"
                "$sameAsPresent=@ResourceCurrentCB!=0 && @ResourceCurrentCB==@ResourcePreviousCB\n"
                "if !$reuse\nrun=CustomShaderSkin\nendif\nhandling=skip\n"
-               "if $count < 0\nvb0=ResourceNative\nendif\n"
-               "vb0=ResourcePosition\nvb3=ResourcePrevious\nib=ResourceIndex\ndrawindexed=$count,0,0\nendif\n";
+               "if $count < 0\nvb0=ResourceNative\nib=ResourceIndex\nendif\n"
+               "vb0=ResourcePosition\nvb3=ResourcePrevious\nib=ResourceDrawIndex\ndrawindexed=$count,0,0\nendif\n";
         Check(bool(ini), "Write production skin tape");
     }
     LoadRequest input;
@@ -239,15 +280,17 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     Check(resources.resources->Get(skin.output, output), "Locate fitted scalar output");
     ApmiSkinFixture fixture;
     fixture.device = device; fixture.context = context; fixture.statics = resources.resources; fixture.rule = rule;
+    fixture.historyUnbound = historyUnbound;
     fixture.aliases.resize(plan.plan->Resources().size());
     for (Id id = 0; id < fixture.aliases.size(); ++id)
     {
         const auto& spec = plan.plan->Resources()[id];
         const auto name = LowerAscii(spec.name);
         if (name == "resourceindex") Check(fixture.statics->Get(id, fixture.nativeIndex), "Locate native index");
+        if (name == "resourcedrawindex") Check(fixture.statics->Get(id, fixture.replacementIndex), "Locate replacement index");
         if (name == "resourcenative") Check(fixture.statics->Get(id, fixture.nativeVertex), "Locate native vertices");
     }
-    Check(fixture.nativeIndex.buffer && fixture.nativeVertex.buffer, "Own native fixture IA state");
+    Check(fixture.nativeIndex.buffer && fixture.nativeVertex.buffer && fixture.replacementIndex.buffer, "Own fixture IA state");
     const auto source = Dx11ApmiCopySource::Vertex(device, output.buffer, output.uav, output.binding.byteSize);
     for (unsigned index = 0; index < fixture.pool.size(); ++index)
     {
@@ -298,7 +341,9 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     LayoutRequest layoutRequest;
     layoutRequest.contract = 2; layoutRequest.vertexShaderHash = vertexHash;
     layoutRequest.elements = {{"POSITION", 0, 0, 0, DXGI_FORMAT_R32_FLOAT}, {"TEXCOORD", 0, 3, 0, DXGI_FORMAT_R32_FLOAT}};
-    layoutRequest.strides[0] = layoutRequest.strides[3] = ApmiVertexStride;
+    layoutRequest.strides[0] = ApmiVertexStride;
+    if (historyUnbound) layoutRequest.unboundSlots = 1u << DispatchHistoryVertexSlot;
+    else layoutRequest.strides[DispatchHistoryVertexSlot] = ApmiVertexStride;
     const auto contract = CompileLayout(std::move(layoutRequest));
     Check(bool(contract), "Qualify exact native IA layout and selected shader");
 
@@ -311,8 +356,13 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     context->PSSetConstantBuffers(2, 1, fixture.otherConstant.GetAddressOf());
     context->IASetInputLayout(layout.Get()); context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->IASetIndexBuffer(fixture.nativeIndex.buffer, DXGI_FORMAT_R16_UINT, 0);
-    for (const UINT slot : {0u, 3u})
-        context->IASetVertexBuffers(slot, 1, &fixture.nativeVertex.buffer, &fixture.nativeVertex.binding.stride, &fixture.nativeVertex.binding.offset);
+    context->IASetVertexBuffers(0, 1, &fixture.nativeVertex.buffer, &fixture.nativeVertex.binding.stride, &fixture.nativeVertex.binding.offset);
+    if (!historyUnbound) context->IASetVertexBuffers(DispatchHistoryVertexSlot, 1, &fixture.nativeVertex.buffer,
+        &fixture.nativeVertex.binding.stride, &fixture.nativeVertex.binding.offset);
+    UINT originalHistoryStride = UINT_MAX, originalHistoryOffset = UINT_MAX;
+    ComPtr<ID3D11Buffer> originalHistory;
+    context->IAGetVertexBuffers(DispatchHistoryVertexSlot, 1, &originalHistory, &originalHistoryStride, &originalHistoryOffset);
+    Check(bool(originalHistory) != historyUnbound, "Initialize requested native history binding");
     fixture.originalCs = cs.Get();
     Dx11LeaseView restView;
     for (Id id = 0; id < plan.plan->Resources().size(); ++id) if (LowerAscii(plan.plan->Resources()[id].name) == "resourcerest")
@@ -330,29 +380,50 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     fixture.originalUav = scratchUav.Get();
     context->CSSetUnorderedAccessViews(1, 1, &fixture.originalUav, &keep);
 
-    const auto typed = [&](const auto& initial) {
-        const UINT floatCount = static_cast<UINT>(sizeof(initial) / sizeof(float));
-        const D3D11_BUFFER_DESC description{floatCount * 4, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0, 0};
-        const D3D11_SUBRESOURCE_DATA data{&initial, 0, 0};
+    const auto inputView = [&](const auto& initial, bool raw) {
+        const UINT floatCount = static_cast<UINT>(sizeof(initial.front()) * initial.size() / sizeof(float));
+        const D3D11_BUFFER_DESC description{floatCount * 4, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0,
+            raw ? UINT(D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS) : 0u, 0};
+        const D3D11_SUBRESOURCE_DATA data{initial.data(), 0, 0};
         ComPtr<ID3D11Buffer> buffer;
         Hr(device->CreateBuffer(&description, &data, &buffer));
         D3D11_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = DXGI_FORMAT_R32_FLOAT; view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER; view.Buffer.NumElements = floatCount;
+        if (raw)
+        {
+            view.Format = DXGI_FORMAT_R32_TYPELESS; view.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+            view.BufferEx = {16, 32, D3D11_BUFFEREX_SRV_FLAG_RAW};
+        }
+        else
+        {
+            view.Format = DXGI_FORMAT_R32_FLOAT; view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER; view.Buffer.NumElements = floatCount;
+        }
         ComPtr<ID3D11ShaderResourceView> result;
         Hr(device->CreateShaderResourceView(buffer.Get(), &view, &result));
         return result;
     };
     std::array<Dx11ApmiDispatch, 3> attachFlights;
-    const auto attach = [&](float offset, unsigned ordinal) {
+    const auto attach = [&](float offset, unsigned ordinal, bool longLive = false) {
         std::array<std::array<float, 16>, 3> pose{};
         for (auto& bone : pose) bone = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, offset, 0, 0, 1};
-        auto morphVertex = restVertex; morphVertex[0] += 4.0f;
-        const auto poseView = typed(pose), morphView = typed(morphVertex);
+        std::array<std::array<float, 16>, 4> rawPose{};
+        rawPose.front().fill(-987.0f);
+        std::copy(pose.begin(), pose.end(), rawPose.begin() + 1);
+        const auto liveRecords = longLive ? *std::max_element(sourceIds.begin(), sourceIds.end()) : captured.size() + 1;
+        std::vector<float> liveWords(liveRecords * 10 + 1);
+        std::memcpy(liveWords.data(), captured.data(), captured.size() * sizeof(captured.front()));
+        if (bodyMeshes.empty()) liveWords[0] += 4.0f;
+        for (auto index = captured.size(); index < liveRecords; ++index) liveWords[index * 10] = 9.0f;
+        liveWords.back() = -987.0f;
+        const auto poseView = rawPoseWindow ? inputView(rawPose, true) : inputView(pose, false);
+        const auto morphView = inputView(liveWords, false);
         auto* view = poseView.Get(); context->CSSetShaderResources(2, 1, &view);
         view = morphView.Get(); context->CSSetShaderResources(0, 1, &view);
         auto& packet = attachFlights[ordinal];
-        ApmiTapeQueries queries{device, poseView.Get(), {600, 700, 1, 0, 0, DXGI_FORMAT_R32_FLOAT, sizeof(pose)}, packet, 8830182.0f,
-            morphView.Get(), {601, 701, 1, 0, 0, DXGI_FORMAT_R32_FLOAT, sizeof(morphVertex)}, 501ull + 2 * ordinal};
+        const Binding poseBinding{600, 700, 1, 0, 0, static_cast<UINT>(rawPoseWindow ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32_FLOAT),
+            static_cast<UINT>(rawPoseWindow ? sizeof(rawPose) : sizeof(pose))};
+        ApmiTapeQueries queries{device, poseView.Get(), poseBinding, packet, 8830182.0f,
+            morphView.Get(), {601, 701, 1, 0, 0, DXGI_FORMAT_R32_FLOAT,
+                static_cast<UINT>(liveWords.size() * sizeof(float))}, 501ull + 2 * ordinal};
         CommandQueries commands;
         commands.context = &queries; commands.readBinding = ApmiTapeQueries::Read; commands.readMetadataBinding = ApmiTapeQueries::Read;
         commands.filterIndex = ApmiTapeQueries::Filter; commands.prepareBufferCopy = ApmiTapeQueries::Copy;
@@ -374,7 +445,8 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
         const auto* refused = packet.Prepare(context, prepared.batch, *library, *fixture.statics, draw.groups);
         Check(!refused, refused ? refused : "Attach proves map and palette coverage");
         packet.Submit(+[](ID3D11DeviceContext* immediate, UINT groups, UINT height, UINT depth) { immediate->Dispatch(groups, height, depth); });
-        Check(packet.PaletteWrites().size() == 1 && packet.PaletteWrites().front().bones.count() == 3, "Track exact written bones");
+        Check(packet.PaletteWrites().size() == 1 && packet.PaletteWrites().front().bones == ApmiBoneMask{7},
+            "Only three bones have valid source and destination rows");
         fixture.producer = fixture.frame;
         fixture.palette = packet.PaletteWrites().front();
         fixture.morphBinding = packet.Copies().back().binding; fixture.morph = packet.Copies().back().target;
@@ -409,7 +481,7 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     const D3D11_BUFFER_DESC stagingDesc{output.binding.byteSize, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
     ComPtr<ID3D11Buffer> staging;
     Hr(device->CreateBuffer(&stagingDesc, nullptr, &staging));
-    const auto readback = [&](ID3D11Buffer* buffer, float offset, bool liveDelta, bool sentinel = false) {
+    const auto readback = [&](ID3D11Buffer* buffer, float offset, bool liveDelta, bool sentinel = false, bool longLive = false) {
         context->CopyResource(staging.Get(), buffer);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         Hr(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
@@ -417,7 +489,11 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
         bool exact = true;
         for (UINT index = 0; index < vertices; ++index)
         {
-            auto expected = restVertex; expected[0] += offset + (liveDelta && index % 2 ? 4.0f : 0.0f);
+            auto expected = restVertex;
+            const auto id = sourceIds[index];
+            expected[0] += offset;
+            if (liveDelta && bodyMeshes.empty() && id == 1) expected[0] += 4.0f;
+            if (liveDelta && id > captured.size() && (longLive || id == captured.size() + 1)) expected[0] += 9.0f;
             for (unsigned field = 0; field < expected.size(); ++field)
                 exact &= result[std::size_t(index) * expected.size() + field] == (sentinel ? -123.0f : expected[field]);
         }
@@ -445,20 +521,31 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     Check(state.ReadResource(skin.apmiPosition, empty) && !empty.object, "Reject vertex journal with suffix");
     readback(output.buffer, 0, false, true);
     Check(state.InitializeVariable(count, 3.0f), "Correct synthetic draw range");
+    const auto verifyRestoredIA = [&] {
+        for (const UINT slot : {0u, DispatchHistoryVertexSlot})
+        {
+            ComPtr<ID3D11Buffer> buffer;
+            UINT stride = UINT_MAX, offset = UINT_MAX;
+            context->IAGetVertexBuffers(slot, 1, &buffer, &stride, &offset);
+            if (historyUnbound && slot == DispatchHistoryVertexSlot)
+            {
+                if (buffer || stride != originalHistoryStride || offset != originalHistoryOffset)
+                    throw std::runtime_error("Native history restore: bound=" + std::to_string(bool(buffer)) +
+                        ", stride=" + std::to_string(stride) + ", offset=" + std::to_string(offset) +
+                        ", original=" + std::to_string(originalHistoryStride) + "/" + std::to_string(originalHistoryOffset));
+            }
+            else Check(buffer.Get() == fixture.nativeVertex.buffer && stride == ApmiVertexStride && !offset, "Restore authentic IA slots");
+        }
+    };
     const auto verifyDraw = [&] {
         const auto result = execute();
         if (!result) throw std::runtime_error(std::to_string(unsigned(result.error)) + "/" + std::to_string(unsigned(result.prepared.error)) +
             ": " + (result.failureReason ? result.failureReason : result.bindingReadFailure ? result.bindingReadFailure : "Skin draw failed"));
         Check(result.consumed && result.originalSkipped && !result.originalCalled && result.rasterCalls == 1 && fixture.restoredCompute && fixture.CheckCs(),
             "Submit exactly one replacement raster and restore all CS slots before it");
+        Check(fixture.usedReplacementIndex, "Physical draw binds the replacement R32_UINT triangle, not the native index buffer");
         Check(passIsClear(), "Successful draw resets the PRE pass outside its index callback");
-        for (const UINT slot : {0u, 3u})
-        {
-            ComPtr<ID3D11Buffer> buffer;
-            UINT stride = 0, offset = 1;
-            context->IAGetVertexBuffers(slot, 1, &buffer, &stride, &offset);
-            Check(buffer.Get() == fixture.nativeVertex.buffer && stride == ApmiVertexStride && !offset, "Restore authentic IA slots");
-        }
+        verifyRestoredIA();
         Check(fixture.drawn[0] && fixture.drawn[1] && fixture.drawn[0] != fixture.drawn[1], "Physical draw reads independent current and history VBs");
     };
     verifyDraw();
@@ -537,6 +624,7 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     const auto reused = execute();
     Check(reused && reused.consumed && reused.originalSkipped && fixture.calls == 3 && !fixture.pending && fixture.owners[0].Count(),
         "An authored fallback can bind the exact preceding presented pair without a new dispatch");
+    verifyRestoredIA();
     readback(fixture.drawn[0].Get(), 10.0f, morph); readback(fixture.drawn[1].Get(), 2.0f, false);
     seal(0, 3);
     available = {};
@@ -545,11 +633,14 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     float ready = -1.0f;
     Check(state.ReadVariable(variable("$ready"), ready) && !ready && state.InitializeVariable(variable("$reuse"), 0.0f),
         "The authored no-history branch seeds both streams from a fresh dispatch");
-    attach(14.0f, 2);
+    attach(14.0f, 2, morph);
     verifyDraw();
-    readback(fixture.drawn[0].Get(), 14.0f, morph); readback(fixture.drawn[1].Get(), 14.0f, morph);
+    readback(fixture.drawn[0].Get(), 14.0f, morph, false, morph); readback(fixture.drawn[1].Get(), 14.0f, morph, false, morph);
     seal(0, 4);
     context->ClearState();
+    if (!bodyMeshes.empty()) std::cout << "PASS original body morph tables: 113511 vertices, 28 high IDs, short and long live windows, indexed high-ID vertex\n";
     std::cout << "PASS APMI installed " << (morph ? "Skin" : "Scene2 Skin") << " kernel blocks=" << blocks << " vertices=" << vertices
-              << " production executor, CB identity, presented fallback, fresh history seed and GPU retirement\n";
+              << " production executor, CB identity, presented fallback, fresh history seed and GPU retirement"
+              << (rawPoseWindow ? ", consumed the RAW pose tail bone" : "")
+              << (historyUnbound ? ", restored native null vb3\n" : "\n");
 }

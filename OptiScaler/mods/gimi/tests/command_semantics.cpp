@@ -270,6 +270,61 @@ $cleared=ResourceAlias === null
     }
 }
 
+void OutputFormatExpressions(const std::filesystem::path& root)
+{
+    using namespace gimi;
+    const auto plan = Compile(root / "output-format", R"ini([Constants]
+global $route=-1
+global $format=-99
+global $depth=-99
+[CommandListEntry]
+$route=ps == 4568507 || o4->format == 34
+$format=o4->format
+$depth=od->format
+)ini");
+    struct Probe { Binding output; float shaderFilter; bool metadataKnown; };
+    struct Example { Probe probe; bool accepted; float route, format; };
+    const Example examples[] = {
+        {{{}, 4568507, true}, true, 1, -2},
+        {{{}, 0, true}, true, 0, -2},
+        {{{11, 12, 13, 0, 0, 34}, 0, true}, true, 1, 34},
+        {{{11, 14, 13, 0, 0, 35}, 0, true}, true, 0, 35},
+        {{{}, 4568507, false}, false, -1, -99},
+        {{{0, 12, 13}, 4568507, true}, false, -1, -99},
+        {{{11, 0, 13, 0, 0, 34}, 4568507, true}, false, -1, -99},
+        {{{11, 12, 13}, 4568507, true}, false, -1, -99},
+    };
+    for (const auto& example : examples)
+    {
+        auto probe = example.probe;
+        CommandState state(plan);
+        CommandQueries queries;
+        queries.context = &probe;
+        queries.readBinding = [](void*, Target target, Binding& binding) noexcept {
+            binding = {20, 0, 21}; return target == Target{TargetKind::PixelShader, 0};
+        };
+        queries.filterIndex = [](void* context, const Plan&, const MatchQuery&, float& filter) noexcept {
+            filter = static_cast<Probe*>(context)->shaderFilter; return true;
+        };
+        queries.readMetadataBinding = [](void* context, Target target, Binding& binding) noexcept {
+            const auto& observed = *static_cast<Probe*>(context);
+            if (target == Target{TargetKind::DepthTarget, 0}) { binding = {15, 16, 13, 0, 0, 45}; return true; }
+            binding = observed.output;
+            return target == Target{TargetKind::RenderTarget, 4} && observed.metadataKnown;
+        };
+        queries.resourceProperty = [](void*, Target, Binding, ResourceProperty, float& value) noexcept {
+            value = 33; return true;
+        };
+        const auto prepared = Prepare(state, queries);
+        Check(bool(prepared) == example.accepted, "Output format distinguishes a known-null or typed RTV from unknown metadata");
+        if (prepared) state.Accept();
+        else Check(!prepared.batch.count && !prepared.batch.actions, "Unknown output format exposes no tape");
+        Check(Value(state, "$route") == example.route && Value(state, "$format") == example.format &&
+              Value(state, "$depth") == (example.accepted ? 45 : -99),
+              "Sailor shader or output-format guard respects an authenticated RTV, even when PS matches");
+    }
+}
+
 void NativeNullExpressions(const std::filesystem::path& root)
 {
     const auto plan = Compile(root / "native-null", R"ini([Constants]
@@ -1448,6 +1503,43 @@ ResourcePosition=copy ResourceOutput
     };
     restoreVertex(0);
     restoreVertex(1);
+    const auto emptyHistory = skinPlan(shaderRoot + filtered, checkEntry +
+        "[TextureOverrideSkin]\nhash=e045fca1\nhandling=skip\nResourceSaved=ref vb3\n"
+        "vb3=ref ResourceHistory\ndrawindexed=3,0,0\nvb3=ref ResourceSaved\n[ResourceSaved]\n[ResourceHistory]\n");
+    const ProgramInvocation historyEntry{emptyHistory->Candidates(0x1122334455667788ull, true).first->program, {}};
+    auto historyCallback = emptyHistory->Candidates(0xe045fca1, false).first->program;
+    std::vector<std::uint8_t> historySelection(emptyHistory->Programs().size(), SelectDependency);
+    historySelection[historyEntry.program] = SelectPackageRasterCheck;
+    historySelection[historyCallback] = SelectPackageCheck;
+    const auto history = std::find_if(emptyHistory->Resources().begin(), emptyHistory->Resources().end(),
+        [](const auto& resource) { return LowerAscii(resource.name) == "resourcehistory"; });
+    Check(history != emptyHistory->Resources().end(), "Find the unbound-history fixture resource");
+    CommandState historyState(emptyHistory);
+    const Binding replacementHistory{37, 0, 1, 40, 0, 0, 120};
+    Check(historyState.InitializeResource(static_cast<Id>(history - emptyHistory->Resources().begin()), replacementHistory),
+          "Seed the replacement history resource");
+    CommandQueries historyQueries;
+    historyQueries.context = &historyCallback;
+    historyQueries.readBinding = +[](void*, Target target, Binding& binding) noexcept {
+        if (target == Target{TargetKind::IndexBuffer, 0}) { binding = {5, 0, 1}; return true; }
+        if (target == Target{TargetKind::VertexBuffer, 3}) { binding = {}; return true; }
+        return false;
+    };
+    historyQueries.textureMatches = +[](void* owner, const Plan&, const MatchQuery&, Id* ids, std::uint32_t capacity,
+                                        std::uint32_t& count) noexcept {
+        if (!capacity) return false;
+        *ids = *static_cast<const Id*>(owner); count = 1; return true;
+    };
+    DrawContext historyDraw;
+    historyDraw.indexCount = 3; historyDraw.physicalCall = PhysicalDrawCall::DrawIndexed;
+    const auto historyTape = historyState.PrepareDraw(&historyEntry, 1, historyDraw, historyQueries, InvalidId, nullptr, 0,
+        nullptr, historySelection.data(), true);
+    Check(historyTape && historyTape.batch.skipOriginal && historyTape.batch.count == 5 &&
+          historyTape.batch.actions[1].op == ActionOp::Bind && historyTape.batch.actions[1].binding == replacementHistory &&
+          historyTape.batch.actions[2].op == ActionOp::DrawIndexed && historyTape.batch.actions[3].op == ActionOp::Bind &&
+          historyTape.batch.actions[3].destination == Target{TargetKind::VertexBuffer, 3} && !historyTape.batch.actions[3].binding.object,
+          "Save a null VB3, bind the package history for the draw, then restore VB3 to null");
+    historyState.Discard();
     const auto rasterAdmitted = [&](std::string declarations, const char* tape) {
         const auto candidate = skinPlan(shaderRoot + filtered, "[Constants]\n" + std::move(declarations) +
             "[ShaderOverrideRaster]\nhash=1122334455667788\n" + tape + rasterEntry);
@@ -1673,6 +1765,7 @@ int main(int argumentCount, char** arguments)
         OrderedIncludes(root);
         ExactExpressions(root);
         ResourceNullExpressions(root);
+        OutputFormatExpressions(root);
         NativeNullExpressions(root);
         ParameterTransactions(root);
         NativeParameterTransactions(root);
