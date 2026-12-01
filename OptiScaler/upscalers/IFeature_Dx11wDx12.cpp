@@ -1,4 +1,4 @@
-﻿#include <pch.h>
+#include <pch.h>
 #include <inputs/taa/TaaSourceOutput.h>
 #include <inputs/taa/TaaSharedInputsDx11.h>
 #include <native/OpticalFgNrPolicy.h>
@@ -902,6 +902,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     RecordingOwners::Use recordingUse(*recordingOwners);
 
     const bool usesBridgeSrTiming = UsesBridgeSrTiming();
+    const bool profileOwnedNr = Config::Instance()->DlssNrKernelProfile.value_or_default();
     auto* bridgeSrSource = usesBridgeSrTiming && orderedOutput && IsCurrentBridgeSrSource(InDeviceContext)
         ? InDeviceContext : nullptr;
     if (usesBridgeSrTiming && !bridgeSrSource) ClearBridgeSrTiming();
@@ -1279,6 +1280,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             (unsigned)dx12Feature->GetFeatureFlags(),dx12Feature->GetFeatureFlagsKnown(),
             nrSourceRegion.width,nrSourceRegion.height,nrSourceRegion.width!=0&&nrSourceRegion.height!=0,
             evaluatedInputMetadata,nullptr,preparedRasterGuides,dx12Feature->GetNativeDlssCreateFlags()};
+        nrSource.ownedKernelProfileRecording = profileOwnedNr ? cmdList : nullptr;
         if (beforeSr && beforeSr->origin == interop::SrInputOrigin::Taa) {
             nrSource.syntheticColorFlagKnown = Handle() && beforeSr->TaaHdrFlagDeclared(
                 InDeviceContext,originalParameters,Handle()->Id,restoreParamColor,restoreParamDepth,
@@ -1406,6 +1408,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
         SetSubmissionUnfenced(true); // every bridge Execute needs its own successful Signal
         const auto nrSubmitCallbacksBefore = DlssNr::FinishedPictureSubmissionCallbacks();
         GuideCapture::ExecutionReceipt previewReceipt;
+        if (profileOwnedNr) DlssNr::KernelProfileExecutingOnOwnedList(cmdList);
 
             previewReceipt=DlssNr::FinishedPictureSubmitting(Dx12CommandQueue,1,ppCommandLists);
             HookCpuTiming::Call(HookCpuTiming::Stage::Dx12Submit,[&]{return Dx12CommandQueue->ExecuteCommandLists(1, ppCommandLists);},HookCpuTiming::ResultKind::None);commandListExecuted=commandListExecuteReturned=true;

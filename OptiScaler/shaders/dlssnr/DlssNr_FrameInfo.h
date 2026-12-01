@@ -6,6 +6,7 @@
 #include <runtime/GuideSourceMetadata.h>
 
 struct ID3D12CommandQueue;
+struct ID3D12GraphicsCommandList;
 
 // The shared producer-to-NR frame descriptor. It does not own GPU resources
 // or import shader constants, Config, State, a game name or a graphics SDK.
@@ -62,6 +63,7 @@ struct DlssNrFrameInfo
     bool SourceOutput = false;
     bool BorrowedSourceRecording = false;
     bool PreviewIndependentCommands = false;
+    ID3D12GraphicsCommandList* OwnedKernelProfileRecording = nullptr;
     bool CanRecordPreview() const { return IndependentCommands || PreviewIndependentCommands; }
     // Native DLSS-G input: experimental spatial compression is held off after a device hang.
     bool FrameGenerationInput = false;

@@ -6294,7 +6294,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         // The full-network model owns these launches. Preserve the old hybrid/reuse settings for other layers.
         DlssNrNative::SetPrecision(fullModelPass ? 0u : cfg.DlssNrPrecision.value_or_default());
         DlssNr::Nvfp4::BeginEvaluation(profile.preset);
-        const bool kernelProfile = cfg.DlssNrKernelProfile.value_or_default() && recording &&
+        const bool kernelProfile = !vulkanGame && frame.OwnedKernelProfileRecording == cmdList &&
+            cfg.DlssNrKernelProfile.value_or_default() && recording &&
             recording->listOwner.Get() == DetailReuse::RealSubmittedCommands(cmdList);
         DlssNrNative::BeginEvaluate(passFeature, passReset,
                                     (vitEveryFrame || fullModelPass) ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
@@ -7729,6 +7730,12 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
 namespace DlssNr
 {
+void KernelProfileExecutingOnOwnedList(ID3D12CommandList* cmd)
+{
+    std::lock_guard lock(g_nrMutex);
+    DlssNrNative::KernelProfileExecutingOwned(DetailReuse::RealSubmittedCommands(cmd));
+}
+
 uint64_t BeginExternalSrTiming(ID3D12Device* device, ID3D12GraphicsCommandList* list)
 {
     ID3D12CommandList* real = nullptr;
@@ -8216,6 +8223,7 @@ void EvaluateInternal(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* p
             cmdList, timingQueue, output, depth, motion});
     frame.PreviewIndependentCommands = source.ownedPreviewRecording == cmdList && cmdList &&
         cmdList->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    frame.OwnedKernelProfileRecording = source.ownedKernelProfileRecording;
     frame.DepthInverted = (createFlags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
     frame.MotionVectorsLowResolution = (createFlags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
     if (output != nullptr)

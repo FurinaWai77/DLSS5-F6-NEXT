@@ -75,6 +75,7 @@ struct UpscaleSource
     std::optional<unsigned> effectiveColorCreateFlags;
     // Set only for synthetic TAA sources: its default create flag is not a game declaration.
     std::optional<bool> syntheticColorFlagKnown;
+    ID3D12GraphicsCommandList* ownedKernelProfileRecording = nullptr;
 
     bool operator==(const UpscaleSource& other) const {
         return ngxHandle==other.ngxHandle && virtualContext==other.virtualContext &&
@@ -153,6 +154,7 @@ void RetryAfterFailure();
 std::string FinishedPictureStatus();
 bool WaitForFinishedPicture();
 void FinishedPictureResetCommandList(ID3D12CommandList* cmd);
+void KernelProfileExecutingOnOwnedList(ID3D12CommandList* cmd);
 uint64_t BeginExternalSrTiming(ID3D12Device* device, ID3D12GraphicsCommandList* list);
 void EndExternalSrTiming(ID3D12GraphicsCommandList* list, uint64_t generation);
 // The caller owns this list/allocator and has drained its actual submission

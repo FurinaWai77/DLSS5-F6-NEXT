@@ -616,10 +616,11 @@ struct KernelProfileFixture {
         profiler.End(commands.list.Get());
         return true;
     }
-    void Execute(Recording& commands) {
+    void Execute(Recording& commands, bool notify = true) {
         ID3D12CommandList* lists[] {commands.list.Get()};
+        profiler.ExecutingOwned(commands.list.Get());
         gpu.queue->ExecuteCommandLists(1, lists);
-        gpu.registry.Submitted(gpu.queue.Get(), 1, lists);
+        if (notify) gpu.registry.Submitted(gpu.queue.Get(), 1, lists);
     }
     void Reset(Recording& commands) {
         Hr(commands.list->Reset(commands.allocator.Get(), nullptr), "kernel sample list actually reset");
@@ -694,7 +695,11 @@ void KernelProfileCases() {
         }
         Check(!test.Record(spare) && spare.use->owners.empty() && frequencyReads == 0,
             "full ring skips a due sample without touching commands or readback");
+        test.Execute(pending.front(), false);
+        gpu.Wait();
         test.Reset(pending.front());
+        Check(!test.Record(spare) && frequencyReads == 0, "an announced execute without its post cannot be discarded or read");
+        test.Reset(pending[1]);
         Check(test.Record(spare) && frequencyReads == 0, "unsubmitted Reset frees a slot without readback");
         Hr(spare.list->Close(), "close reused sample");
         test.Execute(spare);
@@ -703,7 +708,7 @@ void KernelProfileCases() {
         frequencyUnavailable = true;
         test.Advance();
         Check(test.profiler.TakeReports().empty() && frequencyReads == 1, "invalid queue frequency does not invent milliseconds");
-        for (auto iter = pending.begin() + 1; iter != pending.end(); ++iter) test.Reset(*iter);
+        for (auto iter = pending.begin() + 2; iter != pending.end(); ++iter) test.Reset(*iter);
         gpu.CheckMessages();
     }
     {

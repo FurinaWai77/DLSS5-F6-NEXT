@@ -2099,6 +2099,7 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     auto* cmd = slot.commands.Get();
     // The compound condition above proved this exact private Reset succeeded.
     FinishedPictureResetCommandList(DetailReuse::RealTemporalCommands(cmd)); // actual Reset fallback, idempotent with hook
+    const bool profilePrivateList = Config::Instance()->DlssNrKernelProfile.value_or_default();
     if (!freshColorFallback && !slot.residualOnly && GuideCapture::OfflineWanted(GuideCapture::Stream::Source)) {
         GuideCapture::Inputs inputs;
         inputs.colour=color.Get(); inputs.depth=slot.depth.Get(); inputs.motion=slot.motion.Get();
@@ -2510,6 +2511,7 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
                 ~PreviewDomain() { zzzFinishedHistoryPreview = previous; }
             } previewDomain(zzzDisplayRequest || (displayRoute && reconstructionConfig.DlssNrHoldFrame.value_or_default()));
             frame.FullModelRequired |= zzzReconstruction;
+            frame.OwnedKernelProfileRecording = profilePrivateList ? cmd : nullptr;
             DlssNrCurrentOutput::DeferEndpoint captureAtFinalEndpoint;
             g_compose->Dispatch(cmd, nrColor, modelDepth, modelMotion, nrColor, frame, queue,
                 (displayRaw || fb16Observation.publish || observation) ? &currentModel : nullptr);
@@ -2744,6 +2746,7 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     Late::finishedPictureOutcome.fence=slot.fence;
     Late::finishedPictureOutcome.fenceValue=slot.done;
     const auto observedBeforeSubmit = finishedPictureSubmitCallbacks;
+    if (profilePrivateList) KernelProfileExecutingOnOwnedList(cmd);
     const auto previewReceipt=FinishedPictureSubmitting(queue,1,lists);
     queue->ExecuteCommandLists(1, lists);
     slot.submitted = true; // fresh-colour lists have no capture submission hook to mark them

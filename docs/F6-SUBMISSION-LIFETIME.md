@@ -2,13 +2,15 @@
 
 2026-11-15 代码审计。本文记录下一项实现闭包；**尚未修改公共提交链，也没有证明它是旧局高延迟或残影的根因**。用户已选择稍后手测，代码工作继续。
 
+2026-12-01：`KernelProfile` 已移除帧龄读回。第一版只采样由 F6 串行拥有录制、Execute/post 和 Reset 的 DX11 桥列表与 DX12 Finished Picture 私有列表；执行前登记，关闭后查既有的真实 queue/fence，再读取该队列的频率。已登记 Execute 但没有回执的槽保留隔离，不能按未提交作废。游戏借用列表、原生 Vulkan 与 Vulkan→DX12 不产生此计时；公共提交链及其余消费者的缺口仍按下文跟踪。
+
 ## 已确认的缺口
 
 `ResTrack_dx12.cpp` 已有 pre → 实际 Execute → post，但 `FinishedPictureSubmitting` 的凭据目前只服务 `GuideCapture`。NR 的 `Registry::Submitted` 在 post 按当前 `open_[list]` 查找代次。
 
 实际 Execute 已发生、另一个线程成功 Reset、随后 post 才到达，是合法的 CPU 时序。此时旧 token 可被标记为 discarded；如果同一 list 已开始新一代录制，旧 post 还可能命中新 token。只在 profiler 中增加 `Complete()` 检查，不能修复公共凭据本身的错配。
 
-当前 `DlssNrKernelProfile.h` 的额外缺陷是等 90 次 evaluation 就 Map 并清 pending。帧数不能证明 GPU 完成，旧可执行 list 也可能重放。它只在 KernelProfile 开启时使用，不能用来解释未确认该选项状态的性能问题。
+原先 `DlssNrKernelProfile.h` 等 90 次 evaluation 就 Map 并清 pending。帧数不能证明 GPU 完成，旧可执行 list 也可能重放。它只在 KernelProfile 开启时使用，不能用来解释未确认该选项状态的性能问题。
 
 ## 实现约束
 
@@ -44,4 +46,4 @@
 - 对每个消费者分别断言 owner 不早释放、槽不早复用、旧 post 不修改新代次。现有 GPU-time/DetailHistory 生命周期夹具不覆盖完整的跨消费者窗口，不能代替这些检查。
 - Vulkan 无 DX12 cmd/Use 的调用不能读 DX12 token；DX11、DX12、DX11-w-DX12、Vulkan 和 Vulkan-w-DX12 编译闭合。
 
-先完成这一公共边界，再将内核 GPU 采样接入。有限 SR 生产队列拆分仍须单独闭合输入资源、BeforeSR filter、guide 发布、实际 source queue/fence 与 SDK buffer 写入，不能从本文直接推导已经允许拆分。
+先完成这一公共边界，再把内核 GPU 采样扩展到借用列表。有限 SR 生产队列拆分仍须单独闭合输入资源、BeforeSR filter、guide 发布、实际 source queue/fence 与 SDK buffer 写入，不能从本文直接推导已经允许拆分。

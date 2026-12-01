@@ -5,7 +5,7 @@
 // The DLL launches every kernel of one evaluation through NvAPI_D3D12_LaunchCuKernelChain on the game's command list, and the wrapper
 // in DlssNrNative.cpp sees each call. A timestamp is recorded before the first launch of an evaluation and after every launch call,
 // the pairs are resolved into a readback buffer, and the deltas are attributed to the kernel group of the call that ended them.
-// Read back at least 90 evaluations later, when the command list has long since retired, so no fence is needed.
+// Readback is gated by the owning recording's closure and actual submission fence.
 //
 // What it answers, on any GPU: which kernel set runs (fp8-named or the plain fp16 ones, and how many of each), and where the GPU time
 // of one evaluation goes. Approximate on purpose: kernels of a chain wait on counters and can overlap, so a timestamp between two calls
@@ -16,11 +16,13 @@
 
 #include <d3d12.h>
 #include <wrl/client.h>
+#include <shaders/dlssnr/DlssNr_RecordingLifetime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
-#include <map>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -66,33 +68,53 @@ inline Info Classify(const char* name)
 class Profiler
 {
   public:
-    bool Recording(const ID3D12GraphicsCommandList* cmd) const { return recording_ >= 0 && slots_[recording_].cmd == cmd; }
+#if defined(DLSSNR_LIFETIME_TEST_SEAM)
+    using FrequencyQuery = HRESULT (*)(ID3D12CommandQueue*, UINT64*);
+    explicit Profiler(FrequencyQuery query = nullptr) : frequencyQuery_(query) {}
+#endif
+    bool Recording(const ID3D12GraphicsCommandList* cmd) const
+    {
+        if (recording_ < 0 || !cmd) return false;
+        const auto& sample = slots_[recording_];
+        return cmd == sample.cmd || cmd == sample.identity;
+    }
 
-    // Start of one model evaluation on `cmd`. Also collects any finished samples.
-    void Begin(ID3D12GraphicsCommandList* cmd, bool want)
+    // DX12 caller holds the NR mutex and has matched `cmd` to this generation's real list.
+    void Begin(ID3D12GraphicsCommandList* cmd, bool want, const DlssNrGpuLifetime::Use& lifetime)
     {
         ++evaluation_;
         Collect();
         recording_ = -1;
 
-        if (!want || failed_ || cmd == nullptr || (evaluation_ % 240) >= 3)
+        if (!want || !cmd || (evaluation_ % 240) >= 3 || !lifetime || !lifetime->listOwner ||
+            lifetime->closed || lifetime->submitted || lifetime->quarantined ||
+            lifetime->owners.size() + 2 > DlssNrGpuLifetime::Token::OwnerCapacity)
             return;
 
-        if (!Init(cmd))
+        const auto type = lifetime->listOwner->GetType();
+        if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE)
             return;
 
-        for (unsigned i = 0; i < kSlots; ++i)
+        for (unsigned index = 0; index < kSlots; ++index)
         {
-            Slot& s = slots_[i];
+            auto& sample = slots_[index];
+            if (sample.lifetime) continue;
+            if (!Init(sample, lifetime->listOwner.Get()) ||
+                !DlssNrGpuLifetime::Retain(lifetime, {sample.heap.Get(), sample.readback.Get()}))
+                return;
 
-            if (s.pending)
-                continue;
-
-            s = Slot { s.heap, s.readback };
-            s.cmd = cmd;
-            s.evaluation = evaluation_;
-            cmd->EndQuery(s.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, s.queries++);
-            recording_ = (int) i;
+            sample.lifetime = lifetime;
+            sample.cmd = cmd;
+            sample.identity = lifetime->listOwner.Get();
+            sample.evaluation = evaluation_;
+            sample.queries = 1;
+            sample.fp8Kernels = sample.plainKernels = 0;
+            sample.resolved = sample.truncated = sample.executeAnnounced = false;
+            sample.recs.clear();
+            sample.fp8Example.clear();
+            sample.plainExample.clear();
+            cmd->EndQuery(sample.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            recording_ = static_cast<int>(index);
             return;
         }
     }
@@ -103,11 +125,11 @@ class Profiler
         if (!Recording(cmd) || infos.empty())
             return;
 
-        Slot& s = slots_[recording_];
+        auto& sample = slots_[recording_];
 
-        if (s.queries >= kCap)
+        if (sample.queries >= kCap)
         {
-            s.truncated = true;
+            sample.truncated = true;
             return;
         }
 
@@ -117,17 +139,17 @@ class Profiler
         for (const Info& info : infos)
         {
             ++rec.kernels[info.group];
-            s.fp8Kernels += info.fp8;
-            s.plainKernels += !info.fp8;
+            sample.fp8Kernels += info.fp8;
+            sample.plainKernels += !info.fp8;
 
-            if (info.fp8 && s.fp8Example.empty())
-                s.fp8Example = info.name;
-            else if (!info.fp8 && s.plainExample.empty())
-                s.plainExample = info.name;
+            if (info.fp8 && sample.fp8Example.empty())
+                sample.fp8Example = info.name;
+            else if (!info.fp8 && sample.plainExample.empty())
+                sample.plainExample = info.name;
         }
 
-        s.recs.push_back(std::move(rec));
-        cmd->EndQuery(s.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, s.queries++);
+        sample.recs.push_back(std::move(rec));
+        cmd->EndQuery(sample.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, sample.queries++);
     }
 
     // End of the evaluation on `cmd`: resolve what was recorded.
@@ -136,10 +158,12 @@ class Profiler
         if (!Recording(cmd))
             return;
 
-        Slot& s = slots_[recording_];
-        cmd->ResolveQueryData(s.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, s.queries, s.readback.Get(), 0);
-        s.pending = true;
-        s.queuedAt = evaluation_;
+        auto& sample = slots_[recording_];
+        if (sample.queries > 1)
+        {
+            cmd->ResolveQueryData(sample.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, sample.queries, sample.readback.Get(), 0);
+            sample.resolved = true;
+        }
         recording_ = -1;
     }
 
@@ -148,6 +172,13 @@ class Profiler
         std::vector<std::string> out;
         out.swap(reports_);
         return out;
+    }
+
+    void ExecutingOwned(ID3D12CommandList* identity)
+    {
+        for (auto& sample : slots_)
+            if (sample.lifetime && !sample.lifetime->closed && sample.identity == identity)
+                sample.executeAnnounced = true;
     }
 
   private:
@@ -162,45 +193,29 @@ class Profiler
 
     struct Slot
     {
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
         Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap;
         Microsoft::WRL::ComPtr<ID3D12Resource> readback;
-        ID3D12GraphicsCommandList* cmd = nullptr; // identity only
+        DlssNrGpuLifetime::Use lifetime;
+        ID3D12GraphicsCommandList* cmd = nullptr;
+        ID3D12CommandList* identity = nullptr;
         std::vector<Rec> recs;
         unsigned queries = 0;
         unsigned fp8Kernels = 0;
         unsigned plainKernels = 0;
-        bool pending = false;
+        bool resolved = false;
         bool truncated = false;
-        unsigned long long queuedAt = 0;
+        bool executeAnnounced = false;
         unsigned long long evaluation = 0;
         std::string fp8Example;
         std::string plainExample;
     };
 
-    bool Init(ID3D12GraphicsCommandList* cmd)
+    static bool Init(Slot& sample, ID3D12CommandList* cmd)
     {
-        if (ready_)
-            return true;
-
         Microsoft::WRL::ComPtr<ID3D12Device> device;
-
-        if (FAILED(cmd->GetDevice(IID_PPV_ARGS(&device))))
-        {
-            failed_ = true;
-            return false;
-        }
-
-        // The timestamp clock is the same for every direct queue of a device, so a throwaway one is enough to read it.
-        D3D12_COMMAND_QUEUE_DESC desc {};
-        desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
-
-        if (FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue))) || FAILED(queue->GetTimestampFrequency(&frequency_)) ||
-            frequency_ == 0)
-        {
-            failed_ = true;
-            return false;
-        }
+        if (FAILED(cmd->GetDevice(IID_PPV_ARGS(&device))) || !device) return false;
+        if (sample.device.Get() == device.Get()) return true;
 
         D3D12_HEAP_PROPERTIES heap {};
         heap.Type = D3D12_HEAP_TYPE_READBACK;
@@ -214,60 +229,91 @@ class Profiler
         buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         D3D12_QUERY_HEAP_DESC queryDesc { D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kCap, 0 };
 
-        for (Slot& s : slots_)
-        {
-            if (FAILED(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&s.heap))) ||
-                FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                       nullptr, IID_PPV_ARGS(&s.readback))))
-            {
-                failed_ = true;
-                return false;
-            }
-        }
+        Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
+        Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+        if (FAILED(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries))) ||
+            FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    nullptr, IID_PPV_ARGS(&readback))))
+            return false;
 
-        ready_ = true;
+        sample.device = std::move(device);
+        sample.heap = std::move(queries);
+        sample.readback = std::move(readback);
         return true;
     }
 
     void Collect()
     {
-        for (Slot& s : slots_)
+        for (auto& sample : slots_)
         {
-            if (!s.pending || evaluation_ < s.queuedAt + 90)
+            const auto& lifetime = sample.lifetime;
+            if (!lifetime || !lifetime->closed || lifetime->quarantined) continue;
+            if (lifetime->discarded)
+            {
+                if (!sample.executeAnnounced) sample.lifetime.reset();
                 continue;
+            }
+            if (!sample.executeAnnounced) continue;
 
-            s.pending = false;
-            UINT64* data = nullptr;
-            D3D12_RANGE range { 0, (SIZE_T) s.queries * sizeof(UINT64) };
-
-            if (FAILED(s.readback->Map(0, &range, (void**) &data)) || data == nullptr)
-                continue;
-
-            std::vector<UINT64> ticks(data, data + s.queries);
-            D3D12_RANGE none { 0, 0 };
-            s.readback->Unmap(0, &none);
-            Report(s, ticks);
+            const DlssNrGpuLifetime::Token::Submission* receipt = nullptr;
+            bool ambiguous = false;
+            for (const auto& execution : lifetime->executions)
+            {
+                if (!execution.queue) continue;
+                if (!execution.fence || !execution.target || execution.target == UINT64_MAX)
+                {
+                    receipt = nullptr;
+                    break;
+                }
+                ambiguous |= receipt != nullptr;
+                receipt = &execution;
+            }
+            if (!receipt || !lifetime->Complete()) continue;
+            if (!ambiguous && sample.resolved) Read(sample, *receipt);
+            sample.lifetime.reset();
         }
     }
 
-    void Report(const Slot& s, const std::vector<UINT64>& ticks)
+    void Read(const Slot& sample, const DlssNrGpuLifetime::Token::Submission& receipt)
     {
-        if (ticks.size() < 2 || ticks.front() == 0 || ticks.back() < ticks.front() || s.recs.size() + 1 != ticks.size())
-            return; // the command list never ran, or the readback is not ours
+        UINT64 frequency = 0;
+#if defined(DLSSNR_LIFETIME_TEST_SEAM)
+        const auto result = frequencyQuery_ ? frequencyQuery_(receipt.queue.Get(), &frequency) :
+            receipt.queue->GetTimestampFrequency(&frequency);
+#else
+        const auto result = receipt.queue->GetTimestampFrequency(&frequency);
+#endif
+        if (FAILED(result) || !frequency) return;
+        void* data = nullptr;
+        const D3D12_RANGE range { 0, sample.queries * sizeof(UINT64) };
+        if (FAILED(sample.readback->Map(0, &range, &data))) return;
+
+        std::array<UINT64, kCap> ticks;
+        if (data) std::copy_n(static_cast<const UINT64*>(data), sample.queries, ticks.begin());
+        const D3D12_RANGE none { 0, 0 };
+        sample.readback->Unmap(0, &none);
+        if (data) Report(sample, {ticks.data(), sample.queries}, frequency, receipt);
+    }
+
+    void Report(const Slot& s, std::span<const UINT64> ticks, UINT64 frequency,
+                const DlssNrGpuLifetime::Token::Submission& receipt)
+    {
+        if (ticks.size() < 2 || s.recs.size() + 1 != ticks.size() || !std::is_sorted(ticks.begin(), ticks.end()))
+            return;
 
         double groupMs[kGroupCount] = {};
         unsigned groupKernels[kGroupCount] = {};
 
         for (size_t i = 0; i < s.recs.size(); ++i)
         {
-            const double ms = ticks[i + 1] >= ticks[i] ? (double) (ticks[i + 1] - ticks[i]) * 1000.0 / (double) frequency_ : 0.0;
+            const double ms = (double) (ticks[i + 1] - ticks[i]) * 1000.0 / (double) frequency;
             groupMs[s.recs[i].timeGroup] += ms;
 
             for (unsigned g = 0; g < kGroupCount; ++g)
                 groupKernels[g] += s.recs[i].kernels[g];
         }
 
-        const double totalMs = (double) (ticks.back() - ticks.front()) * 1000.0 / (double) frequency_;
+        const double totalMs = (double) (ticks.back() - ticks.front()) * 1000.0 / (double) frequency;
         std::vector<unsigned> order(kGroupCount);
 
         for (unsigned g = 0; g < kGroupCount; ++g)
@@ -296,7 +342,10 @@ class Profiler
             line += part;
         }
 
-        line += "(approximate: chained kernels overlap)";
+        snprintf(head, sizeof head, "(approximate: chained kernels overlap) generation=%llu queue=%p queue_hz=%llu fence_target=%llu",
+                 static_cast<unsigned long long>(s.lifetime->generation), static_cast<void*>(receipt.queue.Get()), frequency,
+                 receipt.target);
+        line += head;
         reports_.push_back(std::move(line));
     }
 
@@ -304,9 +353,9 @@ class Profiler
     int recording_ = -1;
     unsigned long long evaluation_ = 0;
     unsigned long long reportId_ = 0;
-    UINT64 frequency_ = 0;
-    bool ready_ = false;
-    bool failed_ = false;
     std::vector<std::string> reports_;
+#if defined(DLSSNR_LIFETIME_TEST_SEAM)
+    FrequencyQuery frequencyQuery_;
+#endif
 };
 } // namespace DlssNrKernelProfile
