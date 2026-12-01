@@ -29,6 +29,12 @@
 - WARP 对照使用实际登记和查找代码：镜像页分配成功且不改变 `fgHeaps` / `gHeapGeneration`，随后同类普通堆仍登记。ZZMI WARP 另验证跨页、复用、晚写和材质替换。本地 WARP 不代表 ZZZ 实机 FG/HUD 状态等价；双开复测必须同时检查蒙皮材质、非替换对象、HUD 及生成帧画面。
 - 本阶段不改变描述符锁粒度、不缓存借用的 COM 指针、不改 ExternalState 或 BeforeSR 提交策略。没有新固定机位实测前，不给这些路径定 CPU 收益。
 
+### 第一阶段回执
+
+- 源码提交 `5191d7e1`；干净发布工作树在通用版 `259cc444` 上合并为 `98f51e50`，保留通用线已经部署的改动。合并版通过 ZZMI／描述符 WARP、私有作用域、Detours 所有权、PipelineTiming 和 HookCpuTiming 六套定向测试，以及 Release x64 编译链接。
+- 2026-12-01 21:02（北京时间）原位配对部署到 `local/F6-ASI`，状态 `DEPLOYED_PAIR_IN_PLACE`。安装和缓存共十个路径的配对 SHA256 均复核；未改启动器选项，无 `.next`。发布工作树回执：`build/f6-lib-pair-20261201T130236835Z-e641cdd8f3e64eaea4beec1b41157e6c/deployment-receipt.json`。
+- 尚未验收游戏实际加载、画面、CPU 帧时或 200 FPS；第二阶段需先拿到新会话的固定机位对照数据。
+
 ## 实施与验收顺序
 
 1. 锁定实机实际加载的 DLL/ASI 身份和固定机位。先吃现有分段，再补缺的镜像页来源、真实 COM 次数、路由锁与有效提交次数；启动首次分配与稳态分列。以 #1 为首笔可单测的修复。
