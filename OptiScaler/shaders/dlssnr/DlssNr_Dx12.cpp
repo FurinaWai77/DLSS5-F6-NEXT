@@ -126,6 +126,12 @@
 
 namespace
 {
+const std::filesystem::path& CustomModelAssetRoot()
+{
+    static const auto root = Util::DllPath().parent_path() / L"OptiScaler" / L"nvfp4";
+    return root;
+}
+
 uint64_t zzzFinishedLookRevision = 0;
 // The legacy Look ABI also describes payloads without mode 14. Only a regenerated,
 // reviewed payload declaring the layer-consumer ABI may run independent Look.
@@ -337,6 +343,8 @@ struct NrState
     // Diagnostic only: guarantee one model-input identity after each successful creation,
     // even when the existing depth reporter has exhausted its transition burst.
     bool firstModelIdentityPending[DlssNr::MaxPassCount] = {};
+    bool firstLayerPhasePending[DlssNr::MaxPassCount] = {};
+    Microsoft::WRL::ComPtr<ID3D12Device> fp8PreparationDevice;
 
     // The model cannot read and write one resource, so the frame is staged through these.
     ID3D12Resource* colorCopy = nullptr;
@@ -3547,8 +3555,14 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     const auto workWidth = AlignWorkSize((unsigned int) (width * workScale + 0.5f), width);
     const auto workHeight = AlignWorkSize((unsigned int) (height * workScale + 0.5f), height);
     const bool reduced = workWidth != width || workHeight != height;
-    const bool wantsFp8 = DlssNr::Profiles::WantsFp8(cfg, configuredPasses);
-    const bool wantsNvfp4 = DlssNr::Profiles::WantsNvfp4(cfg, requestedPasses);
+    std::array<decltype(DlssNr::Profiles::EffectivePassProfileFor(cfg, 0u)), DlssNr::MaxPassCount> frameProfiles {};
+    bool wantsFp8 = false, wantsNvfp4 = false;
+    for (unsigned pass = 0; pass < configuredPasses; ++pass)
+    {
+        const auto preset = (frameProfiles[pass] = DlssNr::Profiles::EffectivePassProfile(cfg, pass)).preset;
+        wantsFp8 |= DlssNr::Fp8::WeightSet(preset).has_value();
+        wantsNvfp4 |= pass < requestedPasses && DlssNr::Nvfp4::IsNvfp4(preset);
+    }
     if (wantsNvfp4 && !proxyBackend)
     {
         const auto luid = device->GetAdapterLuid();
@@ -3570,6 +3584,21 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             DlssNr::Fp8::RefuseDx12(preset, "FP8 requires NGX D3D12; the driver proxy is not supported");
         device->Release();
         return;
+    }
+    std::array<DlssNr::Fp8::PreparationUse, DlssNr::MaxPassCount> fp8Preparations;
+    if (wantsFp8)
+    {
+        if (g_nr.fp8PreparationDevice.Get() != device && !D3D12DeviceIdentity::Same(g_nr.fp8PreparationDevice.Get(), device))
+        {
+            if (g_nr.fp8PreparationDevice) DlssNr::Fp8::ReleaseDx12(g_nr.fp8PreparationDevice.Get());
+            g_nr.fp8PreparationDevice = device;
+        }
+        for (unsigned pass = 0; pass < requestedPasses; ++pass)
+        {
+            const auto preset = frameProfiles[pass].preset;
+            if (DlssNr::Fp8::WeightSet(preset))
+                fp8Preparations[pass] = DlssNr::Fp8::RequestDx12(preset, CustomModelAssetRoot(), device);
+        }
     }
     // Independent layer Look is a DX12-only consumer. A Vulkan game may reach this
     // implementation through the bridge, but must retain the existing global Look path.
@@ -4032,7 +4061,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     }
 
     if (wantsNvfp4)
-        DlssNr::Nvfp4::Configure(true, Util::DllPath().parent_path() / L"OptiScaler" / L"nvfp4");
+        DlssNr::Nvfp4::Configure(true, CustomModelAssetRoot());
     if (proxyBackend && wantsNvfp4)
     {
         DlssNr::Nvfp4::Refuse("NVFP4 requires the NGX D3D12 path; the driver proxy cannot select these models");
@@ -4106,6 +4135,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         g_nr.featureCreateUse = recording;
         g_nr.featureCreateEpoch = frame.SubmissionEpoch;
         g_nr.firstModelIdentityPending[0] = true;
+        g_nr.firstLayerPhasePending[0] = true;
         DlssNr::ModelScalars::Observe(DlssNr::ModelScalars::Consumer::Dx12,
                                       g_nr.isPort ? nullptr : g_nr.forwarder, snippet->wstring().c_str());
         LOG_INFO("DLSS-NR live model scalars: {}",
@@ -4262,6 +4292,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                     g_nr.passCreateUse[pass] = recording;
                     g_nr.passCreateEpoch[pass] = frame.SubmissionEpoch;
                     g_nr.firstModelIdentityPending[pass] = true;
+                    g_nr.firstLayerPhasePending[pass] = true;
                     LOG_INFO("DLSS-NR: feature for pass {} built at {}x{} with preset {}, style {} at epoch {}; "
                              "waiting for submission; creation_identity=[{}]",
                              pass + 1, layerPlan.For(pass, grid).width, layerPlan.For(pass, grid).height, g_nr.builtPreset[pass], g_nr.builtStyle[pass],
@@ -6101,15 +6132,48 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
 
     static_assert(DlssNr::MaxPassCount == DlssNrSceneCut::SubmissionReceipts::kPasses);
-    const auto sceneCutAttempt = SceneCut::BeginModelAttempt(reused ? 0u : effectivePasses, false);
+    bool fp8Ready = true;
+    if (wantsFp8 && !reused)
+        for (unsigned pass = 0; pass < effectivePasses; ++pass)
+        {
+            const auto preset = frameProfiles[pass].preset;
+            const auto set = DlssNr::Fp8::WeightSet(preset);
+            if (!set) continue;
+            const auto& preparation = fp8Preparations[pass];
+            const auto report = DlssNr::Fp8::InspectDx12(preparation);
+            const bool ready = report.state == DlssNr::Fp8::PreparationState::Ready;
+            fp8Ready &= ready;
+            if (DlssNr::Fp8::TakeReportDx12(preparation, report.state) || (!preparation && g_frames <= 3))
+            {
+                const auto extent = layerPlan.For(pass, grid);
+                LOG_INFO("F6 NR FP8 preparation: dispatch={} epoch={} pass={} preset={} set={} size={}x{} resized={} state={} phase={} reason={} worker_delay_ms={:.3f} worker_wall_ms={:.3f} manifest_ms={:.3f} allocate_ms={:.3f} read_ms={:.3f} submit_ms={:.3f} retire_worker_ms={:.3f} untimed_ms=-1 ready={} waits_on_render_thread=false",
+                    g_frames, frame.SubmissionEpoch, pass, preset, *set, extent.width, extent.height, extent != grid,
+                    static_cast<unsigned>(report.state), report.phase, report.reason, report.workerDelayMs, report.workerWallMs, report.manifestMs,
+                    report.allocateMs, report.readMs, report.submitMs, report.retireMs, ready);
+            }
+        }
+    const auto sceneCutAttempt = SceneCut::BeginModelAttempt(reused || !fp8Ready ? 0u : effectivePasses, false);
     unsigned completedModelPasses = 0u;
-    bool fullModelRejected = false;
+    bool fullModelRejected = !fp8Ready;
+    if (!fp8Ready)
+    {
+        result = NVSDK_NGX_Result_Fail;
+        ArmSkippedPassResets(0);
+    }
     const float passFeedback = std::clamp(cfg.DlssNrPassFeedback.value_or_default(), 0.0f, 1.0f);
     for (unsigned int pass = 0; !reused && pass < effectivePasses && result == NVSDK_NGX_Result_Success;
          ++pass)
     {
         DlssNrCadence::StageScope layerCpu(DetailReuse::ledger, DlssNrCadence::Stage::Layer,
                                           cadenceIdentity, pass, &modelCpu);
+        using PhaseClock = std::chrono::steady_clock;
+        const bool tracePhases = std::exchange(g_nr.firstLayerPhasePending[pass], false);
+        auto phaseStart = tracePhases ? PhaseClock::now() : PhaseClock::time_point {};
+        const auto markPhase = [&]() -> double {
+            if (!tracePhases) return -1.;
+            const auto now = PhaseClock::now();
+            return std::chrono::duration<double, std::milli>(now - std::exchange(phaseStart, now)).count();
+        };
         if (cfg.DlssNrKernelProfile.value_or_default() && !g_layerTime[pass])
             g_layerTime[pass] = std::make_unique<DlssNrGpuTime>(device, "layer");
         auto* layerTimer = cfg.DlssNrKernelProfile.value_or_default() ? g_layerTime[pass].get() : nullptr;
@@ -6117,13 +6181,21 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         NrLayerGpuScope layerGpu { layerTimer, cmdList };
         void* const passFeature = pass == 0 ? g_nr.feature : g_nr.passFeature[pass];
         const bool passReset = g_nr.reset || SceneCut::ResetRequested() || (pass > 0 && g_nr.passNeedsReset[pass]);
-        const auto profile = DlssNr::Profiles::EffectivePassProfile(cfg, pass);
+        const auto& profile = frameProfiles[pass];
         const auto& tuning = profile.tuning;
 
         MakeModelWritable(passOutput);
         const auto extent = layerPlan.For(pass, grid);
         const auto& pair = layerWorkspace.surfaces[layerPlan.owner[pass]];
         const bool resized = extent != grid;
+        const auto setupMs = markPhase();
+        double transferMs = -1., previewMs = -1., armMs = -1.;
+        const auto reportPhases = [&](const char* outcome) {
+            if (tracePhases)
+                LOG_INFO("F6 NR first layer: dispatch={} epoch={} pass={} preset={} size={}x{} resized={} next={} setup_wall_ms={:.3f} transfer_record_wall_ms={:.3f} guide_preview_wall_ms={:.3f} arm_wall_ms={:.3f} unentered_ms=-1 gpu_time=false",
+                    g_frames, frame.SubmissionEpoch, pass, profile.preset, extent.width, extent.height, resized,
+                    outcome, setupMs, transferMs, previewMs, armMs);
+        };
         auto* providerInput = resized ? pair.input : passInput;
         auto* providerOutput = resized ? pair.answer : passOutput;
         struct LayerReads
@@ -6145,6 +6217,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             transfer.Height = extent.height;
             if (!DispatchPass(cmdList, transfer, passInput, nullptr, nullptr, nullptr, nullptr, providerInput, nullptr))
             {
+                transferMs = markPhase();
+                reportPhases("resize_rejected");
                 fullModelRejected = true;
                 result = NVSDK_NGX_Result_Fail;
                 ArmSkippedPassResets(pass);
@@ -6153,6 +6227,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             Barrier(cmdList, providerInput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             layerReads.input = providerInput;
         }
+        const auto transferWall = markPhase();
+        if (resized) transferMs = transferWall;
         // ViT reuse of the NVIDIA model: tell the NvAPI wrapper which feature this is, whether it starts over, how often to compute the bottleneck,
         // and the frame slot (successfulDispatches counts NR frames and is constant across one frame's passes, so all passes compute on the
         // same frame and all reuse on the next; see DlssNrVitReuse.h for why the passes must not be offset)
@@ -6168,6 +6244,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             (cfg.DlssNrPresentedTemporalDetail.value_or_default() || cfg.DlssNrReconstruction.value_or_default()));
         const bool vitEveryFrame = frame.FullModelRequired || frame.FreshColorResetFallback || detailModeSelected || reusePlan.active ||
             State::Instance().api == Vulkan;
+        markPhase();
         // Sample the actual first-pass consumer after normalization, packing,
         // and composed-motion selection. Borrowed game lists cannot run the sampler.
         if (pass==0 && frame.CanRecordPreview()) {
@@ -6201,23 +6278,30 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             if(previewRecorded||offlineRecorded)DlssNrWatchedLists::Add(realCaptureList);
             }
         }
+        const auto previewWall = markPhase();
+        if (pass == 0 && frame.CanRecordPreview()) previewMs = previewWall;
         const bool fp8Pass = DlssNr::Fp8::WeightSet(profile.preset).has_value();
         const bool fullModelPass = DlssNr::Models::NeedsFullModel(profile.preset);
-        if (fp8Pass && !DlssNr::Fp8::BeginDx12(profile.preset,
-                         Util::DllPath().parent_path() / L"OptiScaler" / L"nvfp4", cmdList, recording))
+        if (fp8Pass && !DlssNr::Fp8::BeginDx12(fp8Preparations[pass], cmdList, recording))
         {
+            armMs = markPhase();
+            reportPhases("fp8_recording_rejected");
             fullModelRejected = true;
             result = NVSDK_NGX_Result_Fail;
+            ArmSkippedPassResets(pass);
             break;
         }
         // The full-network model owns these launches. Preserve the old hybrid/reuse settings for other layers.
         DlssNrNative::SetPrecision(fullModelPass ? 0u : cfg.DlssNrPrecision.value_or_default());
         DlssNr::Nvfp4::BeginEvaluation(profile.preset);
+        const bool kernelProfile = cfg.DlssNrKernelProfile.value_or_default() && recording &&
+            recording->listOwner.Get() == DetailReuse::RealSubmittedCommands(cmdList);
         DlssNrNative::BeginEvaluate(passFeature, passReset,
                                     (vitEveryFrame || fullModelPass) ? 1u : std::clamp(cfg.DlssNrVitEvery.value_or_default(), 1u, 2u),
                                     (vitEveryFrame || fullModelPass) ? 1u : std::clamp(cfg.DlssNrVitEveryPlain.value_or_default(), 1u, 2u),
                                     (long long) (g_nr.successfulDispatches & 0x3FFFFFFFFFFFFFFFull), cmdList,
-                                    cfg.DlssNrKernelProfile.value_or_default());
+                                    kernelProfile, recording);
+        armMs = markPhase();
         {
         DlssNrCadence::StageScope providerCpu(DetailReuse::ledger, DlssNrCadence::Stage::ProviderCall,
                                              cadenceIdentity, pass, &layerCpu);
@@ -6233,6 +6317,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             tuning.tone, tuning.skin,
             tuning.autoMask ? 1 : 0, modelEvalMvScaleX,
             modelEvalMvScaleY);
+        providerCpu.Stop();
         DlssNr::Nvfp4::EndEvaluation(cmdList);
         if ((fp8Pass && !DlssNr::Fp8::EndDx12(profile.preset, recording, result == NVSDK_NGX_Result_Success)) ||
             (result == NVSDK_NGX_Result_Success && !DlssNr::Nvfp4::OursRan(true)))
@@ -6240,6 +6325,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             fullModelRejected = true;
             result = NVSDK_NGX_Result_Fail;
         }
+        reportPhases(result == NVSDK_NGX_Result_Success ? "provider_recorded" : "provider_rejected");
         // Capture the actual forwarder arguments/result before reuse or post-model work can change state.
         struct ScalarReceipt { bool valid=false; void* feature=nullptr; uint64_t epoch=0; float skin=0; bool mask=false; };
         static std::array<ScalarReceipt, DlssNr::MaxPassCount> scalarReceipts{};
@@ -7035,8 +7121,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
+        if (g_gpuTime) g_gpuTime->MarkResolveSlice(cmdList, DlssNrGpuTime::ResolveSlice::Dispatch, false);
         composed = DispatchPass(cmdList, resolveParams, resolveProxy, resolveAnswer, resolveOriginal, motionIn,
                                 exposureTex, resolveTarget, nullptr);
+        if (composed && g_gpuTime) g_gpuTime->MarkResolveSlice(cmdList, DlssNrGpuTime::ResolveSlice::Dispatch, true);
         if (!composed)
         {
             // The private output may still contain last frame. A CPU model
@@ -7123,6 +7211,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         if (composed && targetSupportsUav) RecordColorWrite(target);
         if (composed && !targetSupportsUav)
         {
+            if (g_gpuTime) g_gpuTime->MarkResolveSlice(cmdList, DlssNrGpuTime::ResolveSlice::CopyBack, false);
             Barrier(cmdList, g_nr.hdrCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE);
             const D3D12_RESOURCE_STATES priorTargetState = targetState;
@@ -7132,6 +7221,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             TransitionTarget(priorTargetState);
             Barrier(cmdList, g_nr.hdrCopy, D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (g_gpuTime) g_gpuTime->MarkResolveSlice(cmdList, DlssNrGpuTime::ResolveSlice::CopyBack, true);
         }
         else if (!targetSupportsUav)
         {
@@ -7401,6 +7491,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                         sample.dispatch, sample.submissionEpoch, sample.queue, sample.list,
                         sample.fenceTarget, sample.fenceCompleted, sample.milliseconds,
                         ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6]);
+                    if (sample.resolveDispatchMs)
+                        LOG_INFO("F6 NR GPU resolve detail: sampleDispatch={} sampleEpoch={} queue=0x{:x} list=0x{:x} fenceTarget={} prior_to_resolve_dispatch_ms={:.4f} resolve_dispatch_ms={:.4f} target_copyback_ms={:.4f} copyback_timed={} untimed_ms=-1 subset=resolve same_recording=true",
+                            sample.dispatch, sample.submissionEpoch, sample.queue, sample.list, sample.fenceTarget,
+                            sample.beforeResolveDispatchMs, *sample.resolveDispatchMs,
+                            sample.resolveCopyBackMs.value_or(-1.), sample.resolveCopyBackMs.has_value());
                     using Scene = DlssNrGpuTime::SceneHistory;
                     if (sample.sceneHistory != Scene::Absent)
                     {
@@ -7719,10 +7814,12 @@ std::string DeferredDlssStatus() { return SynchronousDeferredDlssStatus(); }
 
 void RetryAfterFailure()
 {
+    std::lock_guard nrLock(g_nrMutex);
     g_nr.failed = false;
     g_nr.reason = "";
     g_nr.reset = true;
     EdgeCompression::tracker.Retry();
+    if (g_nr.fp8PreparationDevice) DlssNr::Fp8::RetryFailedDx12(g_nr.fp8PreparationDevice.Get());
 
 }
 
@@ -8689,9 +8786,9 @@ void Shutdown()
         if (SUCCEEDED(g_nr.output->GetDevice(IID_PPV_ARGS(&nvfp4Device))))
         {
             DlssNr::Nvfp4::Release(nvfp4Device.Get());
-            DlssNr::Fp8::ReleaseDx12(nvfp4Device.Get());
         }
     }
+    if (auto fp8Device = std::move(g_nr.fp8PreparationDevice)) DlssNr::Fp8::ReleaseDx12(fp8Device.Get());
 
     if (g_nr.feature != nullptr && g_nr.release != nullptr)
         g_nr.release(g_nr.feature);

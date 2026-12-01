@@ -18,6 +18,7 @@ class DlssNrGpuTime
     enum class Point : unsigned { EncodeBegin, EncodeEnd, ModelBegin, ModelEnd, HistoryEnd, ResolveEnd };
     static constexpr unsigned PointCount = 6, IntervalCount = PointCount + 1;
     enum class SceneHistory : unsigned { Absent, NotRecorded, Detail, Stabilization, Reconstruction };
+    enum class ResolveSlice : unsigned { Dispatch, CopyBack, Count };
     struct Evidence
     {
         UINT64 beginTicks = 0, endTicks = 0, queueHz = 0, sequence = 0;
@@ -32,6 +33,8 @@ class DlssNrGpuTime
         SceneHistory sceneHistory = SceneHistory::Absent;
         double sceneHistoryMs = 0.0; // subset of resolve_ms, not an extra partition
         UINT64 recordedMs = 0;
+        double beforeResolveDispatchMs = 0.0;
+        std::optional<double> resolveDispatchMs, resolveCopyBackMs;
     };
     struct Counters
     {
@@ -59,11 +62,14 @@ class DlssNrGpuTime
         bool collected = false, resetNotified = false;
         bool profile = false, profileResolved = false;
         unsigned points = 0;
+        unsigned resolvePoints = 0;
         bool sceneBegin = false;
         SceneHistory sceneHistory = SceneHistory::Absent;
     };
     static constexpr unsigned Count = std::tuple_size_v<ExternalSrTiming::Batch>;
     static constexpr unsigned SceneQuery = 2 + PointCount;
+    static constexpr unsigned ResolveQuery = SceneQuery + 2;
+    static constexpr unsigned ResolveSlices = static_cast<unsigned>(ResolveSlice::Count);
     const unsigned stride;
     const bool requireClosed;
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
@@ -141,6 +147,25 @@ class DlssNrGpuTime
                                 evidence.sceneHistoryMs = double(sceneEnd - sceneBegin) * 1000.0 / double(s.frequency);
                             }
                         }
+                        if (evidence.intervalsKnown)
+                        {
+                            const auto historyEnd = data[base + 2 + static_cast<unsigned>(Point::HistoryEnd)];
+                            const auto resolveEnd = data[base + 2 + static_cast<unsigned>(Point::ResolveEnd)];
+                            for (unsigned slice = 0; slice < ResolveSlices; ++slice)
+                            {
+                                if ((s.resolvePoints & (3u << (2 * slice))) != (3u << (2 * slice))) continue;
+                                const auto sliceBegin = data[base + ResolveQuery + 2 * slice];
+                                const auto sliceEnd = data[base + ResolveQuery + 2 * slice + 1];
+                                if (sliceBegin < historyEnd || sliceEnd < sliceBegin || sliceEnd > resolveEnd) continue;
+                                const auto duration = double(sliceEnd - sliceBegin) * 1000.0 / double(s.frequency);
+                                if (slice == static_cast<unsigned>(ResolveSlice::Dispatch))
+                                {
+                                    evidence.resolveDispatchMs = duration;
+                                    evidence.beforeResolveDispatchMs = double(sliceBegin - historyEnd) * 1000.0 / double(s.frequency);
+                                }
+                                else evidence.resolveCopyBackMs = duration;
+                            }
+                        }
                     }
                     evidence.reflexFrame = s.reflexFrame;
                     evidence.timelineDevice = s.timelineDevice;
@@ -182,7 +207,7 @@ class DlssNrGpuTime
   public:
     DlssNrGpuTime(ID3D12Device* device, [[maybe_unused]] const char* name, bool profile = false,
                   bool requireClosedRecording = false)
-        : stride(profile ? SceneQuery + 2 : 2), requireClosed(requireClosedRecording)
+        : stride(profile ? ResolveQuery + 2 * ResolveSlices : 2), requireClosed(requireClosedRecording)
     {
         D3D12_QUERY_HEAP_DESC queryDesc { D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count * stride, 0 };
         if (FAILED(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)))) return;
@@ -240,6 +265,7 @@ class DlssNrGpuTime
             // the first three and every 64th real NR dispatch are profiled.
             s.profile = stride > 2 && dispatch && (dispatch <= 3 || dispatch % 64 == 0);
             s.points = 0; s.profileResolved = false;
+            s.resolvePoints = 0;
             s.sceneBegin = false; s.sceneHistory = SceneHistory::Absent;
             if (!requireClosed) recording = (int) i;
             cmd->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * stride);
@@ -279,6 +305,22 @@ class DlssNrGpuTime
         s.sceneHistory = end;
     }
 
+    void MarkResolveSlice(ID3D12GraphicsCommandList* cmd, ResolveSlice slice, bool end)
+    {
+        if (recording < 0) return;
+        auto& s = samples[recording];
+        if (!s.profile || static_cast<unsigned>(slice) >= ResolveSlices ||
+            s.points != (1u << static_cast<unsigned>(Point::ResolveEnd)) - 1u) return;
+        const auto offset = 2 * static_cast<unsigned>(slice);
+        const auto flag = 1u << (offset + end);
+        if ((s.resolvePoints & flag) || (end && !(s.resolvePoints & (1u << offset)))) return;
+        ID3D12GraphicsCommandList* real = nullptr;
+        auto* identity = Util::CheckForRealObject(__FUNCTION__, cmd, (IUnknown**)&real) ? real : cmd;
+        if (identity != s.commands) return;
+        cmd->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, unsigned(recording) * stride + ResolveQuery + offset + end);
+        s.resolvePoints |= flag;
+    }
+
     int End(ID3D12GraphicsCommandList* cmd, uint64_t expectedGeneration = 0)
     {
         if (!expectedGeneration && recording < 0) return -1;
@@ -302,9 +344,17 @@ class DlssNrGpuTime
         s.profileResolved = s.profile && s.points == (1u << PointCount) - 1u;
         // Missing/failed/early-return stages never resolve unwritten queries.
         if (s.profileResolved)
+        {
             cmd->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 2,
                                  PointCount + (s.sceneHistory != SceneHistory::Absent ? 2 : 0),
                                  readback.Get(), (base + 2) * sizeof(UINT64));
+            for (unsigned slice = 0; slice < ResolveSlices; ++slice)
+                if ((s.resolvePoints & (3u << (2 * slice))) == (3u << (2 * slice)))
+                {
+                    const auto query = base + ResolveQuery + 2 * slice;
+                    cmd->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query, 2, readback.Get(), query * sizeof(UINT64));
+                }
+        }
         samples[i].ended = true;
         recording = -1;
         return static_cast<int>(i);

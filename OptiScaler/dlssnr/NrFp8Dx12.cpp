@@ -1,11 +1,15 @@
 #include "NrFp8Dx12.h"
+#include "NrCpuJob.h"
 #include "NrFp8Sequence.h"
 
 #include <dxgi.h>
 #include <nvapi.h>
+#include <runtime/PrivateGraphicsScope.h>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <mutex>
+#include <tuple>
 
 namespace DlssNr::Fp8
 {
@@ -13,29 +17,48 @@ namespace
 {
 using Microsoft::WRL::ComPtr;
 using Action = EvaluationSequence::Action;
+using Clock = std::chrono::steady_clock;
 constexpr unsigned CreateId = 0xe2436e22, LaunchId = 0x24973538, DestroyId = 0xdf295ea6;
 
 struct Upload
 {
+    ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
     ComPtr<ID3D12Resource> source;
-    bool signaled = false;
+    ComPtr<ID3D12Resource> target;
+    HANDLE event = nullptr;
+    Upload* next = nullptr;
+    ~Upload() { if (event) CloseHandle(event); }
 };
 
-struct Weights
+std::atomic<Upload*> unretiredUploads = nullptr;
+#ifdef OPTI_FP8_DX12_TEST
+std::atomic<UploadTest> uploadTest = nullptr;
+#endif
+}
+
+struct Preparation
 {
     ComPtr<IUnknown> device;
+    ComPtr<ID3D12Device> requestDevice;
+    std::filesystem::path root;
+    unsigned preset = 0;
     WeightManifest manifest;
     ComPtr<ID3D12Resource> target;
-    std::optional<Upload> upload;
     uint64_t base = 0, blend = 0;
-    bool release = false;
+    Clock::time_point requested = Clock::now();
+    PreparationReport report;
     std::string error;
+    std::atomic<PreparationState> state = PreparationState::Pending;
+    std::atomic_bool cancelled = false;
+    std::atomic<unsigned> reported = 0;
 };
 
+namespace
+{
 struct Evaluation
 {
     ID3D12GraphicsCommandList* commands;
@@ -44,7 +67,7 @@ struct Evaluation
     const DlssNrGpuLifetime::Token* recording;
     uint64_t generation;
     unsigned preset;
-    Weights& weights;
+    PreparationUse weights;
     EvaluationSequence sequence;
 };
 
@@ -62,9 +85,10 @@ struct Runtime
     std::atomic<decltype(&NvAPI_D3D12_LaunchCuKernelChain)> launch = nullptr;
     std::atomic_bool armed = false;
     std::map<std::pair<IUnknown*, NVDX_ObjectHandle>, Function> functions;
-    std::map<std::pair<IUnknown*, unsigned>, Weights> weights;
+    std::map<std::tuple<IUnknown*, unsigned, std::filesystem::path>, PreparationUse> weights;
     std::optional<Evaluation> evaluation;
     std::array<std::string, 2> status;
+    std::array<std::weak_ptr<Preparation>, 2> selected;
 };
 
 Runtime& State()
@@ -84,15 +108,49 @@ std::string& Status(Runtime& runtime, unsigned preset)
     return runtime.status[preset == ModelTwoTriple4k ? 1 : 0];
 }
 
+std::weak_ptr<Preparation>& Selected(Runtime& runtime, unsigned preset)
+{
+    return runtime.selected[preset == ModelTwoTriple4k ? 1 : 0];
+}
+
 void Check(HRESULT result, const char* reason)
 {
     if (FAILED(result))
         throw std::runtime_error(reason);
 }
 
-void StartUpload(Weights& weights, ID3D12Device* device, const std::filesystem::path& root, unsigned preset)
+double Milliseconds(Clock::time_point begin) noexcept
 {
-    weights.manifest = LoadWeightManifest(root, preset);
+    return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+}
+
+void ParkUpload(Upload* transfer) noexcept
+{
+    auto* next = unretiredUploads.load(std::memory_order_relaxed);
+    do { transfer->next = next; }
+    while (!unretiredUploads.compare_exchange_weak(next, transfer, std::memory_order_release, std::memory_order_relaxed));
+}
+
+void CollectUploads() noexcept
+{
+    auto* entry = unretiredUploads.exchange(nullptr, std::memory_order_acquire);
+    while (entry)
+    {
+        auto* next = entry->next;
+        if (entry->fence->GetCompletedValue() == 1)
+            delete entry;
+        else
+            ParkUpload(entry);
+        entry = next;
+    }
+}
+
+void Prepare(Preparation& weights)
+{
+    auto& report = weights.report;
+    auto phaseStart = Clock::now();
+    report.phase = "manifest";
+    weights.manifest = LoadWeightManifest(weights.root, weights.preset);
     const auto& manifest = weights.manifest;
     constexpr uint64_t maxBytes = 1ull << 30;
     if (manifest.binaryBytes > maxBytes)
@@ -103,9 +161,14 @@ void StartUpload(Weights& weights, ID3D12Device* device, const std::filesystem::
     if (!records || records.tellg() != static_cast<std::streamoff>(manifest.binaryBytes))
         throw std::runtime_error("FP8 weight binary changed after validation");
     records.seekg(0);
+    report.manifestMs = Milliseconds(phaseStart);
 
-    Upload transfer;
-    ComPtr<ID3D12Resource> target;
+    phaseStart = Clock::now();
+    report.phase = "allocate";
+    auto transfer = std::make_unique<Upload>();
+    if (FAILED(weights.device.As(&transfer->device)) || !transfer->device)
+        transfer->device = weights.requestDevice;
+    auto* device = transfer->device.Get();
     D3D12_RESOURCE_DESC desc {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width = bytes;
@@ -119,59 +182,99 @@ void StartUpload(Weights& weights, ID3D12Device* device, const std::filesystem::
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     heap.CreationNodeMask = heap.VisibleNodeMask = 1;
     Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
-                                          nullptr, IID_PPV_ARGS(&target)), "FP8 weight buffer allocation failed");
+                                          nullptr, IID_PPV_ARGS(&transfer->target)), "FP8 weight buffer allocation failed");
     heap.Type = D3D12_HEAP_TYPE_UPLOAD;
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
     Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                          nullptr, IID_PPV_ARGS(&transfer.source)), "FP8 upload buffer allocation failed");
+                                          nullptr, IID_PPV_ARGS(&transfer->source)), "FP8 upload buffer allocation failed");
+    report.allocateMs = Milliseconds(phaseStart);
+    phaseStart = Clock::now();
+    report.phase = "read";
     void* mapped = nullptr;
     const D3D12_RANGE noRead { 0, 0 };
-    Check(transfer.source->Map(0, &noRead, &mapped), "FP8 upload buffer map failed");
+    Check(transfer->source->Map(0, &noRead, &mapped), "FP8 upload buffer map failed");
     records.read(static_cast<char*>(mapped), static_cast<std::streamsize>(manifest.binaryBytes));
     std::memset(static_cast<char*>(mapped) + manifest.binaryBytes, 0, static_cast<size_t>(bytes - manifest.binaryBytes));
     std::memcpy(static_cast<char*>(mapped) + blendAt, &HistoryBlendWeight, sizeof(HistoryBlendWeight));
-    transfer.source->Unmap(0, nullptr);
+    transfer->source->Unmap(0, nullptr);
     if (!records)
         throw std::runtime_error("FP8 weight binary is truncated");
+    report.readMs = Milliseconds(phaseStart);
+    if (weights.cancelled.load(std::memory_order_acquire)) return;
 
+    phaseStart = Clock::now();
+    report.phase = "submit";
     D3D12_COMMAND_QUEUE_DESC queueDesc {};
     queueDesc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
-    Check(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&transfer.queue)), "FP8 upload queue creation failed");
-    Check(device->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(&transfer.allocator)), "FP8 upload allocator creation failed");
-    Check(device->CreateCommandList(0, queueDesc.Type, transfer.allocator.Get(), nullptr, IID_PPV_ARGS(&transfer.list)),
+    Check(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&transfer->queue)), "FP8 upload queue creation failed");
+    Check(device->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(&transfer->allocator)), "FP8 upload allocator creation failed");
+    Check(device->CreateCommandList(0, queueDesc.Type, transfer->allocator.Get(), nullptr, IID_PPV_ARGS(&transfer->list)),
           "FP8 upload list creation failed");
-    Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&transfer.fence)), "FP8 upload fence creation failed");
-    transfer.list->CopyBufferRegion(target.Get(), 0, transfer.source.Get(), 0, bytes);
-    Check(transfer.list->Close(), "FP8 upload list close failed");
-    weights.base = target->GetGPUVirtualAddress();
+    Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&transfer->fence)), "FP8 upload fence creation failed");
+    transfer->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!transfer->event) throw std::runtime_error("FP8 upload fence event creation failed");
+    transfer->list->CopyBufferRegion(transfer->target.Get(), 0, transfer->source.Get(), 0, bytes);
+    Check(transfer->list->Close(), "FP8 upload list close failed");
+    weights.base = transfer->target->GetGPUVirtualAddress();
     if (!weights.base)
         throw std::runtime_error("FP8 buffer has no GPU virtual address");
     weights.blend = weights.base + blendAt;
-    weights.target = std::move(target);
-    auto& pending = weights.upload.emplace(std::move(transfer));
-    ID3D12CommandList* lists[] { pending.list.Get() };
-    pending.queue->ExecuteCommandLists(1, lists);
-    pending.signaled = SUCCEEDED(pending.queue->Signal(pending.fence.Get(), 1));
+#ifdef OPTI_FP8_DX12_TEST
+    const auto test = uploadTest.load();
+    if (test) test(transfer->queue.Get(), false);
+#endif
+    ID3D12CommandList* lists[] { transfer->list.Get() };
+    transfer->queue->ExecuteCommandLists(1, lists);
+    const auto signal = transfer->queue->Signal(transfer->fence.Get(), 1);
+#ifdef OPTI_FP8_DX12_TEST
+    if (test) test(transfer->queue.Get(), true);
+#endif
+    report.submitMs = Milliseconds(phaseStart);
+    phaseStart = Clock::now();
+    report.phase = "retire";
+    const char* failure = FAILED(signal) ? "FP8 copy queue signal failed" : nullptr;
+    auto completed = transfer->fence->GetCompletedValue();
+    if (!failure && completed == 0)
+    {
+        if (FAILED(transfer->fence->SetEventOnCompletion(1, transfer->event)))
+            failure = "FP8 copy fence event registration failed";
+        else if (WaitForSingleObject(transfer->event, 30000) != WAIT_OBJECT_0)
+            failure = "FP8 copy fence did not complete within the worker deadline";
+        completed = transfer->fence->GetCompletedValue();
+    }
+    report.retireMs = Milliseconds(phaseStart);
+    if (completed != 1)
+    {
+        ParkUpload(transfer.release());
+        if (completed == UINT64_MAX) throw std::runtime_error("Device removed before FP8 upload retirement was proven");
+        throw std::runtime_error(failure ? failure : "FP8 copy fence completion was not proven");
+    }
+    if (FAILED(signal)) throw std::runtime_error(failure);
+    weights.target = std::move(transfer->target);
+    report.phase = "complete";
 }
 
-bool UploadReady(Weights& weights)
+void RunPreparation(const PreparationUse& weights) noexcept
 {
-    if (weights.upload)
+    const auto begin = Clock::now();
+    weights->report.workerDelayMs = Milliseconds(weights->requested);
+    PrivateGraphics::Scope privateGraphics;
+    CollectUploads();
+    if (weights->cancelled.load(std::memory_order_acquire)) return;
+    try
     {
-        auto& transfer = *weights.upload;
-        if (!transfer.signaled)
-            transfer.signaled = SUCCEEDED(transfer.queue->Signal(transfer.fence.Get(), 1));
-        const auto value = transfer.fence->GetCompletedValue();
-        if (value == UINT64_MAX)
-        {
-            weights.upload.reset();
-            weights.target.Reset();
-            weights.error = "Device removed during FP8 upload";
-        }
-        else if (value != 0)
-            weights.upload.reset();
+        Prepare(*weights);
+        weights->report.workerWallMs = Milliseconds(begin);
+        weights->state.store(weights->target ? PreparationState::Ready : PreparationState::Cancelled, std::memory_order_release);
+        return;
     }
-    return weights.target && !weights.upload;
+    catch (const std::exception& error)
+    {
+        try { weights->error = error.what(); } catch (...) {}
+    }
+    catch (...) {}
+    weights->report.workerWallMs = Milliseconds(begin);
+    weights->state.store(PreparationState::Failed, std::memory_order_release);
 }
 
 NvAPI_Status __cdecl CreateFunction(ID3D12Device* device, NVDX_ObjectHandle module, const char* name, NVDX_ObjectHandle* out)
@@ -233,7 +336,7 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
     std::string_view name;
     for (NvU32 index = 0; kernels && index < count; ++index)
     {
-        const auto found = runtime.functions.find({ evaluation.weights.device.Get(), kernels[index].hFunction });
+        const auto found = runtime.functions.find({ evaluation.weights->device.Get(), kernels[index].hFunction });
         if (found != runtime.functions.end())
         {
             name = found->second.name;
@@ -252,7 +355,7 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
     {
         std::array<unsigned char, MaxParameterBytes> parameters;
         std::memcpy(parameters.data(), kernels->pParams, kernels->paramSize);
-        ReplaceWeightPointers(parameters.data(), patch, evaluation.weights.base, evaluation.weights.blend);
+        ReplaceWeightPointers(parameters.data(), patch, evaluation.weights->base, evaluation.weights->blend);
         auto modified = *kernels;
         modified.pParams = parameters.data();
         result = forward(commands, &modified, 1);
@@ -278,60 +381,98 @@ void* WrapNvapi(unsigned id, void* original)
     }
 }
 
-bool BeginDx12(unsigned preset, const std::filesystem::path& root, ID3D12GraphicsCommandList* commands,
-              const DlssNrGpuLifetime::Use& recording)
+PreparationUse RequestDx12(unsigned preset, const std::filesystem::path& root, ID3D12Device* device) noexcept
 {
-    auto& runtime = State();
-    std::lock_guard guard(runtime.mutex);
-    auto& status = Status(runtime, preset);
+    if (!WeightSet(preset) || !device) return {};
     try
     {
-        if (!WeightSet(preset) || !commands || !recording || !recording->listOwner ||
+        auto& runtime = State();
+        std::lock_guard guard(runtime.mutex);
+        auto& selected = Selected(runtime, preset);
+        const auto latest = selected.lock();
+        if (latest && latest->requestDevice.Get() == device && latest->root == root)
+            return latest;
+
+        auto identity = DeviceIdentity(device);
+        if (!identity) return {};
+        auto key = std::tuple { identity.Get(), preset, root };
+        const auto found = runtime.weights.find(key);
+        if (found != runtime.weights.end())
+        {
+            auto& weights = found->second;
+            if (latest != weights)
+            {
+                selected = weights;
+                Status(runtime, preset).clear();
+            }
+            return weights;
+        }
+
+        auto weights = std::make_shared<Preparation>();
+        weights->device = std::move(identity);
+        weights->requestDevice = device;
+        weights->root = root;
+        weights->preset = preset;
+        runtime.weights.emplace(std::move(key), weights);
+        selected = weights;
+        Status(runtime, preset).clear();
+        if (!CpuJobs::Submit([weights]() noexcept { RunPreparation(weights); }))
+        {
+            weights->report.phase = "enqueue";
+            weights->report.reason = "FP8 preparation worker could not be queued";
+            weights->state.store(PreparationState::Failed, std::memory_order_release);
+        }
+        return weights;
+    }
+    catch (...) { return {}; }
+}
+
+PreparationReport InspectDx12(const PreparationUse& weights) noexcept
+{
+    if (!weights) return {};
+    if (weights->cancelled.load(std::memory_order_acquire))
+        return { PreparationState::Cancelled, "cancelled", "FP8 preparation was released" };
+    const auto state = weights->state.load(std::memory_order_acquire);
+    if (state == PreparationState::Pending)
+        return { state, "worker_pending", "FP8 weight upload pending" };
+    auto report = weights->report;
+    report.state = state;
+    if (state == PreparationState::Ready) report.reason = "FP8 weights ready";
+    else if (!weights->error.empty()) report.reason = weights->error;
+    return report;
+}
+
+bool TakeReportDx12(const PreparationUse& weights, PreparationState state) noexcept
+{
+    if (!weights) return false;
+    const auto flag = 1u << static_cast<unsigned>(state);
+    if (weights->reported.load(std::memory_order_relaxed) & flag) return false;
+    return !(weights->reported.fetch_or(flag, std::memory_order_relaxed) & flag);
+}
+
+bool BeginDx12(const PreparationUse& weights, ID3D12GraphicsCommandList* commands, const DlssNrGpuLifetime::Use& recording)
+{
+    if (!weights) return false;
+    auto& runtime = State();
+    std::lock_guard guard(runtime.mutex);
+    auto& status = Status(runtime, weights->preset);
+    try
+    {
+        if (InspectDx12(weights).state != PreparationState::Ready || !commands || !recording || !recording->listOwner ||
             recording->closed || recording->quarantined || runtime.evaluation)
-            throw std::runtime_error("FP8 recording unavailable");
+            throw std::runtime_error("FP8 recording or prepared weights unavailable");
         auto* list = recording->listOwner.Get();
         auto listIdentity = D3D12DeviceIdentity::ComIdentity(list);
         ComPtr<ID3D12Device> device;
         Check(list->GetDevice(IID_PPV_ARGS(&device)), "FP8 recording device unavailable");
-        auto identity = DeviceIdentity(device.Get());
-        if (!identity || !listIdentity)
-            throw std::runtime_error("FP8 recording identity unavailable");
-
-        for (auto entry = runtime.weights.begin(); entry != runtime.weights.end();)
-        {
-            if (entry->second.release)
-            {
-                UploadReady(entry->second);
-                if (!entry->second.upload)
-                {
-                    entry = runtime.weights.erase(entry);
-                    continue;
-                }
-            }
-            ++entry;
-        }
-        auto [entry, inserted] = runtime.weights.try_emplace({ identity.Get(), preset });
-        auto& weights = entry->second;
-        if (inserted)
-        {
-            weights.device = identity;
-            try { StartUpload(weights, device.Get(), root, preset); }
-            catch (const std::exception& error) { weights.error = error.what(); }
-        }
-        weights.release = false;
-        const bool ready = UploadReady(weights);
-        if (!weights.error.empty())
-            throw std::runtime_error(weights.error);
-        if (!ready)
-        {
-            status = "FP8 weight upload pending";
-            return false;
-        }
-        if (!recording->Retain(weights.target.Get()))
+        if (!listIdentity || !device || (device.Get() != weights->requestDevice.Get() &&
+            DeviceIdentity(device.Get()).Get() != weights->device.Get()))
+            throw std::runtime_error("FP8 weights do not belong to the recording device");
+        if (!recording->Retain(weights->target.Get()))
             throw std::runtime_error("Could not retain FP8 weights on the NR recording");
         runtime.evaluation.emplace(Evaluation { commands, list, std::move(listIdentity), recording.get(),
-                                                recording->generation, preset, weights,
-                                                EvaluationSequence(weights.manifest) });
+                                                recording->generation, weights->preset, weights,
+                                                EvaluationSequence(weights->manifest) });
         runtime.armed.store(true, std::memory_order_release);
         return true;
     }
@@ -358,33 +499,41 @@ bool EndDx12(unsigned preset, const DlssNrGpuLifetime::Use& recording, bool eval
     return complete;
 }
 
-void ReleaseDx12(ID3D12Device* device)
+static void ForgetPreparations(ID3D12Device* device, bool failedOnly)
 {
     auto identity = DeviceIdentity(device);
     if (!identity)
         return;
     auto& runtime = State();
     std::lock_guard guard(runtime.mutex);
-    for (const auto preset : { ModelTwoDouble4k, ModelTwoTriple4k })
+    for (auto entry = runtime.weights.begin(); entry != runtime.weights.end();)
     {
-        const auto entry = runtime.weights.find({ identity.Get(), preset });
-        if (entry == runtime.weights.end())
+        const auto& weights = entry->second;
+        if (weights->device.Get() != identity.Get() || (runtime.evaluation && runtime.evaluation->weights == weights) ||
+            (failedOnly && weights->state.load(std::memory_order_acquire) != PreparationState::Failed))
+        {
+            ++entry;
             continue;
-        if (runtime.evaluation && &runtime.evaluation->weights == &entry->second)
-            continue;
-        UploadReady(entry->second);
-        if (entry->second.upload)
-            entry->second.release = true;
-        else
-            runtime.weights.erase(entry);
-        Status(runtime, preset).clear();
+        }
+        auto& selected = Selected(runtime, weights->preset);
+        if (selected.lock() == weights)
+        {
+            Status(runtime, weights->preset).clear();
+            selected.reset();
+        }
+        weights->cancelled.store(true, std::memory_order_release);
+        entry = runtime.weights.erase(entry);
     }
 }
+
+void ReleaseDx12(ID3D12Device* device) { ForgetPreparations(device, false); }
+void RetryFailedDx12(ID3D12Device* device) { ForgetPreparations(device, true); }
 
 void RefuseDx12(unsigned preset, const char* reason)
 {
     auto& runtime = State();
     std::lock_guard guard(runtime.mutex);
+    Selected(runtime, preset).reset();
     Status(runtime, preset) = reason;
 }
 
@@ -392,6 +541,17 @@ std::string StatusDx12(unsigned preset)
 {
     auto& runtime = State();
     std::lock_guard guard(runtime.mutex);
+    const auto selected = Selected(runtime, preset).lock();
+    if (selected)
+    {
+        const auto report = InspectDx12(selected);
+        if (report.state != PreparationState::Ready || Status(runtime, preset).empty())
+            return std::string(report.reason);
+    }
     return Status(runtime, preset);
 }
+
+#ifdef OPTI_FP8_DX12_TEST
+void SetUploadTest(UploadTest callback) noexcept { uploadTest.store(callback); }
+#endif
 }

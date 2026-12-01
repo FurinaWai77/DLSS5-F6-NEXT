@@ -3,6 +3,7 @@
 
 #include <dxgi1_4.h>
 #include <nvapi.h>
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -16,6 +17,20 @@ unsigned checks = 0;
 uint64_t forwardedRecord = 0, forwardedBlend = 0;
 bool failLaunch = false;
 NVDX_ObjectHandle nextHandle = nullptr;
+ComPtr<ID3D12Fence> uploadGate;
+HANDLE gateQueued = nullptr;
+std::atomic<unsigned> uploads = 0;
+std::atomic<HRESULT> gateResult = E_FAIL;
+
+void GateUpload(ID3D12CommandQueue* queue, bool submitted) noexcept
+{
+    if (submitted) SetEvent(gateQueued);
+    else
+    {
+        ++uploads;
+        gateResult = queue->Wait(uploadGate.Get(), 1);
+    }
+}
 
 void Require(bool pass, const char* why)
 {
@@ -88,10 +103,12 @@ int wmain(int argc, wchar_t** argv)
         nextHandle = reinterpret_cast<NVDX_ObjectHandle>(uintptr_t(2));
         Require(create(device.Get(), nullptr, "model_kernel", &kernelHandle) == NVAPI_OK, "weighted function tracked");
         const auto begin = [&](unsigned preset) {
+            const auto preparation = RequestDx12(preset, root, device.Get());
             const auto deadline = GetTickCount64() + 5000;
             do {
-                if (BeginDx12(preset, root, list.Get(), token)) return true;
-                if (StatusDx12(preset) != "FP8 weight upload pending") return false;
+                const auto report = InspectDx12(preparation);
+                if (report.state == PreparationState::Ready) return BeginDx12(preparation, list.Get(), token);
+                if (report.state != PreparationState::Pending) return false;
                 Sleep(1);
             } while (GetTickCount64() < deadline);
             return false;
@@ -104,6 +121,29 @@ int wmain(int argc, wchar_t** argv)
         weighted.paramSize = sizeof(original);
 
         Require(!begin(Second) && token->owners.empty(), "set 6 missing: no fallback to set 5");
+        const auto missing = RequestDx12(Second, root, device.Get());
+        Require(InspectDx12(missing).state == PreparationState::Failed &&
+                missing == RequestDx12(Second, root, device.Get()), "failed key stays latched instead of repeating worker work");
+        ComPtr<ID3D12Fence> unrelated;
+        gateQueued = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        Require(gateQueued && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&uploadGate))) &&
+                SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&unrelated))), "worker gate fences");
+        SetUploadTest(GateUpload);
+        const auto gated = RequestDx12(First, root, device.Get());
+        Require(gated && gated == RequestDx12(First, root, device.Get()), "identical request uses one job");
+        Require(WaitForSingleObject(gateQueued, 5000) == WAIT_OBJECT_0 && SUCCEEDED(gateResult.load()) && uploads == 1,
+                "one gated COPY queue reached by worker without blocking caller");
+        Require(SUCCEEDED(unrelated->Signal(1)) && InspectDx12(gated).state == PreparationState::Pending &&
+                !BeginDx12(gated, list.Get(), token) && token->owners.empty(), "unrelated fence cannot admit Evaluate");
+        Require(TakeReportDx12(gated, PreparationState::Pending) && !TakeReportDx12(gated, PreparationState::Pending),
+                "pending report is emitted only once per preparation");
+        ReleaseDx12(device.Get());
+        Require(InspectDx12(gated).state == PreparationState::Cancelled && !BeginDx12(gated, list.Get(), token),
+                "cancel while the owning queue still has pending work");
+        SetUploadTest(nullptr);
+        Require(SUCCEEDED(uploadGate->Signal(1)), "allow cancelled worker to retire its resources");
+        CloseHandle(gateQueued);
+        Require(RequestDx12(First, root, device.Get()) != gated, "cancelled generation is never reused");
         Require(begin(First) && token->owners.size() == 1, "set 5 upload and true recording ownership");
         Require(launch(other.Get(), &clear, 1) == NVAPI_OK && launch(other.Get(), &weighted, 1) == NVAPI_OK &&
                 forwardedRecord == 22, "unrelated list is untouched");
@@ -134,12 +174,20 @@ int wmain(int argc, wchar_t** argv)
         Require(!EndDx12(First, token, true), "another recording generation cannot claim receipt");
         Require(begin(First) && complete() && EndDx12(First, token, true), "full set 5 receipt accepted");
         Require(launch(list.Get(), &weighted, 1) == NVAPI_OK && forwardedRecord == 22, "normal model is untouched after FP8");
-        ReleaseDx12(device.Get());
-        Require(token->owners.size() == 1, "dropping weight cache cannot release recording's resources");
+        const auto otherRoot = root / "other-root";
+        Require(std::filesystem::create_directories(otherRoot / "fp8"), "separate configuration root");
+        WriteWeights(otherRoot, 5, 512);
+        const auto otherWeights = RequestDx12(First, otherRoot, device.Get());
+        Require(otherWeights && otherWeights != RequestDx12(First, root, device.Get()), "root is part of the preparation key");
+        Require(!begin(Second), "missing data in default root still fails closed");
+        const auto preRetry = RequestDx12(Second, root, device.Get());
         WriteWeights(root, 6, 512);
-        Require(begin(Second) && complete() && EndDx12(Second, token, true) && token->owners.size() == 2 &&
-                forwardedBlend - forwardedRecord == 512, "set 6 uses its own aligned record and buffer");
+        RetryFailedDx12(device.Get());
+        Require(InspectDx12(preRetry).state == PreparationState::Cancelled && begin(Second) && complete() &&
+                EndDx12(Second, token, true) && token->owners.size() == 2 && forwardedBlend - forwardedRecord == 512,
+                "explicit retry after adding set 6 uses its own aligned record and buffer");
         ReleaseDx12(device.Get());
+        Require(token->owners.size() == 2, "dropping weight cache cannot release either recording owner");
         Require(SUCCEEDED(list->Close()) && SUCCEEDED(other->Close()), "test lists close");
         std::cout << "PASS FP8 D3D12: " << checks << " WARP and mocked NVAPI checks\n";
         return 0;

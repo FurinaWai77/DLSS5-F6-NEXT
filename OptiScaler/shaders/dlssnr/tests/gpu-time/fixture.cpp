@@ -22,6 +22,7 @@ inline bool CheckForRealObject(const char*, IUnknown*, IUnknown**) { return fals
 #include "../../DlssNr_GpuTime.h"
 #include "../../DlssNr_MappedConstants.h"
 #include "../../DlssNr_OrderedLifetime.h"
+#include <dlssnr/DlssNrKernelProfile.h>
 
 using Microsoft::WRL::ComPtr;
 namespace {
@@ -213,19 +214,27 @@ void Cases(Gpu& gpu) {
     {
         using Scene = DlssNrGpuTime::SceneHistory;
         using Point = DlssNrGpuTime::Point;
+        using Slice = DlssNrGpuTime::ResolveSlice;
         DlssNrGpuTime timer(gpu.device.Get(), "scene history", true);
         Recording r(gpu.device.Get()), unrelated(gpu.device.Get());
         for (const UINT64 dispatch : {1ull, 2ull, 3ull, 4ull, 64ull}) {
             gpu.Start(timer, r, dispatch);
             timer.MarkSceneHistory(r.list.Get()); // too early
             Marks(timer, r.list.Get(), static_cast<unsigned>(Point::ResolveEnd));
+            timer.MarkResolveSlice(r.list.Get(), Slice::Dispatch, true);
+            timer.MarkResolveSlice(unrelated.list.Get(), Slice::Dispatch, false);
+            if (dispatch != 3) timer.MarkResolveSlice(r.list.Get(), Slice::Dispatch, false);
+            if (dispatch != 2) timer.MarkResolveSlice(r.list.Get(), Slice::Dispatch, true);
             timer.MarkSceneHistory(r.list.Get(), Scene::Detail); // end without begin
             timer.MarkSceneHistory(unrelated.list.Get());
             if (dispatch != 3) timer.MarkSceneHistory(r.list.Get());
             timer.MarkSceneHistory(unrelated.list.Get(), Scene::Detail);
             if (dispatch != 2) timer.MarkSceneHistory(r.list.Get(),
                 dispatch == 64 ? Scene::NotRecorded : Scene::Reconstruction);
+            if (dispatch == 1 || dispatch == 64) timer.MarkResolveSlice(r.list.Get(), Slice::CopyBack, false);
+            if (dispatch == 1) timer.MarkResolveSlice(r.list.Get(), Slice::CopyBack, true);
             timer.Mark(r.list.Get(), Point::ResolveEnd);
+            timer.MarkResolveSlice(r.list.Get(), Slice::CopyBack, true);
             timer.MarkSceneHistory(r.list.Get(), Scene::Detail); // too late
             timer.End(r.list.Get());
             gpu.Submit(timer, r);
@@ -240,6 +249,12 @@ void Cases(Gpu& gpu) {
             Check(e.sceneHistory == expected, "only complete sampled scene pairs retain the recorded mode");
             Check(e.sceneHistoryMs >= 0 && e.sceneHistoryMs <= e.intervalsMs[5], "scene pair is a subset of resolve");
             if (expected == Scene::Absent) Check(e.sceneHistoryMs == 0, "absent scene never reports stale ticks");
+            Check(e.resolveDispatchMs.has_value() == (dispatch == 1 || dispatch == 64),
+                "incomplete, foreign, and unsampled resolve dispatch stamps do not publish");
+            Check(e.resolveCopyBackMs.has_value() == (dispatch == 1), "only a complete in-phase copyback pair publishes");
+            if (e.resolveDispatchMs)
+                Check(e.beforeResolveDispatchMs + *e.resolveDispatchMs + e.resolveCopyBackMs.value_or(0.) <= e.intervalsMs[5] + 1e-8,
+                    "recorded slices stay inside their resolve partition");
             r.Reset(timer, gpu.registry);
         }
         Hr(r.list->Close(), "close idle recording");
@@ -566,10 +581,154 @@ void LifetimeCases() {
         gpu.CheckMessages();
     }
 }
+unsigned frequencyReads = 0;
+bool frequencyUnavailable = false;
+ID3D12CommandQueue* measuredQueue = nullptr;
+HRESULT ProfileFrequency(ID3D12CommandQueue* queue, UINT64* frequency) {
+    ++frequencyReads;
+    measuredQueue = queue;
+    return frequencyUnavailable ? E_FAIL : queue->GetTimestampFrequency(frequency);
+}
+
+struct KernelProfileFixture {
+    Gpu gpu;
+    DlssNrKernelProfile::Profiler profiler {ProfileFrequency};
+    unsigned evaluation = 0;
+
+    KernelProfileFixture() {
+        frequencyReads = 0;
+        frequencyUnavailable = false;
+        measuredQueue = nullptr;
+    }
+    void Advance(unsigned count = 1) {
+        for (unsigned index = 0; index < count; ++index) {
+            ++evaluation;
+            profiler.Begin(nullptr, false, {});
+        }
+    }
+    bool Record(Recording& commands, bool enabled = true, bool ticket = true) {
+        while ((evaluation + 1) % 240 >= 3) Advance();
+        commands.use = gpu.registry.Recording(gpu.device.Get(), commands.list.Get());
+        ++evaluation;
+        profiler.Begin(commands.list.Get(), enabled, ticket ? commands.use : DlssNrGpuLifetime::Use {});
+        if (!profiler.Recording(commands.list.Get())) return false;
+        profiler.Launched(commands.list.Get(), {DlssNrKernelProfile::Classify("cc_cb_clear")});
+        profiler.End(commands.list.Get());
+        return true;
+    }
+    void Execute(Recording& commands) {
+        ID3D12CommandList* lists[] {commands.list.Get()};
+        gpu.queue->ExecuteCommandLists(1, lists);
+        gpu.registry.Submitted(gpu.queue.Get(), 1, lists);
+    }
+    void Reset(Recording& commands) {
+        Hr(commands.list->Reset(commands.allocator.Get(), nullptr), "kernel sample list actually reset");
+        gpu.registry.ResetRecording(commands.list.Get());
+        Hr(commands.list->Close(), "close empty replacement recording");
+    }
+};
+
+void KernelProfileCases() {
+    {
+        KernelProfileFixture test;
+        auto& gpu = test.gpu;
+        Recording commands(gpu.device.Get());
+        ComPtr<ID3D12CommandAllocator> replacement;
+        ComPtr<ID3D12Fence> gate;
+        Hr(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&replacement)), "kernel spare allocator");
+        Hr(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)), "kernel test gate");
+        Hr(gpu.queue->Wait(gate.Get(), 1), "gate kernel sample execution");
+        Check(test.Record(commands) && commands.use->owners.size() == 2, "profile storage belongs to the actual recording");
+        Hr(commands.list->Close(), "close profiled recording");
+        test.Execute(commands);
+        const auto reset = commands.list->Reset(replacement.Get(), nullptr);
+        if (SUCCEEDED(reset)) gpu.registry.ResetRecording(commands.list.Get());
+        test.Advance(120);
+        const bool attemptedEarly = frequencyReads || !test.profiler.TakeReports().empty();
+        Hr(gate->Signal(1), "release gated execution");
+        gpu.Wait();
+        Hr(reset, "replace the list's recording while its old allocator remains in flight");
+        Check(!attemptedEarly, "even after 120 evaluations and a real Reset, a pending fence forbids readback");
+        test.Advance();
+        const auto reports = test.profiler.TakeReports();
+        UINT64 expectedHz = 0;
+        Hr(gpu.queue->GetTimestampFrequency(&expectedHz), "actual queue clock");
+        Check(reports.size() == 1 && frequencyReads == 1 && measuredQueue == gpu.queue.Get() &&
+            reports[0].find("queue_hz=" + std::to_string(expectedHz) + " ") != std::string::npos &&
+            reports[0].find("fence_target=1") != std::string::npos, "exact queue and receipt report after retirement");
+        test.Advance();
+        Check(test.profiler.TakeReports().empty() && frequencyReads == 1, "no duplicate report");
+        Hr(commands.list->Close(), "close replacement after test");
+        gpu.CheckMessages();
+    }
+    {
+        KernelProfileFixture test;
+        auto& gpu = test.gpu;
+        Recording commands(gpu.device.Get());
+        Check(test.Record(commands), "record quick kernel sample");
+        Hr(commands.list->Close(), "close sample for execute");
+        test.Execute(commands);
+        gpu.Wait();
+        test.Advance();
+        Check(frequencyReads == 0, "completed but replayable list must not be read");
+        test.Reset(commands);
+        test.Advance();
+        Check(test.profiler.TakeReports().size() == 1 && frequencyReads == 1, "sample ready in far fewer than 90 evaluations");
+        gpu.CheckMessages();
+    }
+    {
+        KernelProfileFixture test;
+        auto& gpu = test.gpu;
+        Recording missingTicket(gpu.device.Get()), disabled(gpu.device.Get()), spare(gpu.device.Get());
+        Check(!test.Record(missingTicket, true, false) && missingTicket.use->owners.empty(), "no timestamps without recording evidence");
+        Check(!test.Record(disabled, false) && disabled.use->owners.empty(), "disabled profile adds no query owners");
+        Hr(missingTicket.list->Close(), "close missing-ticket list");
+        Hr(disabled.list->Close(), "close disabled list");
+
+        std::vector<Recording> pending;
+        pending.reserve(6);
+        for (unsigned index = 0; index < 6; ++index) {
+            pending.emplace_back(gpu.device.Get());
+            Check(test.Record(pending.back()), "reserve one of six recording slots");
+            Hr(pending.back().list->Close(), "close unresolved submission");
+        }
+        Check(!test.Record(spare) && spare.use->owners.empty() && frequencyReads == 0,
+            "full ring skips a due sample without touching commands or readback");
+        test.Reset(pending.front());
+        Check(test.Record(spare) && frequencyReads == 0, "unsubmitted Reset frees a slot without readback");
+        Hr(spare.list->Close(), "close reused sample");
+        test.Execute(spare);
+        gpu.Wait();
+        test.Reset(spare);
+        frequencyUnavailable = true;
+        test.Advance();
+        Check(test.profiler.TakeReports().empty() && frequencyReads == 1, "invalid queue frequency does not invent milliseconds");
+        for (auto iter = pending.begin() + 1; iter != pending.end(); ++iter) test.Reset(*iter);
+        gpu.CheckMessages();
+    }
+    {
+        KernelProfileFixture test;
+        auto& gpu = test.gpu;
+        Recording replay(gpu.device.Get());
+        Check(test.Record(replay), "record replay sample");
+        Hr(replay.list->Close(), "close replay sample");
+        test.Execute(replay);
+        gpu.Wait();
+        test.Advance();
+        test.Execute(replay);
+        gpu.Wait();
+        test.Reset(replay);
+        test.Advance();
+        Check(replay.use->quarantined && replay.use->owners.size() == 2 && frequencyReads == 0 &&
+            test.profiler.TakeReports().empty(), "a re-executed generation remains quarantined without timing evidence");
+        gpu.CheckMessages();
+    }
+}
 }
 int main() {
     try {
         Gpu gpu; Cases(gpu); FinishedPictureCases(gpu); CheckMappedConstants(gpu); gpu.CheckMessages(); LifetimeCases(); SharedReceiptCases();
+        KernelProfileCases();
         std::printf("NR GPU timer: %u WARP checks, no SDK/game performance proof\n", checks);
         return 0;
     } catch (const std::exception& e) { std::fprintf(stderr, "FAIL NR GPU timer: %s (%u checks)\n", e.what(), checks); return 1; }
