@@ -78,6 +78,84 @@ void TestZeroCentroidJitterAndMvDelta()
     Check(Near(mvReset.x, 0.0) && Near(mvReset.y, 0.0), "Discontinuous/reset frame emits zero MV jitter delta");
 }
 
+void TestPhaseTrackerHoldFreezeAndAsyncPolicy()
+{
+    using namespace DlssNr::MultiFrame;
+
+    // 1. Multi-frame supersedes edge compression when requested under <= 1.0x workScale.
+    Check(ShouldSupersedeSpatialCompression(true, Mode::Ultra4x, false, 0.85f, true, false),
+          "4x MultiFrame supersedes SpatialCompression when workScale <= 1.0");
+    Check(!ShouldSupersedeSpatialCompression(true, Mode::Off, false, 0.85f, true, false),
+          "Off mode leaves SpatialCompression untouched");
+    Check(!ShouldSupersedeSpatialCompression(true, Mode::Ultra4x, false, 1.25f, true, false),
+          "Supersampling does not supersede SpatialCompression");
+
+    // 2. PlanExtent does not mutate PhaseTracker; freezeJitter emits (0,0) and exact resume delta.
+    PhaseTracker tracker;
+    PolicyInputs in {};
+    in.reconstructionEnabled = true;
+    in.requestedMode = Mode::Balanced2x;
+    in.reconWidth = 1920;
+    in.reconHeight = 1200;
+    in.contractHash = 0xCAFE1234ull;
+
+    const auto probe = PlanExtent(in);
+    const auto f0 = tracker.Step(in, false);
+    Check(probe.active && f0.phaseIndex == 0 && Near(f0.jitter.x, -0.25),
+          "Stateless PlanExtent query does not advance PhaseTracker before real evaluation");
+
+    // Freeze jitter on frame 1 -> emits (0,0), delta = 0 - (-0.25) = +0.25.
+    const auto fFrozen = tracker.Step(in, true);
+    Check(Near(fFrozen.jitter.x, 0.0) && Near(fFrozen.jitter.y, 0.0) &&
+          Near(fFrozen.modelMvDelta.x, 0.25) && Near(fFrozen.modelMvDelta.y, 0.25),
+          "Frozen frame (calibration/hold) zeroes jitter and compensates prev phase cleanly");
+
+    // Resume on next frame -> emits phase 1 (+0.25, +0.25), delta = (+0.25 - 0.0) = +0.25 (NOT +0.50!).
+    const auto fResume = tracker.Step(in, false);
+    Check(fResume.phaseIndex == 1 && Near(fResume.jitter.x, 0.25) &&
+          Near(fResume.modelMvDelta.x, 0.25) && Near(fResume.modelMvDelta.y, 0.25),
+          "Resuming after frozen frame computes exact MV delta from actual zero jitter");
+
+    // 3. Phase 3 Async NR Decision Policy
+    AsyncPolicyInputs a {};
+    a.asyncRequested = true;
+    a.asyncAvailable = true;
+    a.canLaunchSlot = true;
+
+    a.historyValid = false;
+    const auto dBoot = DecideAsyncFrame(a);
+    Check(dBoot.action == AsyncAction::SyncBootstrap && !dBoot.launchNewAsync,
+          "Cold start uses SyncBootstrap before async cadence");
+
+    a.historyValid = true;
+    const auto dLaunch = DecideAsyncFrame(a);
+    Check(dLaunch.action == AsyncAction::ReprojectOnly && dLaunch.launchNewAsync,
+          "Steady frame launches async job and reprojects without blocking");
+
+    a.hasInFlightSlot = true;
+    a.canLaunchSlot = false;
+    const auto dFlight = DecideAsyncFrame(a);
+    Check(dFlight.action == AsyncAction::ReprojectOnly && !dFlight.launchNewAsync,
+          "In-flight async job triggers ReprojectOnly without launching second overlapping job");
+
+    a.hasInFlightSlot = false;
+    a.hasCompletedSlot = true;
+    a.completedMatchesContract = true;
+    a.completedSteps = 2;
+    a.canLaunchSlot = true;
+    const auto dInject = DecideAsyncFrame(a);
+    Check(dInject.action == AsyncAction::AsyncInject && dInject.launchNewAsync && !dInject.discardCompleted,
+          "Completed matching async job triggers AsyncInject + chains next async launch");
+
+    // Reset while in flight must drain safely on ReprojectOnly and never evaluate sync concurrently!
+    a.reset = true;
+    a.hasInFlightSlot = true;
+    a.hasCompletedSlot = true;
+    const auto dResetFlight = DecideAsyncFrame(a);
+    Check(dResetFlight.action == AsyncAction::ReprojectOnly && !dResetFlight.launchNewAsync && dResetFlight.discardCompleted,
+          "Reset during in-flight async drains safely without concurrent feature evaluation");
+}
+
 void TestPhaseTrackerGatingAndContinuity()
 {
     using namespace DlssNr::MultiFrame;
@@ -153,6 +231,7 @@ int main()
     TestModelExtentAlignment();
     TestZeroCentroidJitterAndMvDelta();
     TestPhaseTrackerGatingAndContinuity();
+    TestPhaseTrackerHoldFreezeAndAsyncPolicy();
     TestLatencyWindowNearestRank();
     if (gFailures > 0)
     {

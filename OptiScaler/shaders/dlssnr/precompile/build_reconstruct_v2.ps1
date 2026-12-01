@@ -11,6 +11,7 @@ $header = Join-Path $PSScriptRoot 'dlssnr_reconstruct_v2_Shader.h'
 $null = New-Item $BuildDir -ItemType Directory -Force
 
 $downCso     = Join-Path $BuildDir 'dlssnr_reconstruct_v2_downsample.cso'
+$chainCso    = Join-Path $BuildDir 'dlssnr_reconstruct_v2_chain_mv.cso'
 $temporalCso = Join-Path $BuildDir 'dlssnr_reconstruct_v2_temporal.cso'
 $spatialCso  = Join-Path $BuildDir 'dlssnr_reconstruct_v2_spatial.cso'
 
@@ -18,6 +19,11 @@ $spatialCso  = Join-Path $BuildDir 'dlssnr_reconstruct_v2_spatial.cso'
 if ($LASTEXITCODE -ne 0) { throw 'CSDownsampleJittered DXIL compilation failed' }
 & $compiler.Dxv $downCso
 if ($LASTEXITCODE -ne 0) { throw 'CSDownsampleJittered DXIL validation failed' }
+
+& $compiler.Dxc -T cs_6_0 -E CSChainMotion -O3 -WX -Qstrip_debug -Qstrip_reflect $shader -Fo $chainCso
+if ($LASTEXITCODE -ne 0) { throw 'CSChainMotion DXIL compilation failed' }
+& $compiler.Dxv $chainCso
+if ($LASTEXITCODE -ne 0) { throw 'CSChainMotion DXIL validation failed' }
 
 & $compiler.Dxc -T cs_6_0 -E CSReconstructTemporal -O3 -WX -Qstrip_debug -Qstrip_reflect $shader -Fo $temporalCso
 if ($LASTEXITCODE -ne 0) { throw 'CSReconstructTemporal DXIL compilation failed' }
@@ -30,6 +36,7 @@ if ($LASTEXITCODE -ne 0) { throw 'CSReconstructSpatial DXIL compilation failed' 
 if ($LASTEXITCODE -ne 0) { throw 'CSReconstructSpatial DXIL validation failed' }
 
 $downBytes     = [IO.File]::ReadAllBytes($downCso)
+$chainBytes    = [IO.File]::ReadAllBytes($chainCso)
 $temporalBytes = [IO.File]::ReadAllBytes($temporalCso)
 $spatialBytes  = [IO.File]::ReadAllBytes($spatialCso)
 
@@ -50,8 +57,9 @@ $content = @"
 #pragma once
 
 $(Format-ByteArray 'dlssnr_reconstruct_v2_downsample_cso' $downBytes)
+$(Format-ByteArray 'dlssnr_reconstruct_v2_chain_mv_cso' $chainBytes)
 $(Format-ByteArray 'dlssnr_reconstruct_v2_temporal_cso' $temporalBytes)
 $(Format-ByteArray 'dlssnr_reconstruct_v2_spatial_cso' $spatialBytes)
 "@
 [IO.File]::WriteAllText($header, $content, [Text.UTF8Encoding]::new($false))
-Write-Output ("Generated {0} (downsample={1} B, temporal={2} B, spatial={3} B)" -f $header, $downBytes.Length, $temporalBytes.Length, $spatialBytes.Length)
+Write-Output ("Generated {0} (downsample={1} B, chain={2} B, temporal={3} B, spatial={4} B)" -f $header, $downBytes.Length, $chainBytes.Length, $temporalBytes.Length, $spatialBytes.Length)

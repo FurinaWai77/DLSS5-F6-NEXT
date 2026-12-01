@@ -420,17 +420,26 @@ struct ReconstructV2StatusInfo
     bool historyValid = false;
     bool hasDepth = false;
     bool subResActive = false;
+    bool spatialSuperseded = false;
+    bool asyncRequested = false;
+    bool asyncActive = false;
     unsigned int workWidth = 0;
     unsigned int workHeight = 0;
     unsigned int modelWidth = 0;
     unsigned int modelHeight = 0;
     unsigned int spatialPasses = 0;
     unsigned int latencySamples = 0;
+    unsigned long long asyncLaunched = 0;
+    unsigned long long asyncInjected = 0;
+    unsigned long long asyncReprojected = 0;
+    double asyncAvgStride = 0.0;
     double modelP50Ms = 0.0;
     double modelP95Ms = 0.0;
     double reconP50Ms = 0.0;
     double reconP95Ms = 0.0;
     const char* reason = "inactive";
+    const char* mfReason = "off";
+    const char* asyncReason = "off";
 };
 ReconstructV2StatusInfo ReconstructV2Status();
 

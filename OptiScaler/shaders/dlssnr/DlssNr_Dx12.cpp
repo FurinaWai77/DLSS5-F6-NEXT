@@ -117,6 +117,7 @@
 #include "DlssNr_ZzzFinishedResidual.h"
 #include "DlssNr_PresentFb16.h"
 #include "DlssNr_Reconstruct.h"
+#include "DlssNr_AsyncNr_Dx12.h"
 #include <runtime/GameIdentity.h>
 #include "precompile/dlssnr_spatial_Shader.h"
 #include "precompile/dlssnr_spatial_guides_Shader.h"
@@ -694,10 +695,18 @@ struct PublishedNrGpuTiming
 PublishedNrGpuTiming g_nrGpuTiming;
 PublishedNrGpuTiming g_reconstructGpuTiming;
 DlssNr::ReconstructV2::Engine g_reconstructV2;
+DlssNr::AsyncNr::Executor g_asyncNr;
 DlssNr::MultiFrame::PhaseTracker g_reconstructMultiFrame;
 DlssNr::MultiFrame::LatencyWindow<64> g_reconstructModelLatency;
 DlssNr::MultiFrame::LatencyWindow<64> g_reconstructReconLatency;
 DlssNrGpuLifetime::Use g_reconstructSlotUses[DlssNr::ReconstructV2::Engine::kRingSlots] {};
+DlssNrGpuLifetime::Use g_reconstructSubResUses[DlssNr::ReconstructV2::Engine::kSubResRing] {};
+uint64_t g_reconstructTelemetryKey = 0;
+uint64_t g_reconstructTelemetryEpochDispatch = 0;
+bool g_reconstructSpatialSuperseded = false;
+bool g_reconstructAsyncRequested = false;
+const char* g_reconstructMfReason = "off";
+const char* g_reconstructAsyncReason = "off";
 std::mutex g_reconstructStatusMutex;
 DlssNr::ReconstructV2StatusInfo g_reconstructStatus {};
 
@@ -705,22 +714,33 @@ void PublishReconstructStatus(const DlssNr::ReconstructV2::StatusSnapshot& snap)
 {
     const auto modelLat = g_reconstructModelLatency.Summarize();
     const auto reconLat = g_reconstructReconLatency.Summarize();
+    const auto asyncStats = g_asyncNr.Stats();
     std::lock_guard<std::mutex> lock(g_reconstructStatusMutex);
     g_reconstructStatus.active = snap.active;
     g_reconstructStatus.historyValid = snap.historyValid;
     g_reconstructStatus.hasDepth = snap.hasDepth;
     g_reconstructStatus.subResActive = snap.subResActive;
+    g_reconstructStatus.spatialSuperseded = g_reconstructSpatialSuperseded;
+    g_reconstructStatus.asyncRequested = g_reconstructAsyncRequested;
+    g_reconstructStatus.asyncActive = asyncStats.available && g_reconstructAsyncRequested &&
+                                      (asyncStats.launched > 0 || asyncStats.reprojected > 0 || asyncStats.inFlight);
     g_reconstructStatus.workWidth = snap.workWidth;
     g_reconstructStatus.workHeight = snap.workHeight;
     g_reconstructStatus.modelWidth = snap.modelWidth;
     g_reconstructStatus.modelHeight = snap.modelHeight;
     g_reconstructStatus.spatialPasses = snap.spatialPasses;
     g_reconstructStatus.latencySamples = (std::min)(modelLat.samples, reconLat.samples);
+    g_reconstructStatus.asyncLaunched = asyncStats.launched;
+    g_reconstructStatus.asyncInjected = asyncStats.injected;
+    g_reconstructStatus.asyncReprojected = asyncStats.reprojected;
+    g_reconstructStatus.asyncAvgStride = asyncStats.avgStride;
     g_reconstructStatus.modelP50Ms = modelLat.p50Ms;
     g_reconstructStatus.modelP95Ms = modelLat.p95Ms;
     g_reconstructStatus.reconP50Ms = reconLat.p50Ms;
     g_reconstructStatus.reconP95Ms = reconLat.p95Ms;
     g_reconstructStatus.reason = snap.reason;
+    g_reconstructStatus.mfReason = g_reconstructMfReason;
+    g_reconstructStatus.asyncReason = g_reconstructAsyncReason;
 }
 // Existing g_nrMutex serializes publishers; all fields remain atomic for UI readers.
 void PublishNrGpuTiming(std::optional<double> ms, UINT64 dispatch = 0)
@@ -3641,20 +3661,27 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         depth != nullptr ? (unsigned int) guideDesc.Width : 0u, depth != nullptr ? guideDesc.Height : 0u,
         motionDesc.Format, (unsigned int) motionDesc.Width, motionDesc.Height);
 
+    const auto requestedMfMode = DlssNr::MultiFrame::ClampMode(cfg.DlssNrReconstructionMultiFrame.value_or_default());
+    const bool reconWanted = !vulkanGame && cfg.DlssNrReconstruction.value_or_default() && !zzzFinishedHistoryPreview;
+    const bool mfSupersedesSpatial = DlssNr::MultiFrame::ShouldSupersedeSpatialCompression(
+        reconWanted, requestedMfMode, vulkanGame, workScale, cfg.DlssNrApplyModel.value_or_default(),
+        cfg.DlssNrHoldFrame.value_or_default());
+    g_reconstructSpatialSuperseded = mfSupersedesSpatial && cfg.DlssNrSpatialCompression.value_or_default();
+
     bool spatialReset = false;
     bool spatial = EdgeCompression::Begin(cfg, width, height, workScale, proxyBackend, spatialSignature, spatialReset,
-                                         frame.FrameGenerationInput && !frame.FgCompressionRecording);
+                                         frame.FrameGenerationInput && !frame.FgCompressionRecording,
+                                         mfSupersedesSpatial);
 
     if (spatialReset)
         g_nr.reset = true;
 
     // Multi-frame sub-resolution amortization under NR Reconstruction:
-    // Decouples uniform per-frame model grid (modelWidth x modelHeight) from full reconstruction
-    // grid (workWidth x workHeight) to lower P95 latency every frame without bimodal frame-skipping.
+    // Pure stateless extent sizing here; jitter PhaseTracker steps ONLY on actual evaluation/launch
+    // after calibrationPinned/frameHeld are finalized.
     DlssNr::MultiFrame::PolicyInputs mfPolicyIn {};
-    mfPolicyIn.reconstructionEnabled = !vulkanGame && cfg.DlssNrReconstruction.value_or_default() &&
-                                       !zzzFinishedHistoryPreview;
-    mfPolicyIn.requestedMode = DlssNr::MultiFrame::ClampMode(cfg.DlssNrReconstructionMultiFrame.value_or_default());
+    mfPolicyIn.reconstructionEnabled = reconWanted;
+    mfPolicyIn.requestedMode = requestedMfMode;
     mfPolicyIn.spatialCompression = spatial;
     mfPolicyIn.vulkanGame = vulkanGame;
     mfPolicyIn.calibrationPinned = false;
@@ -3669,12 +3696,48 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                               (frame.FinishedPicture ? 1ull : 0ull) ^
                               (frame.BeforeUpscale ? 2ull : 0ull) ^
                               (frame.SourceOutput ? 4ull : 0ull) ^ 0x9E3779B97F4A7C15ull;
-    const auto mfPlan = g_reconstructMultiFrame.Plan(mfPolicyIn);
+    const auto mfSizingPlan = DlssNr::MultiFrame::PlanExtent(mfPolicyIn);
+    g_reconstructMfReason = mfSizingPlan.reason;
+    g_reconstructAsyncRequested = reconWanted && cfg.DlssNrReconstructionAsync.value_or_default();
 
     const unsigned int modelWidth = spatial ? EdgeCompression::Layout().modelW
-                                            : (mfPlan.active ? mfPlan.modelWidth : workWidth);
+                                            : (mfSizingPlan.active ? mfSizingPlan.modelWidth : workWidth);
     const unsigned int modelHeight = spatial ? EdgeCompression::Layout().modelH
-                                             : (mfPlan.active ? mfPlan.modelHeight : workHeight);
+                                             : (mfSizingPlan.active ? mfSizingPlan.modelHeight : workHeight);
+
+    {
+        uint64_t tKey = 14695981039346656037ull;
+        auto mixT = [&](uint64_t v) { tKey = (tKey ^ v) * 1099511628211ull; };
+        mixT(static_cast<uint64_t>(requestedMfMode));
+        mixT(g_reconstructAsyncRequested ? 1ull : 0ull);
+        mixT(modelWidth); mixT(modelHeight);
+        mixT(workWidth); mixT(workHeight);
+        mixT(spatial ? 1ull : 0ull);
+        mixT(mfSupersedesSpatial ? 1ull : 0ull);
+        if (tKey != g_reconstructTelemetryKey)
+        {
+            g_reconstructTelemetryKey = tKey;
+            g_reconstructTelemetryEpochDispatch = g_frames;
+            g_reconstructModelLatency.Clear();
+            g_reconstructReconLatency.Clear();
+            {
+                std::lock_guard<std::mutex> lock(g_reconstructStatusMutex);
+                g_reconstructStatus.latencySamples = 0;
+                g_reconstructStatus.modelP50Ms = g_reconstructStatus.modelP95Ms = 0.0;
+                g_reconstructStatus.reconP50Ms = g_reconstructStatus.reconP95Ms = 0.0;
+            }
+            if (reconWanted)
+            {
+                const double pxPct = (workWidth && workHeight)
+                    ? (100.0 * double(modelWidth) * double(modelHeight)) / (double(workWidth) * double(workHeight))
+                    : 100.0;
+                LOG_INFO("DLSS-NR multi-frame config: mode={} active={} reason={} recon={}x{} model={}x{} ({:.0f}% px) spatialSuperseded={} asyncRequested={}",
+                         DlssNr::MultiFrame::ModeName(requestedMfMode), mfSizingPlan.active, mfSizingPlan.reason,
+                         workWidth, workHeight, modelWidth, modelHeight, pxPct,
+                         g_reconstructSpatialSuperseded, g_reconstructAsyncRequested);
+            }
+        }
+    }
     const DlssNr::LayerResolution::Extent grid {modelWidth, modelHeight};
     const auto layerPlan = DlssNr::LayerResolution::Layout(scales, {width, height}, grid, spatial, AlignWorkSize);
     unsigned layerSlot = 0;
@@ -3751,6 +3814,19 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
         g_nr.sourceColourFormat=colourFormat;
     }
+    g_asyncNr.PollAndAdvanceStep();
+    {
+        const DXGI_FORMAT haveModel = g_nr.output != nullptr ? g_nr.output->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
+        const DXGI_FORMAT haveColour = g_nr.colorCopy != nullptr ? g_nr.colorCopy->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
+        if (DlssNr::SurfacesStale((int) haveModel, (int) modelFormat, (int) haveColour, (int) proxyFormat) &&
+            g_asyncNr.HasInFlight())
+        {
+            g_asyncNr.Invalidate([](ID3D12Resource*& r) { ParkNrResource(r); });
+            ReportSkipOnce("waiting for async NR job before format rebuild");
+            device->Release();
+            return;
+        }
+    }
     ReleaseSurfacesIfFormatChanged(modelFormat, proxyFormat);
 
     const bool resolutionChanged = g_nr.width != width || g_nr.height != height ||
@@ -3767,6 +3843,14 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     if (g_nr.feature != nullptr && (resolutionChanged || tuningChanged || placementChanged || layersChanged))
     {
+        if (g_asyncNr.HasInFlight())
+        {
+            g_asyncNr.Invalidate([](ID3D12Resource*& r) { ParkNrResource(r); });
+            ReportSkipOnce("waiting for async NR job before model rebuild");
+            device->Release();
+            return;
+        }
+        g_asyncNr.Invalidate([](ID3D12Resource*& r) { ParkNrResource(r); });
         LOG_INFO("DLSS-NR model rebuild requested: target {}x{} -> {}x{}, model {}x{} -> {}x{}, "
                  "resolutionChanged={} tuningChanged={} placementChanged={} pid={} dispatch={} "
                  "retiredEntries={} trackedRecordings={} registryHalted={} watchedOverflow={} watchedOverflowPeak={}",
@@ -6009,17 +6093,88 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     const bool useUnifiedReconstructV2 = !vulkanGame && cfg.DlssNrReconstruction.value_or_default() && !zzzFinishedHistoryPreview;
     if (!historySceneDomain && !useUnifiedReconstructV2) DetailHistory::Before(reuseFrame);
     ID3D12Resource* const reconRawProxy = modelInput;
-    DlssNr::ReconstructV2::DownsampleOutputs mfDown {};
-    bool mfPrepared = false;
-    float mfJitterX = 0.0f, mfJitterY = 0.0f;
-    if (mfPlan.active && useUnifiedReconstructV2)
+    ID3D12Resource* const reconDepthRes = sceneModelGuides ? g_nr.sceneGuideDepth : depthIn;
+    ID3D12Resource* const reconMotionRes = sceneModelMotionCanonical ? g_nr.sceneGuideMotion : motionIn;
+
+    uint64_t reconContract = 14695981039346656037ull;
     {
-        const bool freezeJitter = calibrationPinned || g_nr.heldActive;
-        mfJitterX = freezeJitter ? 0.0f : mfPlan.jitter.x;
-        mfJitterY = freezeJitter ? 0.0f : mfPlan.jitter.y;
-        ID3D12Resource* const srcMotion = sceneModelMotionCanonical ? g_nr.sceneGuideMotion : motionIn;
-        const uint32_t srcMotionW = sceneModelMotionCanonical ? workWidth : motionWidth;
-        const uint32_t srcMotionH = sceneModelMotionCanonical ? workHeight : motionHeight;
+        auto mixC = [&](uint64_t v) { reconContract = (reconContract ^ v) * 1099511628211ull; };
+        mixC(reinterpret_cast<uintptr_t>(device));
+        mixC(reinterpret_cast<uintptr_t>(timingQueue));
+        mixC(g_nr.featureCreateEpoch);
+        mixC(effectivePasses);
+        if (layerPlan.conversions) mixC(reuseFrame.revision);
+        mixC(workWidth);
+        mixC(workHeight);
+        mixC(coordinateKey);
+        mixC(lookChainRevision);
+        mixC(isHdrBuffer ? 1ull : 0ull);
+        mixC(encodeParams.ReversibleMode);
+        mixC(frame.FinishedPicture ? 1ull : 0ull);
+        mixC(frame.BeforeUpscale ? 2ull : 0ull);
+        mixC(frame.SourceOutput ? 4ull : 0ull);
+        mixC(spatial ? 8ull : 0ull);
+        mixC(reconDepthRes != nullptr ? 16ull : 0ull);
+        mixC(g_nr.guideDepthInverted ? 32ull : 0ull);
+        if (reconContract == 0ull) reconContract = 1ull;
+    }
+
+    const auto reconRetain = [&](IUnknown* const* objs, size_t count) -> bool
+    {
+        if (!recording) return false;
+        for (size_t i = 0; i < count; ++i)
+            if (!recording->Retain(objs[i])) return false;
+        return true;
+    };
+    const auto reconPark = [](ID3D12Resource*& res) { ParkNrResource(res); };
+    const auto reconAcquireSlot = [&](uint32_t, uint32_t& cursor) -> int
+    {
+        return DlssNrGpuLifetime::AcquireSlot(g_reconstructSlotUses, cursor, recording);
+    };
+    const auto subResAcquireSlot = [&](uint32_t, uint32_t& cursor) -> int
+    {
+        return DlssNrGpuLifetime::AcquireSlot(g_reconstructSubResUses, cursor, recording);
+    };
+
+    const bool asyncRequested = useUnifiedReconstructV2 && cfg.DlssNrReconstructionAsync.value_or_default();
+    const bool asyncEligible = asyncRequested && !spatial && effectivePasses == 1 && !layerPlan.conversions &&
+                               layerLookSlots == 0 && !wantsFp8 && !wantsNvfp4 && !proxyBackend &&
+                               !calibrationPinned && !g_nr.heldActive && cfg.DlssNrApplyModel.value_or_default() &&
+                               !reusePlan.reused && reconMotionRes != nullptr;
+    DlssNr::AsyncNr::Slot* completedAsync = asyncEligible ? g_asyncNr.PeekCompleted() : nullptr;
+    if (!asyncEligible && g_asyncNr.PeekCompleted())
+        g_asyncNr.DiscardCompleted();
+
+    DlssNr::MultiFrame::AsyncPolicyInputs asyncIn {};
+    asyncIn.asyncRequested = asyncRequested;
+    asyncIn.asyncAvailable = asyncEligible && g_asyncNr.EnsureDevice(device, reconPark);
+    asyncIn.historyValid = g_reconstructV2.HasValidHistory(reconContract);
+    asyncIn.reset = reuseFrame.modelReset;
+    asyncIn.hasCompletedSlot = (completedAsync != nullptr);
+    asyncIn.completedMatchesContract = (completedAsync != nullptr && completedAsync->contractHash == reconContract);
+    asyncIn.hasInFlightSlot = g_asyncNr.HasInFlight();
+    asyncIn.canLaunchSlot = g_asyncNr.CanLaunch();
+    asyncIn.completedSteps = completedAsync ? completedAsync->stepsElapsed : 0u;
+    asyncIn.maxCompletedSteps = 6u;
+    const auto asyncDec = DlssNr::MultiFrame::DecideAsyncFrame(asyncIn);
+    g_reconstructAsyncReason = asyncDec.reason;
+    if (asyncDec.discardCompleted)
+    {
+        g_asyncNr.DiscardCompleted();
+        completedAsync = nullptr;
+    }
+
+    const bool useAsyncPath = (asyncDec.action == DlssNr::MultiFrame::AsyncAction::ReprojectOnly ||
+                               asyncDec.action == DlssNr::MultiFrame::AsyncAction::AsyncInject);
+    const bool asyncBusyForSync = !useAsyncPath && g_asyncNr.HasInFlight();
+
+    auto runJitteredDownsample = [&](ID3D12Resource* customChainedMv,
+                                     const DlssNr::MultiFrame::FramePlan& stepPlan) -> DlssNr::ReconstructV2::DownsampleOutputs
+    {
+        const bool useChained = (customChainedMv != nullptr);
+        ID3D12Resource* const srcMotion = useChained ? customChainedMv : reconMotionRes;
+        const uint32_t srcMotionW = (useChained || sceneModelMotionCanonical) ? workWidth : motionWidth;
+        const uint32_t srcMotionH = (useChained || sceneModelMotionCanonical) ? workHeight : motionHeight;
 
         DlssNr::ReconstructV2::DownsampleInputs downIn {};
         downIn.device = device;
@@ -6031,49 +6186,59 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         downIn.workHeight = workHeight;
         downIn.modelWidth = modelWidth;
         downIn.modelHeight = modelHeight;
-        downIn.motionBaseX = sceneModelMotionCanonical ? 0u : motionBaseX;
-        downIn.motionBaseY = sceneModelMotionCanonical ? 0u : motionBaseY;
+        downIn.motionBaseX = (useChained || sceneModelMotionCanonical) ? 0u : motionBaseX;
+        downIn.motionBaseY = (useChained || sceneModelMotionCanonical) ? 0u : motionBaseY;
         downIn.motionWidth = srcMotionW;
         downIn.motionHeight = srcMotionH;
-        downIn.mvToUvX = sceneModelMotionCanonical ? (1.0f / static_cast<float>(workWidth))
-            : (srcMotionW ? (g_nr.guideMvScaleX * mvToModelSubrectX / static_cast<float>(srcMotionW)) : 0.0f);
-        downIn.mvToUvY = sceneModelMotionCanonical ? (1.0f / static_cast<float>(workHeight))
-            : (srcMotionH ? (g_nr.guideMvScaleY * mvToModelSubrectY / static_cast<float>(srcMotionH)) : 0.0f);
-        downIn.motionPhaseUvX = (!sceneModelMotionCanonical && nativePhase.verified) ? nativePhase.motionX : 0.0f;
-        downIn.motionPhaseUvY = (!sceneModelMotionCanonical && nativePhase.verified) ? nativePhase.motionY : 0.0f;
-        downIn.modelJitterX = mfJitterX;
-        downIn.modelJitterY = mfJitterY;
-        downIn.modelMvDeltaX = freezeJitter ? 0.0f : mfPlan.modelMvDelta.x;
-        downIn.modelMvDeltaY = freezeJitter ? 0.0f : mfPlan.modelMvDelta.y;
+        downIn.mvToUvX = useChained ? 1.0f : (sceneModelMotionCanonical ? (1.0f / static_cast<float>(workWidth))
+            : (srcMotionW ? (g_nr.guideMvScaleX * mvToModelSubrectX / static_cast<float>(srcMotionW)) : 0.0f));
+        downIn.mvToUvY = useChained ? 1.0f : (sceneModelMotionCanonical ? (1.0f / static_cast<float>(workHeight))
+            : (srcMotionH ? (g_nr.guideMvScaleY * mvToModelSubrectY / static_cast<float>(srcMotionH)) : 0.0f));
+        downIn.motionPhaseUvX = (!useChained && !sceneModelMotionCanonical && nativePhase.verified) ? nativePhase.motionX : 0.0f;
+        downIn.motionPhaseUvY = (!useChained && !sceneModelMotionCanonical && nativePhase.verified) ? nativePhase.motionY : 0.0f;
+        downIn.modelJitterX = stepPlan.jitter.x;
+        downIn.modelJitterY = stepPlan.jitter.y;
+        downIn.modelMvDeltaX = stepPlan.modelMvDelta.x;
+        downIn.modelMvDeltaY = stepPlan.modelMvDelta.y;
         downIn.passthroughColor = !isHdrBuffer;
 
-        const auto mfRetain = [&](IUnknown* const* objs, size_t count) -> bool
+        return g_reconstructV2.PrepareJitteredModelInput(
+            downIn, reconRetain, reconPark, reconAcquireSlot, subResAcquireSlot);
+    };
+
+    DlssNr::MultiFrame::FramePlan mfPlan {};
+    DlssNr::ReconstructV2::DownsampleOutputs mfDown {};
+    bool mfPrepared = false;
+    float mfJitterX = 0.0f, mfJitterY = 0.0f;
+    if (!useAsyncPath && !asyncBusyForSync && !reusePlan.reused && mfSizingPlan.active && useUnifiedReconstructV2)
+    {
+        const bool freezeJitter = calibrationPinned || g_nr.heldActive;
+        auto stepIn = mfPolicyIn;
+        stepIn.calibrationPinned = calibrationPinned;
+        stepIn.frameHeld = g_nr.heldActive;
+        stepIn.reset = reuseFrame.modelReset;
+        mfPlan = g_reconstructMultiFrame.Step(stepIn, freezeJitter);
+        if (mfPlan.active)
         {
-            if (!recording) return false;
-            for (size_t i = 0; i < count; ++i)
-                if (!recording->Retain(objs[i])) return false;
-            return true;
-        };
-        const auto mfPark = [](ID3D12Resource*& res) { ParkNrResource(res); };
-        const auto mfAcquire = [&](uint32_t, uint32_t& cursor) -> int
-        {
-            return DlssNrGpuLifetime::AcquireSlot(g_reconstructSlotUses, cursor, recording);
-        };
-        mfDown = g_reconstructV2.PrepareJitteredModelInput(downIn, mfRetain, mfPark, mfAcquire);
-        if (mfDown.modelProxy != nullptr && mfDown.modelMotion != nullptr)
-        {
-            mfPrepared = true;
-            passInput = mfDown.modelProxy;
-        }
-        else
-        {
-            result = NVSDK_NGX_Result_Fail;
-            g_nr.reset = true;
+            mfJitterX = mfPlan.jitter.x;
+            mfJitterY = mfPlan.jitter.y;
+            mfDown = runJitteredDownsample(nullptr, mfPlan);
+            if (mfDown.modelProxy != nullptr && mfDown.modelMotion != nullptr)
+            {
+                mfPrepared = true;
+                passInput = mfDown.modelProxy;
+            }
+            else
+            {
+                result = NVSDK_NGX_Result_Fail;
+                g_nr.reset = true;
+            }
         }
     }
-    else
+    else if (!mfSizingPlan.active)
     {
-        g_reconstructV2.ReleaseSubResTextures([](ID3D12Resource*& res) { ParkNrResource(res); });
+        g_reconstructMultiFrame.Reset();
+        g_reconstructV2.ReleaseSubResTextures(reconPark);
     }
     ID3D12Resource* const actualModelMotion = mfPrepared ? mfDown.modelMotion
         : (spatial || sceneModelMotionCanonical ? modelMotion : reusePlan.motion);
@@ -6139,7 +6304,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // The model's own time: the passes alone, so the detail reuse work above counts as surrounding work (and a reused
     // frame's model time is about zero).
     if (g_gpuTime) g_gpuTime->Mark(cmdList, DlssNrGpuTime::Point::ModelBegin);
-    if (g_ngxTime != nullptr)
+    if (g_ngxTime != nullptr && !useAsyncPath && !asyncBusyForSync)
         g_ngxTime->Start(cmdList, recording, State::Instance().frameCount, frame.SubmissionEpoch, g_frames);
 
     // Dispatch-local scalars only: reuse must never export the preceding full frame's inputs.
@@ -6153,15 +6318,20 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     } modelInputSample;
 
     DlssNrCadence::StageScope modelCpu(DetailReuse::ledger, DlssNrCadence::Stage::ModelLoop, cadenceIdentity);
-    if (!reused) ++DetailReuse::ledger.reuseFull; // a fresh chain, including a failed/shortened chain
+    if (!reused && !useAsyncPath && !asyncBusyForSync) ++DetailReuse::ledger.reuseFull; // a fresh chain, including a failed/shortened chain
 
 
     static_assert(DlssNr::MaxPassCount == DlssNrSceneCut::SubmissionReceipts::kPasses);
-    const auto sceneCutAttempt = SceneCut::BeginModelAttempt(reused ? 0u : effectivePasses, false);
-    unsigned completedModelPasses = 0;
+    const auto sceneCutAttempt = SceneCut::BeginModelAttempt((reused || useAsyncPath || asyncBusyForSync) ? 0u : effectivePasses, false);
+    unsigned completedModelPasses = (useAsyncPath && result == NVSDK_NGX_Result_Success) ? effectivePasses : 0u;
     bool fullModelRejected = false;
     const float passFeedback = std::clamp(cfg.DlssNrPassFeedback.value_or_default(), 0.0f, 1.0f);
-    for (unsigned int pass = 0; !reused && pass < effectivePasses && result == NVSDK_NGX_Result_Success;
+    if (asyncBusyForSync)
+    {
+        result = NVSDK_NGX_Result_Fail;
+        ReportSkipOnce("waiting for in-flight async NR job before sync fallback");
+    }
+    for (unsigned int pass = 0; !reused && !useAsyncPath && !asyncBusyForSync && pass < effectivePasses && result == NVSDK_NGX_Result_Success;
          ++pass)
     {
         DlssNrCadence::StageScope layerCpu(DetailReuse::ledger, DlssNrCadence::Stage::Layer,
@@ -6554,7 +6724,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     SceneCut::EndModelAttempt(sceneCutAttempt); // revoke a shortened/abandoned chain, keep its request pending
 
-    if (g_ngxTime != nullptr)
+    if (g_ngxTime != nullptr && !useAsyncPath && !asyncBusyForSync)
         g_ngxTime->End(cmdList);
     if (g_gpuTime) g_gpuTime->Mark(cmdList, DlssNrGpuTime::Point::ModelEnd);
     modelCpu.Stop();
@@ -6567,7 +6737,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         fullModelRejected = true;
         result = NVSDK_NGX_Result_Fail;
     }
-    const bool historyAnswerComplete = DlssNrDetailReuse::HistoryAnswerComplete(
+    const bool historyAnswerComplete = !useAsyncPath && DlssNrDetailReuse::HistoryAnswerComplete(
         result == NVSDK_NGX_Result_Success, reused, effectivePasses, completedModelPasses);
     if(historyAnswerComplete&&!reused)CaptureHistoryColour(reuseFrame,finalAnswer,4,modelWidth,modelHeight);
     // Steady a full frame's answer and save this frame's history (DlssNr_DetailReuse.inl).
@@ -6632,25 +6802,29 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if (!useUnifiedReconstructV2)
     {
         g_reconstructV2.ReleaseTextures([](ID3D12Resource*& res) { ParkNrResource(res); });
+        g_asyncNr.Invalidate([](ID3D12Resource*& res) { ParkNrResource(res); });
         g_reconstructMultiFrame.Reset();
         g_reconstructModelLatency.Clear();
         g_reconstructReconLatency.Clear();
         PublishReconstructStatus({});
         g_reconstructGpuTiming.Store(std::nullopt);
     }
-    else if (historyAnswerComplete && (!spatial || spatialUnpacked) && ordinaryProxy != nullptr &&
-             ordinaryAnswer != nullptr && !calibrationPinned && !g_nr.heldActive &&
-             cfg.DlssNrApplyModel.value_or_default())
+    else if ((useAsyncPath || (historyAnswerComplete && !asyncBusyForSync && (!spatial || spatialUnpacked) &&
+                               ordinaryProxy != nullptr && ordinaryAnswer != nullptr)) &&
+             !calibrationPinned && !g_nr.heldActive && cfg.DlssNrApplyModel.value_or_default())
     {
-        ID3D12Resource* const reconDepth = sceneModelGuides ? g_nr.sceneGuideDepth : depthIn;
-        ID3D12Resource* const reconMotion = sceneModelMotionCanonical ? g_nr.sceneGuideMotion : motionIn;
-        ID3D12Resource* const reconInputProxy = mfPrepared ? reconRawProxy : ordinaryProxy;
+        ID3D12Resource* const reconDepth = reconDepthRes;
+        ID3D12Resource* const reconMotion = reconMotionRes;
+        ID3D12Resource* const reconInputProxy = (useAsyncPath || mfPrepared) ? reconRawProxy : ordinaryProxy;
         const uint32_t expectedAnswerW = mfPrepared ? modelWidth : workWidth;
         const uint32_t expectedAnswerH = mfPrepared ? modelHeight : workHeight;
-        const auto proxyDesc = reconInputProxy->GetDesc();
-        const auto answerDesc = ordinaryAnswer->GetDesc();
-        if (reconMotion != nullptr && proxyDesc.Width == workWidth && proxyDesc.Height == workHeight &&
-            answerDesc.Width == expectedAnswerW && answerDesc.Height == expectedAnswerH)
+        const auto proxyDesc = reconInputProxy ? reconInputProxy->GetDesc() : D3D12_RESOURCE_DESC {};
+        const bool syncShapeOk = useAsyncPath ||
+            (ordinaryAnswer != nullptr &&
+             ordinaryAnswer->GetDesc().Width == expectedAnswerW &&
+             ordinaryAnswer->GetDesc().Height == expectedAnswerH);
+        if (reconInputProxy != nullptr && reconMotion != nullptr &&
+            proxyDesc.Width == workWidth && proxyDesc.Height == workHeight && syncShapeOk)
         {
             DlssNr::ReconstructV2::Inputs reconIn {};
             reconIn.device = device;
@@ -6658,12 +6832,12 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             reconIn.realCmdList = static_cast<ID3D12CommandList*>(DetailReuse::RealTemporalCommands(cmdList));
             reconIn.expectedQueue = timingQueue ? DetailHistory::RealQueue(timingQueue) : nullptr;
             reconIn.rawProxy = reconInputProxy;
-            reconIn.freshAnswer = ordinaryAnswer;
+            reconIn.freshAnswer = useAsyncPath ? nullptr : ordinaryAnswer;
             reconIn.depth = reconDepth;
             reconIn.motion = reconMotion;
             reconIn.workWidth = workWidth;
             reconIn.workHeight = workHeight;
-            if (mfPrepared)
+            if (!useAsyncPath && mfPrepared)
             {
                 reconIn.modelRawProxy = mfDown.modelProxy;
                 reconIn.modelWidth = modelWidth;
@@ -6696,28 +6870,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             reconIn.isFinishedPicture = frame.FinishedPicture;
             reconIn.isPreSrRaster = frame.NativePreSrRoute || frame.BeforeUpscale;
             reconIn.reset = reuseFrame.modelReset;
-
-            uint64_t contract = 14695981039346656037ull;
-            auto mix = [&](uint64_t v) { contract = (contract ^ v) * 1099511628211ull; };
-            mix(reinterpret_cast<uintptr_t>(device));
-            mix(reinterpret_cast<uintptr_t>(timingQueue));
-            mix(g_nr.featureCreateEpoch);
-            mix(effectivePasses);
-            if (layerPlan.conversions) mix(reuseFrame.revision);
-            mix(workWidth);
-            mix(workHeight);
-            mix(coordinateKey);
-            mix(lookChainRevision);
-            mix(isHdrBuffer ? 1ull : 0ull);
-            mix(encodeParams.ReversibleMode);
-            mix(frame.FinishedPicture ? 1ull : 0ull);
-            mix(frame.BeforeUpscale ? 2ull : 0ull);
-            mix(frame.SourceOutput ? 4ull : 0ull);
-            mix(spatial ? 8ull : 0ull);
-            mix(reconDepth != nullptr ? 16ull : 0ull);
-            mix(g_nr.guideDepthInverted ? 32ull : 0ull);
             reconIn.sourceSerial = frame.SourceAttemptSerial ? frame.SourceAttemptSerial : frame.SourceCaptureSerial;
-            reconIn.contractHash = contract ? contract : 1ull;
+            reconIn.contractHash = reconContract;
             reconIn.timestampSeconds = frame.GuideObservationTick
                 ? (static_cast<double>(frame.GuideObservationTick) / 1000.0)
                 : (Util::MillisecondsNow() / 1000.0);
@@ -6744,26 +6898,196 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             reconIn.reasonFocus = v2Rej.focus;
             reconIn.reasonOpacity = v2Rej.opacity;
 
-            const auto retainFn = [&](IUnknown* const* objs, size_t count) -> bool
-            {
-                if (!recording) return false;
-                for (size_t i = 0; i < count; ++i)
-                    if (!recording->Retain(objs[i])) return false;
-                return true;
-            };
-            const auto parkFn = [](ID3D12Resource*& res) { ParkNrResource(res); };
-            const auto acquireSlotFn = [&](uint32_t, uint32_t& cursor) -> int
-            {
-                return DlssNrGpuLifetime::AcquireSlot(g_reconstructSlotUses, cursor, recording);
-            };
-
             if (g_gpuTime) g_gpuTime->MarkSceneHistory(cmdList);
             const auto startupOrdinal = g_reconstructV2.Startup().ordinal;
-            ID3D12Resource* reconstructed = g_reconstructV2.Execute(reconIn, retainFn, parkFn, acquireSlotFn);
+            ID3D12Resource* reconstructed = nullptr;
+            ID3D12Resource* chainedMvTex = nullptr;
+            bool sceneHistoryMarked = false;
+
+            if (useAsyncPath)
+            {
+                DlssNr::ReconstructV2::ChainMotionInputs cmIn {};
+                cmIn.device = device;
+                cmIn.cmdList = cmdList;
+                cmIn.realCmdList = reconIn.realCmdList;
+                cmIn.expectedQueue = reconIn.expectedQueue;
+                cmIn.motion = reconMotion;
+                cmIn.workWidth = workWidth;
+                cmIn.workHeight = workHeight;
+                cmIn.motionBaseX = reconIn.motionBaseX;
+                cmIn.motionBaseY = reconIn.motionBaseY;
+                cmIn.motionWidth = reconIn.motionWidth;
+                cmIn.motionHeight = reconIn.motionHeight;
+                cmIn.mvToUvX = reconIn.mvToUvX;
+                cmIn.mvToUvY = reconIn.mvToUvY;
+                cmIn.motionPhaseUvX = reconIn.motionPhaseUvX;
+                cmIn.motionPhaseUvY = reconIn.motionPhaseUvY;
+                cmIn.resetChain = (g_asyncNr.StepsSinceLastLaunch() <= 1u);
+                chainedMvTex = g_reconstructV2.ChainMotion(cmIn, reconRetain, reconPark, reconAcquireSlot);
+
+                if (asyncDec.action == DlssNr::MultiFrame::AsyncAction::AsyncInject &&
+                    completedAsync != nullptr && chainedMvTex != nullptr)
+                {
+                    g_asyncNr.PrepareSlotForMainRead(cmdList, *completedAsync);
+                    reconIn.asyncInject = true;
+                    reconIn.reprojectOnly = false;
+                    reconIn.freshAnswer = completedAsync->asyncOutput;
+                    reconIn.modelRawProxy = completedAsync->snapProxy;
+                    reconIn.chainedMotion = chainedMvTex;
+                    reconIn.modelWidth = completedAsync->modelWidth;
+                    reconIn.modelHeight = completedAsync->modelHeight;
+                    reconIn.modelJitterX = completedAsync->jitterX;
+                    reconIn.modelJitterY = completedAsync->jitterY;
+
+                    reconstructed = g_reconstructV2.Execute(reconIn, reconRetain, reconPark, reconAcquireSlot);
+                    g_asyncNr.FinishSlotMainRead(cmdList, *completedAsync);
+                    if (reconstructed != nullptr)
+                        g_asyncNr.MarkConsumed(completedAsync, recording);
+                    else
+                        g_asyncNr.DiscardCompleted();
+                }
+                else
+                {
+                    reconIn.reprojectOnly = true;
+                    reconIn.asyncInject = false;
+                    reconIn.freshAnswer = nullptr;
+                    reconstructed = g_reconstructV2.Execute(reconIn, reconRetain, reconPark, reconAcquireSlot);
+                    if (reconstructed != nullptr)
+                        g_asyncNr.NoteReprojected();
+                }
+
+                if (g_gpuTime)
+                {
+                    g_gpuTime->MarkSceneHistory(cmdList, reconstructed != nullptr
+                        ? DlssNrGpuTime::SceneHistory::Reconstruction
+                        : DlssNrGpuTime::SceneHistory::NotRecorded);
+                    sceneHistoryMarked = true;
+                }
+
+                if (reconstructed != nullptr && asyncDec.launchNewAsync)
+                {
+                    ID3D12Resource* launchProxy = reconRawProxy;
+                    ID3D12Resource* launchMotion = actualModelMotion;
+                    unsigned int launchMotionW = modelEvalMotionW;
+                    unsigned int launchMotionH = modelEvalMotionH;
+                    unsigned int launchMotionBaseX = actualModelMotionBaseX;
+                    unsigned int launchMotionBaseY = actualModelMotionBaseY;
+                    float launchMvScaleX = modelEvalMvScaleX;
+                    float launchMvScaleY = modelEvalMvScaleY;
+                    float launchJitterX = 0.0f;
+                    float launchJitterY = 0.0f;
+                    const bool multiStepMv = (asyncDec.action == DlssNr::MultiFrame::AsyncAction::AsyncInject &&
+                                              chainedMvTex != nullptr && completedAsync != nullptr &&
+                                              completedAsync->stepsElapsed > 1u);
+
+                    bool launchReady = true;
+                    if (mfSizingPlan.active)
+                    {
+                        auto stepIn = mfPolicyIn;
+                        stepIn.reset = reuseFrame.modelReset;
+                        const auto stepPlan = g_reconstructMultiFrame.Step(stepIn, false);
+                        if (stepPlan.active)
+                        {
+                            launchJitterX = stepPlan.jitter.x;
+                            launchJitterY = stepPlan.jitter.y;
+                            const auto downOut = runJitteredDownsample(multiStepMv ? chainedMvTex : nullptr, stepPlan);
+                            if (downOut.modelProxy && downOut.modelMotion)
+                            {
+                                launchProxy = downOut.modelProxy;
+                                launchMotion = downOut.modelMotion;
+                                launchMotionW = modelWidth;
+                                launchMotionH = modelHeight;
+                                launchMotionBaseX = 0;
+                                launchMotionBaseY = 0;
+                                launchMvScaleX = 1.0f;
+                                launchMvScaleY = 1.0f;
+                            }
+                            else
+                                launchReady = false;
+                        }
+                    }
+                    else if (multiStepMv)
+                    {
+                        launchMotion = chainedMvTex;
+                        launchMotionW = workWidth;
+                        launchMotionH = workHeight;
+                        launchMotionBaseX = 0;
+                        launchMotionBaseY = 0;
+                        launchMvScaleX = static_cast<float>(workWidth);
+                        launchMvScaleY = static_cast<float>(workHeight);
+                    }
+
+                    if (launchReady && g_nr.feature != nullptr && !g_nr.featurePendingSubmission)
+                    {
+                        DlssNr::AsyncNr::LaunchParams lp {};
+                        lp.device = device;
+                        lp.mainCmdList = cmdList;
+                        lp.realMainCmdList = reconIn.realCmdList;
+                        lp.expectedMainQueue = reconIn.expectedQueue;
+                        lp.mainRecording = recording;
+                        lp.srcProxy = launchProxy;
+                        lp.srcMotion = launchMotion;
+                        lp.srcDepth = modelDepth;
+                        lp.modelWidth = modelWidth;
+                        lp.modelHeight = modelHeight;
+                        lp.modelFormat = modelFormat;
+                        lp.motionBaseX = launchMotionBaseX;
+                        lp.motionBaseY = launchMotionBaseY;
+                        lp.evalMotionW = launchMotionW;
+                        lp.evalMotionH = launchMotionH;
+                        lp.depthBaseX = evalDepthX;
+                        lp.depthBaseY = evalDepthY;
+                        lp.evalDepthW = evalGuideW;
+                        lp.evalDepthH = evalGuideH;
+                        lp.mvScaleX = launchMvScaleX;
+                        lp.mvScaleY = launchMvScaleY;
+                        lp.jitterX = launchJitterX;
+                        lp.jitterY = launchJitterY;
+                        lp.subRes = mfSizingPlan.active;
+                        lp.contractHash = reconContract;
+
+                        const auto profile = DlssNr::Profiles::EffectivePassProfile(cfg, 0);
+                        const auto& tuning = profile.tuning;
+                        const unsigned int precision = cfg.DlssNrPrecision.value_or_default();
+                        const bool kprof = cfg.DlssNrKernelProfile.value_or_default();
+                        const bool depthInv = g_nr.guideDepthInverted;
+                        const long long slotDispatch = static_cast<long long>(g_nr.successfulDispatches & 0x3FFFFFFFFFFFFFFFull);
+
+                        const bool queued = g_asyncNr.RecordLaunch(lp, reconPark,
+                            [&](ID3D12GraphicsCommandList* aCmd, ID3D12Resource* sProxy, ID3D12Resource* sDepth,
+                                ID3D12Resource* sMotion, ID3D12Resource* sOutput) -> bool
+                            {
+                                DlssNrNative::SetPrecision(precision);
+                                DlssNrNative::BeginEvaluate(g_nr.feature, false, 1u, 1u, slotDispatch, aCmd, kprof);
+                                const int asyncRes = g_nr.evaluate(
+                                    aCmd, g_nr.feature, g_nr.capabilityParams,
+                                    sProxy, sDepth, sMotion, sOutput,
+                                    modelWidth, modelHeight, evalGuideW, evalGuideH,
+                                    launchMotionW, launchMotionH,
+                                    evalDepthX, evalDepthY, launchMotionBaseX, launchMotionBaseY,
+                                    depthInv ? 1 : 0, 0, tuning.intensity,
+                                    static_cast<int>(profile.style), tuning.structure,
+                                    tuning.tone, tuning.skin,
+                                    tuning.autoMask ? 1 : 0, launchMvScaleX, launchMvScaleY);
+                                DlssNrNative::EndEvaluate(aCmd);
+                                return asyncRes == NVSDK_NGX_Result_Success;
+                            });
+                        if (queued)
+                        {
+                            result = NVSDK_NGX_Result_Success;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                reconstructed = g_reconstructV2.Execute(reconIn, reconRetain, reconPark, reconAcquireSlot);
+            }
+
             const auto startup = g_reconstructV2.Startup();
             if (startup.ordinal != startupOrdinal)
                 LOG_INFO("NR V2 pipeline startup: path={} caller_pso_ms={:.3f}", startup.path, startup.callerMs);
-            if (g_gpuTime)
+            if (g_gpuTime && !sceneHistoryMarked)
                 g_gpuTime->MarkSceneHistory(cmdList, reconstructed != nullptr
                     ? DlssNrGpuTime::SceneHistory::Reconstruction
                     : DlssNrGpuTime::SceneHistory::NotRecorded);
@@ -6773,19 +7097,25 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 ordinaryAnswer = reconstructed;
                 DlssNrWatchedLists::Add(reconIn.realCmdList);
             }
+            else if (useAsyncPath)
+            {
+                result = NVSDK_NGX_Result_Fail;
+            }
             PublishReconstructStatus(g_reconstructV2.Status());
         }
         else
         {
             g_reconstructV2.ResetHistory();
             PublishReconstructStatus({ false, false, false, false, workWidth, workHeight, modelWidth, modelHeight, 0, "guide-or-extent-mismatch" });
+            if (useAsyncPath) result = NVSDK_NGX_Result_Fail;
         }
     }
     else
     {
         g_reconstructV2.ResetHistory();
         PublishReconstructStatus({ false, false, false, false, workWidth, workHeight, modelWidth, modelHeight, 0,
-            (!historyAnswerComplete || (spatial && !spatialUnpacked)) ? "incomplete-model-answer" : "paused-or-unapplied" });
+            asyncBusyForSync ? "draining-async-job" : (!historyAnswerComplete || (spatial && !spatialUnpacked)) ? "incomplete-model-answer" : "paused-or-unapplied" });
+        if (useAsyncPath) result = NVSDK_NGX_Result_Fail;
     }
 
     // Supersampling probe: report the model working ABOVE native so a test log tells us whether NGX even
@@ -7466,7 +7796,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                         if (sample.sceneHistory == Scene::Reconstruction && std::isfinite(sample.sceneHistoryMs) && sample.sceneHistoryMs >= 0.0)
                         {
                             g_reconstructGpuTiming.Store(sample.sceneHistoryMs, sample.dispatch);
-                            if (std::isfinite(ms[3]) && ms[3] >= 0.0)
+                            if (sample.dispatch >= g_reconstructTelemetryEpochDispatch &&
+                                std::isfinite(ms[3]) && ms[3] >= 0.0)
                             {
                                 g_reconstructModelLatency.Push(ms[3]);
                                 g_reconstructReconLatency.Push(sample.sceneHistoryMs);
@@ -8748,6 +9079,7 @@ void Shutdown()
         LOG_WARN("DLSS-NR shutdown deferred: model/Look submission is in flight or completion is unknown");
         return;
     }
+    g_asyncNr.Shutdown();
     DeferredSr::Shutdown();
     CalibrationShutdown();
     EdgeCompression::Shutdown();
@@ -8994,6 +9326,9 @@ void Shutdown()
     g_reconstructModelLatency.Clear();
     g_reconstructReconLatency.Clear();
     for (auto& use : g_reconstructSlotUses) use.reset();
+    for (auto& use : g_reconstructSubResUses) use.reset();
+    g_reconstructTelemetryKey = 0;
+    g_reconstructTelemetryEpochDispatch = 0;
     g_reconstructGpuTiming.Store(std::nullopt);
     PublishReconstructStatus({});
     {

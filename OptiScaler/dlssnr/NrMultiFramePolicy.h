@@ -52,6 +52,77 @@ struct FramePlan
     }
 };
 
+inline bool ShouldSupersedeSpatialCompression(bool reconstructionEnabled,
+                                              Mode requestedMode,
+                                              bool vulkanGame,
+                                              float workScale,
+                                              bool applyModel,
+                                              bool frameHeld) noexcept
+{
+    return reconstructionEnabled &&
+           requestedMode != Mode::Off &&
+           !vulkanGame &&
+           workScale <= 1.001f &&
+           applyModel &&
+           !frameHeld;
+}
+
+// Pure stateless sizing query for feature/surface allocation before per-frame
+// calibration/hold state is finalized. Does NOT advance jitter phase state.
+inline FramePlan PlanExtent(const PolicyInputs& in) noexcept
+{
+    FramePlan p {};
+    p.reconWidth = in.reconWidth;
+    p.reconHeight = in.reconHeight;
+    p.modelWidth = in.reconWidth;
+    p.modelHeight = in.reconHeight;
+
+    if (!in.reconstructionEnabled)
+    {
+        p.reason = "reconstruction-off";
+        return p;
+    }
+    if (in.requestedMode == Mode::Off)
+    {
+        p.reason = "off";
+        return p;
+    }
+    if (in.vulkanGame)
+    {
+        p.reason = "vulkan-deferred";
+        return p;
+    }
+    if (in.spatialCompression)
+    {
+        p.reason = "edge-compression-active";
+        return p;
+    }
+    if (in.workScale > 1.001f)
+    {
+        p.reason = "supersampling-active";
+        return p;
+    }
+    if (in.calibrationPinned || in.frameHeld || !in.applyModel)
+    {
+        p.reason = "paused-or-held";
+        return p;
+    }
+
+    const Extent ext = ComputeModelExtent(in.reconWidth, in.reconHeight, in.requestedMode);
+    if (ext.width == 0u || ext.height == 0u || (ext.width == in.reconWidth && ext.height == in.reconHeight))
+    {
+        p.reason = "extent-too-small";
+        return p;
+    }
+
+    p.active = true;
+    p.mode = in.requestedMode;
+    p.modelWidth = ext.width;
+    p.modelHeight = ext.height;
+    p.reason = ModeName(in.requestedMode);
+    return p;
+}
+
 class PhaseTracker
 {
   public:
@@ -65,81 +136,69 @@ class PhaseTracker
         prevModelH_ = 0u;
     }
 
-    FramePlan Plan(const PolicyInputs& in) noexcept
+    // Advances jitter phase for an actual model evaluation.
+    // When freezeJitter is true (calibration or frame hold), emits jitter=(0,0)
+    // and records prevJitter_=(0,0) so resume computes exact modelMvDelta = curr - (0,0)
+    // without referencing an unused jitter phase.
+    FramePlan Step(const PolicyInputs& in, bool freezeJitter = false) noexcept
     {
-        FramePlan p {};
-        p.reconWidth = in.reconWidth;
-        p.reconHeight = in.reconHeight;
-        p.modelWidth = in.reconWidth;
-        p.modelHeight = in.reconHeight;
-
-        if (!in.reconstructionEnabled)
+        PolicyInputs sizingIn = in;
+        if (freezeJitter)
         {
-            p.reason = "reconstruction-off";
-            Reset();
-            return p;
+            sizingIn.calibrationPinned = false;
+            sizingIn.frameHeld = false;
         }
-        if (in.requestedMode == Mode::Off)
+        FramePlan p = PlanExtent(sizingIn);
+        if (!p.active)
         {
-            p.reason = "off";
-            Reset();
-            return p;
-        }
-        if (in.vulkanGame)
-        {
-            p.reason = "vulkan-deferred";
-            Reset();
-            return p;
-        }
-        if (in.spatialCompression)
-        {
-            p.reason = "edge-compression-active";
-            Reset();
-            return p;
-        }
-        if (in.workScale > 1.001f)
-        {
-            p.reason = "supersampling-active";
-            Reset();
-            return p;
-        }
-        if (in.calibrationPinned || in.frameHeld || !in.applyModel)
-        {
-            p.reason = "paused-or-held";
-            Reset();
-            return p;
-        }
-
-        const Extent ext = ComputeModelExtent(in.reconWidth, in.reconHeight, in.requestedMode);
-        if (ext.width == 0u || ext.height == 0u || (ext.width == in.reconWidth && ext.height == in.reconHeight))
-        {
-            p.reason = "extent-too-small";
             Reset();
             return p;
         }
 
         const bool continuous = hasPrev_ && !in.reset &&
                                 in.contractHash != 0u && in.contractHash == prevContract_ &&
-                                ext.width == prevModelW_ && ext.height == prevModelH_;
+                                p.modelWidth == prevModelW_ && p.modelHeight == prevModelH_;
+
+        if (freezeJitter)
+        {
+            const JitterOffset zero {};
+            p.phaseIndex = continuous ? (nextPhase_ % kPhaseCount) : 0u;
+            p.jitter = zero;
+            p.modelMvDelta = ModelMvDeltaPixels(zero, prevJitter_, continuous);
+
+            hasPrev_ = true;
+            prevJitter_ = zero;
+            prevContract_ = in.contractHash;
+            prevModelW_ = p.modelWidth;
+            prevModelH_ = p.modelHeight;
+            return p;
+        }
+
         const uint32_t phase = continuous ? (nextPhase_ % kPhaseCount) : 0u;
         const JitterOffset curr = JitterForPhase(phase, true);
 
-        p.active = true;
-        p.mode = in.requestedMode;
-        p.modelWidth = ext.width;
-        p.modelHeight = ext.height;
         p.phaseIndex = phase;
         p.jitter = curr;
         p.modelMvDelta = ModelMvDeltaPixels(curr, prevJitter_, continuous);
-        p.reason = ModeName(in.requestedMode);
 
         hasPrev_ = true;
         prevJitter_ = curr;
         prevContract_ = in.contractHash;
-        prevModelW_ = ext.width;
-        prevModelH_ = ext.height;
+        prevModelW_ = p.modelWidth;
+        prevModelH_ = p.modelHeight;
         nextPhase_ = (phase + 1u) % kPhaseCount;
         return p;
+    }
+
+    FramePlan Plan(const PolicyInputs& in) noexcept
+    {
+        if (in.calibrationPinned || in.frameHeld)
+        {
+            FramePlan p = PlanExtent(in);
+            Reset();
+            return p;
+        }
+        return Step(in, false);
     }
 
   private:
@@ -150,6 +209,89 @@ class PhaseTracker
     uint32_t prevModelW_ = 0u;
     uint32_t prevModelH_ = 0u;
 };
+
+// Phase 3: API-agnostic decoupled async-NR frame policy.
+enum class AsyncAction : uint32_t
+{
+    SyncFallback = 0, // Run normal synchronous model + ReconstructV2
+    SyncBootstrap,    // First frame after reset/cut: sync seed so history is immediately valid
+    ReprojectOnly,    // Async job still in flight: warp history without waiting for model
+    AsyncInject       // Completed async keyframe available: warp residual via chained MV & absorb
+};
+
+struct AsyncPolicyInputs
+{
+    bool asyncRequested = false;
+    bool asyncAvailable = false;
+    bool historyValid = false;
+    bool reset = false;
+    bool hasCompletedSlot = false;
+    bool completedMatchesContract = false;
+    bool hasInFlightSlot = false;
+    bool canLaunchSlot = false;
+    uint32_t completedSteps = 0;
+    uint32_t maxCompletedSteps = 6;
+};
+
+struct AsyncDecision
+{
+    AsyncAction action = AsyncAction::SyncFallback;
+    bool launchNewAsync = false;
+    bool discardCompleted = false;
+    const char* reason = "sync";
+};
+
+inline AsyncDecision DecideAsyncFrame(const AsyncPolicyInputs& in) noexcept
+{
+    AsyncDecision d {};
+    if (!in.asyncRequested)
+    {
+        d.action = AsyncAction::SyncFallback;
+        d.reason = "off";
+        return d;
+    }
+    if (!in.asyncAvailable)
+    {
+        d.action = AsyncAction::SyncFallback;
+        d.reason = "unavailable";
+        return d;
+    }
+
+    // Never run synchronous g_nr.evaluate while asyncQueue still owns g_nr.feature.
+    if (in.reset || !in.historyValid)
+    {
+        if (in.hasCompletedSlot)
+            d.discardCompleted = true;
+        if (in.hasInFlightSlot)
+        {
+            d.action = AsyncAction::ReprojectOnly;
+            d.launchNewAsync = false;
+            d.reason = "draining-inflight-reset";
+            return d;
+        }
+        d.action = AsyncAction::SyncBootstrap;
+        d.launchNewAsync = false;
+        d.reason = "sync-bootstrap";
+        return d;
+    }
+
+    if (in.hasCompletedSlot)
+    {
+        if (in.completedMatchesContract && in.completedSteps >= 1u && in.completedSteps <= in.maxCompletedSteps)
+        {
+            d.action = AsyncAction::AsyncInject;
+            d.launchNewAsync = in.canLaunchSlot;
+            d.reason = "async-inject";
+            return d;
+        }
+        d.discardCompleted = true;
+    }
+
+    d.action = AsyncAction::ReprojectOnly;
+    d.launchNewAsync = !in.hasInFlightSlot && in.canLaunchSlot;
+    d.reason = in.hasInFlightSlot ? "async-inflight-reproject" : "async-launch-reproject";
+    return d;
+}
 
 // Bounded nearest-rank P50/P95 latency tracker for real GPU-retired stage timings.
 struct LatencySummary

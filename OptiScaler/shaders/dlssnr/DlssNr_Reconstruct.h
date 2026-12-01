@@ -31,6 +31,9 @@ inline constexpr uint32_t kFlagFinalPass        = 1u << 4;
 inline constexpr uint32_t kFlagSubResModel      = 1u << 5;
 inline constexpr uint32_t kFlagPassthroughColor = 1u << 6;
 inline constexpr uint32_t kFlagFirstSpatialPass = 1u << 7;
+inline constexpr uint32_t kFlagReprojectOnly    = 1u << 8;
+inline constexpr uint32_t kFlagAsyncInject      = 1u << 9;
+inline constexpr uint32_t kFlagChainReset       = 1u << 10;
 
 struct alignas(16) ShaderParams
 {
@@ -167,6 +170,33 @@ struct Inputs
     float modelJitterX = 0.0f;
     float modelJitterY = 0.0f;
     float subpixelWeightBoost = 0.35f;
+
+    // Phase 3 decoupled async-NR options:
+    //   reprojectOnly: warps existing slow/fast history smoothly without freshAnswer
+    //   asyncInject:   warps completed async freshAnswer (vs snapProxy modelRawProxy) via chainedMotion
+    bool reprojectOnly = false;
+    bool asyncInject = false;
+    ID3D12Resource* chainedMotion = nullptr;
+};
+
+struct ChainMotionInputs
+{
+    ID3D12Device* device = nullptr;
+    ID3D12GraphicsCommandList* cmdList = nullptr;
+    ID3D12CommandList* realCmdList = nullptr;
+    ID3D12CommandQueue* expectedQueue = nullptr;
+    ID3D12Resource* motion = nullptr; // NPSR
+    uint32_t workWidth = 0;
+    uint32_t workHeight = 0;
+    uint32_t motionBaseX = 0;
+    uint32_t motionBaseY = 0;
+    uint32_t motionWidth = 0;
+    uint32_t motionHeight = 0;
+    float mvToUvX = 0.0f;
+    float mvToUvY = 0.0f;
+    float motionPhaseUvX = 0.0f;
+    float motionPhaseUvY = 0.0f;
+    bool resetChain = false;
 };
 
 struct DownsampleInputs
@@ -257,7 +287,7 @@ class Engine
     struct Pipelines
     {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> downsample, temporal, spatial;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> downsample, chainMv, temporal, spatial;
     };
     enum class Phase { Queued, Building, Ready, Failed, Closed };
     struct Ticket
@@ -269,10 +299,11 @@ class Engine
     std::shared_ptr<Ticket> warmup_;
 
   public:
-    static constexpr uint32_t kSrvCount = 10;
+    static constexpr uint32_t kSrvCount = 11;
     static constexpr uint32_t kUavCount = 6;
     static constexpr uint32_t kDescriptorsPerSlot = kSrvCount + kUavCount;
     static constexpr uint32_t kRingSlots = 32;
+    static constexpr uint32_t kSubResRing = 4;
     static constexpr uint32_t kCbStride = 256;
     static constexpr uint32_t kThreadSize = 16;
 
@@ -330,32 +361,54 @@ class Engine
         publishedJitterUvX_ = 0.0f;
         publishedJitterUvY_ = 0.0f;
         pending_.publishable = false;
+        hasPublishedChain_ = false;
+        publishedChainIdx_ = 0;
+        pendingChain_.publishable = false;
+    }
+
+    bool HasValidHistory(uint64_t contractHash) const noexcept
+    {
+        return hasPublishedHistory_ && slowHist_[0] != nullptr && slowHist_[1] != nullptr &&
+               contractHash != 0 && publishedContract_ == contractHash;
     }
 
     // Publish recorded history ONLY when its exact command list actually submits on the expected queue.
     void OnSubmitted(ID3D12CommandQueue* realQueue, ID3D12CommandList* realList) noexcept
     {
-        if (!pending_.valid || !realList || pending_.realCmdList != realList)
+        if (!realList)
             return;
-        if (!pending_.publishable || (pending_.expectedQueue != nullptr && realQueue != pending_.expectedQueue))
+        if (pendingChain_.valid && pendingChain_.realCmdList == realList)
         {
-            pending_ = {};
-            return;
+            if (pendingChain_.publishable &&
+                (pendingChain_.expectedQueue == nullptr || realQueue == pendingChain_.expectedQueue))
+            {
+                publishedChainIdx_ = pendingChain_.writeIdx;
+                hasPublishedChain_ = true;
+            }
+            pendingChain_ = {};
         }
-        publishedIdx_ = pending_.writeIdx;
-        hasPublishedHistory_ = true;
-        publishedContract_ = pending_.contractHash;
-        publishedSourceSerial_ = pending_.sourceSerial;
-        publishedTimestamp_ = pending_.timestampSeconds;
-        publishedJitterUvX_ = pending_.jitterUvX;
-        publishedJitterUvY_ = pending_.jitterUvY;
-        pending_ = {};
+        if (pending_.valid && pending_.realCmdList == realList)
+        {
+            if (!pending_.publishable || (pending_.expectedQueue != nullptr && realQueue != pending_.expectedQueue))
+            {
+                pending_ = {};
+                return;
+            }
+            publishedIdx_ = pending_.writeIdx;
+            hasPublishedHistory_ = true;
+            publishedContract_ = pending_.contractHash;
+            publishedSourceSerial_ = pending_.sourceSerial;
+            publishedTimestamp_ = pending_.timestampSeconds;
+            publishedJitterUvX_ = pending_.jitterUvX;
+            publishedJitterUvY_ = pending_.jitterUvY;
+            pending_ = {};
+        }
     }
 
     template <class UnwrapFn>
     void OnSubmitted(ID3D12CommandQueue* realQueue, UINT count, ID3D12CommandList* const* lists, UnwrapFn unwrap)
     {
-        if (!pending_.valid || !lists) return;
+        if ((!pending_.valid && !pendingChain_.valid) || !lists) return;
         for (UINT i = 0; i < count; ++i)
             OnSubmitted(realQueue, unwrap(lists[i]));
     }
@@ -365,17 +418,22 @@ class Engine
     {
         if (pending_.valid && realList && pending_.realCmdList == realList)
             pending_ = {};
+        if (pendingChain_.valid && realList && pendingChain_.realCmdList == realList)
+            pendingChain_ = {};
     }
 
     bool HasAllocatedTextures() const noexcept
     {
+        for (uint32_t i = 0; i < kSubResRing; ++i)
+            if (mfModelProxy_[i] || mfModelMotion_[i])
+                return true;
         return slowHist_[0] || slowHist_[1] || fastHist_[0] || fastHist_[1] ||
                rawHist_[0] || rawHist_[1] || depthHist_[0] || depthHist_[1] ||
-               varTex_ || tempB_ || output_ || reasonMap_ ||
-               mfModelProxy_ || mfModelMotion_;
+               chainedMv_[0] || chainedMv_[1] ||
+               varTex_ || tempB_ || output_ || reasonMap_;
     }
 
-    // Releases only the optional jittered sub-resolution working pair (e.g. when switching back to 1:1).
+    // Releases only the optional jittered sub-resolution working ring (e.g. when switching back to 1:1).
     void ReleaseSubResTextures(const ParkFn& park)
     {
         auto releaseRes = [&](ID3D12Resource*& res)
@@ -384,8 +442,12 @@ class Engine
             if (park) park(res);
             else { res->Release(); res = nullptr; }
         };
-        releaseRes(mfModelProxy_);
-        releaseRes(mfModelMotion_);
+        for (uint32_t i = 0; i < kSubResRing; ++i)
+        {
+            releaseRes(mfModelProxy_[i]);
+            releaseRes(mfModelMotion_[i]);
+        }
+        subResCursor_ = 0;
         mfModelWidth_ = 0;
         mfModelHeight_ = 0;
         mfModelFormat_ = DXGI_FORMAT_UNKNOWN;
@@ -406,6 +468,7 @@ class Engine
             releaseRes(fastHist_[i]);
             releaseRes(rawHist_[i]);
             releaseRes(depthHist_[i]);
+            releaseRes(chainedMv_[i]);
         }
         releaseRes(varTex_);
         releaseRes(tempB_);
@@ -413,9 +476,12 @@ class Engine
         releaseRes(reasonMap_);
         workWidth_ = 0;
         workHeight_ = 0;
+        chainedWidth_ = 0;
+        chainedHeight_ = 0;
         hasSecondSpatial_ = false;
         ResetHistory();
         pending_ = {};
+        pendingChain_ = {};
         status_ = {};
     }
 
@@ -439,6 +505,7 @@ class Engine
         cbUpload_.Reset();
         descriptorHeap_.Reset();
         downsamplePso_.Reset();
+        chainMvPso_.Reset();
         temporalPso_.Reset();
         spatialPso_.Reset();
         rootSig_.Reset();
@@ -450,11 +517,12 @@ class Engine
 
     // Pass 0 (optional): produces jittered sub-resolution model input proxy and canonical
     // jitter-aligned model motion vectors in a single compute dispatch.
-    // Returns both outputs in NON_PIXEL_SHADER_RESOURCE state, or nulls on failure.
+    // Ring-buffered across kSubResRing slots so in-flight recordings never overwrite active textures.
     DownsampleOutputs PrepareJitteredModelInput(const DownsampleInputs& in,
                                                 const RetainFn& retain = nullptr,
                                                 const ParkFn& park = nullptr,
-                                                const AcquireSlotFn& acquireSlot = nullptr)
+                                                const AcquireSlotFn& acquireSlot = nullptr,
+                                                const AcquireSlotFn& acquireSubResSlot = nullptr)
     {
         if (!in.device || !in.cmdList || !in.reconRawProxy || !in.motion ||
             in.workWidth == 0 || in.workHeight == 0 || in.modelWidth == 0 || in.modelHeight == 0 ||
@@ -469,6 +537,24 @@ class Engine
         if (!EnsureSubResTextures(in.device, in.modelWidth, in.modelHeight, in.modelProxyFormat, park))
             return {};
 
+        int srSlot = 0;
+        if (acquireSubResSlot)
+        {
+            srSlot = acquireSubResSlot(kSubResRing, subResCursor_);
+        }
+        else
+        {
+            srSlot = static_cast<int>(subResCursor_);
+            subResCursor_ = (subResCursor_ + 1u) % kSubResRing;
+        }
+        if (srSlot < 0 || static_cast<uint32_t>(srSlot) >= kSubResRing)
+            return {};
+
+        ID3D12Resource* const targetProxy = mfModelProxy_[srSlot];
+        ID3D12Resource* const targetMotion = mfModelMotion_[srSlot];
+        if (!targetProxy || !targetMotion)
+            return {};
+
         if (retain)
         {
             IUnknown* pinned[8] {};
@@ -476,8 +562,8 @@ class Engine
             auto add = [&](IUnknown* r) { if (r && n < std::size(pinned)) pinned[n++] = r; };
             add(in.reconRawProxy);
             add(in.motion);
-            add(mfModelProxy_);
-            add(mfModelMotion_);
+            add(targetProxy);
+            add(targetMotion);
             add(cbUpload_.Get());
             add(descriptorHeap_.Get());
             add(rootSig_.Get());
@@ -516,26 +602,113 @@ class Engine
         in.cmdList->SetDescriptorHeaps(1, heaps);
         in.cmdList->SetComputeRootSignature(rootSig_.Get());
 
-        TransitionBatch(in.cmdList, { mfModelProxy_, mfModelMotion_ },
+        TransitionBatch(in.cmdList, { targetProxy, targetMotion },
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
         BindAndDispatch(in.cmdList, downsamplePso_.Get(), static_cast<uint32_t>(slot), params,
                         { in.reconRawProxy, nullptr, nullptr, in.motion,
-                          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr },
-                        { mfModelProxy_, mfModelMotion_, nullptr, nullptr, nullptr, nullptr },
+                          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr },
+                        { targetProxy, targetMotion, nullptr, nullptr, nullptr, nullptr },
                         groupsX, groupsY);
 
-        TransitionBatch(in.cmdList, { mfModelProxy_, mfModelMotion_ },
+        TransitionBatch(in.cmdList, { targetProxy, targetMotion },
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-        return { mfModelProxy_, mfModelMotion_ };
+        return { targetProxy, targetMotion };
+    }
+
+    // Phase 3: Chains current frame-to-frame motion into cumulative displacement M(t -> t0).
+    // Output rests in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.
+    ID3D12Resource* ChainMotion(const ChainMotionInputs& in,
+                                const RetainFn& retain = nullptr,
+                                const ParkFn& park = nullptr,
+                                const AcquireSlotFn& acquireSlot = nullptr)
+    {
+        if (!in.device || !in.cmdList || !in.motion ||
+            in.workWidth == 0 || in.workHeight == 0 ||
+            in.workWidth > 16384 || in.workHeight > 16384 ||
+            in.motionWidth == 0 || in.motionHeight == 0)
+            return nullptr;
+
+        if (!EnsurePipelines(in.device, park))
+            return nullptr;
+
+        if (!EnsureChainedTextures(in.device, in.workWidth, in.workHeight, park))
+            return nullptr;
+
+        const bool resetChain = in.resetChain || !hasPublishedChain_;
+        const uint32_t prevIdx = publishedChainIdx_;
+        const uint32_t currIdx = resetChain ? 0u : (publishedChainIdx_ ^ 1u);
+
+        if (retain)
+        {
+            IUnknown* pinned[8] {};
+            size_t n = 0;
+            auto add = [&](IUnknown* r) { if (r && n < std::size(pinned)) pinned[n++] = r; };
+            add(in.motion);
+            add(chainedMv_[0]);
+            add(chainedMv_[1]);
+            add(cbUpload_.Get());
+            add(descriptorHeap_.Get());
+            add(rootSig_.Get());
+            add(chainMvPso_.Get());
+            if (!retain(pinned, n))
+                return nullptr;
+        }
+
+        const int slot = NextSlot(acquireSlot);
+        if (slot < 0)
+            return nullptr;
+
+        ShaderParams params {};
+        params.workWidth = in.workWidth;
+        params.workHeight = in.workHeight;
+        params.motionBaseX = in.motionBaseX;
+        params.motionBaseY = in.motionBaseY;
+        params.motionWidth = in.motionWidth;
+        params.motionHeight = in.motionHeight;
+        params.flags = resetChain ? kFlagChainReset : 0u;
+        params.mvToUvX = std::isfinite(in.mvToUvX) ? in.mvToUvX : 0.0f;
+        params.mvToUvY = std::isfinite(in.mvToUvY) ? in.mvToUvY : 0.0f;
+        params.motionPhaseUvX = std::isfinite(in.motionPhaseUvX) ? in.motionPhaseUvX : 0.0f;
+        params.motionPhaseUvY = std::isfinite(in.motionPhaseUvY) ? in.motionPhaseUvY : 0.0f;
+
+        const uint32_t groupsX = (in.workWidth + kThreadSize - 1u) / kThreadSize;
+        const uint32_t groupsY = (in.workHeight + kThreadSize - 1u) / kThreadSize;
+
+        ID3D12DescriptorHeap* heaps[] = { descriptorHeap_.Get() };
+        in.cmdList->SetDescriptorHeaps(1, heaps);
+        in.cmdList->SetComputeRootSignature(rootSig_.Get());
+
+        TransitionOne(in.cmdList, chainedMv_[currIdx],
+                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        BindAndDispatch(in.cmdList, chainMvPso_.Get(), static_cast<uint32_t>(slot), params,
+                        { nullptr, nullptr, nullptr, in.motion,
+                          resetChain ? nullptr : chainedMv_[prevIdx],
+                          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr },
+                        { chainedMv_[currIdx], nullptr, nullptr, nullptr, nullptr, nullptr },
+                        groupsX, groupsY);
+
+        TransitionOne(in.cmdList, chainedMv_[currIdx],
+                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        pendingChain_.realCmdList = in.realCmdList ? in.realCmdList : static_cast<ID3D12CommandList*>(in.cmdList);
+        pendingChain_.expectedQueue = in.expectedQueue;
+        pendingChain_.writeIdx = currIdx;
+        pendingChain_.valid = true;
+        pendingChain_.publishable = true;
+
+        return chainedMv_[currIdx];
     }
 
     // Runs temporal + 1 or 2 A-Trous spatial passes at workWidth x workHeight.
+    // Supports synchronous (1:1 or JBU sub-res), ReprojectOnly (async in-flight), and AsyncInject.
     // On success returns output texture (in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).
-    // On failure or zero strength returns nullptr (caller keeps freshAnswer unchanged).
     ID3D12Resource* Execute(const Inputs& in,
                             const RetainFn& retain = nullptr,
                             const ParkFn& park = nullptr,
@@ -553,7 +726,7 @@ class Engine
             status_.reason = "pending-submission-active";
             return nullptr;
         }
-        if (!in.device || !in.cmdList || !in.rawProxy || !in.freshAnswer || !in.motion ||
+        if (!in.device || !in.cmdList || !in.rawProxy || (!in.reprojectOnly && !in.freshAnswer) || !in.motion ||
             in.workWidth == 0 || in.workHeight == 0 || in.workWidth > 16384 || in.workHeight > 16384 ||
             in.motionWidth == 0 || in.motionHeight == 0 ||
             !std::isfinite(in.strength) || in.strength <= 0.0f)
@@ -563,11 +736,22 @@ class Engine
             return nullptr;
         }
 
-        const bool subRes = in.modelRawProxy != nullptr &&
+        if (in.asyncInject && (!in.modelRawProxy || !in.chainedMotion || in.modelWidth == 0 || in.modelHeight == 0))
+        {
+            status_.reason = "async-inject-missing-inputs";
+            ResetHistory();
+            return nullptr;
+        }
+
+        const bool subRes = !in.reprojectOnly && !in.asyncInject &&
+                            in.modelRawProxy != nullptr &&
                             in.modelWidth > 0 && in.modelHeight > 0 &&
                             in.modelWidth <= 16384 && in.modelHeight <= 16384 &&
                             (in.modelWidth != in.workWidth || in.modelHeight != in.workHeight);
-        const bool wantTwoSpatial = std::clamp(in.spatialStrength, 0.0f, 1.0f) > 0.35f;
+        const bool needModelRaw = (subRes || in.asyncInject) && in.modelRawProxy != nullptr;
+        const bool subResExtent = needModelRaw &&
+                                  (in.modelWidth != in.workWidth || in.modelHeight != in.workHeight);
+        const bool wantTwoSpatial = !in.reprojectOnly && (std::clamp(in.spatialStrength, 0.0f, 1.0f) > 0.35f);
         const bool wantReasonMap  = in.reasonMode != 0u;
 
         if (!EnsurePipelines(in.device, park))
@@ -587,12 +771,13 @@ class Engine
         // Retain all internal and external D3D12 objects on the active command recording.
         if (retain)
         {
-            IUnknown* pinned[24] {};
+            IUnknown* pinned[28] {};
             size_t n = 0;
             auto add = [&](IUnknown* r) { if (r && n < std::size(pinned)) pinned[n++] = r; };
             add(in.rawProxy);
             add(in.freshAnswer);
             add(in.modelRawProxy);
+            add(in.chainedMotion);
             add(in.depth);
             add(in.motion);
             add(slowHist_[0]); add(slowHist_[1]);
@@ -642,6 +827,8 @@ class Engine
         if (in.depthInverted) baseFlags |= kFlagDepthInverted;
         if (in.isFinishedPicture) baseFlags |= kFlagFinishedPicture;
         if (subRes) baseFlags |= kFlagSubResModel;
+        if (in.reprojectOnly) baseFlags |= kFlagReprojectOnly;
+        else if (in.asyncInject) baseFlags |= kFlagAsyncInject;
 
         ShaderParams params {};
         params.workWidth = in.workWidth;
@@ -687,10 +874,10 @@ class Engine
         params.antiLagGain = std::clamp(in.antiLagGain, 0.25f, 3.0f);
         params.depthEdgeFloor = std::clamp(in.depthEdgeFloor, 0.002f, 0.10f);
         params.fireflyClamp = std::clamp(in.fireflyClamp, 1.0f, 8.0f);
-        params.modelWidth = subRes ? in.modelWidth : in.workWidth;
-        params.modelHeight = subRes ? in.modelHeight : in.workHeight;
-        params.modelJitterX = (subRes && std::isfinite(in.modelJitterX)) ? in.modelJitterX : 0.0f;
-        params.modelJitterY = (subRes && std::isfinite(in.modelJitterY)) ? in.modelJitterY : 0.0f;
+        params.modelWidth = needModelRaw ? in.modelWidth : in.workWidth;
+        params.modelHeight = needModelRaw ? in.modelHeight : in.workHeight;
+        params.modelJitterX = (needModelRaw && std::isfinite(in.modelJitterX)) ? in.modelJitterX : 0.0f;
+        params.modelJitterY = (needModelRaw && std::isfinite(in.modelJitterY)) ? in.modelJitterY : 0.0f;
         params.subpixelWeightBoost = std::clamp(in.subpixelWeightBoost, 0.0f, 0.65f);
 
         const uint32_t groupsX = (in.workWidth + kThreadSize - 1u) / kThreadSize;
@@ -720,9 +907,11 @@ class Engine
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
         BindAndDispatch(in.cmdList, temporalPso_.Get(), static_cast<uint32_t>(slotTemporal), params,
-                        { in.rawProxy, in.freshAnswer, hasDepth ? in.depth : in.rawProxy, in.motion,
+                        { in.rawProxy, in.reprojectOnly ? nullptr : in.freshAnswer,
+                          hasDepth ? in.depth : in.rawProxy, in.motion,
                           slowHist_[prevIdx], fastHist_[prevIdx], rawHist_[prevIdx], depthHist_[prevIdx],
-                          nullptr, subRes ? in.modelRawProxy : nullptr },
+                          nullptr, needModelRaw ? in.modelRawProxy : nullptr,
+                          in.asyncInject ? in.chainedMotion : nullptr },
                         { slowHist_[currIdx], fastHist_[currIdx], rawHist_[currIdx],
                           depthHist_[currIdx], varTex_, useReason ? reasonMap_ : nullptr },
                         groupsX, groupsY);
@@ -747,7 +936,7 @@ class Engine
             BindAndDispatch(in.cmdList, spatialPso_.Get(), static_cast<uint32_t>(slotSp1), sp1,
                             { in.rawProxy, in.freshAnswer, slowHist_[currIdx], rawHist_[currIdx],
                               slowHist_[currIdx], varTex_, nullptr, depthHist_[currIdx],
-                              nullptr, subRes ? in.modelRawProxy : nullptr },
+                              nullptr, needModelRaw ? in.modelRawProxy : nullptr, nullptr },
                             { tempB_, nullptr, nullptr, nullptr, nullptr, nullptr },
                             groupsX, groupsY);
             TransitionOne(in.cmdList, tempB_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -762,9 +951,10 @@ class Engine
         TransitionOne(in.cmdList, output_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         BindAndDispatch(in.cmdList, spatialPso_.Get(), static_cast<uint32_t>(slotFinal), spFinal,
-                        { in.rawProxy, in.freshAnswer, slowHist_[currIdx], rawHist_[currIdx],
+                        { in.rawProxy, in.reprojectOnly ? nullptr : in.freshAnswer,
+                          slowHist_[currIdx], rawHist_[currIdx],
                           spatialInput, twoSpatial ? nullptr : varTex_, nullptr, depthHist_[currIdx],
-                          useReason ? reasonMap_ : nullptr, subRes ? in.modelRawProxy : nullptr },
+                          useReason ? reasonMap_ : nullptr, needModelRaw ? in.modelRawProxy : nullptr, nullptr },
                         { output_, nullptr, nullptr, nullptr, nullptr, nullptr },
                         groupsX, groupsY);
         TransitionOne(in.cmdList, output_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -785,14 +975,16 @@ class Engine
         status_.active = true;
         status_.historyValid = historyUsable;
         status_.hasDepth = hasDepth;
-        status_.subResActive = subRes;
+        status_.subResActive = subRes || subResExtent;
         status_.workWidth = in.workWidth;
         status_.workHeight = in.workHeight;
-        status_.modelWidth = subRes ? in.modelWidth : in.workWidth;
-        status_.modelHeight = subRes ? in.modelHeight : in.workHeight;
+        status_.modelWidth = needModelRaw ? in.modelWidth : in.workWidth;
+        status_.modelHeight = needModelRaw ? in.modelHeight : in.workHeight;
         status_.spatialPasses = twoSpatial ? 2u : 1u;
-        status_.reason = historyUsable ? (subRes ? "active-multiframe-jbu" : "active-temporal-spatial")
-                                       : "seeded-awaiting-submit";
+        status_.reason = !historyUsable ? "seeded-awaiting-submit"
+                         : in.reprojectOnly ? "async-reproject"
+                         : in.asyncInject ? (subResExtent ? "async-inject-jbu" : "async-inject")
+                         : (subRes ? "active-multiframe-jbu" : "active-temporal-spatial");
         return output_;
     }
 
@@ -854,6 +1046,10 @@ class Engine
         if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&objects.downsample))))
             return false;
 
+        psoDesc.CS = { dlssnr_reconstruct_v2_chain_mv_cso, sizeof(dlssnr_reconstruct_v2_chain_mv_cso) };
+        if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&objects.chainMv))))
+            return false;
+
         psoDesc.CS = { dlssnr_reconstruct_v2_temporal_cso, sizeof(dlssnr_reconstruct_v2_temporal_cso) };
         if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&objects.temporal))))
             return false;
@@ -864,7 +1060,8 @@ class Engine
 
     bool EnsurePipelines(ID3D12Device* device, const ParkFn& park)
     {
-        if (device_ == device && rootSig_ && downsamplePso_ && temporalPso_ && spatialPso_ && descriptorHeap_ && cbUpload_)
+        if (device_ == device && rootSig_ && downsamplePso_ && chainMvPso_ &&
+            temporalPso_ && spatialPso_ && descriptorHeap_ && cbUpload_)
             return true;
         auto ticket = std::move(warmup_);
         const auto phase = ticket ? ticket->phase.exchange(Phase::Closed) : Phase::Closed;
@@ -883,6 +1080,7 @@ class Engine
             return false;
         rootSig_ = std::move(objects.root);
         downsamplePso_ = std::move(objects.downsample);
+        chainMvPso_ = std::move(objects.chainMv);
         temporalPso_ = std::move(objects.temporal);
         spatialPso_ = std::move(objects.spatial);
 
@@ -945,21 +1143,61 @@ class Engine
     bool EnsureSubResTextures(ID3D12Device* device, uint32_t modelW, uint32_t modelH,
                               DXGI_FORMAT proxyFormat, const ParkFn& park)
     {
-        if (mfModelWidth_ == modelW && mfModelHeight_ == modelH && mfModelFormat_ == proxyFormat &&
-            mfModelProxy_ != nullptr && mfModelMotion_ != nullptr)
-            return true;
+        if (mfModelWidth_ == modelW && mfModelHeight_ == modelH && mfModelFormat_ == proxyFormat)
+        {
+            bool allReady = true;
+            for (uint32_t i = 0; i < kSubResRing; ++i)
+                allReady &= (mfModelProxy_[i] != nullptr && mfModelMotion_[i] != nullptr);
+            if (allReady)
+                return true;
+        }
 
         ReleaseSubResTextures(park);
-        mfModelProxy_ = CreateTexture(device, proxyFormat, modelW, modelH);
-        mfModelMotion_ = CreateTexture(device, DXGI_FORMAT_R16G16_FLOAT, modelW, modelH);
-        if (!mfModelProxy_ || !mfModelMotion_)
+        for (uint32_t i = 0; i < kSubResRing; ++i)
         {
-            ReleaseSubResTextures(park);
-            return false;
+            mfModelProxy_[i] = CreateTexture(device, proxyFormat, modelW, modelH);
+            mfModelMotion_[i] = CreateTexture(device, DXGI_FORMAT_R16G16_FLOAT, modelW, modelH);
+            if (!mfModelProxy_[i] || !mfModelMotion_[i])
+            {
+                ReleaseSubResTextures(park);
+                return false;
+            }
         }
         mfModelWidth_ = modelW;
         mfModelHeight_ = modelH;
         mfModelFormat_ = proxyFormat;
+        return true;
+    }
+
+    bool EnsureChainedTextures(ID3D12Device* device, uint32_t w, uint32_t h, const ParkFn& park)
+    {
+        if (chainedWidth_ == w && chainedHeight_ == h && chainedMv_[0] && chainedMv_[1])
+            return true;
+
+        auto releaseRes = [&](ID3D12Resource*& res)
+        {
+            if (!res) return;
+            if (park) park(res);
+            else { res->Release(); res = nullptr; }
+        };
+        releaseRes(chainedMv_[0]);
+        releaseRes(chainedMv_[1]);
+        hasPublishedChain_ = false;
+        publishedChainIdx_ = 0;
+        pendingChain_ = {};
+
+        chainedMv_[0] = CreateTexture(device, DXGI_FORMAT_R16G16_FLOAT, w, h);
+        chainedMv_[1] = CreateTexture(device, DXGI_FORMAT_R16G16_FLOAT, w, h);
+        if (!chainedMv_[0] || !chainedMv_[1])
+        {
+            releaseRes(chainedMv_[0]);
+            releaseRes(chainedMv_[1]);
+            chainedWidth_ = 0;
+            chainedHeight_ = 0;
+            return false;
+        }
+        chainedWidth_ = w;
+        chainedHeight_ = h;
         return true;
     }
 
@@ -1049,7 +1287,9 @@ class Engine
             D3D12_SHADER_RESOURCE_VIEW_DESC desc {};
             desc.Format = res ? ReadableSrvFormat(res->GetDesc().Format)
                               : (i == 7 ? DXGI_FORMAT_R32_FLOAT
-                                        : (i == 8 ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R16G16B16A16_FLOAT));
+                                        : (i == 8 ? DXGI_FORMAT_R8_UINT
+                                                  : (i == 10 ? DXGI_FORMAT_R16G16_FLOAT
+                                                             : DXGI_FORMAT_R16G16B16A16_FLOAT)));
             desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             desc.Texture2D.MipLevels = 1;
@@ -1107,6 +1347,7 @@ class Engine
     ID3D12Device* device_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> downsamplePso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> chainMvPso_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> temporalPso_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> spatialPso_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descriptorHeap_;
@@ -1119,19 +1360,23 @@ class Engine
     ID3D12Resource* fastHist_[2] {};
     ID3D12Resource* rawHist_[2] {};
     ID3D12Resource* depthHist_[2] {};
+    ID3D12Resource* chainedMv_[2] {};
     ID3D12Resource* varTex_ = nullptr;
     ID3D12Resource* tempB_ = nullptr;
     ID3D12Resource* output_ = nullptr;
     ID3D12Resource* reasonMap_ = nullptr;
 
-    ID3D12Resource* mfModelProxy_ = nullptr;
-    ID3D12Resource* mfModelMotion_ = nullptr;
+    ID3D12Resource* mfModelProxy_[kSubResRing] {};
+    ID3D12Resource* mfModelMotion_[kSubResRing] {};
+    uint32_t subResCursor_ = 0;
     uint32_t mfModelWidth_ = 0;
     uint32_t mfModelHeight_ = 0;
     DXGI_FORMAT mfModelFormat_ = DXGI_FORMAT_UNKNOWN;
 
     uint32_t workWidth_ = 0;
     uint32_t workHeight_ = 0;
+    uint32_t chainedWidth_ = 0;
+    uint32_t chainedHeight_ = 0;
     bool hasSecondSpatial_ = false;
 
     uint32_t publishedIdx_ = 0;
@@ -1141,6 +1386,9 @@ class Engine
     double publishedTimestamp_ = 0.0;
     float publishedJitterUvX_ = 0.0f;
     float publishedJitterUvY_ = 0.0f;
+
+    uint32_t publishedChainIdx_ = 0;
+    bool hasPublishedChain_ = false;
 
     struct PendingRecord
     {
@@ -1155,7 +1403,16 @@ class Engine
         bool valid = false;
         bool publishable = false;
     };
+    struct PendingChainRecord
+    {
+        ID3D12CommandList* realCmdList = nullptr;
+        ID3D12CommandQueue* expectedQueue = nullptr;
+        uint32_t writeIdx = 0;
+        bool valid = false;
+        bool publishable = false;
+    };
     PendingRecord pending_ {};
+    PendingChainRecord pendingChain_ {};
 
     StatusSnapshot status_ {};
 };

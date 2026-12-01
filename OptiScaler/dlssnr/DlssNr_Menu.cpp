@@ -2739,8 +2739,17 @@ static void RenderReusePage(Config* config, float menuResScale)
                                 &mfMode, mfLabels, IM_ARRAYSIZE(mfLabels)))
             config->DlssNrReconstructionMultiFrame = static_cast<uint32_t>(std::clamp(mfMode, 0, 3));
         HelpMarker(NextgenUi::English()
-            ? "Runs the NR model uniformly every frame at a jittered sub-resolution (50%/33%/25% pixels) and accumulates full-resolution NR detail over 4 balanced sub-pixel phases via Joint-Bilateral Reconstruction. Unlike whole-frame skipping, every frame stays uniformly fast to genuinely lower P95 latency and eliminate frame-pacing sawtooth."
-            : "每帧均匀以亚像素抖动低分网格运行模型（50%/33%/25% 像素），由全分辨率联合双边时空重构在 4 个零质心相位内累积恢复完整锐度。相比旧版同步跳帧，消除双峰锯齿帧步调，实打实降低 P95 帧延迟。");
+            ? "Runs the NR model uniformly every frame at a jittered sub-resolution (50%/33%/25% pixels) and accumulates full-resolution NR detail over 4 balanced sub-pixel phases via Joint-Bilateral Reconstruction. Overrides Edge Compression when enabled."
+            : "每帧均匀以亚像素抖动低分网格运行模型（50%/33%/25% 像素），由全分辨率联合双边时空重构在 4 个零质心相位内累积恢复完整锐度。开启时会自动接管边缘压缩。");
+
+        bool asyncQueue = config->DlssNrReconstructionAsync.value_or_default();
+        if (MenuText::Checkbox(NextgenUi::English() ? "Decoupled async NR queue (zero Present stall)"
+                                                    : "异步解耦队列（后台多帧 NR，零阻塞呈现）",
+                               &asyncQueue))
+            config->DlssNrReconstructionAsync = asyncQueue;
+        HelpMarker(NextgenUi::English()
+            ? "Runs nvngx_dlssnr on a dedicated background D3D12 queue so the main Present queue never waits for neural inference. Intervening frames warp history cleanly via multi-step motion chaining and absorb completed residuals smoothly."
+            : "将 nvngx_dlssnr 放入独立后台 D3D12 队列异步执行，呈现主队列零同步等待；过渡帧通过多步运动链重投影历史并平滑吸收完成残差，可与 2x/3x/4x 叠加大幅降低 P95 帧延迟。");
         float amount = config->DlssNrReconstructionStrength.value_or_default();
         if (MenuText::SliderFloat("重构强度", &amount, 0.0f, 1.0f, "%.2f"))
             config->DlssNrReconstructionStrength = amount;
@@ -2792,6 +2801,22 @@ static void RenderReusePage(Config* config, float menuResScale)
                     v2.workWidth, v2.workHeight,
                     v2.hasDepth ? "NR 深度+运动" : "NR 运动",
                     v2.spatialPasses, v2.historyValid ? "时域已锁稳" : "首帧种子");
+
+            if (v2.spatialSuperseded)
+                MenuText::TextDisabled("  边缘压缩：已由多帧摊销接管");
+            else if (mfMode > 0 && !v2.subResActive)
+                MenuText::TextDisabled("  多帧档位未激活（%s）", v2.mfReason ? v2.mfReason : "unknown");
+
+            if (v2.asyncRequested)
+            {
+                if (v2.asyncActive)
+                    MenuText::Text("  异步队列：运行中 | 平均跨 %.1f 帧 | 注入 %llu / 重投影 %llu",
+                        v2.asyncAvgStride > 0.0 ? v2.asyncAvgStride : 1.0,
+                        v2.asyncInjected, v2.asyncReprojected);
+                else
+                    MenuText::TextDisabled("  异步队列：%s", v2.asyncReason ? v2.asyncReason : "off");
+            }
+
             if (v2.latencySamples > 0)
             {
                 MenuText::TextDisabled("实测 GPU（近 %u 帧）：模型 P50 %.2f / P95 %.2f ms | 重构 P50 %.2f / P95 %.2f ms",
@@ -3257,9 +3282,8 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
 
     // Interactive 16:9 spatial preview & direct-manipulation pad (drag center to pan, drag corners to resize, double-click to recenter).
     {
-        static bool padDragging = false;
         static NextgenWidgets::SpatialPadState padDraft {};
-        if (!padDragging)
+        if (!padDraft.dragging)
         {
             padDraft.centerX = settings.centerX;
             padDraft.centerY = settings.centerY;
@@ -3274,7 +3298,6 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
             en ? "Drag cyan box to move clear center · Drag corners to resize · Double-click to recenter"
                : "拖动青色框平移清晰区域 · 拖动四角调整范围 · 双击居中归零",
             en ? "%.0f%% px" : "%.0f%% 像素");
-        padDragging = ImGui::IsItemActive();
         if (padCommitted)
         {
             CommitPendingMenuEdits();

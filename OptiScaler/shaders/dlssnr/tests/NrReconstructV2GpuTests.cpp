@@ -245,6 +245,48 @@ struct TestDevice
         rb->Unmap(0, &noWrite);
         return out;
     }
+
+    struct Float2 { float x, y; };
+    std::vector<Float2> ReadbackHalf2(ID3D12Resource* tex, uint32_t w, uint32_t h)
+    {
+        const auto desc = tex->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp {};
+        UINT numRows = 0;
+        UINT64 rowSize = 0, totalBytes = 0;
+        device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, &numRows, &rowSize, &totalBytes);
+
+        auto rb = CreateBuffer(totalBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        Begin();
+        D3D12_RESOURCE_BARRIER b1 {};
+        b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b1.Transition = { tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        cmd->ResourceBarrier(1, &b1);
+
+        D3D12_TEXTURE_COPY_LOCATION dstLoc {}; dstLoc.pResource = rb.Get(); dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dstLoc.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc {}; srcLoc.pResource = tex; srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+        D3D12_RESOURCE_BARRIER b2 = b1;
+        b2.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b2.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        cmd->ResourceBarrier(1, &b2);
+        Flush();
+
+        uint8_t* mapped = nullptr;
+        D3D12_RANGE full { 0, totalBytes };
+        rb->Map(0, &full, reinterpret_cast<void**>(&mapped));
+        std::vector<Float2> out(w * h);
+        for (uint32_t y = 0; y < h; ++y)
+        {
+            const auto* row = reinterpret_cast<const uint16_t*>(mapped + fp.Offset + y * fp.Footprint.RowPitch);
+            for (uint32_t x = 0; x < w; ++x)
+                out[y * w + x] = { HalfToFloat(row[x * 2 + 0]), HalfToFloat(row[x * 2 + 1]) };
+        }
+        D3D12_RANGE noWrite {};
+        rb->Unmap(0, &noWrite);
+        return out;
+    }
 };
 
 std::vector<uint16_t> PackHalf4(const std::vector<Float4>& src)
@@ -1878,6 +1920,179 @@ void RunQualitySuite(TestDevice& dev, ID3D12Device* otherDevice)
                           "Sub-res JBU preserves razor-sharp full-res edge with near-zero cross-edge bleed");
                 }
             }
+
+            // ----------------------------------------------------------------
+            // Test 10: Phase 3 Multi-Step ChainMotion + ReprojectOnly + AsyncInject
+            // ----------------------------------------------------------------
+            {
+                DlssNr::ReconstructV2::Engine asyncEng;
+                constexpr uint32_t kAW = 128, kAH = 128;
+                auto aRawTex   = dev.CreateTex2D(kAW, kAH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                auto snapRaw   = dev.CreateTex2D(kAW, kAH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                auto snapAns   = dev.CreateTex2D(kAW, kAH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                auto aDepthTex = dev.CreateTex2D(kAW, kAH, DXGI_FORMAT_R32_FLOAT);
+                auto aMvTex    = dev.CreateTex2D(kAW, kAH, DXGI_FORMAT_R32G32_FLOAT);
+
+                // Frame moves right (+2, 0) each frame => backward MV is (-2, 0) px/frame.
+                // After 3 chained steps, backward cumulative MV M(t0+3 -> t0) must equal -6.0 / 128 UV.
+                std::vector<float> mvData(kAW * kAH * 2);
+                for (uint32_t i = 0; i < kAW * kAH; ++i)
+                {
+                    mvData[i * 2 + 0] = -2.0f;
+                    mvData[i * 2 + 1] = 0.0f;
+                }
+                dev.UploadTexture(aMvTex.Get(), mvData.data(), 8, kAW, kAH);
+                std::vector<float> dData(kAW * kAH, 0.5f);
+                dev.UploadTexture(aDepthTex.Get(), dData.data(), 4, kAW, kAH);
+
+                auto makeMovingScene = [&](int shiftX, float resAdd)
+                {
+                    std::vector<Float4> raw(kAW * kAH, { 0.15f, 0.15f, 0.15f, 1.0f });
+                    std::vector<Float4> ans(kAW * kAH, { 0.15f, 0.15f, 0.15f, 1.0f });
+                    for (uint32_t y = 20; y < 108; ++y)
+                        for (uint32_t x = static_cast<uint32_t>(30 + shiftX); x < static_cast<uint32_t>(70 + shiftX); ++x)
+                        {
+                            raw[y * kAW + x] = { 0.30f, 0.30f, 0.30f, 1.0f };
+                            ans[y * kAW + x] = { 0.30f + resAdd, 0.30f + resAdd, 0.30f + resAdd, 1.0f };
+                        }
+                    return std::pair { PackHalf4(raw), PackHalf4(ans) };
+                };
+
+                // Frame t0: seed sync bootstrap with resAdd = +0.20 (snapRaw/snapAns captured at t0)
+                auto [t0Raw, t0Ans] = makeMovingScene(0, 0.20f);
+                dev.UploadTexture(aRawTex.Get(), t0Raw.data(), 8, kAW, kAH);
+                dev.UploadTexture(snapRaw.Get(), t0Raw.data(), 8, kAW, kAH);
+                dev.UploadTexture(snapAns.Get(), t0Ans.data(), 8, kAW, kAH);
+
+                auto fillBase = [&](DlssNr::ReconstructV2::Inputs& rin, int fIdx)
+                {
+                    rin.device = dev.device.Get();
+                    rin.cmdList = dev.cmd.Get();
+                    rin.realCmdList = dev.cmd.Get();
+                    rin.expectedQueue = dev.queue.Get();
+                    rin.rawProxy = aRawTex.Get();
+                    rin.depth = aDepthTex.Get();
+                    rin.motion = aMvTex.Get();
+                    rin.workWidth = kAW; rin.workHeight = kAH;
+                    rin.depthWidth = kAW; rin.depthHeight = kAH;
+                    rin.motionWidth = kAW; rin.motionHeight = kAH;
+                    rin.mvToUvX = 1.0f / static_cast<float>(kAW);
+                    rin.mvToUvY = 1.0f / static_cast<float>(kAH);
+                    rin.depthInverted = true;
+                    rin.isFinishedPicture = true;
+                    rin.sourceSerial = static_cast<uint64_t>(800 + fIdx);
+                    rin.contractHash = 0xABCD1000ull;
+                    rin.timestampSeconds = 20.0 + fIdx * (1.0 / 60.0);
+                    rin.strength = 1.0f;
+                    rin.historySeconds = 0.25f;
+                    rin.spatialStrength = 0.30f;
+                    rin.response = 0.65f;
+                };
+
+                dev.Begin();
+                DlssNr::ReconstructV2::Inputs r0 {};
+                fillBase(r0, 0);
+                r0.freshAnswer = snapAns.Get();
+                r0.reset = true;
+                ID3D12Resource* out0 = asyncEng.Execute(r0);
+                dev.Flush();
+                asyncEng.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+                Check(out0 != nullptr, "Test 10 bootstrap frame seeds history");
+
+                // Frames t0+1, t0+2: ChainMotion + ReprojectOnly (null freshAnswer)
+                // Also capture keyframe snap at t0 with resAdd = +0.40 (new lighting answer finishing async!)
+                auto [k0Raw, k0Ans] = makeMovingScene(0, 0.40f);
+                dev.UploadTexture(snapRaw.Get(), k0Raw.data(), 8, kAW, kAH);
+                dev.UploadTexture(snapAns.Get(), k0Ans.data(), 8, kAW, kAH);
+
+                ID3D12Resource* chainedTex = nullptr;
+                ID3D12Resource* reprojOut = nullptr;
+                for (int step = 1; step <= 2; ++step)
+                {
+                    auto [sRaw, sUnused] = makeMovingScene(step * 2, 0.20f);
+                    dev.UploadTexture(aRawTex.Get(), sRaw.data(), 8, kAW, kAH);
+                    dev.Begin();
+                    DlssNr::ReconstructV2::ChainMotionInputs cm {};
+                    cm.device = dev.device.Get();
+                    cm.cmdList = dev.cmd.Get();
+                    cm.realCmdList = dev.cmd.Get();
+                    cm.expectedQueue = dev.queue.Get();
+                    cm.motion = aMvTex.Get();
+                    cm.workWidth = kAW; cm.workHeight = kAH;
+                    cm.motionWidth = kAW; cm.motionHeight = kAH;
+                    cm.mvToUvX = 1.0f / kAW; cm.mvToUvY = 1.0f / kAH;
+                    cm.resetChain = (step == 1);
+                    chainedTex = asyncEng.ChainMotion(cm);
+
+                    DlssNr::ReconstructV2::Inputs rRej {};
+                    fillBase(rRej, step);
+                    rRej.reprojectOnly = true;
+                    rRej.freshAnswer = nullptr;
+                    reprojOut = asyncEng.Execute(rRej);
+                    dev.Flush();
+                    asyncEng.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+                }
+                Check(reprojOut != nullptr, "Phase 3 ReprojectOnly executes cleanly with null freshAnswer");
+                if (reprojOut)
+                {
+                    auto rb = dev.ReadbackHalf4(reprojOut, kAW, kAH);
+                    // Shifted bar now at x=34..74; interior pixel (54, 64) should carry 0.30 + 0.20 = 0.50!
+                    // Background at (20, 64) stays 0.15!
+                    Check(std::abs(rb[64 * kAW + 54].r - 0.50f) < 0.02f &&
+                          std::abs(rb[64 * kAW + 20].r - 0.15f) < 0.02f,
+                          "ReprojectOnly accurately carries residual with zero bleed");
+                }
+
+                // Frame t0+3: 3rd chain step -> M(t0+3 -> t0) = (-6, 0) px; AsyncInject absorbs keyframe +0.40 res!
+                auto [t3Raw, t3Unused] = makeMovingScene(6, 0.20f);
+                dev.UploadTexture(aRawTex.Get(), t3Raw.data(), 8, kAW, kAH);
+                dev.Begin();
+                DlssNr::ReconstructV2::ChainMotionInputs cm3 {};
+                cm3.device = dev.device.Get();
+                cm3.cmdList = dev.cmd.Get();
+                cm3.realCmdList = dev.cmd.Get();
+                cm3.expectedQueue = dev.queue.Get();
+                cm3.motion = aMvTex.Get();
+                cm3.workWidth = kAW; cm3.workHeight = kAH;
+                cm3.motionWidth = kAW; cm3.motionHeight = kAH;
+                cm3.mvToUvX = 1.0f / kAW; cm3.mvToUvY = 1.0f / kAH;
+                cm3.resetChain = false;
+                chainedTex = asyncEng.ChainMotion(cm3);
+
+                DlssNr::ReconstructV2::Inputs rInj {};
+                fillBase(rInj, 3);
+                rInj.asyncInject = true;
+                rInj.freshAnswer = snapAns.Get();
+                rInj.modelRawProxy = snapRaw.Get();
+                rInj.chainedMotion = chainedTex;
+                rInj.modelWidth = kAW;
+                rInj.modelHeight = kAH;
+                ID3D12Resource* injOut = asyncEng.Execute(rInj);
+                dev.Flush();
+                asyncEng.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+
+                Check(chainedTex != nullptr && injOut != nullptr, "Phase 3 ChainMotion + AsyncInject succeed");
+                if (chainedTex && injOut)
+                {
+                    auto mvRb = dev.ReadbackHalf2(chainedTex, kAW, kAH);
+                    // Interior (64, 64): cumulative UV displacement = -6 / 128 = -0.046875
+                    Check(std::abs(mvRb[64 * kAW + 64].x * kAW + 6.0f) < 0.05f &&
+                          std::abs(mvRb[64 * kAW + 64].y) < 0.01f,
+                          "CSChainMotion accumulates exact 3-step displacement (-6.0 px)");
+                    // Left edge x=2 goes off-screen (x - 6 < 0) -> sentinel -4.0!
+                    Check(mvRb[64 * kAW + 2].x < -2.5f,
+                          "CSChainMotion marks out-of-bounds pixels with finite sentinel");
+
+                    auto outRb = dev.ReadbackHalf4(injOut, kAW, kAH);
+                    // Moved bar at x=36..76: absorbed +0.40 keyframe residual smoothly above seeded +0.20 (r > 0.56)!
+                    const float barVal = outRb[64 * kAW + 56].r;
+                    const float bgVal = outRb[64 * kAW + 20].r;
+                    std::printf("  AsyncInject 3-step: bar=%.4f (expected >0.56 towards 0.70), bg=%.4f (expected 0.15)\n",
+                                barVal, bgVal);
+                    Check(barVal > 0.56f && barVal <= 0.72f && std::abs(bgVal - 0.15f) < 0.02f,
+                          "AsyncInject warps keyframe residual cleanly along 3-step chain with zero bg ghosting");
+                }
+            }
         }
     }
 }
@@ -1899,22 +2114,24 @@ void RunHardwareBenchmark(TestDevice& dev)
     dev.device->CreateQueryHeap(&qhd, IID_PPV_ARGS(&queryHeap));
     auto tsBuf = dev.CreateBuffer(16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
 
-    struct BenchCase { uint32_t w, h, mw, mh; float spatial; const char* label; };
+    struct BenchCase { uint32_t w, h, mw, mh; float spatial; bool reprojectOnly; const char* label; };
     const BenchCase cases[] = {
-        { 1280,  800, 1280,  800, 0.30f, "1280x800  (1:1) 1-pass spatial" },
-        { 1280,  800, 1280,  800, 0.65f, "1280x800  (1:1) 2-pass spatial" },
-        { 1920, 1200, 1920, 1200, 0.30f, "1920x1200 (1:1) 1-pass spatial" },
-        { 1920, 1200, 1920, 1200, 0.65f, "1920x1200 (1:1) 2-pass spatial" },
-        { 1920, 1200, 1360,  848, 0.65f, "1920x1200 <- 1360x848 (2x MF JBU) 2-pass" },
-        { 2560, 1600, 2560, 1600, 0.30f, "2560x1600 (1:1) 1-pass spatial" },
-        { 2560, 1600, 2560, 1600, 0.65f, "2560x1600 (1:1) 2-pass spatial" },
-        { 2560, 1600, 1808, 1136, 0.65f, "2560x1600 <- 1808x1136 (2x MF JBU) 2-pass" },
+        { 1280,  800, 1280,  800, 0.30f, false, "1280x800  (1:1) 1-pass spatial" },
+        { 1280,  800, 1280,  800, 0.65f, false, "1280x800  (1:1) 2-pass spatial" },
+        { 1920, 1200, 1920, 1200, 0.30f, false, "1920x1200 (1:1) 1-pass spatial" },
+        { 1920, 1200, 1920, 1200, 0.65f, false, "1920x1200 (1:1) 2-pass spatial" },
+        { 1920, 1200, 1360,  848, 0.65f, false, "1920x1200 <- 1360x848 (2x MF JBU) 2-pass" },
+        { 1920, 1200, 1920, 1200, 0.45f, true,  "1920x1200 Async ReprojectOnly (+ChainMV)" },
+        { 2560, 1600, 2560, 1600, 0.30f, false, "2560x1600 (1:1) 1-pass spatial" },
+        { 2560, 1600, 2560, 1600, 0.65f, false, "2560x1600 (1:1) 2-pass spatial" },
+        { 2560, 1600, 1808, 1136, 0.65f, false, "2560x1600 <- 1808x1136 (2x MF JBU) 2-pass" },
+        { 2560, 1600, 2560, 1600, 0.45f, true,  "2560x1600 Async ReprojectOnly (+ChainMV)" },
     };
 
     for (const auto& c : cases)
     {
         DlssNr::ReconstructV2::Engine engine;
-        const bool subRes = c.mw != c.w || c.mh != c.h;
+        const bool subRes = !c.reprojectOnly && (c.mw != c.w || c.mh != c.h);
         auto rawTex   = dev.CreateTex2D(c.w, c.h, DXGI_FORMAT_R16G16B16A16_FLOAT);
         auto freshTex = dev.CreateTex2D(c.mw, c.mh, DXGI_FORMAT_R16G16B16A16_FLOAT);
         auto depthTex = dev.CreateTex2D(c.w, c.h, DXGI_FORMAT_R32_FLOAT);
@@ -1927,6 +2144,21 @@ void RunHardwareBenchmark(TestDevice& dev)
             const auto j = DlssNr::MultiFrame::JitterForPhase(static_cast<uint32_t>(i), subRes);
             dev.Begin();
             dev.cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+
+            if (c.reprojectOnly && i > 0)
+            {
+                DlssNr::ReconstructV2::ChainMotionInputs cm {};
+                cm.device = dev.device.Get();
+                cm.cmdList = dev.cmd.Get();
+                cm.realCmdList = dev.cmd.Get();
+                cm.expectedQueue = dev.queue.Get();
+                cm.motion = mvTex.Get();
+                cm.workWidth = c.w; cm.workHeight = c.h;
+                cm.motionWidth = c.w; cm.motionHeight = c.h;
+                cm.mvToUvX = 1.0f / c.w; cm.mvToUvY = 1.0f / c.h;
+                cm.resetChain = (i % 3 == 1);
+                engine.ChainMotion(cm);
+            }
 
             DlssNr::ReconstructV2::DownsampleOutputs down {};
             if (subRes)
@@ -1952,7 +2184,8 @@ void RunHardwareBenchmark(TestDevice& dev)
             in.realCmdList = dev.cmd.Get();
             in.expectedQueue = dev.queue.Get();
             in.rawProxy = rawTex.Get();
-            in.freshAnswer = freshTex.Get();
+            in.freshAnswer = (c.reprojectOnly && i > 0) ? nullptr : freshTex.Get();
+            in.reprojectOnly = (c.reprojectOnly && i > 0);
             in.modelRawProxy = down.modelProxy;
             in.depth = depthTex.Get();
             in.motion = mvTex.Get();
