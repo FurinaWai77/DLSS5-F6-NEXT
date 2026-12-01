@@ -419,7 +419,7 @@ inline bool SpatialCompressionPad(const char* id, SpatialPadState& state,
 
     bool committed = false;
     const ImVec2 mouse = ImGui::GetIO().MousePos;
-    const float handleHitR = std::max(9.0f, font * 0.65f);
+    const float handleHitR = std::max(11.0f, font * 0.75f);
     const ImVec2 corners[4] = {
         { cMin.x, cMin.y }, { cMax.x, cMin.y },
         { cMin.x, cMax.y }, { cMax.x, cMax.y }
@@ -506,7 +506,12 @@ inline bool SpatialCompressionPad(const char* id, SpatialPadState& state,
 
     if (hovered || active)
     {
-        if (mode == 2 || (mode == 0 && hoverCorner >= 0))
+        if (mode == 2)
+        {
+            const bool nwse = (storage->GetFloat(cornerSignXKey, 1.0f) * storage->GetFloat(cornerSignYKey, 1.0f)) > 0.0f;
+            ImGui::SetMouseCursor(nwse ? ImGuiMouseCursor_ResizeNWSE : ImGuiMouseCursor_ResizeNESW);
+        }
+        else if (mode == 0 && hoverCorner >= 0)
             ImGui::SetMouseCursor((hoverCorner == 0 || hoverCorner == 3) ? ImGuiMouseCursor_ResizeNWSE : ImGuiMouseCursor_ResizeNESW);
         else
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
