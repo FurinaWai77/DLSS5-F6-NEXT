@@ -102,12 +102,15 @@ class ScopedCollapsingHeader
             ImGui::PushStyleColor(ImGuiCol_HeaderActive, MenuStyle::CardHeaderActiveColor());
         }
 
+        if (nextgen) NextgenSection::ApplyBulk();
         _headerOpen = ImGui::CollapsingHeader(label, flags);
 
         if (card)
             ImGui::PopStyleColor(3);
         if (nextgen && _depth == 0)
             NextgenSection::Marker(_headerOpen);
+        if (nextgen)
+            NextgenSection::ContextMenu();
         if (nextgen && _headerOpen)
         {
             _indent = ImGui::GetFontSize() * .5f;

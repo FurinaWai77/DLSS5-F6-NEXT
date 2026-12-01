@@ -839,7 +839,7 @@ struct Dx11ExecutionLease::Storage
     bool Resolve(const Dx11ExecutionRequest& r, Binding binding, std::uint32_t& out,
                  const Dx11RetainedBinding* acquired = nullptr, bool allowOutput = false) noexcept
     {
-        if (binding.IsOriginalPixel()) return Fail(Dx11ExecutionError::Binding);
+        if (binding.IsOriginalBinding()) return Fail(Dx11ExecutionError::Binding);
         auto& cached = lookup[static_cast<std::size_t>(BindingKey(binding)) & (lookup.size() - 1)];
         if (cached.stamp == stamp && SameBinding(cached.binding, binding))
         {
@@ -1003,6 +1003,29 @@ struct Dx11ExecutionLease::Storage
         if (OutputConflict(resource)) return Fail(Dx11ExecutionError::Hazard);
         for (unsigned n = 0; n < writeCount; ++n)
             if (writes[n].Get() == resource) return Fail(Dx11ExecutionError::Hazard);
+        return true;
+    }
+    bool ResolveOriginalVertex(const Dx11ExecutionRequest& r, Binding binding, Target target, std::uint32_t& out) noexcept
+    {
+        if (!r.apmi || target.kind != TargetKind::VertexBuffer || target.index >= VertexSlots ||
+            binding.view != target.index + 1ull || binding.generation != stamp ||
+            !(saved.vertexCaptured & (1u << target.index)) || !OnDevice(saved.vertices[target.index].Get(), r.device))
+            return Fail(Dx11ExecutionError::Binding);
+        const auto slot = target.index;
+        auto* buffer = saved.vertices[slot].Get();
+        for (unsigned index = 0; index < writeCount; ++index)
+            if (writes[index].Get() == buffer) return Fail(Dx11ExecutionError::Hazard);
+        auto& cached = lookup[static_cast<std::size_t>(BindingKey(binding)) & (lookup.size() - 1)];
+        if (cached.stamp == stamp && SameBinding(cached.binding, binding)) { out = cached.resource; return true; }
+        if (resourceCount == resources.size()) return Fail(Dx11ExecutionError::Capacity);
+        Dx11RetainedBinding retained;
+        retained.nativeResource = buffer;
+        retained.value.buffer = buffer; retained.value.resource = buffer;
+        retained.value.binding = binding;
+        retained.value.binding.stride = saved.strides[slot]; retained.value.binding.offset = saved.offsets[slot];
+        out = resourceCount++;
+        resources[out] = std::move(retained);
+        cached = {binding, stamp, out};
         return true;
     }
     bool ValidateOutput(const Dx11ExecutionRequest& r, const Dx11OutputBinding& o) noexcept
@@ -1431,6 +1454,24 @@ struct Dx11ExecutionLease::Storage
             q.readFailure = nullptr;
             return true;
         }
+        static bool OriginalVertex(void* raw, Target target, Binding& binding) noexcept
+        {
+            auto& q = *static_cast<CheckedQueries*>(raw);
+            const auto& r = q.request;
+            if (!r.apmi || !r.requirePackageCheck || target.kind != TargetKind::VertexBuffer || target.index >= VertexSlots ||
+                !r.owner->Current(r.device, r.context, r.pipeline.epochs)) return false;
+            q.work.CaptureVertex(r.context, target.index);
+            const auto& buffer = q.work.saved.vertices[target.index];
+            if (!OnDevice(buffer.Get(), r.device)) return false;
+            D3D11_BUFFER_DESC desc{}; buffer->GetDesc(&desc);
+            if (desc.Usage != D3D11_USAGE_DEFAULT || desc.CPUAccessFlags || (desc.MiscFlags & SharedResources) ||
+                (desc.BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS)) !=
+                    (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS) || q.work.saved.offsets[target.index] >= desc.ByteWidth)
+                return false;
+            binding = {UINT64_MAX, target.index + 1ull, q.work.stamp, 0, 0, 1};
+            q.readFailure = nullptr;
+            return true;
+        }
         static bool Property(void* raw, Target target, Binding binding, ResourceProperty property, float& value) noexcept
         {
             const auto& q=*static_cast<CheckedQueries*>(raw); const auto& r=q.request;
@@ -1452,6 +1493,7 @@ struct Dx11ExecutionLease::Storage
             out.readCheckBinding = CheckBinding;
             if (work.plan->Touches().apmiConstantIdentity) out.readConstantIdentity = ConstantIdentity;
             if (request.apmi && !request.skipOnlyUnderPressure) out.prepareBufferCopy = ApmiCopy;
+            if (request.apmi && !request.skipOnlyUnderPressure) out.readOriginalVertex = OriginalVertex;
             if (request.skipOnlyUnderPressure || request.useRasterBatch)
             {
                 out.depthCopy = nullptr;
@@ -1940,6 +1982,8 @@ struct Dx11ExecutionLease::Storage
             if (!InitialVertex(r, slot)) return false;
             const auto& retained = resources[simulatedVertices[slot]];
             const auto& vb = retained.value;
+            if (vb.binding.IsOriginalVertex())
+                return Fail(Dx11ExecutionError::VertexBounds, "APMI restore-only vertex has no read proof", slot);
             const auto stride = vb.binding.stride;
             const auto elementEnd = layout.Ends()[slot];
             if (slot == DispatchHistoryVertexSlot && apmiPosition && !retained.apmiVertex.owner)
@@ -2425,6 +2469,10 @@ struct Dx11ExecutionLease::Storage
                 if (a.binding.IsOriginalPixel())
                 {
                     if (!ResolveOriginalPixel(r, a.binding, a.destination, prepared.resource)) return false;
+                }
+                else if (a.binding.IsOriginalVertex())
+                {
+                    if (!ResolveOriginalVertex(r, a.binding, a.destination, prepared.resource)) return false;
                 }
                 else if (!Resolve(r, a.binding, prepared.resource) || !Bindable(prepared.resource, a.destination)) return false;
                 if (a.destination.kind == TargetKind::VertexBuffer)

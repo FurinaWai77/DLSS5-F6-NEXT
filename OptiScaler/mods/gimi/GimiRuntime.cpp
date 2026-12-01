@@ -1302,6 +1302,17 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
     };
     std::unique_ptr<ApmiBodyStorage[]> apmiBodyStorage;
     const char* dispatchFailure = nullptr;
+    struct ApmiPrepareRefusal
+    {
+        std::uint64_t shader = 0;
+        Id program = InvalidId;
+        std::uint32_t command = 0;
+        ExecutionError error = ExecutionError::None;
+        Target target;
+        bool operator==(const ApmiPrepareRefusal&) const noexcept = default;
+    };
+    std::array<ApmiPrepareRefusal, 16> apmiPrepareRefusals{};
+    bool reportedApmiAttach = false;
     struct DispatchPoseRefusal
     {
         std::uint64_t shader = 0, count = 0;
@@ -4834,12 +4845,15 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
         }
         std::array<UINT, GimiVertexSlots> strides{};
         const auto vertexSlots = ReadVertexSlots(*gameLayout, vertex.get());
+        const bool apmiLayout = packageSelection && !observing && mesh && apmiShaders &&
+            plan->Touches().apmiSkin && ApmiSkinIndexed(snapshot.draw) && ApmiFrame();
         for (UINT slot = 0; slot < GimiVertexSlots; ++slot) if (vertexSlots & (1u << slot))
         {
             Binding binding;
             const Target target{TargetKind::VertexBuffer, slot};
             const char* vertexFailure = "compute-metadata";
-            if (!(privateCompute ? CurrentMetadataBinding(target, binding) : ReadBinding(target, binding, false, &vertexFailure)))
+            if (!((privateCompute || apmiLayout) ? CurrentMetadataBinding(target, binding) :
+                ReadBinding(target, binding, false, &vertexFailure)))
             {
                 noteStream(StreamAdmission::VertexBinding);
                 if (mesh) ++mesh->vertexBindingMiss;
@@ -7087,7 +7101,7 @@ struct DispatchQueries
             packet.inputCaptured[slot] = true;
             packet.inputs[slot].Attach(views[index]);
             const auto view = FindGameView(views[index], capture.generation);
-            if (!view || view->resource->Unavailable()) continue;
+            if (!view || (packet.apmi ? view->resource->Mapped() : view->resource->Unavailable())) continue;
             const auto& game = *view->resource;
             packet.inputBindings[slot] = {game.readObject, view->id, game.readGeneration, 0, 0, UINT(view->format),
                 game.buffer ? game.bufferDesc.ByteWidth : 0};
@@ -7158,10 +7172,12 @@ struct DispatchQueries
     {
         auto& self = *static_cast<DispatchQueries*>(state);
         const auto game = self.Game(query);
-        if (!game || !game->buffer || game->Unavailable()) return false;
-        const auto identity = GameIdentity(*game);
-        if (!identity.creationHashKnown || !identity.hashKnown || identity.object != query.binding.object) return false;
-        const auto [rules, count] = plan.Candidates(identity.upstreamHash, false);
+        if (!self.packet.apmi || !game || !game->buffer || game->Mapped()) return false;
+        const auto identity = game->record.Snapshot();
+        if (!identity.creationHashKnown || identity.knowledge != Knowledge::Known ||
+            identity.kind != IdentityKind::Buffer || identity.origin != ResourceOrigin::Game ||
+            identity.object != query.binding.object || identity.deviceGeneration != query.binding.generation) return false;
+        const auto [rules, count] = plan.Candidates(identity.creationHash, false);
         if (count > plan.Limits().matchesPerCheck) return false;
         bool explicitFilter = false, matched = false;
         value = 0.0f;
@@ -7307,7 +7323,25 @@ bool Session::DispatchApmi(ID3D11DeviceContext* context, std::array<UINT, 3> gro
     };
     const auto prepared = commands->PrepareDraw(entries.data(), entryCount, draw, queries, InvalidId,
         nullptr, 0, nullptr, selectionPrograms.data());
-    if (!prepared) return refuse("command transaction or live CS operand");
+    if (!prepared)
+    {
+        const ApmiPrepareRefusal failure{shaderHash, prepared.program, prepared.command, prepared.error, prepared.failedBinding};
+        if (std::find(apmiPrepareRefusals.begin(), apmiPrepareRefusals.end(), failure) == apmiPrepareRefusals.end())
+        {
+            const auto free = std::find_if(apmiPrepareRefusals.begin(), apmiPrepareRefusals.end(),
+                [](const auto& item) { return item.error == ExecutionError::None; });
+            if (free != apmiPrepareRefusals.end())
+            {
+                *free = failure;
+                const auto* location = ExecutionSource(*plan, prepared);
+                LOG_INFO("APMI Dispatch tape refused: pid={} capture={} session={} frame={} cs={:016X} error={} target={}/{} program={} command={} source={}:{}",
+                    GetCurrentProcessId(), capture->generation, generation, meshFrame, shaderHash, unsigned(prepared.error),
+                    unsigned(prepared.failedBinding.kind), prepared.failedBinding.index, prepared.program, prepared.command,
+                    location ? PathUtf8(location->file) : std::string{}, location ? location->line : 0);
+            }
+        }
+        return false;
+    }
     struct Journal { CommandState& state; ~Journal() { state.Discard(); } } journal{*commands};
     if (prepared.batch.count == 1 && prepared.batch.actions[0].op == ActionOp::OriginalDrawBoundary && !prepared.batch.skipOriginal)
     {
@@ -7362,6 +7396,12 @@ bool Session::DispatchApmi(ID3D11DeviceContext* context, std::array<UINT, 3> gro
         coverage.bones |= write.bones;
     }
     commands->Accept(); dispatchFailure = nullptr;
+    if (!writes.empty() && !std::exchange(reportedApmiAttach, true)) try
+    {
+        LOG_INFO("APMI Attach submitted: pid={} capture={} session={} frame={} cs={:016X} snapshots={} paletteWrites={}",
+            GetCurrentProcessId(), capture->generation, generation, meshFrame, shaderHash, copies.size(), writes.size());
+    }
+    catch (...) { }
     return true;
 }
 
@@ -7405,7 +7445,7 @@ bool Session::Dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z, Dx1
         packet->outputs[slot].Attach(outputs[slot]);
         ComPtr<ID3D11Resource> resource; outputs[slot]->GetResource(&resource);
         auto game = FindGameResource(resource.Get(), capture->generation);
-        if (game && game->buffer && !game->Unavailable() && slot < packet->outputBindings.size())
+        if (game && game->buffer && !(apmi ? game->Mapped() : game->Unavailable()) && slot < packet->outputBindings.size())
             packet->outputBindings[slot] = {game->readObject, slot + 1ull, game->readGeneration, 0, 0, 0, game->bufferDesc.ByteWidth};
         packet->targets[slot] = std::move(game);
     }

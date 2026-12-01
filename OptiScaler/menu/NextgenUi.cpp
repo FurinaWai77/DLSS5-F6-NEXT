@@ -9,6 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cfloat>
+#include <cstdio>
+#include <initializer_list>
 #include <string>
 
 // NEXT nav labels are simplified Chinese; keep narrow literals UTF-8 on any system codepage.
@@ -20,6 +24,28 @@ namespace NextgenUi
 {
 namespace
 {
+bool searchRequested = false;
+
+bool QueryMatches(const char* query, std::initializer_list<const char*> fields)
+{
+    if (!query || !*query) return true;
+    auto lowerAscii = [](const char* s)
+    {
+        std::string out;
+        if (!s) return out;
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p)
+            out.push_back(*p < 0x80 ? static_cast<char>(std::tolower(*p)) : static_cast<char>(*p));
+        return out;
+    };
+    const std::string needle = lowerAscii(query);
+    for (const char* field : fields)
+    {
+        if (lowerAscii(field).find(needle) != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
 ImVec4 Alpha(ImVec4 color, float alpha)
 {
     color.w = alpha;
@@ -194,15 +220,130 @@ void SecondaryTabs(MenuPages::Page currentPage, MenuPages::Group group, bool rev
         if (i)
             ImGui::SameLine();
         ImGui::PushID(static_cast<int>(pages[i]));
-        if (Tab("##secondary-tab", Label(MenuPages::Label(pages[i]), MenuPages::Info(pages[i]).english),
+        const char* tabLabel = Label(MenuPages::Label(pages[i]), MenuPages::Info(pages[i]).english);
+        if (Tab("##secondary-tab", tabLabel,
                 pages[i] == currentPage, widths[i], height, false, false, !modAccess.Enables(pages[i])) && pages[i] != currentPage)
             MenuPages::RequestPage(pages[i]);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+            ImGui::SetTooltip("%s\n%s", tabLabel,
+                              Label("Ctrl+PgUp / Ctrl+PgDn 切换，滚轮也可切换",
+                                    "Ctrl+PgUp / Ctrl+PgDn or mouse wheel to switch"));
         if (revealCurrent && pages[i] == currentPage)
             ImGui::SetScrollHereX(0.5f);
         ImGui::PopID();
     }
+    const float wheel = ImGui::GetIO().MouseWheel;
+    if (!overflow && wheel != 0.0f && ImGui::IsWindowHovered())
+    {
+        const int step = wheel < 0.0f ? 1 : -1;
+        int cur = -1;
+        for (size_t i = 0; i < count; ++i)
+            if (pages[i] == currentPage) { cur = static_cast<int>(i); break; }
+        if (cur >= 0)
+        {
+            for (int next = cur + step; next >= 0 && next < static_cast<int>(count); next += step)
+            {
+                if (modAccess.Enables(pages[static_cast<size_t>(next)]))
+                {
+                    MenuPages::RequestPage(pages[static_cast<size_t>(next)]);
+                    break;
+                }
+            }
+        }
+    }
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
+}
+
+void PageSearchPopup(MenuPages::Page current, MenuPages::ModAccess modAccess, const char* const* groupLabels)
+{
+    if (searchRequested)
+    {
+        searchRequested = false;
+        ImGui::OpenPopup("##page-search");
+    }
+    auto* win = ImGui::GetCurrentWindow();
+    const float font = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(ImVec2(win->Pos.x + win->Size.x * .5f, win->Pos.y + win->Size.y * .16f),
+                            ImGuiCond_Appearing, ImVec2(.5f, 0.f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(win->Size.x * .70f, font * 30.f), 0.f));
+    if (!ImGui::BeginPopup("##page-search")) return;
+
+    static char query[64] {};
+    static int selection = 0;
+    if (ImGui::IsWindowAppearing())
+    {
+        query[0] = '\0';
+        selection = 0;
+        ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::InputTextWithHint("##query", Label("搜索页面…", "Search pages…"), query, sizeof(query)))
+        selection = 0;
+    ImGui::SetItemKeyOwner(ImGuiKey_UpArrow);
+    ImGui::SetItemKeyOwner(ImGuiKey_DownArrow);
+
+    struct Entry
+    {
+        MenuPages::Page page;
+        const char* group;
+        const char* label;
+        bool enabled;
+    };
+    std::array<Entry, MenuPages::kPageCount> entries {};
+    size_t n = 0;
+    for (const auto p : MenuPages::kNavigationPages)
+    {
+        if (!MenuPages::IsVisiblePage(p) || !NextgenNrLayers::IsVisiblePage(p))
+            continue;
+        const auto group = MenuPages::GroupOf(p);
+        if (!modAccess.Shows(group))
+            continue;
+        const char* label = Label(MenuPages::Label(p), MenuPages::Info(p).english);
+        const char* groupLabel = groupLabels[static_cast<size_t>(group)];
+        if (!QueryMatches(query, { MenuPages::Label(p), MenuPages::Info(p).english, groupLabel }))
+            continue;
+        entries[n++] = { p, groupLabel, label, modAccess.Enables(p) };
+    }
+
+    const int count = static_cast<int>(n);
+    if (count > 0)
+    {
+        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) ++selection;
+        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) --selection;
+        selection = std::clamp(selection, 0, count - 1);
+    }
+    else
+        selection = 0;
+
+    const bool enterPressed = ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter);
+    for (int i = 0; i < count; ++i)
+    {
+        const auto& e = entries[i];
+        ImGui::PushID(static_cast<int>(e.page));
+        const bool isCurrent = e.page == current;
+        if (isCurrent)
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
+        char line[160];
+        std::snprintf(line, sizeof(line), "%s / %s", e.group, e.label);
+        const ImGuiSelectableFlags selFlags = e.enabled ? 0 : ImGuiSelectableFlags_Disabled;
+        const bool clicked = ImGui::Selectable(line, i == selection, selFlags);
+        if (isCurrent)
+            ImGui::PopStyleColor();
+        if (i == selection && !ImGui::IsItemVisible())
+            ImGui::SetScrollHereY();
+        if ((clicked || (enterPressed && i == selection)) && e.enabled)
+        {
+            MenuPages::RequestPage(modAccess.Resolve(e.page));
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopID();
+    }
+    if (count == 0)
+        ImGui::TextDisabled("%s", Label("没有匹配的页面", "No matching pages"));
+    ImGui::Separator();
+    ImGui::TextDisabled("%s", Label("Up/Down 选择 | Enter 打开 | Esc 关闭", "Up/Down select | Enter open | Esc close"));
+    ImGui::EndPopup();
 }
 } // namespace
 
@@ -409,27 +550,72 @@ void RenderHeader(MenuPages::Page currentPage, MenuPages::ModAccess modAccess)
 
     const char* labels[] = { "SR", "NR", "FG", "MOD", Label("滤镜", "Filters"), Label("设置", "Settings") };
     static_assert(IM_ARRAYSIZE(labels) == MenuPages::kGroupCount);
+    auto activateGroup = [&](size_t i)
+    {
+        const Group group = static_cast<Group>(i);
+        Page target = static_cast<Page>(storage->GetInt(rememberedKeys[i], static_cast<int>(MenuPages::DefaultPage(group))));
+        if (static_cast<size_t>(target) >= MenuPages::kPageCount || MenuPages::GroupOf(target) != group ||
+            !MenuPages::IsVisiblePage(target) || !NextgenNrLayers::IsVisiblePage(target))
+            target = MenuPages::DefaultPage(group);
+        MenuPages::RequestPage(modAccess.Resolve(target));
+    };
+
+    std::array<size_t, MenuPages::kGroupCount> visibleGroups {};
+    size_t visibleCount = 0;
+    size_t selectedIndex = 0;
+    for (size_t i = 0; i < MenuPages::kGroupCount; ++i)
+    {
+        const Group group = static_cast<Group>(i);
+        if (!modAccess.Shows(group)) continue;
+        if (group == selected) selectedIndex = visibleCount;
+        visibleGroups[visibleCount++] = i;
+    }
+
+    std::array<Page, MenuPages::kPageCount> groupPages {};
+    size_t groupCount = 0;
+    size_t currentGroupPageIdx = 0;
+    for (const auto p : MenuPages::kNavigationPages)
+    {
+        if (MenuPages::GroupOf(p) != selected || !MenuPages::IsVisiblePage(p) ||
+            !NextgenNrLayers::IsVisiblePage(p) || !modAccess.Enables(p))
+            continue;
+        if (p == currentPage) currentGroupPageIdx = groupCount;
+        groupPages[groupCount++] = p;
+    }
+
+    const bool windowFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    if (windowFocused)
+    {
+        for (size_t k = 0; k < visibleCount && k < 6; ++k)
+        {
+            const ImGuiKey key = static_cast<ImGuiKey>(ImGuiKey_1 + static_cast<int>(k));
+            if (ImGui::Shortcut(ImGuiMod_Ctrl | key, ImGuiInputFlags_RouteGlobal) &&
+                static_cast<Group>(visibleGroups[k]) != selected)
+                activateGroup(visibleGroups[k]);
+        }
+        if (groupCount > 1)
+        {
+            if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_PageDown, ImGuiInputFlags_RouteGlobal))
+                MenuPages::RequestPage(modAccess.Resolve(groupPages[(currentGroupPageIdx + 1) % groupCount]));
+            if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_PageUp, ImGuiInputFlags_RouteGlobal))
+                MenuPages::RequestPage(modAccess.Resolve(groupPages[(currentGroupPageIdx + groupCount - 1) % groupCount]));
+        }
+        if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_F, ImGuiInputFlags_RouteGlobal))
+            searchRequested = true;
+    }
+
     const float font = ImGui::GetFontSize();
     const float barPad = std::max(2.0f, font * .16f);
     const float gap = std::max(1.0f, font * .20f);
     const float innerAvailable = std::max(1.0f, available - 2.0f * barPad);
-    const size_t visibleGroups = MenuPages::kGroupCount - (modAccess.available ? 0 : 1);
-    const float width = std::max(1.0f, (innerAvailable - gap * (visibleGroups - 1)) / visibleGroups);
+    const float width = std::max(1.0f, (innerAvailable - gap * (std::max<size_t>(1, visibleCount) - 1)) /
+                                           std::max<size_t>(1, visibleCount));
     const float tabHeight = font * 1.75f;
     const ImVec2 barOrigin = ImGui::GetCursorScreenPos();
     const ImVec2 barMax(barOrigin.x + available, barOrigin.y + tabHeight + 2.0f * barPad);
     const float barRounding = PillRounding(available, barMax.y - barOrigin.y);
     auto* headerDraw = ImGui::GetWindowDrawList();
     headerDraw->AddRectFilled(barOrigin, barMax, ImGui::GetColorU32(ImGuiCol_FrameBg), barRounding);
-
-    size_t selectedIndex = 0;
-    for (size_t i = 0, visible = 0; i < MenuPages::kGroupCount; ++i)
-    {
-        const Group group = static_cast<Group>(i);
-        if (!modAccess.Shows(group)) continue;
-        if (group == selected) selectedIndex = visible;
-        ++visible;
-    }
 
     // Gliding raised thumb behind the active destination: drawn before the labels so text stays on top.
     const float targetThumbX = barPad + static_cast<float>(selectedIndex) * (width + gap);
@@ -455,24 +641,33 @@ void RenderHeader(MenuPages::Page currentPage, MenuPages::ModAccess modAccess)
             ImGui::SameLine(0, gap);
         ImGui::PushID(static_cast<int>(i));
         if (Tab("##primary-tab", labels[i], selected == group, width, tabHeight, true, false) && selected != group)
-        {
-            Page target = static_cast<Page>(storage->GetInt(rememberedKeys[i], static_cast<int>(MenuPages::DefaultPage(group))));
-            if (static_cast<size_t>(target) >= MenuPages::kPageCount || MenuPages::GroupOf(target) != group ||
-                !MenuPages::IsVisiblePage(target) || !NextgenNrLayers::IsVisiblePage(target))
-                target = MenuPages::DefaultPage(group);
-            MenuPages::RequestPage(modAccess.Resolve(target));
-        }
+            activateGroup(i);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+            ImGui::SetTooltip("%s  (Ctrl+%d)", labels[i], static_cast<int>(visibleIndex) + 1);
         ImGui::PopID();
         ++visibleIndex;
+    }
+    const float wheel = ImGui::GetIO().MouseWheel;
+    if (wheel != 0.0f && visibleCount > 1 &&
+        ImGui::IsMouseHoveringRect(barOrigin, barMax) &&
+        ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows))
+    {
+        const int step = wheel < 0.0f ? 1 : -1;
+        const int nextIdx = static_cast<int>(selectedIndex) + step;
+        if (nextIdx >= 0 && nextIdx < static_cast<int>(visibleCount))
+            activateGroup(visibleGroups[static_cast<size_t>(nextIdx)]);
     }
     ImGui::SetCursorScreenPos(ImVec2(barOrigin.x, barMax.y + font * .30f));
 
     SecondaryTabs(currentPage, selected, revealCurrent, modAccess);
+    PageSearchPopup(currentPage, modAccess, labels);
     ImGui::PopID();
     ImGui::Dummy(ImVec2(0, font * .12f));
     ImGui::Separator();
     ImGui::Dummy(ImVec2(0, font * .10f));
 }
+
+void RequestPageSearch() { searchRequested = true; }
 
 void FooterSameLineIfFits(float nextWidth, float spacing)
 {
@@ -503,6 +698,31 @@ bool RenderFooterLanguage()
                             ImGui::GetColorU32(ImGuiCol_CheckMark), PillRounding(badgeSize.x, badgeSize.y));
         draw->AddText(ImVec2(origin.x + (badgeSize.x - textSize.x) * 0.5f, origin.y + (badgeSize.y - textSize.y) * 0.5f),
                       ImGui::GetColorU32(OnAccentText()), "F6");
+    }
+    {
+        const float side = ImGui::GetFrameHeight();
+        FooterSameLineIfFits(side);
+        if (ImGui::InvisibleButton("##page-search-btn", ImVec2(side, side), ImGuiButtonFlags_EnableNav))
+            RequestPageSearch();
+        const bool searchHovered = ImGui::IsItemHovered();
+        const ImVec2 low = ImGui::GetItemRectMin();
+        const float cx = low.x + side * 0.5f;
+        const float cy = low.y + side * 0.5f;
+        auto* draw = ImGui::GetWindowDrawList();
+        if (searchHovered)
+            draw->AddCircleFilled(ImVec2(cx, cy), side * 0.5f, ImGui::GetColorU32(ImGuiCol_HeaderHovered), 24);
+        const ImU32 iconCol = ImGui::GetColorU32(searchHovered ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+        const float r = side * 0.20f;
+        const float lx = cx - side * 0.06f;
+        const float ly = cy - side * 0.06f;
+        const float stroke = std::max(1.0f, side * 0.07f);
+        draw->AddCircle(ImVec2(lx, ly), r, iconCol, 16, stroke);
+        const float offset = r * 0.7071f;
+        const float handle = side * 0.16f;
+        draw->AddLine(ImVec2(lx + offset, ly + offset),
+                      ImVec2(lx + offset + handle, ly + offset + handle), iconCol, stroke);
+        if (searchHovered)
+            ImGui::SetTooltip("%s", Label("搜索并跳转页面（Ctrl+F）", "Search and jump to a page (Ctrl+F)"));
     }
     for (int i = 0; i < IM_ARRAYSIZE(labels); ++i)
     {

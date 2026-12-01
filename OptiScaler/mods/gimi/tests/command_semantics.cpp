@@ -1391,6 +1391,63 @@ ResourcePosition=copy ResourceOutput
     const auto valid = skinPlan(shaderRoot + filtered, checkEntry + rasterEntry);
     Check(QualifyApmiDispatch(*valid, dispatch, failure) && QualifyApmiRaster(*valid, raster, failure) &&
         std::count(raster.begin(), raster.end(), true) == 1, "Separate exact PRE raster and Dispatch admission");
+    const ProgramInvocation attachEntry{valid->Candidates(0x10749e66a6e6de89ull, true).first->program, {}};
+    CommandState attachState(valid);
+    CommandQueries missingFilter;
+    missingFilter.readMetadataBinding = +[](void*, Target target, Binding& binding) noexcept {
+        if (target != Target{TargetKind::ComputeOutput, 0}) return false;
+        binding = {10, 1, 1}; return true;
+    };
+    missingFilter.filterIndex = +[](void*, const Plan&, const MatchQuery&, float&) noexcept { return false; };
+    const auto missing = attachState.PrepareDraw(&attachEntry, 1, draw, missingFilter);
+    Check(!missing && missing.error == ExecutionError::UnknownFilter && missing.failedBinding == Target{TargetKind::ComputeOutput, 0},
+        "APMI Attach reports the missing filter operand without inventing a no-match");
+    const auto restoreVertex = [&](unsigned restoreSlot) {
+        const auto plan = skinPlan(shaderRoot + filtered, checkEntry +
+            "[TextureOverrideSkin]\nhash=e045fca1\nhandling=skip\nResourceSaved=ref vb0\nvb" + std::to_string(restoreSlot) +
+            "=ref ResourceSaved\n[ResourceSaved]\n");
+        const auto rootEntry = plan->Candidates(0x1122334455667788ull, true).first->program;
+        const auto callback = plan->Candidates(0xe045fca1, false).first->program;
+        std::vector<std::uint8_t> selection(plan->Programs().size(), SelectDependency);
+        selection[rootEntry] = SelectPackageRasterCheck;
+        selection[callback] = SelectPackageCheck;
+        const ProgramInvocation entry{rootEntry, {}};
+        CommandState state(plan);
+        CommandQueries queries;
+        queries.context = &selection;
+        queries.readBinding = +[](void*, Target target, Binding& binding) noexcept {
+            if (target != Target{TargetKind::IndexBuffer, 0}) return false;
+            binding = {5, 0, 1}; return true;
+        };
+        queries.readOriginalVertex = +[](void*, Target target, Binding& binding) noexcept {
+            if (target != Target{TargetKind::VertexBuffer, 0}) return false;
+            binding = {UINT64_MAX, 1, 1, 0, 0, 1}; return true;
+        };
+        queries.textureMatches = +[](void* opaque, const Plan&, const MatchQuery&, Id* ids, std::uint32_t capacity,
+                                     std::uint32_t& count) noexcept {
+            const auto& admission = *static_cast<const std::vector<std::uint8_t>*>(opaque);
+            if (!capacity) return false;
+            ids[0] = static_cast<Id>(std::find(admission.begin(), admission.end(), SelectPackageCheck) - admission.begin());
+            count = 1; return true;
+        };
+        DrawContext draw;
+        draw.indexCount = 3; draw.physicalCall = PhysicalDrawCall::DrawIndexed;
+        const auto result = state.PrepareDraw(&entry, 1, draw, queries, InvalidId, nullptr, 0, nullptr, selection.data(), true);
+        if (restoreSlot)
+        {
+            Check(!result && result.error == ExecutionError::UnknownBinding && result.failedBinding == Target{TargetKind::VertexBuffer, restoreSlot},
+                "A restore-only native vertex cannot be rebound to another slot");
+            return;
+        }
+        Check(result && result.batch.skipOriginal && result.batch.count == 3 && !result.batch.actions[0].binding.object &&
+            result.batch.actions[1].binding.IsOriginalVertex(), "Restore only the exact native vertex without publishing a persistent lease");
+        const auto alias = result.batch.actions[0].destination.index;
+        state.Accept();
+        Binding committed;
+        Check(state.ReadResource(alias, committed) && !committed.object, "Native vertex restore token expires with the draw");
+    };
+    restoreVertex(0);
+    restoreVertex(1);
     const auto rasterAdmitted = [&](std::string declarations, const char* tape) {
         const auto candidate = skinPlan(shaderRoot + filtered, "[Constants]\n" + std::move(declarations) +
             "[ShaderOverrideRaster]\nhash=1122334455667788\n" + tape + rasterEntry);

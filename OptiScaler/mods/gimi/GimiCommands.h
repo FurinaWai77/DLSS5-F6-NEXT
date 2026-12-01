@@ -14,8 +14,10 @@ struct Binding
     std::uint64_t generation = 0;
     std::uint32_t stride = 0, offset = 0, format = 0, byteSize = 0;
     bool operator==(const Binding&) const noexcept = default;
-    // A draw-local backup handle. Its view number is the original PS slot + 1.
-    bool IsOriginalPixel() const noexcept { return object == UINT64_MAX; }
+    // Draw-local restore handles. The view number is the original slot + 1.
+    bool IsOriginalBinding() const noexcept { return object == UINT64_MAX; }
+    bool IsOriginalPixel() const noexcept { return IsOriginalBinding() && format == 0; }
+    bool IsOriginalVertex() const noexcept { return IsOriginalBinding() && format == 1; }
 };
 
 // Upstream DrawCallInfo.h exposes these stable numbers through draw_type.
@@ -125,6 +127,7 @@ struct CommandQueries
     bool (*readCheckBinding)(void*, Target, Binding&, bool& noCandidates) noexcept = nullptr;
     bool (*prepareBufferCopy)(void*, Target source, Binding, Id destination, Binding&) noexcept = nullptr;
     bool (*readConstantIdentity)(void*, Target, std::uint64_t&) noexcept = nullptr;
+    bool (*readOriginalVertex)(void*, Target, Binding&) noexcept = nullptr;
 };
 
 enum class ActionOp : std::uint8_t { Bind, CopyDepth, SetResource, SetParameter, DrawIndexed, Draw, OriginalDrawBoundary, FormatText, RenderText, CopyDescription, ClearTarget, BindOutput, BeginRasterCustom, EndRasterCustom, DrawIndexedInstanced, DebugOverlay, BackbufferViewport, BeginMouse, EndMouse, MouseDraw, UnbindVertexConstant, Compute, ClearBuffer, BackbufferDraw, DispatchFromCaller, CopyBuffer, ApmiMaterialCapture, ApmiMaterialBegin, ApmiMaterialEnd };

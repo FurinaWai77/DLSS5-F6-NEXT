@@ -3,6 +3,7 @@
 param(
     [string]$ConfigRoot,
     [switch]$PublicPackages,
+    [switch]$BuildProbeOnly,
     [string]$OutputRoot,
     [string]$DevCmd = 'D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat',
     [string]$Python = 'D:/APPS/conda/python.exe'
@@ -15,6 +16,7 @@ $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $output = if ($OutputRoot) { [IO.Path]::GetFullPath($OutputRoot) } else { Join-Path $root 'build/mi-core-corpus' }
 $null = [IO.Directory]::CreateDirectory($output)
 $publicSources = @()
+if ($PublicPackages -and $BuildProbeOnly) { throw 'Select PublicPackages or BuildProbeOnly, not both.' }
 if ($PublicPackages) {
     if ($ConfigRoot) { throw 'Use PublicPackages or an existing ConfigRoot, not both.' }
     $config = Join-Path $output 'inputs'
@@ -58,7 +60,7 @@ if ($PublicPackages) {
             Tag = $package.Tag; Commit = $package.Commit; Url = $url; Archive = $archivePath;
             Sha256 = $package.Sha256; Files = $inventory }
     }
-} else {
+} elseif (!$BuildProbeOnly) {
     if (!$ConfigRoot) { throw 'Provide ConfigRoot or select PublicPackages.' }
     $config = (Get-Item -LiteralPath $ConfigRoot).FullName
 }
@@ -69,6 +71,7 @@ $quotedSources = ($sources | ForEach-Object { '"' + (Join-Path $root $_) + '"' }
 $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /utf-8 /std:c++20 /EHsc /W4 /WX /Od /D_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING /I"{1}/OptiScaler" /I"{1}/external" /Fe:"{2}" /Fo:"{3}/" {4}' -f $DevCmd,$root,$executable,$output,$quotedSources
 & cmd.exe /d /s /c $command *> (Join-Path $output 'compile.log')
 if ($LASTEXITCODE -ne 0) { throw "Core corpus tool compilation failed; see $output/compile.log" }
+if ($BuildProbeOnly) { Write-Output $executable; return }
 $games = @(
     @{ Game = 'YS'; Core = 'GIMI'; ExpectedFiles = 21 },
     @{ Game = 'SR'; Core = 'SRMI'; ExpectedFiles = 4 },

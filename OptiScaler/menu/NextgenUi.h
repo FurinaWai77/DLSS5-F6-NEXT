@@ -49,6 +49,8 @@ void DrawWindowShadow();
 // SR / NR / FG / Settings tabs with group-specific page tabs. Requests are consumed
 // by the existing page owner on its next draw; rendering never changes feature state.
 void RenderHeader(MenuPages::Page currentPage, MenuPages::ModAccess modAccess);
+// Request the Ctrl+F quick page-jump popup to open on the next RenderHeader draw.
+void RequestPageSearch();
 // Footer choices edit the existing in-memory language/theme. Returns true for
 // a theme change; the owner rebuilds after temporary style scopes are gone.
 bool RenderFooterLanguage();

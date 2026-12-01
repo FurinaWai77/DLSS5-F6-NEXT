@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include "HoYoShadeLocalization.h"
 #include "NextgenSection.h"
+#include "NextgenWidgets.h"
 #include "UiLocalization.h"
 #include <integration/HoYoShade.h>
 #include <integration/HoYoShadeEditor.h>
@@ -250,19 +251,19 @@ inline void RenderEditor(bool english, const HoYoShade::StatusSnapshot& runtime)
 
     auto renderListPane = [&](float width, float height) {
         static ImGuiTextFilter filter;
+        static int filterTab = 0; // 0 = all, 1 = enabled only
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
         if (ImGui::BeginChild("##filter-list-pane", ImVec2(width, height),
                               ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding)) {
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            filter.Draw(tr("##filter-search", "##filter-search"));
-            if (!filter.IsActive() && !ImGui::IsItemActive()) {
-                const auto min = ImGui::GetItemRectMin();
-                const auto& pad = ImGui::GetStyle().FramePadding;
-                ImGui::GetWindowDrawList()->AddText(
-                    ImVec2(min.x + pad.x, min.y + pad.y),
-                    ImGui::GetColorU32(ImGuiCol_TextDisabled),
-                    tr("搜索滤镜…", "Search effects..."));
-            }
+            NextgenWidgets::SearchBox("##filter-search", filter, tr("搜索滤镜…", "Search effects..."));
+            int enabledCount = 0;
+            for (const auto& item : view->techniques)
+                if (item.enabled) ++enabledCount;
+            char enabledPill[40];
+            std::snprintf(enabledPill, sizeof(enabledPill), "%s (%d)", tr("已启用", "Active"), enabledCount);
+            const char* pillLabels[2] = { tr("全部", "All"), enabledPill };
+            if (const int picked = NextgenWidgets::QuickPills("##filter-tab", pillLabels, 2, filterTab); picked >= 0)
+                filterTab = picked;
             ImGui::Spacing();
             ImGui::BeginDisabled(status.busy);
             if (ImGui::BeginChild("techniques", ImVec2(0, 0), ImGuiChildFlags_None)) {
@@ -272,10 +273,12 @@ inline void RenderEditor(bool english, const HoYoShade::StatusSnapshot& runtime)
                     int techIndex;
                 };
                 constexpr const char* kDragType = "F6_HS_TECH_MOVE";
+                const float handleW = font * 0.95f;
                 int enabledRank = 0;
                 for (int techIndex = 0; techIndex < static_cast<int>(view->techniques.size()); ++techIndex) {
                     const auto& item = view->techniques[techIndex];
                     const int itemEnabledRank = item.enabled ? enabledRank++ : -1;
+                    if (filterTab == 1 && !item.enabled) continue;
                     const auto* effect = english ? nullptr : L10n::FindEffect(item.effect);
                     const auto* localized = effect ? L10n::Find(effect->techniques, item.name) : nullptr;
                     const char* label = L10n::Label(localized, item.label.empty() ? item.name.c_str() : item.label.c_str());
@@ -284,6 +287,15 @@ inline void RenderEditor(bool english, const HoYoShade::StatusSnapshot& runtime)
                         if (!filter.PassFilter(searchable.c_str())) continue;
                     }
                     ImGui::PushID(item.effect.c_str()); ImGui::PushID(item.name.c_str());
+                    const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+                    const float rowH = ImGui::GetFrameHeight();
+                    if (item.enabled && item.editable) {
+                        NextgenWidgets::DrawDragHandle(
+                            ImGui::GetWindowDrawList(),
+                            ImVec2(rowStart.x + handleW * 0.45f, rowStart.y + rowH * 0.5f),
+                            rowH, ImGui::GetColorU32(ImGuiCol_TextDisabled));
+                    }
+                    ImGui::SetCursorScreenPos(ImVec2(rowStart.x + handleW, rowStart.y));
                     bool enabled = item.enabled;
                     ImGui::BeginDisabled(!item.editable);
                     if (ImGui::Checkbox("##enabled", &enabled)) send(HE::Action::Toggle, item.effect.c_str(), item.name.c_str(), "", enabled);
@@ -309,9 +321,11 @@ inline void RenderEditor(bool english, const HoYoShade::StatusSnapshot& runtime)
                                         const auto rMin = ImGui::GetItemRectMin();
                                         const auto rMax = ImGui::GetItemRectMax();
                                         const float lineY = src->enabledRank < itemEnabledRank ? rMax.y : rMin.y;
-                                        ImGui::GetWindowDrawList()->AddLine(
-                                            ImVec2(rMin.x, lineY), ImVec2(rMax.x, lineY),
-                                            ImGui::GetColorU32(ImGuiCol_DragDropTarget), 2.5f);
+                                        const ImU32 lineCol = ImGui::GetColorU32(ImGuiCol_CheckMark);
+                                        auto* dl = ImGui::GetWindowDrawList();
+                                        dl->AddLine(ImVec2(rowStart.x, lineY), ImVec2(rMax.x, lineY), lineCol, 2.5f);
+                                        dl->AddCircleFilled(ImVec2(rowStart.x + 2.0f, lineY), 3.0f, lineCol, 10);
+                                        dl->AddCircleFilled(ImVec2(rMax.x - 2.0f, lineY), 3.0f, lineCol, 10);
                                     }
                                     if (current && preview->IsDelivery() && src->enabledRank != itemEnabledRank &&
                                         src->techIndex >= 0 && src->techIndex < static_cast<int>(view->techniques.size())) {

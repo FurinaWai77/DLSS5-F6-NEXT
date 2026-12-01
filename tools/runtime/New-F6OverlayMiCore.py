@@ -24,6 +24,9 @@ PACKAGES = {
     ),
 }
 UPSTREAM_LICENSE_SHA = "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+APMI_REPOSITORY = "loyal37/APMI-Package"
+APMI_COMMIT = "b7a19b6e5514d7dc390ea8c957f96b6a5d4b66d8"
+APMI_ARCHIVE_SHA = "08638087f78fff16cb875d9482e17d0bf010b77f553b348e34fa99349c22b242"
 
 
 def download(url: str, expected_sha: str) -> bytes:
@@ -37,15 +40,26 @@ def download(url: str, expected_sha: str) -> bytes:
 
 
 def read_upstream_core(importer: str) -> tuple[str, dict[str, bytes]]:
-    repository, release, asset, commit, archive_sha = PACKAGES[importer]
+    if importer == "APMI":
+        repository, commit = APMI_REPOSITORY, APMI_COMMIT
+        archive_sha = APMI_ARCHIVE_SHA
+        url = f"https://codeload.github.com/{repository}/zip/{commit}"
+        prefix = f"APMI-Package-{commit}/"
+    else:
+        repository, release, asset, commit, archive_sha = PACKAGES[importer]
+        url = f"https://github.com/{repository}/releases/download/{release}/{asset}"
+        prefix = ""
     project = f"https://github.com/{repository}"
-    archive_bytes = download(f"{project}/releases/download/{release}/{asset}", archive_sha)
+    archive_bytes = download(url, archive_sha)
     payload = {}
     seen = set()
     with ZipFile(io.BytesIO(archive_bytes)) as archive:
         for entry in archive.infolist():
-            name = entry.filename
-            if entry.is_dir() or (name != "d3dx.ini" and not name.startswith(f"Core/{importer}/")):
+            if not entry.filename.startswith(prefix) or entry.is_dir():
+                continue
+            name = entry.filename[len(prefix):]
+            if (name != "d3dx.ini" and not name.startswith(f"Core/{importer}/") and
+                    not (importer == "APMI" and name in {"LICENSE", "UPSTREAM.json"})):
                 continue
             parts = name.split("/")
             if (any(not part or part.startswith(".") or part.endswith((".", " "))
@@ -58,9 +72,13 @@ def read_upstream_core(importer: str) -> tuple[str, dict[str, bytes]]:
             payload[name] = archive.read(entry)
     if "d3dx.ini" not in payload or f"Core/{importer}/main.ini" not in payload:
         raise ValueError(f"Missing {importer} host or main INI")
-    payload["LICENSE"] = download(
-        f"https://raw.githubusercontent.com/{repository}/{commit}/LICENSE", UPSTREAM_LICENSE_SHA
-    )
+    if importer == "APMI":
+        if not {"UPSTREAM.json", "LICENSE"} <= payload.keys():
+            raise ValueError("Missing APMI provenance or license")
+    else:
+        payload["LICENSE"] = download(
+            f"https://raw.githubusercontent.com/{repository}/{commit}/LICENSE", UPSTREAM_LICENSE_SHA
+        )
     return f"{project}/tree/{commit}", payload
 
 
@@ -74,7 +92,7 @@ def main() -> None:
     if args.output.exists():
         parser.error("output directory already exists")
 
-    sources = {importer: read_upstream_core(importer) for importer in PACKAGES}
+    sources = {importer: read_upstream_core(importer) for importer in (*PACKAGES, "APMI")}
     sources["ZZMI"] = ("F6 native DX12 host, configs/zenless-zone-zero/MiCore/ZZMI", {
         "d3dx.ini": (ROOT / "configs/zenless-zone-zero/MiCore/ZZMI/d3dx.ini").read_bytes(),
         "LICENSE": (ROOT / "LICENSE").read_bytes(),

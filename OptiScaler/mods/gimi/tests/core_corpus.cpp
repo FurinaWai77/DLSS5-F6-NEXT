@@ -55,6 +55,8 @@ int main(int argumentCount, char** arguments)
             compile.config = loaded.config;
             compile.hostApi = request.hostApi;
             compile.package = input.value("package", false);
+            compile.apmiConstantIdentity = loaded.config->host.targetGame == gimi::runtime::Game::AzurPromilia &&
+                request.hostApi == gimi::HostGraphicsApi::Dx11;
             if (!compile.package) compile.entries = input.value("entries", std::vector<std::string>{"present"});
             const auto compiled = gimi::CompilePlan(compile);
             result["compiled"] = static_cast<bool>(compiled);

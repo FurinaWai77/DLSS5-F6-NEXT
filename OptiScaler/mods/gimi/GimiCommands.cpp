@@ -285,8 +285,8 @@ struct CommandState::Storage
     std::vector<float> expressionStack;
     std::vector<Id> matchStack;
     std::vector<ProgramInvocation> invocation;
-    std::vector<Id> pixelBackupAliases;
-    std::vector<std::uint64_t> pixelBackupEpoch;
+    std::vector<Id> backupAliases;
+    std::vector<std::uint64_t> backupEpoch;
     struct OriginalPixelMetadata { Binding value; std::uint64_t epoch = 0; bool noCandidates = false; };
     std::array<OriginalPixelMetadata, 128> originalPixelMetadata{};
     std::uint32_t journalCount = 0, actionCount = 0, instructions = 0, invocationCount = 0;
@@ -338,7 +338,7 @@ struct CommandState::Storage
         mousePipelines.resize(static_cast<std::size_t>(limits.callDepth) * PipelineSlots);
 
         invocation.resize(limits.matchesPerCheck);
-        pixelBackupAliases.reserve(resources.size()); pixelBackupEpoch.resize(resources.size());
+        backupAliases.reserve(resources.size()); backupEpoch.resize(resources.size());
         programEpoch.resize(plan->Programs().size());
     }
     bool Error(ExecutionError error) noexcept { result.error = error; return false; }
@@ -483,19 +483,21 @@ struct CommandState::Storage
             if (target.index >= resources.size() || ConstantIdentityAlias(target.index)) return UnknownBinding(target);
             Action action; action.op = ActionOp::SetResource; action.destination = target;
             // The persistent owner never receives the draw-local capability.
-            action.binding = binding.IsOriginalPixel() ? Binding{} : binding;
+            action.binding = binding.IsOriginalBinding() ? Binding{} : binding;
             const auto previous = resources[target.index];
-            action.previous = previous.IsOriginalPixel() ? Binding{} : previous;
+            action.previous = previous.IsOriginalBinding() ? Binding{} : previous;
             if (!ActionOf(action)) return false;
-            if (binding.IsOriginalPixel() && pixelBackupEpoch[target.index] != epoch)
+            if (binding.IsOriginalBinding() && backupEpoch[target.index] != epoch)
             {
-                pixelBackupEpoch[target.index] = epoch;
-                pixelBackupAliases.push_back(target.index);
+                backupEpoch[target.index] = epoch;
+                backupAliases.push_back(target.index);
             }
             SaveResource(target.index); resources[target.index] = binding; resourceKnown[target.index] = true;
             return true;
         }
-        if (binding.IsOriginalPixel() && (target.kind != TargetKind::PixelTexture || binding.view != target.index + 1ull))
+        if (binding.IsOriginalBinding() && (binding.view != target.index + 1ull ||
+            !((target.kind == TargetKind::PixelTexture && binding.IsOriginalPixel()) ||
+              (target.kind == TargetKind::VertexBuffer && binding.IsOriginalVertex() && ApmiSkinDraw()))))
             return UnknownBinding(target);
         const auto index = PipelineSlot(target);
         if (index == PipelineSlots || target.kind == TargetKind::VertexShader || target.kind == TargetKind::PixelShader)
@@ -544,6 +546,7 @@ struct CommandState::Storage
         if (pipeline[slot].epoch==epoch)
         {
             binding=pipeline[slot].value;
+            if (binding.IsOriginalVertex()) return UnknownBinding(target);
             if (!binding.IsOriginalPixel()) return true;
             if (target.kind != TargetKind::PixelTexture || target.index >= originalPixelMetadata.size())
                 return UnknownBinding(target);
@@ -608,7 +611,11 @@ struct CommandState::Storage
                     {
                         if (!queries->filterIndex) return Error(ExecutionError::QueryUnavailable);
                         const MatchQuery query{target, binding, &draw};
-                        if (!queries->filterIndex(queries->context, *plan, query, v)) return Error(ExecutionError::UnknownFilter);
+                        if (!queries->filterIndex(queries->context, *plan, query, v))
+                        {
+                            result.failedBinding = target;
+                            return Error(ExecutionError::UnknownFilter);
+                        }
                     }
                     break;
                 }
@@ -1125,19 +1132,26 @@ struct CommandState::Storage
                 Binding binding;
                 if (!BindingOf(source, binding))
                 {
-                    if (result.error != ExecutionError::UnknownBinding || !drawActive ||
-                        source.kind != TargetKind::PixelTexture || destination.kind != TargetKind::Resource ||
-                        !queries->readOriginalPixel || !queries->readOriginalPixel(queries->context, source, binding)) return false;
-                    // Once this backup is restored, future Check operations
-                    // refer to the same original operand, even in a later segment.
-                    auto& original = originalPixelMetadata[source.index];
-                    if (original.epoch != epoch)
+                    if (result.error != ExecutionError::UnknownBinding || !drawActive || destination.kind != TargetKind::Resource)
+                        return false;
+                    if (source.kind == TargetKind::VertexBuffer)
                     {
-                        original.noCandidates = false;
-                        const bool described = queries->readCheckBinding ?
-                            queries->readCheckBinding(queries->context, source, original.value, original.noCandidates) :
-                            queries->readMetadataBinding && queries->readMetadataBinding(queries->context, source, original.value);
-                        if (described) original.epoch = epoch;
+                        if (!ApmiSkinDraw() || !requirePackageCheck || !queries->readOriginalVertex ||
+                            !queries->readOriginalVertex(queries->context, source, binding) || !binding.IsOriginalVertex()) return false;
+                    }
+                    else
+                    {
+                        if (source.kind != TargetKind::PixelTexture || !queries->readOriginalPixel ||
+                            !queries->readOriginalPixel(queries->context, source, binding)) return false;
+                        auto& original = originalPixelMetadata[source.index];
+                        if (original.epoch != epoch)
+                        {
+                            original.noCandidates = false;
+                            const bool described = queries->readCheckBinding ?
+                                queries->readCheckBinding(queries->context, source, original.value, original.noCandidates) :
+                                queries->readMetadataBinding && queries->readMetadataBinding(queries->context, source, original.value);
+                            if (described) original.epoch = epoch;
+                        }
                     }
                     result.error = ExecutionError::None; result.failedBinding = {};
                 }
@@ -1326,9 +1340,9 @@ struct CommandState::Storage
     }
     void EndDraw() noexcept
     {
-        for (const auto id : pixelBackupAliases)
-            if (resources[id].IsOriginalPixel()) resources[id] = {};
-        pixelBackupAliases.clear();
+        for (const auto id : backupAliases)
+            if (resources[id].IsOriginalBinding()) resources[id] = {};
+        backupAliases.clear();
         drawActive = drawOrdered = drawFinal = false;
         requirePackageCheck = packageCheckReached = false;
         open = combined = false; frameCount = 0; invocationCount = 0;
