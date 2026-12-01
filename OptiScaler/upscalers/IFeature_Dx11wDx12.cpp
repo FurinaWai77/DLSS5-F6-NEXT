@@ -816,13 +816,15 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
 
 bool IFeature_Dx11wDx12::BindImmediateContext(ID3D11DeviceContext* context, Dx11WithDx12::UpscalerContextUse& use)
 {
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> nextContext;
-    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&nextContext))) || !nextContext) return false;
-    const bool changed = nextContext != Dx11DeviceContext;
-    if (changed || context != DeviceContext)
+    auto* nextContext = Dx11DeviceContext.Get();
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> queriedContext;
+    if (!nextContext || context != DeviceContext)
     {
+        if (FAILED(context->QueryInterface(IID_PPV_ARGS(&queriedContext))) || !queriedContext) return false;
         if (!Dx11WithDx12::IsImmediateContextForDevice(context, Dx11Device)) return false;
+        nextContext = queriedContext.Get();
     }
+    const bool changed = nextContext != Dx11DeviceContext.Get();
     if (!Dx12Fence) return false;
     UINT64 target = Dx12FenceValue;
     for (const auto value : Dx12CommandAllocatorFenceValue) target = std::max(target, value);
@@ -833,11 +835,14 @@ bool IFeature_Dx11wDx12::BindImmediateContext(ID3D11DeviceContext* context, Dx11
         if (FramePipeline::ObserveFence(completed, target) != FramePipeline::FenceCompletion::Complete) return false;
     }
 
-    if (!Dx11WithDx12::BindUpscalerContext(Dx11Device, nextContext.Get(), BridgeWorkDevice(), Dx12CommandQueue, use,
+    if (!Dx11WithDx12::BindUpscalerContext(Dx11Device, nextContext, BridgeWorkDevice(), Dx12CommandQueue, use,
                                          changed ? nullptr : Dx12Fence, target))
         return false;
-    if (changed) ClearBridgeSrTiming();
-    Dx11DeviceContext = std::move(nextContext);
+    if (changed)
+    {
+        ClearBridgeSrTiming();
+        Dx11DeviceContext = std::move(queriedContext);
+    }
     DeviceContext = context;
     return true;
 }
@@ -868,8 +873,12 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
 
     if (!IsInited() || submissionUnfenced || !InParameters || !InDeviceContext)
         return false;
+    CallerCpuTrace::Scope callerCpuScope(CallerCpuTrace::Op::Evaluate, this, Handle() ? Handle()->Id : 0, _frameCount, UINT64_MAX, 0, 0, true);
     Dx11WithDx12::UpscalerContextUse contextUse;
-    if (!BindImmediateContext(InDeviceContext, contextUse)) return false;
+    {
+        CallerCpuTrace::Scope bindCpu(CallerCpuTrace::Op::SrContextBind, this, Handle() ? Handle()->Id : 0, _frameCount);
+        if (!BindImmediateContext(InDeviceContext, contextUse)) return false;
+    }
 
     // Key BeforeSR runtime ownership on the persistent DX12 bridge queue (not
     // the ephemeral IFeature_Dx11wDx12* pointer) so games like StarRail that
@@ -884,7 +893,6 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
          (Handle() && taa::source_output::Authorized(Handle()->Id)));
     GuideSourceMetadata::Ptr evaluatedInputMetadata;
 
-    CallerCpuTrace::Scope callerCpuScope(CallerCpuTrace::Op::Evaluate, this, Handle() ? Handle()->Id : 0, _frameCount, UINT64_MAX, 0, 0, true);
     LOG_FUNC();
 
     // Cached SR features may never receive another Evaluate or Release. Close
@@ -968,8 +976,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     // owned by the synchronous producer. The game state is held outside them.
     // Do not unbind/rebind or snapshot all CS/OM slots a third time. Optional
     // consumers, unknown witnesses and external calls retain the complete guard.
-    std::unique_ptr<Dx11BridgeStateGuard> savedState;
-    savedState=std::make_unique<Dx11BridgeStateGuard>(InDeviceContext, Device->GetFeatureLevel());
+    Dx11BridgeStateGuard savedState(InDeviceContext, Device->GetFeatureLevel());
     OptiBridge::ResourceParameterGuard<NVSDK_NGX_Parameter,ID3D11Resource,NVSDK_NGX_Result,6> restoreParameters(
         InParameters,
         {NVSDK_NGX_Parameter_Color,NVSDK_NGX_Parameter_Depth,NVSDK_NGX_Parameter_MotionVectors,

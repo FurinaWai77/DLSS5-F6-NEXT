@@ -34,7 +34,8 @@ enum class Op : unsigned
     PresentQueueWaitSubmit, CopyIdleWait, QueueIdle, QueueIdleWait, NrPresent, Resize, ResizeMutexWait,
     FgSdkPresent, FgReflexSleep, SrSyncMutex, SrSyncSignal, SrSyncFlush, SrSyncQueueWait,
     SrPrepareColor, SrPrepareMv, SrPrepareDepth, SrPrepareOutput, SrPrepareExposure, SrPrepareReactive,
-    SrSharedOpen, FgDlssgOptions, FgReflexOptions, FgUiAllocatorWait, Count
+    SrSharedOpen, FgDlssgOptions, FgReflexOptions, FgUiAllocatorWait,
+    SrContextBind, SrFirstVendorEvaluate, SrVendorEvaluate, Count
 };
 inline constexpr const char* Names[] = {
     "srEvaluate", "srEntryInterval", "srOutsideUnknown", "srInit", "srCreateObjects", "srPrepareResources",
@@ -48,9 +49,26 @@ inline constexpr const char* Names[] = {
     "presentQueueWaitSubmit", "copyIdleCpuWait", "queueIdleInclusive", "queueIdleCpuWait", "nrPresentInclusive", "resizeInclusive", "resizeMutexCpuWait",
     "fgSdkPresent", "fgReflexSleep", "srSyncMutexWait", "srSyncSignalSubmit", "srSyncFlush", "srSyncQueueWaitSubmit",
     "srPrepareColor", "srPrepareMotion", "srPrepareDepth", "srPrepareOutput", "srPrepareExposure", "srPrepareReactive",
-    "srSharedOpen", "fgDlssgOptions", "fgReflexOptions", "fgUiAllocatorCpuWait"
+    "srSharedOpen", "fgDlssgOptions", "fgReflexOptions", "fgUiAllocatorCpuWait",
+    "srContextBind", "srFirstVendorEvaluate", "srVendorEvaluate"
 };
 static_assert(sizeof(Names) / sizeof(Names[0]) == static_cast<unsigned>(Op::Count));
+inline constexpr const char* WindowKind(Op op) noexcept
+{
+    switch (op)
+    {
+    case Op::Evaluate: case Op::SrContextBind: case Op::PrepareResources:
+    case Op::ProviderEvaluate: case Op::SrFirstVendorEvaluate: case Op::SrVendorEvaluate:
+    case Op::CopyBack: case Op::Present: case Op::NrBefore: case Op::NrAfter: case Op::NrPresent:
+        return "inclusive_call";
+    case Op::AllocatorWait: case Op::SrSyncMutex: case Op::CopyAllocatorWait: case Op::FgReflexSleep:
+        return "cpu_wait";
+    case Op::Execute: case Op::Signal: case Op::SrSyncSignal: case Op::SrSyncFlush: case Op::SrSyncQueueWait:
+    case Op::FgSdkPresent:
+        return "driver_or_sdk_call";
+    default: return nullptr;
+    }
+}
 inline uint64_t Tick() { LARGE_INTEGER v{}; QueryPerformanceCounter(&v); return v.QuadPart; }
 struct Stamp
 {
@@ -62,6 +80,7 @@ struct Counts
     uint64_t calls = 0, ge20 = 0, ge50 = 0, emitted = 0, dropped = 0, maxTicks = 0;
     uint64_t maxStart = 0, maxEnd = 0;
     Stamp max{};
+    uint64_t windowCalls = 0, windowTicks = 0;
     unsigned highBudget = 0, lowBudget = 0;
 };
 struct Boundary
@@ -90,7 +109,7 @@ inline void Anchor(uint64_t& utc, uint64_t& before, uint64_t& after)
 inline void RollWindow(uint64_t now)
 {
     auto& s = threadState;
-    if (s.window && now - s.window < s.hz * 5) return;
+    if (s.window && (now < s.window || now - s.window < s.hz * 5)) return;
     if (LoggingEnabled())
     {
         uint64_t utc, before, after; Anchor(utc, before, after);
@@ -103,11 +122,22 @@ inline void RollWindow(uint64_t now)
                 const auto& c = s.counts[i];
                 if (c.ge20)
                     CALLER_CPU_TRACE_LOG("CallerCPU stats op={} pid={} tid={} hz={} qpc={} utcFiletime100ns={} anchorQpcBefore={} anchorQpcAfter={} calls={} ge20={} ge50={} emitted={} sampleDrops={} maxMs={:.3f} maxStart={} maxEnd={} maxOwner=0x{:X} maxHandle={} maxFrame={} maxSlot={} boundaryEvictions={} boundaryMissing={} counters=cumulative_thread_operation", Names[i], s.pid, s.tid, s.hz, now, utc, before, after, c.calls, c.ge20, c.ge50, c.emitted, c.dropped, Ms(c.maxTicks,s.hz), c.maxStart,c.maxEnd,c.max.owner,c.max.handle,c.max.frame,c.max.slot,s.evictions,s.missingBoundary);
+                if (c.windowCalls)
+                {
+                    const auto total = Ms(c.windowTicks, s.hz);
+                    CALLER_CPU_TRACE_LOG("CallerCPU window op={} kind={} pid={} tid={} hz={} qpcBegin={} qpcEnd={} calls={} wallMs={:.3f} meanMs={:.3f} attribution=observed_nested_wall_time gpuTime=false",
+                        Names[i], WindowKind(static_cast<Op>(i)), s.pid, s.tid, s.hz, s.window, now,
+                        c.windowCalls, total, total / c.windowCalls);
+                }
             }
         }
     }
     s.window = now; s.highBudget = s.lowBudget = 0;
-    for (auto& c : s.counts) c.highBudget = c.lowBudget = 0;
+    for (auto& c : s.counts)
+    {
+        c.highBudget = c.lowBudget = 0;
+        c.windowCalls = c.windowTicks = 0;
+    }
 }
 inline void Observe(Op op, const Stamp& stamp, uint64_t start, uint64_t end,
                     uint64_t result = 0, bool resultKnown = false, uint64_t previousFrame = UINT64_MAX)
@@ -119,6 +149,11 @@ inline void Observe(Op op, const Stamp& stamp, uint64_t start, uint64_t end,
     auto& c = s.counts[static_cast<unsigned>(op)];
     ++c.calls;
     const auto elapsed = end - start;
+    if (WindowKind(op))
+    {
+        ++c.windowCalls;
+        c.windowTicks += elapsed;
+    }
     if (elapsed > c.maxTicks) { c.maxTicks=elapsed; c.maxStart=start; c.maxEnd=end; c.max=stamp; }
     const double ms = Ms(elapsed,s.hz);
     if (ms < 20.0) return;

@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <array>
+#include <span>
 #include <vector>
 
 #include "IFeature_Dx12.h"
@@ -182,7 +183,8 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
     InParameters->Get(NVSDK_NGX_Parameter_Depth, &paramDepth);
 
     // Order is important as that's the order of shader dispatch
-    std::vector<ShaderPass> pipeline;
+    std::array<ShaderPass, 3> passStorage;
+    size_t passCount = 0;
     bool passSetupFailed = false;
     const auto rejectPassSetup = [&] {
         outputGridPasses = false;
@@ -191,7 +193,7 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
 
     if (useOutputScaling)
     {
-        pipeline.push_back(
+        passStorage[passCount++] =
             { // Setup
               [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
               {
@@ -221,13 +223,13 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
                       return false;
                   }
                   return true;
-              } });
+              } };
     }
 
     _actualSharpness = _sharpness;
     if (useRcas)
     {
-        pipeline.push_back(
+        passStorage[passCount++] =
             { // Setup
               [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
               {
@@ -292,13 +294,13 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
                       return false;
                   }
                   return true;
-              } });
+              } };
     }
 
     const bool outputGridMagnifier=Magnifier->ShouldRun();
     if (outputGridMagnifier)
     {
-        pipeline.push_back(
+        passStorage[passCount++] =
             { // Setup
               [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
               {
@@ -324,9 +326,10 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
                   Magnifier->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, passSlot);
 
                   return Magnifier->Dispatch(InCommandList, input, output, passSlot);
-              } });
+              } };
     }
 
+    const std::span<ShaderPass> pipeline(passStorage.data(), passCount);
     // Iterate BACKWARDS to establish where each shader needs to pull its input from
     ID3D12Resource* currentTarget = paramOutput;
     for (auto it = pipeline.rbegin(); it != pipeline.rend(); ++it)
@@ -348,7 +351,13 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
     {
         NVSDK_NGX_Parameter* params;
         ID3D12Resource* output;
-        ~RestoreOutput() { params->Set(NVSDK_NGX_Parameter_Output, output); }
+        void Restore()
+        {
+            if (!params) return;
+            params->Set(NVSDK_NGX_Parameter_Output, output);
+            params = nullptr;
+        }
+        ~RestoreOutput() { Restore(); }
     } restoreOutput { InParameters, paramOutput };
 
     if (context.recordedOutput)
@@ -433,7 +442,7 @@ bool IFeature_Dx12::EvaluateWithContext(ID3D12GraphicsCommandList* InCommandList
         }
     }
 
-    InParameters->Set(NVSDK_NGX_Parameter_Output, paramOutput);
+    restoreOutput.Restore();
 
     if (context.recordedOutput && outputGridPasses && paramOutput)
     {
