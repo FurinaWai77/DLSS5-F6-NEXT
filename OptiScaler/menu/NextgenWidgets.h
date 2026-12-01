@@ -374,6 +374,7 @@ struct SpatialPadState
     float workY = 90.0f;
     float offsetX = 0.0f;
     float offsetY = 0.0f;
+    bool dragging = false; // true while the user holds the pad; owners must not resync the draft meanwhile
 };
 
 inline bool SpatialCompressionPad(const char* id, SpatialPadState& state,
@@ -481,16 +482,21 @@ inline bool SpatialCompressionPad(const char* id, SpatialPadState& state,
             const float sy = storage->GetFloat(cornerSignYKey, 1.0f);
             const float maxCx = std::max(10.0f, state.workX - 0.5f);
             const float maxCy = std::max(10.0f, state.workY - 0.5f);
-            state.centerX = std::clamp(storage->GetFloat(startCxKey, 80.0f) + 2.0f * sx * dxPct, 10.0f, maxCx);
-            state.centerY = std::clamp(storage->GetFloat(startCyKey, 80.0f) + 2.0f * sy * dyPct, 10.0f, maxCy);
+            const float c0x = storage->GetFloat(startCxKey, 80.0f);
+            const float c0y = storage->GetFloat(startCyKey, 80.0f);
+            // The grabbed corner follows the cursor while the opposite corner stays anchored:
+            // size changes by the full delta, the centre shifts by half of it.
+            state.centerX = std::clamp(c0x + sx * dxPct, 10.0f, maxCx);
+            state.centerY = std::clamp(c0y + sy * dyPct, 10.0f, maxCy);
             const float maxOx = std::max(0.0f, (100.0f - state.centerX) * 0.5f);
             const float maxOy = std::max(0.0f, (100.0f - state.centerY) * 0.5f);
-            state.offsetX = std::clamp(state.offsetX, -maxOx, maxOx);
-            state.offsetY = std::clamp(state.offsetY, -maxOy, maxOy);
+            state.offsetX = std::clamp(storage->GetFloat(startOxKey, 0.0f) + sx * (state.centerX - c0x) * 0.5f, -maxOx, maxOx);
+            state.offsetY = std::clamp(storage->GetFloat(startOyKey, 0.0f) + sy * (state.centerY - c0y) * 0.5f, -maxOy, maxOy);
         }
         computeCenterRect(state, cMin, cMax);
     }
 
+    state.dragging = active;
     if (ImGui::IsItemDeactivated())
     {
         if (storage->GetInt(modeKey, 0) != 0)
