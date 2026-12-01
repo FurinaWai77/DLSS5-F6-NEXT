@@ -286,15 +286,32 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
     struct WallReport
     {
         using Clock = std::chrono::steady_clock;
+        struct Slice
+        {
+            double *total;
+            const Clock::time_point begin = total ? Clock::now() : Clock::time_point{};
+            void End() noexcept
+            {
+                if (!total) return;
+                *total += std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+                total = nullptr;
+            }
+            ~Slice() { End(); }
+        };
         const Diagnostics::Report sample;
         const uint64_t stream;
         const bool publish = sample.count % 8 == 1;
         const Clock::time_point begin = sample.emit || publish ? Clock::now() : Clock::time_point{};
         Reason reason = Reason::UnsupportedApi;
         const char *waitResult = "not-polled";
-        double waitMs = 0.0;
+        ExternalBatch::CpuFenceWait fenceWait;
+        double lockMs = 0.0, bindingMs = 0.0, collectMs = 0.0, acquireMs = 0.0;
+        double beginFrameMs = 0.0, selectionMs = 0.0, siblingMs = 0.0;
+        double inputsMs = 0.0, recordMs = 0.0, submitMs = 0.0, waitCallMs = 0.0;
+        unsigned lane = 0, acquireCalls = 0, siblingPrepares = 0;
         bool applied = false;
 
+        Slice Measure(double &sum) const noexcept { return {sample.emit ? &sum : nullptr}; }
         ~WallReport() noexcept
         {
             if (!sample.emit && !publish) return;
@@ -302,11 +319,20 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                 const auto wallMs = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
                 if (publish) PipelineTiming::PublishStage(PipelineTiming::Stage::BeforeSrCpu, wallMs);
                 if (!sample.emit) return;
-                LOG_INFO("HoYoShade external BeforeSR wall report_count={} stream={} status={} applied={} wall_ms={:.3f} retirement_wait_ms={:.3f} wait_result={}",
-                    sample.count, stream, Text(reason), applied, wallMs, waitMs, waitResult);
+                LOG_INFO("HoYoShade external BeforeSR wall report_count={} stream={} status={} applied={} wall_ms={:.3f} retirement_wait_ms={:.3f} wait_result={} "
+                         "wait_calls={} wait_call_scope_ms={:.3f} execution_lock_ms={:.3f} binding_ms={:.3f} collect_ms={:.3f} lane_acquire_ms={:.3f} "
+                         "lane_acquires={} begin_frame_ms={:.3f} selection_ms={:.3f} sibling_path_inclusive_ms={:.3f} sibling_prepares={} "
+                         "inputs_ms={:.3f} record_external_ms={:.3f} submit_ms={:.3f} lane={}",
+                    sample.count, stream, Text(reason), applied, wallMs, fenceWait.wallMs, waitResult, fenceWait.calls, waitCallMs,
+                    lockMs, bindingMs, collectMs, acquireMs, acquireCalls, beginFrameMs, selectionMs, siblingMs, siblingPrepares,
+                    inputsMs, recordMs, submitMs, lane);
             } catch (...) {}
         }
     } wall{state.executionReports.Next(Diagnostics::ExecutionStream::ExternalBeforeSrWall), f.stream};
+    const auto timed = [&wall](double &sum, auto &&run) -> decltype(auto) {
+        const auto slice = wall.Measure(sum);
+        return run();
+    };
     try
     {
         const auto canonical = ExternalIdentity::Resolve<NativeList>(source);
@@ -322,7 +348,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             return false;
 #endif
         wall.reason = Reason::SelectionPending;
-        std::unique_lock lock(state.executionMutex);
+        auto lock = timed(wall.lockMs, [&] { return std::unique_lock(state.executionMutex); });
         if (stageActive || inCallback || ownedOperation || !Selected(Stage::BeforeSr))
             return false;
         PrivateGraphics::Scope privateGraphics;
@@ -360,6 +386,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             ~Report()
             {
                 wall.reason = status.reason;
+                wall.lane = laneIndex;
                 try
                 {
                     static Diagnostics::ChangeReports<std::pair<Reason, unsigned>> changes;
@@ -408,7 +435,9 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         extent.height = f.height;
         extent.stage = Stage::BeforeSr;
         status.reason = Reason::NoRuntime;
-        if (!EnsureNativeBinding(f.stream, device.Get(), nullptr, d, {}, extent, {}, nullptr, true, &formats))
+        if (!timed(wall.bindingMs, [&] {
+            return EnsureNativeBinding(f.stream, device.Get(), nullptr, d, {}, extent, {}, nullptr, true, &formats);
+        }))
             return false;
         status.generation = state.ownedBinding.generation;
         state.filterTiming.BeginSource({f.stream, status.generation, 0, state.appliedSettings.load(std::memory_order_acquire)}, continuous);
@@ -425,31 +454,47 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         };
         OwnedRuntime::Lease lease;
         const auto acquire = [&](const OwnedRuntime::Binding &binding, unsigned index, ExternalLane &candidate, OwnedRuntime::Lease &target) {
-            if (!multiLane) return OwnedRuntime::AcquireForRender(binding, state.coreModule, state.api, target);
-            ExternalLaneAcquireScope scope(candidate);
-            return OwnedRuntime::AcquireForRenderLane(binding, index, state.coreModule, state.api, target);
+            if (wall.sample.emit) ++wall.acquireCalls;
+            return timed(wall.acquireMs, [&] {
+                if (!multiLane) return OwnedRuntime::AcquireForRender(binding, state.coreModule, state.api, target);
+                ExternalLaneAcquireScope scope(candidate);
+                return OwnedRuntime::AcquireForRenderLane(binding, index, state.coreModule, state.api, target);
+            });
         };
         const auto primaryCanReplay = [&] {
             return OwnedRuntime::WaitForExternalGpuIdle(state.ownedBinding, 0, 0) ==
                 OwnedRuntime::ExternalWaitResult::ReplayableSubmitted;
         };
-        OwnedRuntime::TryCollect();
-        auto acquired = acquire(state.ownedBinding, 0, state, lease);
+        const auto acquirePrimary = [&] {
+            timed(wall.collectMs, [] { OwnedRuntime::TryCollect(); });
+            return acquire(state.ownedBinding, 0, state, lease);
+        };
+        auto acquired = acquirePrimary();
         Editor::DraftSnapshot draft;
         const auto confirmed = [&](const ExternalLane &candidate) {
             return candidate.identity && candidate.sameSelection && candidate.comparedRevisions ==
                 std::array<uint64_t, 3>{state.spatialRevision, Selection::Watch(candidate.identity).Read().revision, draft.revision};
         };
+        struct Submit
+        {
+            OwnedRuntime::Lease &lease;
+            WallReport &wall;
+            ~Submit()
+            {
+                if (!lease) return;
+                const auto slice = wall.Measure(wall.submitMs);
+                OwnedRuntime::Completion tail;
+                lease.Submit(tail);
+            }
+        };
         const auto prepare = [&](unsigned index, bool render) {
+            if (wall.sample.emit) ++wall.siblingPrepares;
             auto &candidate = state.externalSiblings[index - 1];
             auto binding = state.ownedBinding;
             OwnedRuntime::Lease idle;
             if (!PrepareExternalMirror(state, candidate, draft) || !candidate.mirror.Configure(binding) ||
                 acquire(binding, index, candidate, idle) != OwnedRuntime::Status::Ready) return false;
-            struct Finish {
-                OwnedRuntime::Lease &idle;
-                ~Finish() { if (idle) { OwnedRuntime::Completion tail; idle.Submit(tail); } }
-            } finish{idle};
+            Submit finish{idle, wall};
             auto *runtime = idle.Runtime();
             const auto receipt = idle.Receipt();
             if (!runtime || !receipt || (candidate.identity && candidate.identity != runtime) ||
@@ -457,7 +502,8 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             candidate.identity = runtime;
             candidate.receipt = receipt;
             if (render) { report.laneIndex = index; status.reason = Reason::SelectionPending; }
-            if (idle.BeginFrame() != OwnedRuntime::Status::Ready) return false;
+            if (timed(wall.beginFrameMs, [&] { return idle.BeginFrame(); }) != OwnedRuntime::Status::Ready) return false;
+            const auto selectionTiming = wall.Measure(wall.selectionMs);
             const auto mirror = candidate.mirror.Advance(idle, draft);
             if (mirror != Editor::SatellitePresetStatus::Ready) {
                 if (render) report.selectionStep = "preset";
@@ -475,6 +521,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         };
         if (multiLane && acquired == OwnedRuntime::Status::GpuPending)
         {
+            const auto siblingTiming = wall.Measure(wall.siblingMs);
             report.replayableOwner = primaryCanReplay();
             if (report.replayableOwner && !blocked && state.spatialAllowed && state.soleSelection.valid &&
                 state.spatialRevision == Selection::Watch(state.identity).Read().revision)
@@ -493,11 +540,10 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         else if (acquired == OwnedRuntime::Status::GpuPending)
         {
             const auto bindingCopy = state.ownedBinding;
-            const auto waitStart = std::chrono::steady_clock::now();
             lock.unlock();
-            const auto waited = OwnedRuntime::WaitForExternalGpuIdle(bindingCopy, 16);
-            const auto waitMs = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - waitStart).count();
+            const auto waited = timed(wall.waitCallMs, [&] {
+                return OwnedRuntime::WaitForExternalGpuIdle(bindingCopy, 16, wall.fenceWait);
+            });
             if (wall.sample.emit) {
                 using WaitResult = OwnedRuntime::ExternalWaitResult;
                 switch (waited) {
@@ -507,12 +553,11 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                 case WaitResult::TimedOut: wall.waitResult = "timed-out"; break;
                 case WaitResult::ReplayableSubmitted: wall.waitResult = "replayable-submitted"; break;
                 }
-                wall.waitMs = waitMs;
             }
             report.replayableOwner = waited == OwnedRuntime::ExternalWaitResult::Replayable;
-            if (waited == OwnedRuntime::ExternalWaitResult::Idle || waited == OwnedRuntime::ExternalWaitResult::TimedOut)
-                PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::BeforeSrWait, waitMs);
-            lock.lock();
+            if (wall.fenceWait.calls)
+                PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::BeforeSrWait, wall.fenceWait.wallMs);
+            timed(wall.lockMs, [&] { lock.lock(); });
             if (!state.accepted.load(std::memory_order_acquire) || !state.soleRuntime.load() ||
                 !state.api.recordExternalList || !Selected(Stage::BeforeSr) ||
                 state.ownedBinding.owner != bindingCopy.owner ||
@@ -537,8 +582,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                 status.reason = Reason::EffectBatchPending;
                 return false;
             }
-            OwnedRuntime::TryCollect();
-            acquired = acquire(state.ownedBinding, 0, state, lease);
+            acquired = acquirePrimary();
         }
         if (acquired != OwnedRuntime::Status::Ready)
         {
@@ -548,22 +592,15 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         auto &lane = *activeLane;
         if (blocked) lane.ResetExternalPreview();
         CollectExternalFilterTiming(state, GetTickCount64());
-        struct Submit
-        {
-            OwnedRuntime::Lease &lease;
-            ~Submit()
-            {
-                OwnedRuntime::Completion privateTail;
-                lease.Submit(privateTail);
-            }
-        } submit{lease};
+        Submit submit{lease, wall};
         auto *runtime = lease.Runtime();
         const auto receipt = lease.Receipt();
         if (!runtime || !receipt || (lane.identity && lane.identity != runtime) || (lane.receipt && lane.receipt != receipt))
             return false;
         lane.identity = runtime;
         lane.receipt = receipt;
-        if (const auto begun = report.laneIndex ? OwnedRuntime::Status::Ready : lease.BeginFrame(); begun != OwnedRuntime::Status::Ready)
+        if (const auto begun = report.laneIndex ? OwnedRuntime::Status::Ready : timed(wall.beginFrameMs, [&] { return lease.BeginFrame(); });
+            begun != OwnedRuntime::Status::Ready)
         {
             noteBackpressure(begun);
             return false;
@@ -575,6 +612,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
         status.reason = Reason::SelectionPending;
         if (!report.laneIndex)
         {
+            const auto selectionTiming = wall.Measure(wall.selectionMs);
             const auto edit = state.editor.OnRender(runtime, state.api, gen);
             if (edit != Editor::RenderChange::None)
             {
@@ -598,6 +636,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             return false;
         const bool spatial = multiLane && ExternalSpatialSelection(lane);
         if (!report.laneIndex && spatial && !blocked) {
+            const auto siblingTiming = wall.Measure(wall.siblingMs);
             draft = state.editor.ReadSatelliteDraft();
             const unsigned siblings = state.ownedBinding.externalLaneCount - 1;
             for (unsigned attempt = 0; attempt < siblings; ++attempt) {
@@ -613,6 +652,7 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             report.blockingBindingSlot = blockingBindingSlot;
             return false;
         }
+        auto inputTiming = wall.Measure(wall.inputsMs);
         const auto needs = EffectRequirements::Inspect(selection);
         const auto colorState = ExternalState::InputReadState(list, f.color);
         if (!colorState) { status.reason = Reason::StateUnknown; return false; }
@@ -803,8 +843,9 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
             status.reason = Reason::EffectBatchPending;
             return false;
         }
+        inputTiming.End();
         report.selectionStep = "record";
-        const bool recorded = ExternalState::WithRestoredState(
+        const auto record = [&] { return ExternalState::WithRestoredState(
             list,
             [](NativeList *native, void *data) {
                 auto &c = *static_cast<Call *>(data);
@@ -826,7 +867,8 @@ bool RecordExternalBeforeSr(ID3D12CommandList *source, const ExternalSrInput &f)
                     return false;
                 }
             },
-            &call);
+            &call); };
+        const bool recorded = timed(wall.recordMs, record);
         if (call.use && warmup && effects.techniques)
         {
             lane.externalWarmupUse = call.use;

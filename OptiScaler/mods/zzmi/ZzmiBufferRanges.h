@@ -74,10 +74,16 @@ public:
         std::erase_if(devices_, [](const auto& entry) { return entry.second.empty(); });
     }
 
+    static ViewIssue IndexViewIssue(const D3D12_INDEX_BUFFER_VIEW& view) noexcept
+    {
+        if (!view.BufferLocation || !view.SizeInBytes) return ViewIssue::NoBinding;
+        if (view.Format != DXGI_FORMAT_R16_UINT && view.Format != DXGI_FORMAT_R32_UINT) return ViewIssue::InvalidFormat;
+        return ViewIssue::None;
+    }
+
     std::pair<std::shared_ptr<BufferSource>, ViewIssue> Find(ID3D12Device* device, const D3D12_INDEX_BUFFER_VIEW& view) const
     {
-        if (!view.BufferLocation || !view.SizeInBytes) return {{}, ViewIssue::NoBinding};
-        if (view.Format != DXGI_FORMAT_R16_UINT && view.Format != DXGI_FORMAT_R32_UINT) return {{}, ViewIssue::InvalidFormat};
+        if (const auto issue = IndexViewIssue(view); issue != ViewIssue::None) return {{}, issue};
         return FindBytes(device,view.BufferLocation,view.SizeInBytes);
     }
     std::pair<std::shared_ptr<BufferSource>, ViewIssue> FindBytes(ID3D12Device* device, UINT64 address, UINT bytes) const

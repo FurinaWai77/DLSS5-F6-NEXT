@@ -2,20 +2,37 @@
 
 #include <runtime/HookCpuTiming.h>
 #include <mutex>
+#include <optional>
 
 namespace zzmi
 {
-enum class CpuStage { Recording, Descriptors, PrepareSubmit, PlaybackLock, Execute, Retirement, SourcePresent, Overlay, Count };
+enum class CpuStage { Recording, Draw, Dispatch, Barriers, Copies, Descriptors, PrepareSubmit, PlaybackLock, Execute, Retirement, SourcePresent, Overlay, Count };
+
+struct DescriptorWork
+{
+    std::uint64_t createCalls = 0, copyCalls = 0, mirrorWrites = 0, mirrorDescriptors = 0, lockWaitTicks = 0;
+};
+
+inline constexpr auto CpuStageCount = static_cast<std::size_t>(CpuStage::Count);
 
 struct CpuTimingReport
 {
     std::uint64_t frame = 0, observedAt = 0, scopes = 0;
-    std::array<double, static_cast<std::size_t>(CpuStage::Count)> milliseconds{};
+    std::array<double, CpuStageCount> milliseconds{};
+    std::array<std::uint64_t, CpuStageCount> entries{}, useful{};
+    DescriptorWork descriptors{};
+    double descriptorLockWaitMs = 0;
 
     double At(CpuStage stage) const noexcept { return milliseconds[static_cast<std::size_t>(stage)]; }
+    std::uint64_t Entries(CpuStage stage) const noexcept { return entries[static_cast<std::size_t>(stage)]; }
+    std::uint64_t Useful(CpuStage stage) const noexcept { return useful[static_cast<std::size_t>(stage)]; }
+    double RecordingMilliseconds() const noexcept
+    {
+        return At(CpuStage::Recording) + At(CpuStage::Draw) + At(CpuStage::Dispatch) + At(CpuStage::Barriers) + At(CpuStage::Copies);
+    }
     double ModMilliseconds() const noexcept
     {
-        return At(CpuStage::Recording) + At(CpuStage::Descriptors) + At(CpuStage::PrepareSubmit) +
+        return RecordingMilliseconds() + At(CpuStage::Descriptors) + At(CpuStage::PrepareSubmit) +
             At(CpuStage::PlaybackLock) + At(CpuStage::Retirement) + At(CpuStage::SourcePresent) + At(CpuStage::Overlay);
     }
 };
@@ -27,22 +44,34 @@ class CpuTiming
     // The high word identifies the armed source interval. Closing the gate
     // stops new contributions while any in-progress atomic writes finish.
     std::atomic<std::uint64_t> gate_{0};
-    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(CpuStage::Count)> ticks_{};
-    std::atomic<std::uint64_t> scopes_{0};
+    struct StageTotals
+    {
+        std::atomic<std::uint64_t> ticks{0}, entries{0}, useful{0};
+    };
+    std::array<StageTotals, CpuStageCount> stages_{};
+    static constexpr std::array DescriptorFields{&DescriptorWork::createCalls, &DescriptorWork::copyCalls,
+        &DescriptorWork::mirrorWrites, &DescriptorWork::mirrorDescriptors, &DescriptorWork::lockWaitTicks};
+    std::array<std::atomic<std::uint64_t>, DescriptorFields.size()> descriptorTotals_{};
     std::mutex boundary_;
     const void* source_ = nullptr;
     std::uint32_t generation_ = 0;
     std::uint64_t frame_ = 0, sampling_ = 0;
     CpuTimingReport report_;
 
-    void Add(std::uint64_t generation, CpuStage stage, std::uint64_t ticks) noexcept
+    void Add(std::uint64_t generation, CpuStage stage, std::uint64_t ticks, bool useful, const DescriptorWork* descriptors) noexcept
     {
         auto gate = gate_.load(std::memory_order_relaxed);
         while (gate >> 32 == generation)
         {
             if (!gate_.compare_exchange_weak(gate, gate + 1, std::memory_order_acquire, std::memory_order_relaxed)) continue;
-            ticks_[static_cast<std::size_t>(stage)].fetch_add(ticks, std::memory_order_relaxed);
-            scopes_.fetch_add(1, std::memory_order_relaxed);
+            auto& total = stages_[static_cast<std::size_t>(stage)];
+            total.ticks.fetch_add(ticks, std::memory_order_relaxed);
+            total.entries.fetch_add(1, std::memory_order_relaxed);
+            if (useful) total.useful.fetch_add(1, std::memory_order_relaxed);
+            if (descriptors)
+                for (std::size_t index = 0; index < DescriptorFields.size(); ++index)
+                    if (const auto amount = descriptors->*DescriptorFields[index])
+                        descriptorTotals_[index].fetch_add(amount, std::memory_order_relaxed);
             gate_.fetch_sub(1, std::memory_order_acq_rel);
             return;
         }
@@ -56,6 +85,8 @@ public:
         CpuStage stage_;
         std::uint64_t generation_ = 0;
         std::int64_t start_ = 0;
+        bool useful_ = false;
+        std::optional<DescriptorWork> descriptors_;
 
     public:
         Scope(CpuTiming& owner, CpuStage stage) noexcept : owner_(owner), stage_(stage)
@@ -71,11 +102,19 @@ public:
         ~Scope() { Finish(); }
         Scope(const Scope&) = delete;
         Scope& operator=(const Scope&) = delete;
+        void MarkUseful() noexcept { if (generation_) useful_ = true; }
+        DescriptorWork* DescriptorStats() noexcept
+        {
+            if (!generation_ || stage_ != CpuStage::Descriptors) return nullptr;
+            if (!descriptors_) descriptors_.emplace();
+            return &*descriptors_;
+        }
         void Finish() noexcept
         {
             if (!generation_) return;
             const auto end = HookCpuTiming::Tick();
-            if (start_ > 0 && end >= start_) owner_.Add(generation_, stage_, static_cast<std::uint64_t>(end - start_));
+            if (start_ > 0 && end >= start_)
+                owner_.Add(generation_, stage_, static_cast<std::uint64_t>(end - start_), useful_, descriptors_ ? &*descriptors_ : nullptr);
             generation_ = 0;
             inside_ = false;
         }
@@ -102,21 +141,34 @@ public:
                 LARGE_INTEGER frequency{};
                 return QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0 ? 1000.0 / double(frequency.QuadPart) : 0.0;
             }();
-            sample.scopes = scopes_.load(std::memory_order_relaxed);
+            for (std::size_t index = 0; index < stages_.size(); ++index)
+            {
+                const auto& stage = stages_[index];
+                sample.entries[index] = stage.entries.load(std::memory_order_relaxed);
+                sample.scopes += sample.entries[index];
+                sample.useful[index] = stage.useful.load(std::memory_order_relaxed);
+                sample.milliseconds[index] = double(stage.ticks.load(std::memory_order_relaxed)) * millisecondsPerTick;
+            }
             if (sample.scopes && millisecondsPerTick > 0.0)
             {
                 sample.frame = sampling_;
                 sample.observedAt = GetTickCount64();
-                for (std::size_t i = 0; i < ticks_.size(); ++i)
-                    sample.milliseconds[i] = double(ticks_[i].load(std::memory_order_relaxed)) * millisecondsPerTick;
+                for (std::size_t index = 0; index < DescriptorFields.size(); ++index)
+                    sample.descriptors.*DescriptorFields[index] = descriptorTotals_[index].load(std::memory_order_relaxed);
+                sample.descriptorLockWaitMs = double(sample.descriptors.lockWaitTicks) * millisecondsPerTick;
                 report_ = sample;
             }
             sampling_ = 0;
         }
         if ((frame_ - 1) % SamplePeriod == 0)
         {
-            for (auto& total : ticks_) total.store(0, std::memory_order_relaxed);
-            scopes_.store(0, std::memory_order_relaxed);
+            for (auto& total : stages_)
+            {
+                total.ticks.store(0, std::memory_order_relaxed);
+                total.entries.store(0, std::memory_order_relaxed);
+                total.useful.store(0, std::memory_order_relaxed);
+            }
+            for (auto& total : descriptorTotals_) total.store(0, std::memory_order_relaxed);
             sampling_ = frame_ + 1;
             if (!++generation_) ++generation_;
             gate_.store(std::uint64_t(generation_) << 32, std::memory_order_release);

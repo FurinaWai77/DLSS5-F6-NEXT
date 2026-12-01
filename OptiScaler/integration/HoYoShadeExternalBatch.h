@@ -4,12 +4,29 @@
 #include <wrl/client.h>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 
 namespace HoYoShade::ExternalBatch
 {
 enum class Progress { Pending, Complete, Lost };
+struct CpuFenceWait
+{
+    unsigned calls = 0;
+    double wallMs = 0.0;
+
+    static DWORD Wait(HANDLE event, DWORD timeoutMs, CpuFenceWait* sample) noexcept
+    {
+        if (!sample || !timeoutMs) return WaitForSingleObject(event, timeoutMs);
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        const auto result = WaitForSingleObject(event, timeoutMs);
+        sample->wallMs += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        ++sample->calls;
+        return result;
+    }
+};
 // A Reset closes the executable generation. Execute can return on another
 // thread after Reset, so reserve the generation before entering the driver.
 class Recording final
@@ -290,7 +307,7 @@ class Recording final
         return Progress::Complete;
     }
     bool GpuIdle() const noexcept { return GpuState() == Progress::Complete; }
-    bool WaitForGpuIdle(DWORD timeoutMs) noexcept
+    bool WaitForGpuIdle(DWORD timeoutMs, CpuFenceWait* wait = nullptr) noexcept
     {
         struct WaitTarget { Fence fence; UINT64 value = 0; };
         std::array<WaitTarget, 5> pending{};
@@ -324,7 +341,7 @@ class Recording final
             const DWORD remain = elapsed >= timeoutMs ? 0 : static_cast<DWORD>(timeoutMs - elapsed);
             ResetEvent(ev);
             if (FAILED(pending[i].fence->SetEventOnCompletion(pending[i].value, ev)) ||
-                WaitForSingleObject(ev, remain) != WAIT_OBJECT_0)
+                CpuFenceWait::Wait(ev, remain, wait) != WAIT_OBJECT_0)
             {
                 ok = false;
                 break;

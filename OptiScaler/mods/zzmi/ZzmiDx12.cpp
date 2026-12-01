@@ -158,7 +158,8 @@ bool CpuTimingRequested() noexcept
 #ifdef _USRDLL
     const auto* config = Config::Instance();
     if (config->HookCpuTimingEnabled() || (config->ShowFps.value_or_default() &&
-        config->FpsOverlayType.value_or_default() == FpsOverlay_ReflexTimings)) return true;
+        (config->FpsOverlayType.value_or_default() == FpsOverlay_ReflexTimings ||
+         config->FpsOverlayCpuLatency.value_or_default()))) return true;
 #endif
     return HookCpuTiming::ProcessTimingRequested();
 }
@@ -185,14 +186,15 @@ bool Tagged(ID3D12Object* object, REFGUID key) noexcept
     return object && SUCCEEDED(object->GetPrivateData(key, &size, &value)) && value;
 }
 
-void BindPipeline(Recording& rec, ID3D12PipelineState* pso) noexcept
+bool BindPipeline(Recording& rec, ID3D12PipelineState* pso) noexcept
 {
     const bool trackVertex = rec.captureToken || !rec.package.expired();
-    if (!trackVertex && !rec.bindings && !rec.skin) return;
+    if (!trackVertex && !rec.bindings && !rec.skin) return false;
     const auto stored = PipelineData::Get(pso, PipelineMetadataId);
     if (rec.bindings) rec.bindings->reflected = stored ? stored->value.pixelSlots : 0;
     if (rec.skin) rec.producer = stored && stored->value.skinProducer;
     if (trackVertex) rec.vertexPipeline = stored ? stored->value.vertex : nullptr;
+    return true;
 }
 
 void StartRecording(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* allocator, ID3D12PipelineState* pso) noexcept
@@ -200,8 +202,8 @@ void StartRecording(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* all
     try
     {
         auto& data = Data();
-        if (!Tracking() || !allocator) return;
         CpuTiming::Scope timing(data.cpu, CpuStage::Recording);
+        if (!Tracking() || !allocator) return;
         const auto mesh = data.mesh.load();
         const auto type = list->GetType();
         if (type != D3D12_COMMAND_LIST_TYPE_DIRECT &&
@@ -214,7 +216,11 @@ void StartRecording(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* all
         if (seat)
             if (auto rec = Record::Put(list, RecordingId, seat->value.epoch, mesh,
                     type == D3D12_COMMAND_LIST_TYPE_DIRECT ? data.capture.Active() : 0,
-                    type == D3D12_COMMAND_LIST_TYPE_DIRECT ? data.capture.Preview() : nullptr)) BindPipeline(rec->value,pso);
+                    type == D3D12_COMMAND_LIST_TYPE_DIRECT ? data.capture.Preview() : nullptr))
+            {
+                BindPipeline(rec->value, pso);
+                timing.MarkUseful();
+            }
     }
     catch (...) {}
 }
@@ -451,22 +457,19 @@ HRESULT STDMETHODCALLTYPE CreateLibrary(ID3D12Device1* device, const void* data,
     catch (...) {}
     return hr;
 }
-template<class Update> void WithBindings(List* list, Update update) noexcept
+template<class Update> void WithBindings(List* list, Update update, bool eligible = true) noexcept
 {
-    if (Tracking())
-    {
-        CpuTiming::Scope timing(Data().cpu, CpuStage::Recording);
-        if (auto rec = Record::Get(list, RecordingId); rec && rec->value.bindings) update(*rec->value.bindings);
-    }
+    CpuTiming::Scope timing(Data().cpu, CpuStage::Recording);
+    if (!eligible || !Tracking()) return;
+    if (auto rec = Record::Get(list, RecordingId); rec && rec->value.bindings && update(*rec->value.bindings))
+        timing.MarkUseful();
 }
 void STDMETHODCALLTYPE Pipeline(List* list, ID3D12PipelineState* state)
 {
     pipeline(list,state);
-    if (Tracking())
-    {
-        CpuTiming::Scope timing(Data().cpu, CpuStage::Recording);
-        if (auto rec = Record::Get(list,RecordingId)) BindPipeline(rec->value,state);
-    }
+    CpuTiming::Scope timing(Data().cpu, CpuStage::Recording);
+    if (Tracking()) if (auto rec = Record::Get(list, RecordingId); rec && BindPipeline(rec->value, state))
+        timing.MarkUseful();
 }
 void STDMETHODCALLTYPE Heaps(List* list, UINT count, ID3D12DescriptorHeap* const* values)
 {
@@ -486,6 +489,7 @@ void STDMETHODCALLTYPE Heaps(List* list, UINT count, ID3D12DescriptorHeap* const
             mat.skinHeap = owner ? owner->value : std::weak_ptr<SkinDescriptorHeap>{};
         }
         mat.views = views; mat.samplers = samplers; mat.heapsKnown = valid;
+        return true;
     });
 }
 template<bool Graphics> void STDMETHODCALLTYPE Root(List* list, ID3D12RootSignature* signature)
@@ -506,17 +510,19 @@ template<bool Graphics> void STDMETHODCALLTYPE Root(List* list, ID3D12RootSignat
             mat.BindComputeRoot(signature);
             mat.skinRoot = Tagged(signature, SkinRootId);
         }
+        return true;
     });
 }
 template<bool Graphics> void STDMETHODCALLTYPE Table(List* list, UINT root, D3D12_GPU_DESCRIPTOR_HANDLE handle)
 {
     if constexpr (Graphics) graphicsTable(list, root, handle); else computeTable(list, root, handle);
     WithBindings(list, [&](auto& mat) {
-        if (root >= 64 || !mat.heapsKnown) return;
+        if (!mat.heapsKnown) return false;
         auto& set = Graphics ? mat.graphicsSet : mat.computeSet;
         (Graphics ? mat.graphicsTables : mat.computeTables)[root] = handle;
         if (handle.ptr) set |= 1ull << root; else set &= ~(1ull << root);
-    });
+        return true;
+    }, root < 64);
 }
 
 HRESULT STDMETHODCALLTYPE CreateHeap(ID3D12Device* device, const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID iid, void** out)
@@ -540,20 +546,22 @@ HRESULT STDMETHODCALLTYPE CreateHeap(ID3D12Device* device, const D3D12_DESCRIPTO
     catch (...) {}
     return result;
 }
-template<class Create> void StoreView(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE handle, const SkinBufferView& view, Create create) noexcept
+template<class Create> void StoreView(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE handle, const SkinBufferView& view,
+                                      Create create, CpuTiming::Scope& timing) noexcept
 {
-    CpuTiming::Scope timing(Data().cpu, CpuStage::Descriptors);
-    try { Data().descriptors.Store(device, handle, view, create); }
+    try { Data().descriptors.Store(device, handle, view, create, timing.DescriptorStats()); }
     catch (...) {}
 }
 void STDMETHODCALLTYPE CreateCbv(ID3D12Device* device, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE handle)
 {
     createCbv(device, desc, handle);
-    StoreView(device, handle, {}, [&](auto target) { createCbv(device, desc, target); });
+    CpuTiming::Scope timing(Data().cpu, CpuStage::Descriptors);
+    StoreView(device, handle, {}, [&](auto target) { createCbv(device, desc, target); }, timing);
 }
 void STDMETHODCALLTYPE CreateSrv(ID3D12Device* device, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE handle)
 {
     createSrv(device, resource, desc, handle);
+    CpuTiming::Scope timing(Data().cpu, CpuStage::Descriptors);
     SkinBufferView view;
     if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER && desc->Format == DXGI_FORMAT_UNKNOWN &&
         desc->Buffer.StructureByteStride == MatrixStride && !desc->Buffer.Flags)
@@ -562,12 +570,13 @@ void STDMETHODCALLTYPE CreateSrv(ID3D12Device* device, ID3D12Resource* resource,
             owner->value->usedBySkin.store(true, std::memory_order_relaxed);
             view = {owner->value, desc->Buffer.FirstElement, desc->Buffer.NumElements, MatrixStride, false};
         }
-    StoreView(device, handle, view, [&](auto target) { createSrv(device, resource, desc, target); });
+    StoreView(device, handle, view, [&](auto target) { createSrv(device, resource, desc, target); }, timing);
 }
 void STDMETHODCALLTYPE CreateUav(ID3D12Device* device, ID3D12Resource* resource, ID3D12Resource* counter,
                                  const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE handle)
 {
     createUav(device, resource, counter, desc, handle);
+    CpuTiming::Scope timing(Data().cpu, CpuStage::Descriptors);
     SkinBufferView view;
     if (!counter && desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER && desc->Format == DXGI_FORMAT_UNKNOWN &&
         desc->Buffer.StructureByteStride == BodyVertexStride && !desc->Buffer.Flags)
@@ -576,14 +585,14 @@ void STDMETHODCALLTYPE CreateUav(ID3D12Device* device, ID3D12Resource* resource,
             owner->value->usedBySkin.store(true, std::memory_order_relaxed);
             view = {owner->value, desc->Buffer.FirstElement, desc->Buffer.NumElements, BodyVertexStride, true};
         }
-    StoreView(device, handle, view, [&](auto target) { createUav(device, resource, counter, desc, target); });
+    StoreView(device, handle, view, [&](auto target) { createUav(device, resource, counter, desc, target); }, timing);
 }
 void TrackCopies(ID3D12Device* device, UINT numDest, const D3D12_CPU_DESCRIPTOR_HANDLE* dest, const UINT* destSizes,
                  UINT numSrc, const D3D12_CPU_DESCRIPTOR_HANDLE* src, const UINT* srcSizes, D3D12_DESCRIPTOR_HEAP_TYPE type) noexcept
 {
     if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !dest || !src) return;
     CpuTiming::Scope timing(Data().cpu, CpuStage::Descriptors);
-    try { Data().descriptors.Copy(device, numDest, dest, destSizes, numSrc, src, srcSizes); }
+    try { Data().descriptors.Copy(device, numDest, dest, destSizes, numSrc, src, srcSizes, timing.DescriptorStats()); }
     catch (...) {}
 }
 void STDMETHODCALLTYPE CopyViews(ID3D12Device* device, UINT numDest, const D3D12_CPU_DESCRIPTOR_HANDLE* dest, const UINT* destSizes,
@@ -708,27 +717,41 @@ HRESULT STDMETHODCALLTYPE CreateList(ID3D12Device* device, UINT node, D3D12_COMM
 }
 void Invalidate(List* list) noexcept
 {
+    CpuTiming::Scope timing(Data().cpu, CpuStage::Recording);
     if (Tracking()) if (auto rec = Record::Get(list, RecordingId))
     {
         rec->value.NoteSkin(SkinWrite{});
         rec->value.Invalidate();
+        timing.MarkUseful();
     }
 }
 void STDMETHODCALLTYPE Clear(List* list, ID3D12PipelineState* pso)
 {
     clear(list,pso);
-    if (Tracking()) if (auto rec = Record::Get(list,RecordingId)) { rec->value.Invalidate(true); BindPipeline(rec->value,pso); }
+    CpuTiming::Scope timing(Data().cpu, CpuStage::Recording);
+    if (Tracking()) if (auto rec = Record::Get(list, RecordingId))
+    {
+        rec->value.Invalidate(true);
+        BindPipeline(rec->value, pso);
+        timing.MarkUseful();
+    }
 }
 void STDMETHODCALLTYPE Bundle(List* list, List* bundle) { executeBundle(list, bundle); Invalidate(list); }
 void STDMETHODCALLTYPE Topology(List* list, D3D_PRIMITIVE_TOPOLOGY value)
 {
     primitiveTopology(list, value);
-    if (Tracking()) if (auto rec = Record::Get(list, RecordingId)) rec->value.topology = value;
+    CpuTiming::Scope timing(Data().cpu, CpuStage::Recording);
+    if (Tracking()) if (auto rec = Record::Get(list, RecordingId))
+    {
+        rec->value.topology = value;
+        timing.MarkUseful();
+    }
 }
 void STDMETHODCALLTYPE Indirect(List* list, ID3D12CommandSignature* signature, UINT count, ID3D12Resource* args,
                                 UINT64 offset, ID3D12Resource* counts, UINT64 countOffset)
 {
     executeIndirect(list, signature, count, args, offset, counts, countOffset);
+    CpuTiming::Scope timing(Data().cpu, CpuStage::Recording);
     if (!Tracking()) return;
     if (auto rec = Record::Get(list, RecordingId))
     {
@@ -741,12 +764,17 @@ void STDMETHODCALLTYPE Indirect(List* list, ID3D12CommandSignature* signature, U
         if (drawOnly)
         {
             if (rec->value.skin && !rec->value.bindings->readOnlyGraphics)
+            {
+                const auto events = rec->value.skinEvents.size();
                 rec->value.NoteSkin(SkinWrite{});
+                if (rec->value.skinEvents.size() != events) timing.MarkUseful();
+            }
         }
         else
         {
             rec->value.NoteSkin(SkinWrite{});
             rec->value.Invalidate();
+            timing.MarkUseful();
         }
     }
 }
@@ -755,141 +783,193 @@ void STDMETHODCALLTYPE Index(List* list, const D3D12_INDEX_BUFFER_VIEW* view)
 {
     indexBuffer(list, view);
     auto& data = Data();
-    if (!Tracking()) return;
     CpuTiming::Scope timing(data.cpu, CpuStage::Recording);
+    if (!Tracking()) return;
     auto record = Record::Get(list, RecordingId);
     if (!record) return;
+    timing.MarkUseful();
     auto& rec = record->value;
     rec.ib = view ? *view : D3D12_INDEX_BUFFER_VIEW{};
     rec.indexKey = 0;
+    if (const auto issue = BufferRanges::IndexViewIssue(rec.ib); issue != ViewIssue::None)
+    {
+        rec.source.reset();
+        rec.issue = issue;
+        return;
+    }
     std::shared_lock lock(data.rangesMutex);
-    const auto [source, issue] = data.ranges.Find(data.activeDevice.load(), rec.ib);
+    const auto [source, issue] = data.ranges.FindBytes(data.activeDevice.load(), rec.ib.BufferLocation, rec.ib.SizeInBytes);
     rec.issue = issue; rec.source = source;
     if (source) rec.indexKey = IndexKey(source->desc, source->heap, rec.ib.BufferLocation - source->address, rec.ib.Format);
 }
-template<class Visit> void WithCaptureRecording(List* list, Visit visit) noexcept
+void NoteSkinWrite(Recording& rec, const BufferSource& source) noexcept
 {
-    auto& data = Data();
-    const auto token = data.capture.Active();
-    if (!token) return;
-    CpuTiming::Scope timing(data.cpu, CpuStage::Recording);
-    if (auto rec = Record::Get(list,RecordingId); rec && rec->value.captureToken == token)
-        try { visit(rec->value); } catch (const std::bad_alloc&) { rec->value.bufferEvents.clear(); }
-}
-template<class Visit> void WithSkinRecording(List* list, Visit visit) noexcept
-{
-    auto& data = Data();
-    if (!data.skinActive.load(std::memory_order_relaxed)) return;
-    CpuTiming::Scope timing(data.cpu, CpuStage::Recording);
-    if (auto rec = Record::Get(list, RecordingId); rec && rec->value.skin) visit(rec->value);
-}
-void NoteSkinWrite(Recording& rec, ID3D12Resource* resource) noexcept
-{
-    if (const auto owner = Source::Get(resource, SourceId); owner && owner->value->usedBySkin.load(std::memory_order_relaxed))
-        rec.NoteSkin(SkinWrite{owner->value->serial});
+    if (source.usedBySkin.load(std::memory_order_relaxed)) rec.NoteSkin(SkinWrite{source.serial});
 }
 void STDMETHODCALLTYPE Dispatch(List* list, UINT x, UINT y, UINT z)
 {
     dispatch(list, x, y, z);
-    WithSkinRecording(list, [&](Recording& rec) {
-        const auto& bindings = *rec.bindings;
-        if (!rec.producer && !bindings.skinRoot) return;
-        if (rec.producer && bindings.skinRoot && (bindings.computeSet & 3) == 3 && x && y == 1 && z == 1)
-        {
-            rec.NoteSkin(SkinDispatch{bindings.skinHeap, bindings.computeTables[0].ptr, bindings.computeTables[1].ptr, x});
-            return;
-        }
-        if (const auto mesh = rec.package.lock(); mesh && LogSample(mesh->skinProducerBindingLogs, 6))
-            LOG_INFO("ZZMI skin producer binding: pid={} package={} list={} shader={} root={} tables={:X} groups={},{},{}",
-                GetCurrentProcessId(), mesh->skinGeneration, static_cast<void*>(list), rec.producer, bindings.skinRoot,
-                bindings.computeSet & 3, x, y, z);
-    });
+    auto& data = Data();
+    CpuTiming::Scope timing(data.cpu, CpuStage::Dispatch);
+    if (!data.skinActive.load(std::memory_order_relaxed)) return;
+    const auto record = Record::Get(list, RecordingId);
+    if (!record || !record->value.skin) return;
+    auto& rec = record->value;
+    const auto& bindings = *rec.bindings;
+    if (!rec.producer && !bindings.skinRoot) return;
+    if (rec.producer && bindings.skinRoot && (bindings.computeSet & 3) == 3 && x && y == 1 && z == 1)
+    {
+        const auto events = rec.skinEvents.size();
+        rec.NoteSkin(SkinDispatch{bindings.skinHeap, bindings.computeTables[0].ptr, bindings.computeTables[1].ptr, x});
+        if (rec.skinEvents.size() != events) timing.MarkUseful();
+        return;
+    }
+    if (const auto mesh = rec.package.lock(); mesh && LogSample(mesh->skinProducerBindingLogs, 6))
+        LOG_INFO("ZZMI skin producer binding: pid={} package={} list={} shader={} root={} tables={:X} groups={},{},{}",
+            GetCurrentProcessId(), mesh->skinGeneration, static_cast<void*>(list), rec.producer, bindings.skinRoot,
+            bindings.computeSet & 3, x, y, z);
 }
 void STDMETHODCALLTYPE BufferCopy(List* list, ID3D12Resource* to, UINT64 offset, ID3D12Resource* from, UINT64 sourceOffset, UINT64 bytes)
 {
     bufferCopy(list,to,offset,from,sourceOffset,bytes);
-    WithSkinRecording(list, [&](Recording& rec) { if (bytes) NoteSkinWrite(rec, to); });
-    WithCaptureRecording(list,[&](Recording& rec) {
-        const auto dest = Source::Get(to,SourceId);
-        if (!dest || !bytes) return;
-        const auto src = Source::Get(from,SourceId);
-        auto& entry = rec.bufferEvents[dest->value->serial];
-        entry.copied = true; entry.copySource = src ? src->value->serial : 0;
-        entry.destinationOffset = offset; entry.bytes = bytes;
-    });
+    auto& data = Data();
+    CpuTiming::Scope timing(data.cpu, CpuStage::Copies);
+    if (!bytes) return;
+    const bool skinOn = data.skinActive.load(std::memory_order_relaxed);
+    const auto token = data.capture.Active();
+    if (!skinOn && !token) return;
+    const auto record = Record::Get(list, RecordingId);
+    if (!record) return;
+    auto& rec = record->value;
+    const bool trackSkin = skinOn && rec.skin;
+    const bool capture = token && rec.captureToken == token;
+    if (!trackSkin && !capture) return;
+    const auto dest = Source::Get(to, SourceId);
+    if (!dest) return;
+    if (trackSkin)
+    {
+        const auto events = rec.skinEvents.size();
+        NoteSkinWrite(rec, *dest->value);
+        if (rec.skinEvents.size() != events) timing.MarkUseful();
+    }
+    if (capture)
+        try
+        {
+            const auto src = Source::Get(from, SourceId);
+            auto& entry = rec.bufferEvents[dest->value->serial];
+            entry.copied = true; entry.copySource = src ? src->value->serial : 0;
+            entry.destinationOffset = offset; entry.bytes = bytes;
+            timing.MarkUseful();
+        }
+        catch (const std::bad_alloc&) { rec.bufferEvents.clear(); }
 }
 void STDMETHODCALLTYPE ResourceCopy(List* list, ID3D12Resource* to, ID3D12Resource* from)
 {
     resourceCopy(list, to, from);
-    WithSkinRecording(list, [&](Recording& rec) { NoteSkinWrite(rec, to); });
+    auto& data = Data();
+    CpuTiming::Scope timing(data.cpu, CpuStage::Copies);
+    if (!data.skinActive.load(std::memory_order_relaxed)) return;
+    const auto record = Record::Get(list, RecordingId);
+    if (!record || !record->value.skin) return;
+    if (const auto dest = Source::Get(to, SourceId))
+    {
+        auto& rec = record->value;
+        const auto events = rec.skinEvents.size();
+        NoteSkinWrite(rec, *dest->value);
+        if (rec.skinEvents.size() != events) timing.MarkUseful();
+    }
+}
+bool SkinWriteTransition(const D3D12_RESOURCE_TRANSITION_BARRIER& transition) noexcept
+{
+    constexpr auto writes = D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+        D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_RESOLVE_DEST;
+    return (transition.StateAfter & writes) ||
+        ((transition.StateBefore & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) &&
+         !(transition.StateAfter & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
 }
 void STDMETHODCALLTYPE Barriers(List* list, UINT count, const D3D12_RESOURCE_BARRIER* values)
 {
     barriers(list, count, values);
-    if (!values || !count) return;
     auto& data = Data();
+    CpuTiming::Scope timing(data.cpu, CpuStage::Barriers);
+    if (!values || !count) return;
     const bool skinOn = data.skinActive.load(std::memory_order_relaxed);
     const auto captureToken = data.capture.Active();
     if (!skinOn && !captureToken) return;
-    CpuTiming::Scope timing(data.cpu, CpuStage::Recording);
+    const auto* const end = values + count;
+    const auto* const first = std::find_if(values, end, [&](const auto& item) {
+        return item.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||
+            (item.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+             ((captureToken && item.Flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) ||
+              (skinOn && SkinWriteTransition(item.Transition))));
+    });
+    if (first == end) return;
     const auto record = Record::Get(list, RecordingId);
     if (!record) return;
     auto& rec = record->value;
-    if (skinOn && rec.skin)
+    const bool trackSkin = skinOn && rec.skin;
+    bool capture = captureToken && rec.captureToken == captureToken;
+    if (!trackSkin && !capture) return;
+    const auto events = rec.skinEvents.size();
+    for (auto item = first; item != end; ++item)
     {
-        for (UINT index = 0; index < count; ++index)
+        if (item->Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
         {
-            const auto& item = values[index];
-            if (item.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
+            if (trackSkin)
             {
-                const auto before = Source::Get(item.Aliasing.pResourceBefore, SourceId);
-                const auto after = Source::Get(item.Aliasing.pResourceAfter, SourceId);
-                if (!item.Aliasing.pResourceBefore || !item.Aliasing.pResourceAfter) rec.NoteSkin(SkinWrite{});
+                if (!item->Aliasing.pResourceBefore || !item->Aliasing.pResourceAfter) rec.NoteSkin(SkinWrite{});
                 else
                 {
+                    const auto before = Source::Get(item->Aliasing.pResourceBefore, SourceId);
+                    const auto after = Source::Get(item->Aliasing.pResourceAfter, SourceId);
                     if (before) rec.NoteSkin(SkinWrite{before->value->serial});
                     if (after) rec.NoteSkin(SkinWrite{after->value->serial});
                 }
             }
-            if (item.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
-            const auto& transition = item.Transition;
-            constexpr auto writes = D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
-                D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_RESOLVE_DEST;
-            if ((transition.StateAfter & writes) ||
-                ((transition.StateBefore & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) &&
-                 !(transition.StateAfter & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)))
-                NoteSkinWrite(rec, transition.pResource);
-        }
-    }
-    if (captureToken && rec.captureToken == captureToken)
-    {
-        try
-        {
-            for (UINT index = 0; index < count; ++index)
+            if (capture && !rec.bufferEvents.empty())
             {
-                const auto& barrier = values[index];
-                if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) { rec.bufferEvents.clear(); continue; }
-                if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) continue;
-                const auto resource = Source::Get(barrier.Transition.pResource, SourceId);
-                if (!resource) continue;
-                auto& entry = rec.bufferEvents[resource->value->serial];
-                entry.transition = true; entry.before = barrier.Transition.StateBefore; entry.after = barrier.Transition.StateAfter;
+                rec.bufferEvents.clear();
+                timing.MarkUseful();
             }
+            continue;
         }
-        catch (const std::bad_alloc&) { rec.bufferEvents.clear(); }
+        if (item->Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
+        const auto& transition = item->Transition;
+        const bool skinWrite = trackSkin && SkinWriteTransition(transition);
+        const bool captureTransition = capture && item->Flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+        if (!skinWrite && !captureTransition) continue;
+        const auto source = Source::Get(transition.pResource, SourceId);
+        if (!source) continue;
+        if (skinWrite) NoteSkinWrite(rec, *source->value);
+        if (captureTransition)
+            try
+            {
+                auto& entry = rec.bufferEvents[source->value->serial];
+                entry.transition = true; entry.before = transition.StateBefore; entry.after = transition.StateAfter;
+                timing.MarkUseful();
+            }
+            catch (const std::bad_alloc&)
+            {
+                rec.bufferEvents.clear();
+                capture = false;
+            }
     }
+    if (rec.skinEvents.size() != events) timing.MarkUseful();
 }
 void STDMETHODCALLTYPE Vertices(List* list, UINT first, UINT count, const D3D12_VERTEX_BUFFER_VIEW* views)
 {
     vertexBuffers(list, first, count, views);
-    if (!Tracking() || first >= 8) return;
     CpuTiming::Scope timing(Data().cpu, CpuStage::Recording);
+    if (first >= 8 || !count || !Tracking()) return;
     if (auto rec = Record::Get(list, RecordingId))
+    {
+        timing.MarkUseful();
         for (UINT offset = 0; offset < (std::min)(count, 8u-first); ++offset)
         {
             rec->value.vertices[first+offset] = views ? views[offset] : D3D12_VERTEX_BUFFER_VIEW{};
             rec->value.known |= 1u << (first+offset);
         }
+    }
 }
 
 template<class Visit> void EachTable(std::uint64_t set, Visit visit)
@@ -1312,11 +1392,20 @@ bool Replace(List* list, UINT count, UINT instances, UINT first, INT base, UINT 
 }
 void STDMETHODCALLTYPE Draw(List* list, UINT count, UINT instances, UINT first, INT base, UINT firstInstance)
 {
-    if (Tracking())
     {
-        CpuTiming::Scope timing(Data().cpu, CpuStage::Recording);
-        try { if (Replace(list, count, instances, first, base, firstInstance)) return; }
-        catch (const std::bad_alloc&) { }
+        CpuTiming::Scope timing(Data().cpu, CpuStage::Draw);
+        if (Tracking())
+        {
+            try
+            {
+                if (Replace(list, count, instances, first, base, firstInstance))
+                {
+                    timing.MarkUseful();
+                    return;
+                }
+            }
+            catch (const std::bad_alloc&) { }
+        }
     }
     drawIndexed(list, count, instances, first, base, firstInstance);
 }
@@ -1932,11 +2021,21 @@ void Present(ID3D12Device* device, ID3D12CommandQueue* queue, HWND sourceWindow)
             const auto report = cpu.Advance(queue, CpuTimingRequested());
             if (!report.frame) return;
             PipelineTiming::PublishStage(PipelineTiming::Stage::ModCpu, report.ModMilliseconds());
-            LOG_INFO("ZZMI CPU source frame: pid={} queue={} frame={} scopes={} mod_ms={:.3f} record_ms={:.3f} descriptors_ms={:.3f} prepare_ms={:.3f} lock_ms={:.3f} execute_api_ms={:.3f} retire_ms={:.3f} present_ms={:.3f} overlay_ms={:.3f}",
+            LOG_INFO("ZZMI CPU source frame: pid={} queue={} frame={} scopes={} mod_ms={:.3f} record_ms={:.3f} descriptors_ms={:.3f} prepare_ms={:.3f} lock_ms={:.3f} execute_api_ms={:.3f} retire_ms={:.3f} present_ms={:.3f} overlay_ms={:.3f} "
+                     "bind_other_ms={:.3f} draw_ms={:.3f} dispatch_ms={:.3f} barrier_ms={:.3f} copy_record_ms={:.3f} "
+                     "bind_other_entries={} bind_other_useful={} draw_entries={} draw_useful={} dispatch_entries={} dispatch_useful={} barrier_entries={} barrier_useful={} copy_record_entries={} copy_record_useful={} "
+                     "descriptor_create_sidecars={} descriptor_copy_sidecars={} descriptor_mirror_writes={} descriptor_mirror_slots={} descriptor_lock_wait_ms={:.3f}",
                 GetCurrentProcessId(), static_cast<void*>(queue), report.frame, report.scopes, report.ModMilliseconds(),
-                report.At(CpuStage::Recording), report.At(CpuStage::Descriptors), report.At(CpuStage::PrepareSubmit),
+                report.RecordingMilliseconds(), report.At(CpuStage::Descriptors), report.At(CpuStage::PrepareSubmit),
                 report.At(CpuStage::PlaybackLock), report.At(CpuStage::Execute), report.At(CpuStage::Retirement),
-                report.At(CpuStage::SourcePresent), report.At(CpuStage::Overlay));
+                report.At(CpuStage::SourcePresent), report.At(CpuStage::Overlay),
+                report.At(CpuStage::Recording), report.At(CpuStage::Draw), report.At(CpuStage::Dispatch),
+                report.At(CpuStage::Barriers), report.At(CpuStage::Copies),
+                report.Entries(CpuStage::Recording), report.Useful(CpuStage::Recording),
+                report.Entries(CpuStage::Draw), report.Useful(CpuStage::Draw), report.Entries(CpuStage::Dispatch), report.Useful(CpuStage::Dispatch),
+                report.Entries(CpuStage::Barriers), report.Useful(CpuStage::Barriers), report.Entries(CpuStage::Copies), report.Useful(CpuStage::Copies),
+                report.descriptors.createCalls, report.descriptors.copyCalls, report.descriptors.mirrorWrites,
+                report.descriptors.mirrorDescriptors, report.descriptorLockWaitMs);
         }
     } timing{data.cpu, queue};
     data.playback.Present(queue);

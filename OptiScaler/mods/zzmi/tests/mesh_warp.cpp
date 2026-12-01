@@ -44,6 +44,10 @@ void Hr(HRESULT hr, const std::source_location& at = std::source_location::curre
     if (FAILED(hr)) { std::fprintf(stderr, "%s:%u HRESULT %08lX\n", at.function_name(), at.line(), hr); throw std::runtime_error("D3D12 call failed"); }
 }
 
+#if !defined(ZZMI_DLL_HOST)
+#include "descriptor_ranges.h"
+#endif
+
 decltype(&SHGetKnownFolderPath) folderPath = SHGetKnownFolderPath;
 std::wstring privateData;
 HRESULT WINAPI KnownFolder(REFKNOWNFOLDERID id, DWORD flags, HANDLE token, PWSTR* out)
@@ -428,6 +432,21 @@ void TestCpuTiming()
         zzmi::CpuTiming::Scope worker(timing, zzmi::CpuStage::Recording);
         std::jthread concurrent([&] { zzmi::CpuTiming::Scope submit(timing, zzmi::CpuStage::PrepareSubmit); });
         zzmi::CpuTiming::Scope nested(timing, zzmi::CpuStage::Descriptors);
+        Check(!nested.DescriptorStats(), "A nested descriptor scope must not produce a sample");
+        worker.MarkUseful();
+        Sleep(1);
+    }
+    {
+        zzmi::CpuTiming::Scope descriptor(timing, zzmi::CpuStage::Descriptors);
+        auto* stats = descriptor.DescriptorStats();
+        Check(stats != nullptr, "An armed descriptor scope must expose its counters");
+        *stats = {2, 3, 1, 64, 1};
+        Check(descriptor.DescriptorStats() == stats && stats->copyCalls == 3, "Reading counters must not reset the scope");
+    }
+    {
+        zzmi::CpuTiming::Scope draw(timing, zzmi::CpuStage::Draw);
+        draw.MarkUseful();
+        draw.MarkUseful();
         Sleep(1);
     }
     {
@@ -435,9 +454,18 @@ void TestCpuTiming()
         Sleep(1);
     }
     const auto sample = timing.Advance(&source, true);
-    Check(sample.frame == 2 && sample.scopes == 3 && sample.At(zzmi::CpuStage::Descriptors) == 0 &&
+    Check(sample.frame == 2 && sample.scopes == 5 && sample.Entries(zzmi::CpuStage::Descriptors) == 1 &&
         sample.ModMilliseconds() >= 1 && sample.At(zzmi::CpuStage::Execute) >= 1,
         "Source frame timing double-counted nested work or missed concurrent work");
+    Check(sample.Entries(zzmi::CpuStage::PrepareSubmit) == 1 && sample.Useful(zzmi::CpuStage::Recording) == 1 &&
+        sample.Entries(zzmi::CpuStage::Draw) == 1 && sample.Useful(zzmi::CpuStage::Draw) == 1 &&
+        sample.RecordingMilliseconds() > sample.At(zzmi::CpuStage::Recording), "Recording subtotals or useful entries are incorrect");
+    Check(sample.descriptors.createCalls == 2 && sample.descriptors.copyCalls == 3 && sample.descriptors.mirrorWrites == 1 &&
+        sample.descriptors.mirrorDescriptors == 64 && sample.descriptorLockWaitMs > 0, "Descriptor work not attributed to the source interval");
+    {
+        zzmi::CpuTiming::Scope disarmed(timing, zzmi::CpuStage::Descriptors);
+        Check(!disarmed.DescriptorStats(), "An unsampled frame must not collect descriptor counters");
+    }
     Check(timing.Latest().frame == 2 && !timing.Advance(&source, false).frame && !timing.Latest().frame,
         "Disabling timing did not clear its visible sample");
     std::puts("PASS source CPU sample combined workers, excluded nested scopes and isolated native Execute");
@@ -2681,6 +2709,12 @@ void FilteredBufferCapture(Fixture& fixture)
 {
     constexpr UINT first = 56844, count = 16194, bytes = (first + count) * sizeof(unsigned short);
     constexpr UINT64 offset = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    Check(zzmi::BufferRanges::IndexViewIssue({}) == zzmi::ViewIssue::NoBinding &&
+        zzmi::BufferRanges::IndexViewIssue({offset, 0, DXGI_FORMAT_UNKNOWN}) == zzmi::ViewIssue::NoBinding &&
+        zzmi::BufferRanges::IndexViewIssue({offset, bytes, DXGI_FORMAT_UNKNOWN}) == zzmi::ViewIssue::InvalidFormat &&
+        zzmi::BufferRanges::IndexViewIssue({offset, bytes, DXGI_FORMAT_R16_UINT}) == zzmi::ViewIssue::None &&
+        zzmi::BufferRanges::IndexViewIssue({offset, bytes, DXGI_FORMAT_R32_UINT}) == zzmi::ViewIssue::None,
+        "Invalid view fast path changed capture classification");
     zzmi::Configure({});
     auto committed = fixture.ModernBuffer(nullptr, bytes);
     const std::vector<unsigned short> contents(first + count);
@@ -2718,6 +2752,51 @@ void FilteredBufferCapture(Fixture& fixture)
     Check(report.size == 1 && !report.unknownViews && report.entries[0].draw.placed && report.entries[0].calls == 7,
         "Live placed buffer remained hidden by expired alias");
     std::printf("PASS count=16194 first=56844: 7 unknown calls retain IA, 2 early committed calls resolved, overlapping placed refused, 7 placed calls identified after alias release\n");
+}
+void CheckRecordingCopyTransitions(Fixture& fixture)
+{
+    constexpr auto bytes = static_cast<UINT>(sizeof(original));
+    auto source = fixture.ModernBuffer(original, bytes);
+    auto destination = fixture.Buffer(D3D12_HEAP_TYPE_DEFAULT, nullptr, bytes);
+    zzmi::NoteBuffer(source.Get(), D3D12_HEAP_TYPE_UPLOAD, false);
+    zzmi::NoteBuffer(destination.Get(), D3D12_HEAP_TYPE_DEFAULT, false);
+    zzmi::NoteBuffer(fixture.ib.Get(), D3D12_HEAP_TYPE_UPLOAD, false);
+    for (const bool copy : {true, false})
+    {
+        Check(zzmi::RequestCapture(3), "Cannot arm recording history capture");
+        zzmi::Present(fixture.device.Get(), fixture.queue.Get());
+        fixture.Render([&](auto* list) {
+            if (copy)
+            {
+                list->CopyBufferRegion(destination.Get(), 0, source.Get(), 0, bytes);
+                const auto uav = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
+                const auto begin = CD3DX12_RESOURCE_BARRIER::Transition(destination.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY);
+                const D3D12_RESOURCE_BARRIER end[] {uav, CD3DX12_RESOURCE_BARRIER::Transition(destination.Get(),
+                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY)};
+                list->ResourceBarrier(1, &uav);
+                list->ResourceBarrier(1, &begin);
+                list->ResourceBarrier(static_cast<UINT>(std::size(end)), end);
+            }
+            const D3D12_VERTEX_BUFFER_VIEW view{destination->GetGPUVirtualAddress(), bytes, sizeof(Vertex)};
+            list->IASetVertexBuffers(0, 1, &view);
+            list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+        });
+        fixture.Submit(fixture.queue.Get());
+        fixture.Pixels(false);
+        zzmi::Present(fixture.device.Get(), fixture.queue.Get());
+        const auto report = zzmi::ObserveCapture();
+        const auto& row = report.entries[0];
+        Check(report.size == 1 && row.vertices && row.vertices->size == 1, "Missing recording history sample");
+        const auto& stream = row.vertices->samples[0].draw.streams[0];
+        Check(stream.resource && stream.fullCopy == copy && stream.transition == copy, "Copy or split barrier history was lost or carried over Reset");
+        if (copy)
+            Check(stream.copySource && stream.copySource != stream.resource && stream.copyBytes == bytes &&
+                stream.before == D3D12_RESOURCE_STATE_COPY_DEST && stream.after == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                "Mixed barrier batch did not record the completed transition and copied range");
+    }
+    std::puts("PASS recording history: full copy, ignored UAV barriers, split transition end, and clean Reset");
 }
 void PreviewPlacedDraw(Fixture& fixture)
 {
@@ -3232,6 +3311,7 @@ int wmain(int argc, wchar_t** argv)
             state.BindComputeRoot(fixture.root.Get());
             Check(state.computeKnown && !state.computeSet, "ClearState did not establish empty compute tables");
         }
+        TestDescriptorRanges(fixture.device.Get());
         TestRetirement(fixture);
         const auto hash = zzmi::IndexKey(fixture.ib->GetDesc(), D3D12_HEAP_TYPE_UPLOAD, 0, DXGI_FORMAT_R16_UINT);
         char hex[9]; std::snprintf(hex, sizeof(hex), "%08x", hash);
@@ -3324,6 +3404,7 @@ int wmain(int argc, wchar_t** argv)
         fs::remove(scene);
         Materials(path);
         FilteredBufferCapture(fixture);
+        CheckRecordingCopyTransitions(fixture);
         PreviewPlacedDraw(fixture);
         OriginalTriangleSwitches(configRoot / "PhoenixBodyD/BodyD.ini", path);
         for (const auto file : {"part.ini","part.ib","part.buf"}) fs::remove(path / file);

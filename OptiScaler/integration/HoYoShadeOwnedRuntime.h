@@ -344,6 +344,7 @@ enum class ExternalWaitResult { NoPending, Replayable, Idle, TimedOut, Replayabl
 bool TryObserveExternal(const Binding& binding, ExternalBatch::Recording::Observation& observation,
                         unsigned lane = 0) noexcept;
 ExternalWaitResult WaitForExternalGpuIdle(const Binding& binding, DWORD timeoutMs) noexcept;
+ExternalWaitResult WaitForExternalGpuIdle(const Binding& binding, DWORD timeoutMs, ExternalBatch::CpuFenceWait& wait) noexcept;
 // Zero timeout polls only. Keep the binding's config path alive during the call.
 // ReplayableSubmitted requires a tracked Execute with a valid tail on an open
 // list; Replayable alone does not establish execution.
@@ -381,6 +382,8 @@ struct Hooks
 // no module operation runs. Creation hooks inject failure/null only, never fake
 // valid core/runtime objects. They are absent from product builds.
 void SetHooks(Hooks hooks) noexcept;
+struct AdmissionChecks { unsigned adapterLookups = 0, coreLookups = 0; };
+AdmissionChecks ReadAdmissionChecks() noexcept;
 }
 #endif
 }

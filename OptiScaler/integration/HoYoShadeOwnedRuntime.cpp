@@ -34,6 +34,24 @@ constexpr GUID ReShadeColorSpaceTag{0x018b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xd
 using CreateRuntime = bool (*)(api::device_api, void*, void*, void*, const char*, api::effect_runtime**);
 using DestroyRuntime = void (*)(api::effect_runtime*);
 using UpdateRuntime = void (*)(api::effect_runtime*);
+struct RuntimeExports
+{
+    HMODULE core = nullptr;
+    CoreApi::RegisterAddon registerAddon = nullptr;
+    CoreApi::UnregisterAddon unregisterAddon = nullptr;
+    CoreApi::RegisterEvent registerEvent = nullptr;
+    CoreApi::UnregisterEvent unregisterEvent = nullptr;
+    CreateRuntime create = nullptr;
+    DestroyRuntime destroy = nullptr;
+    UpdateRuntime update = nullptr;
+
+    bool Matches(HMODULE loadedCore, const CoreApi& bridge) const noexcept
+    {
+        return core == loadedCore && bridge.accepted && registerAddon == bridge.registerAddon &&
+            unregisterAddon == bridge.unregisterAddon && registerEvent == bridge.registerEvent &&
+            unregisterEvent == bridge.unregisterEvent;
+    }
+};
 enum class Phase { Free, Creating, Live, Collecting, Quarantined };
 struct Entry
 {
@@ -97,7 +115,7 @@ struct Pool
     std::array<Entry, Capacity> entries;
     Owner published{};
     uint64_t nextToken = 0;
-    HMODULE core = nullptr;
+    RuntimeExports exports;
 };
 Pool& Get() { static Pool* pool = new Pool; return *pool; }
 thread_local bool inOperation = false;
@@ -166,6 +184,7 @@ WarmupTrace TraceEntry(const WarmupTrace& trace, const Entry& e) noexcept
 
 #ifdef HOYOSHADE_OWNED_RUNTIME_TEST
 Testing::Hooks testHooks;
+std::atomic<unsigned> adapterLookups{0}, coreLookups{0};
 #endif
 HRESULT Signal(Entry& entry, uint64_t value)
 {
@@ -268,7 +287,13 @@ bool ValidBinding(const Binding& b)
     }
     if (b.queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT || FAILED(b.device->GetDeviceRemovedReason())) return false;
     ComPtr<ID3D12Device> queueDevice;
-    if (FAILED(b.queue->GetDevice(IID_PPV_ARGS(&queueDevice))) || queueDevice.Get() != b.device) return false;
+    return SUCCEEDED(b.queue->GetDevice(IID_PPV_ARGS(&queueDevice))) && queueDevice.Get() == b.device;
+}
+bool FactoryOwnsAdapter(const Binding& b)
+{
+#ifdef HOYOSHADE_OWNED_RUNTIME_TEST
+    ++adapterLookups;
+#endif
     const auto luid = b.device->GetAdapterLuid();
     ComPtr<IDXGIFactory4> factory4;
     if (SUCCEEDED(b.factory->QueryInterface(IID_PPV_ARGS(&factory4))))
@@ -287,21 +312,27 @@ bool ValidBinding(const Binding& b)
     }
     return false;
 }
-bool ReadExports(HMODULE core, const CoreApi& apiBridge, CreateRuntime& create,
-                 DestroyRuntime& destroy, UpdateRuntime& update)
+bool ReadExports(HMODULE core, const CoreApi& bridge, RuntimeExports& exports)
 {
-    if (!core || !apiBridge.accepted ||
-        reinterpret_cast<FARPROC>(apiBridge.registerAddon) != GetProcAddress(core, "ReShadeRegisterAddon") ||
-        reinterpret_cast<FARPROC>(apiBridge.unregisterAddon) != GetProcAddress(core, "ReShadeUnregisterAddon") ||
-        reinterpret_cast<FARPROC>(apiBridge.registerEvent) != GetProcAddress(core, "ReShadeRegisterEvent") ||
-        reinterpret_cast<FARPROC>(apiBridge.unregisterEvent) != GetProcAddress(core, "ReShadeUnregisterEvent")) return false;
-    create = reinterpret_cast<CreateRuntime>(GetProcAddress(core, "ReShadeCreateEffectRuntime"));
-    destroy = reinterpret_cast<DestroyRuntime>(GetProcAddress(core, "ReShadeDestroyEffectRuntime"));
-    update = reinterpret_cast<UpdateRuntime>(GetProcAddress(core, "ReShadeUpdateAndPresentEffectRuntime"));
+#ifdef HOYOSHADE_OWNED_RUNTIME_TEST
+    ++coreLookups;
+#endif
+    if (!core || !bridge.accepted || !bridge.registerAddon || !bridge.unregisterAddon ||
+        !bridge.registerEvent || !bridge.unregisterEvent ||
+        reinterpret_cast<FARPROC>(bridge.registerAddon) != GetProcAddress(core, "ReShadeRegisterAddon") ||
+        reinterpret_cast<FARPROC>(bridge.unregisterAddon) != GetProcAddress(core, "ReShadeUnregisterAddon") ||
+        reinterpret_cast<FARPROC>(bridge.registerEvent) != GetProcAddress(core, "ReShadeRegisterEvent") ||
+        reinterpret_cast<FARPROC>(bridge.unregisterEvent) != GetProcAddress(core, "ReShadeUnregisterEvent")) return false;
+    const auto create = reinterpret_cast<CreateRuntime>(GetProcAddress(core, "ReShadeCreateEffectRuntime"));
+    const auto destroy = reinterpret_cast<DestroyRuntime>(GetProcAddress(core, "ReShadeDestroyEffectRuntime"));
+    const auto update = reinterpret_cast<UpdateRuntime>(GetProcAddress(core, "ReShadeUpdateAndPresentEffectRuntime"));
     HMODULE held = nullptr;
-    return create && destroy && update &&
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(create), &held) && held == core;
+    if (!create || !destroy || !update ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(create), &held) || held != core) return false;
+    exports = {core, bridge.registerAddon, bridge.unregisterAddon, bridge.registerEvent, bridge.unregisterEvent,
+        create, destroy, update};
+    return true;
 }
 bool SameBindingGroup(const Entry& e, const Binding& b) noexcept
 {
@@ -759,20 +790,21 @@ Status AcquireForRenderLane(const Binding& b, unsigned lane, HMODULE loadedCore,
         report.At(DiagnosticOperation::ValidateBinding);
         if (lane >= b.externalLaneCount || !ValidBinding(b)) return report.Result(Status::InvalidBinding);
         CreateRuntime create = nullptr;
-        DestroyRuntime destroy = nullptr;
-        UpdateRuntime update = nullptr;
-        report.At(DiagnosticOperation::ReadExports);
-        if (!ReadExports(loadedCore, acceptedApi, create, destroy, update)) return report.Result(Status::CoreUnavailable);
-        report.At(DiagnosticOperation::SelectOwner);
+        RuntimeExports freshExports;
+        bool adapterProven = !b.device;
         auto& pool = Get();
+        std::unique_lock lock(pool.mutex);
+        for (;;)
         {
-            std::lock_guard lock(pool.mutex);
-            if (pool.core && pool.core != loadedCore) return report.Result(Status::CoreUnavailable);
-            pool.core = loadedCore;
+            report.At(DiagnosticOperation::ReadExports);
+            if (pool.exports.core && !pool.exports.Matches(loadedCore, acceptedApi))
+                return report.Result(Status::CoreUnavailable);
+            report.At(DiagnosticOperation::SelectOwner);
             if (pool.published.id != b.owner || pool.published.generation != b.generation || pool.published.retired)
                 return report.Result(Status::StaleGeneration);
             report.At(DiagnosticOperation::SelectEntry);
             bool hasPrimary = false;
+            index = Capacity;
             for (uint32_t slot = 0; slot < Capacity; ++slot)
             {
                 const auto& e = pool.entries[slot];
@@ -781,6 +813,27 @@ Status AcquireForRenderLane(const Binding& b, unsigned lane, HMODULE loadedCore,
                 hasPrimary |= !e.lane && !e.creationFailed && !e.retiring && (e.phase == Phase::Live || e.phase == Phase::Collecting);
                 if (e.lane == lane) index = slot;
             }
+            if (index == Capacity && lane && !hasPrimary) return report.Result(Status::Busy);
+            const bool needsAdapter = !adapterProven && !hasPrimary;
+            const bool needsExports = !pool.exports.core && !freshExports.core;
+            if (needsAdapter || needsExports)
+            {
+                lock.unlock();
+                if (needsAdapter)
+                {
+                    report.At(DiagnosticOperation::ValidateBinding);
+                    if (!FactoryOwnsAdapter(b)) return report.Result(Status::InvalidBinding);
+                    adapterProven = true;
+                }
+                if (needsExports)
+                {
+                    report.At(DiagnosticOperation::ReadExports);
+                    if (!ReadExports(loadedCore, acceptedApi, freshExports)) return report.Result(Status::CoreUnavailable);
+                }
+                lock.lock();
+                continue;
+            }
+            if (!pool.exports.core) pool.exports = freshExports;
             if (index < Capacity)
             {
                 auto& existing = pool.entries[index];
@@ -793,7 +846,6 @@ Status AcquireForRenderLane(const Binding& b, unsigned lane, HMODULE loadedCore,
             }
             else
             {
-                if (lane && !hasPrimary) return report.Result(Status::Busy);
                 for (const auto& e : pool.entries)
                     if (e.phase != Phase::Free && !SameBindingGroup(e, b) && (b.exclusiveRuntime || e.exclusiveRuntime))
                         return report.Result(Status::GpuPending);
@@ -813,11 +865,14 @@ Status AcquireForRenderLane(const Binding& b, unsigned lane, HMODULE loadedCore,
                 e.exclusiveRuntime = b.exclusiveRuntime;
                 e.headless = b.headless;
                 e.lane = lane; e.externalLaneCount = b.externalLaneCount;
-                e.destroy = destroy; e.update = update;
+                create = pool.exports.create;
+                e.destroy = pool.exports.destroy; e.update = pool.exports.update;
                 e.windowThread = GetCurrentThreadId();
                 createNew = true;
             }
+            break;
         }
+        lock.unlock();
         auto& e = *selected;
         if (trace) {
             *trace = TraceEntry(*trace, e); trace->creating = createNew;
@@ -1075,7 +1130,8 @@ bool TryObserveExternal(const Binding& b, ExternalBatch::Recording::Observation&
 }
 namespace
 {
-ExternalWaitResult WaitForLane(const Binding& b, DWORD timeoutMs, unsigned lane, bool exactBinding) noexcept
+ExternalWaitResult WaitForLane(const Binding& b, DWORD timeoutMs, unsigned lane, bool exactBinding,
+                               ExternalBatch::CpuFenceWait* wait = nullptr) noexcept
 {
     if (!b.owner || !b.generation || (!exactBinding && !timeoutMs)) return ExternalWaitResult::NoPending;
     ExternalBatch::Use external;
@@ -1109,7 +1165,7 @@ ExternalWaitResult WaitForLane(const Binding& b, DWORD timeoutMs, unsigned lane,
     if (!pending && !entryFence) return ExternalWaitResult::NoPending;
     if (!timeoutMs) return ExternalWaitResult::TimedOut;
     const auto start = GetTickCount64();
-    if (pending && !external->WaitForGpuIdle(timeoutMs)) return ExternalWaitResult::TimedOut;
+    if (pending && !external->WaitForGpuIdle(timeoutMs, wait)) return ExternalWaitResult::TimedOut;
     if (entryFence)
     {
         const auto done = Completed(entryFence.Get());
@@ -1121,7 +1177,7 @@ ExternalWaitResult WaitForLane(const Binding& b, DWORD timeoutMs, unsigned lane,
             HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (!ev) return ExternalWaitResult::TimedOut;
             const bool ok = SUCCEEDED(entryFence->SetEventOnCompletion(entryFenceValue, ev)) &&
-                WaitForSingleObject(ev, remain) == WAIT_OBJECT_0;
+                ExternalBatch::CpuFenceWait::Wait(ev, remain, wait) == WAIT_OBJECT_0;
             CloseHandle(ev);
             if (!ok) return ExternalWaitResult::TimedOut;
         }
@@ -1133,6 +1189,10 @@ ExternalWaitResult WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs) noe
 {
     return WaitForLane(b, timeoutMs, 0, false);
 }
+ExternalWaitResult WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs, ExternalBatch::CpuFenceWait& wait) noexcept
+{
+    return WaitForLane(b, timeoutMs, 0, false, &wait);
+}
 ExternalWaitResult WaitForExternalGpuIdle(const Binding& b, DWORD timeoutMs, unsigned lane) noexcept
 {
     return WaitForLane(b, timeoutMs, lane, true);
@@ -1143,20 +1203,20 @@ Collection TryCollect() noexcept
     Operation operation;
     if (!operation.entered) { result.active = 1; return result; }
     auto& pool = Get();
+    std::unique_lock scanLock(pool.mutex);
     for (auto& e : pool.entries)
     {
-        {
-            std::lock_guard lock(pool.mutex);
-            if (e.phase == Phase::Free) continue;
-            if (e.active || e.phase == Phase::Creating || e.phase == Phase::Collecting) { ++result.active; continue; }
-            if (e.phase == Phase::Quarantined) { ++result.quarantined; continue; }
-            if (!e.completionPending && !e.retiring &&
-                std::none_of(e.resources.begin(), e.resources.end(), [](const auto& resource) {
-                    return resource.released && resource.released->load(std::memory_order_acquire);
-                })) continue;
-            // Even resource-only collection is serialized with all SDK calls.
-            e.phase = Phase::Collecting;
-        }
+        if (!scanLock.owns_lock()) scanLock.lock();
+        if (e.phase == Phase::Free) continue;
+        if (e.active || e.phase == Phase::Creating || e.phase == Phase::Collecting) { ++result.active; continue; }
+        if (e.phase == Phase::Quarantined) { ++result.quarantined; continue; }
+        if (!e.completionPending && !e.retiring &&
+            std::none_of(e.resources.begin(), e.resources.end(), [](const auto& resource) {
+                return resource.released && resource.released->load(std::memory_order_acquire);
+            })) continue;
+        // Even resource-only collection is serialized with all SDK calls.
+        e.phase = Phase::Collecting;
+        scanLock.unlock();
         try
         {
             const auto completed = CompletionStatus(e);
@@ -1216,5 +1276,9 @@ Collection TryCollect() noexcept
 
 #ifdef HOYOSHADE_OWNED_RUNTIME_TEST
 void Testing::SetHooks(Hooks hooks) noexcept { testHooks = hooks; }
+Testing::AdmissionChecks Testing::ReadAdmissionChecks() noexcept
+{
+    return {adapterLookups.load(std::memory_order_relaxed), coreLookups.load(std::memory_order_relaxed)};
+}
 #endif
 }

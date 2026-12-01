@@ -150,8 +150,34 @@ int wmain(int argc, wchar_t** argv)
     wrong.headless = false;
     Check(acquire(wrong, 0, rejected) == Status::InvalidBinding, "reject windowed siblings");
     Check(acquire(binding, 1, rejected) == Status::Busy, "a sibling requires an existing primary");
+    auto wrongApi = api;
+    wrongApi.registerEvent = nullptr;
+    Check(AcquireForRender(binding, core, wrongApi, rejected) == Status::CoreUnavailable && !rejected,
+        "cold admission does not publish incomplete registration exports");
+    const auto coldAdmission = Testing::ReadAdmissionChecks();
     Check(AcquireForRender(binding, core, api, primary) == Status::Ready, "legacy acquire selects primary");
+    const auto admitted = Testing::ReadAdmissionChecks();
+    Check(admitted.coreLookups == coldAdmission.coreLookups + 1 && admitted.adapterLookups == coldAdmission.adapterLookups + 1,
+        "first primary proves the pinned exports and adapter");
     Check(acquire(binding, 0, rejected) == Status::Busy, "active primary is never borrowed");
+    Check(AcquireForRender(binding, core, wrongApi, rejected) == Status::CoreUnavailable && !rejected,
+        "pinned exports do not admit an altered registration API");
+    wrongApi = api;
+    wrongApi.accepted = false;
+    Check(AcquireForRender(binding, core, wrongApi, rejected) == Status::CoreUnavailable && !rejected,
+        "pinned exports still require current accept status");
+    const auto otherCore = GetModuleHandleW(L"dxgi.dll");
+    Check(otherCore && otherCore != core && AcquireForRender(binding, otherCore, api, rejected) == Status::CoreUnavailable && !rejected,
+        "pinned exports are not valid for a different module");
+    wrong = binding;
+    wrong.configPathUtf8 = "\xC0\x80";
+    Check(acquire(wrong, 0, rejected) == Status::InvalidBinding, "warm admission still validates config UTF-8");
+    ComPtr<IDXGIFactory4> otherFactory;
+    Check(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&otherFactory))) && otherFactory.Get() != factory.Get(),
+        "create an independent factory for the same adapter");
+    wrong = binding;
+    wrong.factory = otherFactory.Get();
+    Check(acquire(wrong, 0, rejected) == Status::BindingChanged, "warm adapter proof never transfers to a different factory");
     const auto primaryReceipt = primary.Receipt();
     auto* primaryRuntime = primary.Runtime();
     Check(primary.BeginFrame() == Status::Ready, "begin primary frame");
@@ -175,8 +201,9 @@ int wmain(int argc, wchar_t** argv)
         "lane zero observation binds the actual list and preparation fence");
     Check(!TryObserveExternal(binding, observed, 1) && WaitForExternalGpuIdle(binding, 0, 1) == ExternalWaitResult::NoPending,
         "missing sibling does not observe or wait on primary");
-    Check(WaitForExternalGpuIdle(binding, 0, 0) == ExternalWaitResult::Replayable,
-        "unexecuted list is not a submitted replayable list");
+    External::CpuFenceWait noWait;
+    Check(WaitForExternalGpuIdle(binding, 1, noWait) == ExternalWaitResult::Replayable && !noWait.calls && noWait.wallMs == 0.0,
+        "unexecuted list is replayable, not submitted and not a CPU fence wait");
 
     ID3D12CommandList* lists[] = {old.list.Get()};
     auto submission = External::Submissions().Begin(consumer.Get(), 1, lists);
@@ -232,9 +259,15 @@ int wmain(int argc, wchar_t** argv)
     Wait(prepPrimary);
     Check(acquire(binding, 0, rejected) == Status::GpuPending &&
         WaitForExternalGpuIdle(binding, 0, 0) == ExternalWaitResult::TimedOut, "completed preparation cannot substitute for the consumer tail");
+    External::CpuFenceWait blocked;
+    Check(WaitForExternalGpuIdle(binding, 8, blocked) == ExternalWaitResult::TimedOut && blocked.calls && blocked.wallMs > 0.0,
+        "a sealed list with a gated consumer tail reports a real CPU fence wait");
     Check(SUCCEEDED(tailGate->Signal(1)), "release consumer tail gate");
     Check(oldUse->WaitForGpuIdle(5000) && oldUse->Complete(), "consumer execution and preparation jointly retire");
     Check(acquire(binding, 0, primary) == Status::Ready && primary.Receipt() == primaryReceipt, "reuse the retired primary identity");
+    const auto reused = Testing::ReadAdmissionChecks();
+    Check(reused.coreLookups == admitted.coreLookups && reused.adapterLookups == admitted.adapterLookups,
+        "warm primary and exact same-group siblings reuse admission without new loader or adapter lookups");
     Check(primary.Submit(prepPrimary) == Status::Ready, "fence primary reuse");
     primary = {};
     Wait(prepPrimary);
@@ -266,8 +299,12 @@ int wmain(int argc, wchar_t** argv)
         acquire(next, 0, rejected) == Status::GpuPending, "old exclusive siblings still block a different binding");
     probe.ResetWith(probe.allocator.Get());
     TryCollect();
+    const auto beforeNewBinding = Testing::ReadAdmissionChecks();
     Check(acquire(next, 0, primary) == Status::Ready && primary.Receipt() != primaryReceipt && primary.Receipt() != siblingReceipt,
         "new binding only starts after old exclusive lanes retire; receipts cannot alias");
+    const auto newBinding = Testing::ReadAdmissionChecks();
+    Check(newBinding.coreLookups == admitted.coreLookups && newBinding.adapterLookups == beforeNewBinding.adapterLookups + 1,
+        "new generation repeats adapter admission but not the same pinned export lookup");
     unsigned resourcesDestroyed = 0;
     std::unique_ptr<Resource> pendingResource = std::make_unique<TestResource>(resourcesDestroyed);
     std::shared_ptr<Resource> resourceOwner;
