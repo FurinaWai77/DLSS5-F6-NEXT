@@ -33,8 +33,6 @@ constexpr GUID RecordingId{0x288baeb1,0xf88b,0x48af,{0x92,0x24,0xf2,0xc2,0x43,0x
 constexpr GUID AllocatorId{0xf62c61e2,0xcbc1,0x4a4b,{0x86,0xd0,0x14,0x34,0x75,0x78,0x9d,0x64}};
 constexpr GUID QueuesId{0xb38f0013,0xffd8,0x4bbf,{0xbd,0x32,0x13,0x54,0x2d,0xd3,0x32,0xc4}};
 constexpr GUID LayoutId{0x9854f217,0x97ba,0x4598,{0x95,0x72,0xda,0x15,0xbe,0x55,0xed,0x11}};
-constexpr GUID PixelSlotsId{0xb32b5a4e,0xe69d,0x4e84,{0xbc,0x89,0xe9,0xa8,0xe6,0xee,0xa0,0x73}};
-constexpr GUID SkinProducerId{0xe67f36b6,0xe724,0x4781,{0x9a,0x47,0x9b,0x36,0xd9,0x3f,0x27,0x1d}};
 constexpr GUID SkinHeapId{0xef11c3d4,0x906a,0x4065,{0x88,0x88,0x07,0x25,0x75,0xa4,0xdc,0x4b}};
 using Record = PrivateValue<Recording>;
 constexpr GUID DrawOnlySignatureId{0x2b09a886,0x0aa1,0x4235,{0xbc,0x17,0xb7,0xee,0x55,0x74,0xe0,0xc9}};
@@ -42,8 +40,14 @@ using Seat = PrivateValue<AllocatorSeat>;
 using Source = PrivateValue<std::shared_ptr<BufferSource>>;
 using DescriptorStorage = PrivateValue<std::shared_ptr<SkinDescriptorHeap>>;
 using VolatileLayoutStorage = PrivateValue<std::shared_ptr<const VolatileMaterialLayout>>;
-constexpr GUID VertexPipelineId{0xc6dd014c,0x106a,0x4bde,{0x96,0x24,0xe1,0x2d,0x02,0xb9,0x26,0xaf}};
-using PipelineData = PrivateValue<std::shared_ptr<const VertexPipeline>>;
+constexpr GUID PipelineMetadataId{0x14cce1f0,0x83e3,0x47da,{0x85,0x23,0x39,0x9f,0x49,0x4f,0x16,0xda}};
+struct PipelineMetadata
+{
+    std::shared_ptr<const VertexPipeline> vertex;
+    unsigned pixelSlots = 0;
+    bool skinProducer = false;
+};
+using PipelineData = PrivateValue<const PipelineMetadata>;
 struct QueueCoverage
 {
     std::mutex mutex;
@@ -174,12 +178,6 @@ thread_local bool loading = false;
 std::atomic<bool> everRequested{false};
 bool Covered(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, bool, bool);
 
-unsigned PixelSlotsOf(ID3D12PipelineState* state) noexcept
-{
-    UINT size = sizeof(unsigned), slots = 0;
-    return state && SUCCEEDED(state->GetPrivateData(PixelSlotsId, &size, &slots)) && size == sizeof(slots) ? slots : 0;
-}
-
 bool Tagged(ID3D12Object* object, REFGUID key) noexcept
 {
     UINT size = sizeof(bool);
@@ -189,13 +187,12 @@ bool Tagged(ID3D12Object* object, REFGUID key) noexcept
 
 void BindPipeline(Recording& rec, ID3D12PipelineState* pso) noexcept
 {
-    if (rec.bindings) rec.bindings->reflected = PixelSlotsOf(pso);
-    if (rec.skin) rec.producer = Tagged(pso, SkinProducerId);
-    if (rec.captureToken || !rec.package.expired())
-    {
-        const auto stored = PipelineData::Get(pso,VertexPipelineId);
-        rec.vertexPipeline = stored ? stored->value : nullptr;
-    }
+    const bool trackVertex = rec.captureToken || !rec.package.expired();
+    if (!trackVertex && !rec.bindings && !rec.skin) return;
+    const auto stored = PipelineData::Get(pso, PipelineMetadataId);
+    if (rec.bindings) rec.bindings->reflected = stored ? stored->value.pixelSlots : 0;
+    if (rec.skin) rec.producer = stored && stored->value.skinProducer;
+    if (trackVertex) rec.vertexPipeline = stored ? stored->value.vertex : nullptr;
 }
 
 void StartRecording(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* allocator, ID3D12PipelineState* pso) noexcept
@@ -339,7 +336,10 @@ void NotePipeline(void* object, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE 
     try
     {
         ComPtr<ID3D12PipelineState> state;
-        if (FAILED(static_cast<IUnknown*>(object)->QueryInterface(IID_PPV_ARGS(&state))) || PipelineData::Get(state.Get(),VertexPipelineId)) return;
+        if (FAILED(static_cast<IUnknown*>(object)->QueryInterface(IID_PPV_ARGS(&state)))) return;
+        const auto stored = PipelineData::Get(state.Get(), PipelineMetadataId);
+        if (stored && stored->value.vertex) return;
+        PipelineMetadata metadata;
         auto vertex = std::make_shared<VertexPipeline>();
         if (ReadVertexContract(vs,layout,origin,*vertex))
         {
@@ -353,9 +353,11 @@ void NotePipeline(void* object, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE 
                 vertex->rangePipeline = known && !primitiveInput;
                 if (vertex->rangePipeline) vertex->pixelHash = gimi::ResourceCrc32c(0, ps.pShaderBytecode, ps.BytecodeLength);
             }
-            PipelineData::Put(state.Get(),VertexPipelineId,std::move(vertex));
+            metadata.vertex = std::move(vertex);
         }
-        if (const auto slots = ReflectPixelTextures(ps)) state->SetPrivateData(PixelSlotsId,sizeof(slots),&slots);
+        metadata.pixelSlots = ReflectPixelTextures(ps);
+        if (!metadata.pixelSlots && stored) metadata.pixelSlots = stored->value.pixelSlots;
+        if (metadata.vertex || metadata.pixelSlots) PipelineData::Put(state.Get(), PipelineMetadataId, std::move(metadata));
     }
     catch (...) {}
 }
@@ -363,12 +365,13 @@ void NoteCompute(void* object, D3D12_SHADER_BYTECODE cs) noexcept
 {
     if (!object || !cs.pShaderBytecode || !cs.BytecodeLength ||
         gimi::ResourceCrc32c(0, cs.pShaderBytecode, cs.BytecodeLength) != SkinProducerCrc) return;
-    ComPtr<ID3D12PipelineState> state;
-    if (SUCCEEDED(static_cast<IUnknown*>(object)->QueryInterface(IID_PPV_ARGS(&state))))
+    try
     {
-        constexpr bool yes = true;
-        state->SetPrivateData(SkinProducerId, sizeof(yes), &yes);
+        ComPtr<ID3D12PipelineState> state;
+        if (SUCCEEDED(static_cast<IUnknown*>(object)->QueryInterface(IID_PPV_ARGS(&state))))
+            PipelineData::Put(state.Get(), PipelineMetadataId, PipelineMetadata{nullptr, 0, true});
     }
+    catch (...) {}
 }
 void NoteStream(void* object, const D3D12_PIPELINE_STATE_STREAM_DESC& desc, PipelineOrigin origin) noexcept
 {
@@ -580,7 +583,7 @@ void TrackCopies(ID3D12Device* device, UINT numDest, const D3D12_CPU_DESCRIPTOR_
 {
     if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !dest || !src) return;
     CpuTiming::Scope timing(Data().cpu, CpuStage::Descriptors);
-    try { Data().descriptors.Copy(device, numDest, dest, destSizes, numSrc, src, srcSizes, device->GetDescriptorHandleIncrementSize(type)); }
+    try { Data().descriptors.Copy(device, numDest, dest, destSizes, numSrc, src, srcSizes); }
     catch (...) {}
 }
 void STDMETHODCALLTYPE CopyViews(ID3D12Device* device, UINT numDest, const D3D12_CPU_DESCRIPTOR_HANDLE* dest, const UINT* destSizes,
