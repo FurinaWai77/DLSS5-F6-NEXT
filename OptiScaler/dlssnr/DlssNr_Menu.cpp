@@ -26,6 +26,7 @@
 #include <runtime/GameIdentity.h>
 #include <menu/menu_common.h>
 #include <menu/NextgenSection.h>
+#include <menu/NextgenWidgets.h>
 #include <menu/MenuPages.h>
 #include <menu/UiLocalization.h>
 #include <menu/HoYoShadeControls.h>
@@ -2727,6 +2728,19 @@ static void RenderReusePage(Config* config, float menuResScale)
         : "在 NR 模型工作分辨率下直接复用 NR 自身的深度和运动矢量进行时空残差重构（不运行光流），抑制 NR 噪点式生成、细节跳变和大尺度光照闪烁，同时保持游戏原画锐度与界面清晰。");
     if (reconstruction)
     {
+        int mfMode = static_cast<int>(std::min(config->DlssNrReconstructionMultiFrame.value_or_default(), 3u));
+        const char* mfLabels[] = {
+            NextgenUi::English() ? "Off (1:1)" : "关闭 (1:1)",
+            NextgenUi::English() ? "2x Balanced (0.71x)" : "2x 均衡 (0.71x)",
+            NextgenUi::English() ? "3x Perf (0.58x)" : "3x 性能 (0.58x)",
+            NextgenUi::English() ? "4x Ultra (0.50x)" : "4x 极限 (0.50x)"
+        };
+        if (MenuText::Segmented(NextgenUi::English() ? "Multi-frame amortization (P95)" : "多帧摊销（降 P95）",
+                                &mfMode, mfLabels, IM_ARRAYSIZE(mfLabels)))
+            config->DlssNrReconstructionMultiFrame = static_cast<uint32_t>(std::clamp(mfMode, 0, 3));
+        HelpMarker(NextgenUi::English()
+            ? "Runs the NR model uniformly every frame at a jittered sub-resolution (50%/33%/25% pixels) and accumulates full-resolution NR detail over 4 balanced sub-pixel phases via Joint-Bilateral Reconstruction. Unlike whole-frame skipping, every frame stays uniformly fast to genuinely lower P95 latency and eliminate frame-pacing sawtooth."
+            : "每帧均匀以亚像素抖动低分网格运行模型（50%/33%/25% 像素），由全分辨率联合双边时空重构在 4 个零质心相位内累积恢复完整锐度。相比旧版同步跳帧，消除双峰锯齿帧步调，实打实降低 P95 帧延迟。");
         float amount = config->DlssNrReconstructionStrength.value_or_default();
         if (MenuText::SliderFloat("重构强度", &amount, 0.0f, 1.0f, "%.2f"))
             config->DlssNrReconstructionStrength = amount;
@@ -2758,7 +2772,17 @@ static void RenderReusePage(Config* config, float menuResScale)
         const auto gpu = DlssNr::ReadReconstructionGpuTiming();
         if (v2.active)
         {
-            if (gpu.publishedMs)
+            if (v2.subResActive)
+            {
+                const unsigned pct = (v2.workWidth && v2.workHeight)
+                    ? static_cast<unsigned>(std::lround(100.0 * (double(v2.modelWidth) * double(v2.modelHeight)) /
+                                                        (double(v2.workWidth) * double(v2.workHeight))))
+                    : 100u;
+                MenuText::Text("NR多帧重构：重构 %ux%u <- 模型 %ux%u (%u%% 像素) | %s | %u 步空间",
+                    v2.workWidth, v2.workHeight, v2.modelWidth, v2.modelHeight, pct,
+                    v2.hasDepth ? "NR 深度+运动" : "NR 运动", v2.spatialPasses);
+            }
+            else if (gpu.publishedMs)
                 MenuText::Text("NR重构：%ux%u | %s | %u 步空间 | GPU %.2f ms",
                     v2.workWidth, v2.workHeight,
                     v2.hasDepth ? "NR 深度+运动" : "NR 运动",
@@ -2768,6 +2792,11 @@ static void RenderReusePage(Config* config, float menuResScale)
                     v2.workWidth, v2.workHeight,
                     v2.hasDepth ? "NR 深度+运动" : "NR 运动",
                     v2.spatialPasses, v2.historyValid ? "时域已锁稳" : "首帧种子");
+            if (v2.latencySamples > 0)
+            {
+                MenuText::TextDisabled("实测 GPU（近 %u 帧）：模型 P50 %.2f / P95 %.2f ms | 重构 P50 %.2f / P95 %.2f ms",
+                    v2.latencySamples, v2.modelP50Ms, v2.modelP95Ms, v2.reconP50Ms, v2.reconP95Ms);
+            }
         }
         else
             MenuText::TextWrapped("NR重构：等待当前 NR 输入（%s）", v2.reason ? v2.reason : "inactive");
@@ -3012,29 +3041,9 @@ static void RenderLutSection(Config* config)
     }
 
     const std::string current = config->DlssNrLutFile.value_or_default();
-    const std::string preview = current.empty() ? "无" : LutFileName(current);
 
     ImGui::BeginDisabled(bool(pick));
-    if (MenuText::BeginCombo("LUT", preview.c_str()))
-    {
-        const bool noneSelected = current.empty();
-        if (MenuText::Selectable("无", noneSelected))
-            config->DlssNrLutFile = std::string();
-        if (noneSelected)
-            ImGui::SetItemDefaultFocus();
-
-        for (const auto& path : lutFiles)
-        {
-            const std::string pathStr = LutPathUtf8(path);
-            const bool selected = pathStr == current;
-            if (MenuText::Selectable(LutPathUtf8(path.filename()).c_str(), selected))
-                config->DlssNrLutFile = pathStr;
-            if (selected)
-                ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-
+    // Toolbar: Import LUT + Rescan
     if (MenuText::SmallButton("导入 LUT##lut"))
     {
         importError.clear();
@@ -3057,6 +3066,63 @@ static void RenderLutSection(Config* config)
     ImGui::SameLine();
     if (MenuText::SmallButton("重新扫描##lut"))
         lutFiles = ScanLutFolder();
+
+    // Searchable modern scrollable LUT browser list
+    static ImGuiTextFilter lutSearch;
+    const float listW = std::max(200.0f, ImGui::GetContentRegionAvail().x);
+    if (lutFiles.size() > 4)
+        NextgenWidgets::SearchBox("##lut-search", lutSearch,
+                                  NextgenUi::English() ? "Search LUT files…" : "搜索 LUT 文件…", listW);
+
+    const float rowH = ImGui::GetFrameHeight();
+    const float visibleRows = std::clamp(static_cast<float>(lutFiles.size() + 1), 2.0f, 6.0f);
+    const float listH = visibleRows * (rowH + ImGui::GetStyle().ItemSpacing.y) + ImGui::GetStyle().WindowPadding.y * 2.0f;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+    if (ImGui::BeginChild("##lut-browser", ImVec2(listW, listH),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding))
+    {
+        const auto drawLutRow = [&](const char* idStr, const char* displayLabel, const char* fullTip, bool selected) -> bool {
+            ImGui::PushID(idStr);
+            const ImVec2 rMin = ImGui::GetCursorScreenPos();
+            const bool clicked = ImGui::Selectable(displayLabel, selected, ImGuiSelectableFlags_None, ImVec2(0.0f, rowH * 0.92f));
+            if (selected)
+            {
+                const ImVec2 rMax = ImGui::GetItemRectMax();
+                ImGui::GetWindowDrawList()->AddRectFilled(
+                    ImVec2(rMin.x, rMin.y + 3.0f), ImVec2(rMin.x + 3.0f, rMax.y - 3.0f),
+                    ImGui::GetColorU32(ImGuiCol_CheckMark), 1.5f);
+            }
+            if (fullTip && *fullTip && ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", fullTip);
+            ImGui::PopID();
+            return clicked;
+        };
+
+        const bool noneSelected = current.empty();
+        if (drawLutRow("##none", NextgenUi::English() ? "  None (off)" : "  无（关闭 LUT）", nullptr, noneSelected))
+            config->DlssNrLutFile = std::string();
+
+        bool currentInList = current.empty();
+        for (const auto& path : lutFiles)
+        {
+            const std::string pathStr = LutPathUtf8(path);
+            const std::string fname = LutPathUtf8(path.filename());
+            if (pathStr == current)
+                currentInList = true;
+            if (lutSearch.IsActive() && !lutSearch.PassFilter(fname.c_str()) && !lutSearch.PassFilter(pathStr.c_str()))
+                continue;
+            const std::string padded = "  " + fname;
+            if (drawLutRow(pathStr.c_str(), padded.c_str(), pathStr.c_str(), pathStr == current))
+                config->DlssNrLutFile = pathStr;
+        }
+        if (!currentInList)
+        {
+            const std::string padded = "  " + LutFileName(current);
+            drawLutRow("##custom", padded.c_str(), current.c_str(), true);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
     ImGui::EndDisabled();
     if (pick)
         MenuText::TextDisabled("等待文件选择…");
@@ -3189,7 +3255,41 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
     if (config->DlssNrDetailReuse.value_or_default() && active)
         MenuText::TextDisabled("应用边缘压缩时，不运行跨帧细节复用。");
 
-    if (layoutChoice == custom)
+    // Interactive 16:9 spatial preview & direct-manipulation pad (drag center to pan, drag corners to resize, double-click to recenter).
+    {
+        static bool padDragging = false;
+        static NextgenWidgets::SpatialPadState padDraft {};
+        if (!padDragging)
+        {
+            padDraft.centerX = settings.centerX;
+            padDraft.centerY = settings.centerY;
+            padDraft.workX = settings.workX;
+            padDraft.workY = settings.workY;
+            padDraft.offsetX = settings.offsetX;
+            padDraft.offsetY = settings.offsetY;
+        }
+        const bool en = NextgenUi::English();
+        const bool padCommitted = NextgenWidgets::SpatialCompressionPad(
+            "##edgecompression-pad", padDraft,
+            en ? "Drag cyan box to move clear center · Drag corners to resize · Double-click to recenter"
+               : "拖动青色框平移清晰区域 · 拖动四角调整范围 · 双击居中归零",
+            en ? "%.0f%% px" : "%.0f%% 像素");
+        padDragging = ImGui::IsItemActive();
+        if (padCommitted)
+        {
+            CommitPendingMenuEdits();
+            settings.centerX = padDraft.centerX;
+            settings.centerY = padDraft.centerY;
+            settings.offsetX = padDraft.offsetX;
+            settings.offsetY = padDraft.offsetY;
+            Sp::Constrain(settings, scale);
+            StoreSpatialSettings(config, settings);
+            config->DlssNrSpatialCustom = true;
+            layoutChoice = custom;
+        }
+    }
+
+    if (layoutChoice == custom && MenuText::TreeNode("精确数值微调###edgecompression.custom"))
     {
         ImGui::PushID("edgecompression.custom");
         const float minimumWork = Sp::MinimumWorkPercent(scale);
@@ -3260,6 +3360,7 @@ static void RenderEdgeCompression(Config* config, float menuResScale, const NrCo
         }
 
         ImGui::PopID();
+        ImGui::TreePop();
     }
 }
 

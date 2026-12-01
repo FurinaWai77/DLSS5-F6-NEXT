@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include <dlssnr/NrCpuJob.h>
+#include <dlssnr/NrMultiFramePolicy.h>
 
 #include <shaders/dlssnr/DlssNr_Reconstruct.h>
 
@@ -1667,6 +1668,216 @@ void RunQualitySuite(TestDevice& dev, ID3D12Device* otherDevice)
                 Check(movingLeftover < staticLeftover * 0.65f && movingLeftover < 0.008f,
                       "Active motion sheds smooth-wall residual halos noticeably faster than static flat surfaces");
             }
+
+            // -----------------------------------------------------------------
+            // Test 9: Multi-Frame Jittered Sub-Resolution JBU Reconstruction
+            // Verifies Pass 0 (CSDownsampleJittered + canonical jitter MV delta)
+            // and full-resolution JBU sub-pixel residual accumulation at 50% (25% pixels)
+            // preserving sharp edges without cross-edge bleed and suppressing boiling noise.
+            // -----------------------------------------------------------------
+            std::printf("\n[Test 9] Multi-Frame Jittered Sub-Res (50%% / 25%% px) JBU Reconstruction\n");
+            {
+                constexpr uint32_t kReconW = 128, kReconH = 128;
+                constexpr uint32_t kModelW = 64,  kModelH = 64; // Ultra4x (25% model pixels)
+                DlssNr::ReconstructV2::Engine mfEngine;
+                DlssNr::MultiFrame::PhaseTracker mfTracker;
+
+                auto mfRawTex   = dev.CreateTex2D(kReconW, kReconH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                auto mfAnsTex   = dev.CreateTex2D(kModelW, kModelH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                auto mfDepthTex = dev.CreateTex2D(kReconW, kReconH, DXGI_FORMAT_R32_FLOAT);
+                auto mfMvTex    = dev.CreateTex2D(kReconW, kReconH, DXGI_FORMAT_R16G16_FLOAT);
+
+                std::vector<Float4> reconRaw(kReconW * kReconH);
+                std::vector<float> reconDepth(kReconW * kReconH, 0.5f);
+                std::vector<uint16_t> reconMv(kReconW * kReconH * 2, FloatToHalf(0.0f));
+                for (uint32_t y = 0; y < kReconH; ++y)
+                {
+                    for (uint32_t x = 0; x < kReconW; ++x)
+                    {
+                        // Sharp vertical edge at x = 64: dark left (0.20), bright right (0.70)
+                        const float v = (x < 64) ? 0.20f : 0.70f;
+                        reconRaw[y * kReconW + x] = { v, v, v, 1.0f };
+                        reconDepth[y * kReconW + x] = (x < 64) ? 0.30f : 0.80f;
+                    }
+                }
+                const auto packedRaw = PackHalf4(reconRaw);
+                dev.UploadTexture(mfRawTex.Get(), packedRaw.data(), 8, kReconW, kReconH);
+                dev.UploadTexture(mfDepthTex.Get(), reconDepth.data(), 4, kReconW, kReconH);
+                dev.UploadTexture(mfMvTex.Get(), reconMv.data(), 4, kReconW, kReconH);
+
+                ID3D12Resource* lastOut = nullptr;
+                float lastFreshRms = 0.0f;
+                bool mvDeltaVerified = false;
+
+                for (uint32_t f = 0; f < 16; ++f)
+                {
+                    DlssNr::MultiFrame::PolicyInputs pin {};
+                    pin.reconstructionEnabled = true;
+                    pin.requestedMode = DlssNr::MultiFrame::Mode::Ultra4x;
+                    pin.reconWidth = kReconW;
+                    pin.reconHeight = kReconH;
+                    pin.contractHash = 0x55AA1234ull;
+                    const auto plan = mfTracker.Plan(pin);
+
+                    DlssNr::ReconstructV2::DownsampleInputs din {};
+                    din.device = dev.device.Get();
+                    din.cmdList = dev.cmd.Get();
+                    din.reconRawProxy = mfRawTex.Get();
+                    din.motion = mfMvTex.Get();
+                    din.modelProxyFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    din.workWidth = kReconW;
+                    din.workHeight = kReconH;
+                    din.modelWidth = plan.modelWidth;
+                    din.modelHeight = plan.modelHeight;
+                    din.motionWidth = kReconW;
+                    din.motionHeight = kReconH;
+                    din.mvToUvX = 1.0f / static_cast<float>(kReconW);
+                    din.mvToUvY = 1.0f / static_cast<float>(kReconH);
+                    din.modelJitterX = plan.jitter.x;
+                    din.modelJitterY = plan.jitter.y;
+                    din.modelMvDeltaX = plan.modelMvDelta.x;
+                    din.modelMvDeltaY = plan.modelMvDelta.y;
+                    din.passthroughColor = true;
+
+                    dev.Begin();
+                    const auto down = mfEngine.PrepareJitteredModelInput(din);
+                    dev.Flush();
+                    Check(down.modelProxy != nullptr && down.modelMotion != nullptr,
+                          "PrepareJitteredModelInput succeeds for sub-res multi-frame");
+                    if (!down.modelProxy || !down.modelMotion) break;
+
+                    // Verify Pass 0's jitter-compensated model motion on frame 1 (j1 - j0 = +0.50, +0.50).
+                    if (f == 1)
+                    {
+                        // Readback RG16F via scratch buffer:
+                        const UINT rowPitch = ((kModelW * 4u) + 255u) & ~255u;
+                        auto rbBuf = dev.CreateBuffer(static_cast<UINT64>(rowPitch) * kModelH,
+                                                      D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                        dev.Begin();
+                        D3D12_RESOURCE_BARRIER b {};
+                        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        b.Transition = { down.modelMotion, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                         D3D12_RESOURCE_STATE_COPY_SOURCE };
+                        dev.cmd->ResourceBarrier(1, &b);
+                        D3D12_TEXTURE_COPY_LOCATION srcLoc { down.modelMotion, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+                        D3D12_TEXTURE_COPY_LOCATION dstLoc { rbBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+                        dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R16G16_FLOAT, kModelW, kModelH, 1, rowPitch };
+                        dev.cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        dev.cmd->ResourceBarrier(1, &b);
+                        dev.Flush();
+
+                        uint8_t* mapped = nullptr;
+                        D3D12_RANGE range { 0, static_cast<SIZE_T>(rowPitch) * kModelH };
+                        rbBuf->Map(0, &range, reinterpret_cast<void**>(&mapped));
+                        const uint16_t* row = reinterpret_cast<const uint16_t*>(mapped + 32u * rowPitch);
+                        const float mvX = HalfToFloat(row[32 * 2 + 0]);
+                        const float mvY = HalfToFloat(row[32 * 2 + 1]);
+                        D3D12_RANGE noWrite {};
+                        rbBuf->Unmap(0, &noWrite);
+                        mvDeltaVerified = std::abs(mvX - 0.50f) < 0.01f && std::abs(mvY - 0.50f) < 0.01f;
+                    }
+
+                    // Synthesize low-res NR model answer from down.modelProxy:
+                    // Left half (raw < 0.45): stable +0.12 edit + boiling noise; Right half: 0.0 edit.
+                    auto modelRaw = dev.ReadbackHalf4(down.modelProxy, kModelW, kModelH);
+                    std::vector<Float4> modelAns(kModelW * kModelH);
+                    double sqNoise = 0.0;
+                    int noiseCnt = 0;
+                    for (uint32_t y = 0; y < kModelH; ++y)
+                    {
+                        for (uint32_t x = 0; x < kModelW; ++x)
+                        {
+                            const Float4& mr = modelRaw[y * kModelW + x];
+                            float edit = 0.0f;
+                            if (mr.r < 0.45f)
+                            {
+                                const float n = 0.08f * HashNoise(x, y, f, 0);
+                                edit = 0.12f + n;
+                                if (x >= 6 && x < 26 && y >= 6 && y < 58)
+                                {
+                                    sqNoise += n * n;
+                                    ++noiseCnt;
+                                }
+                            }
+                            modelAns[y * kModelW + x] = { mr.r + edit, mr.g + edit, mr.b + edit, 1.0f };
+                        }
+                    }
+                    lastFreshRms = noiseCnt > 0 ? static_cast<float>(std::sqrt(sqNoise / noiseCnt)) : 0.0f;
+                    const auto packedAns = PackHalf4(modelAns);
+                    dev.UploadTexture(mfAnsTex.Get(), packedAns.data(), 8, kModelW, kModelH);
+
+                    DlssNr::ReconstructV2::Inputs rin {};
+                    rin.device = dev.device.Get();
+                    rin.cmdList = dev.cmd.Get();
+                    rin.realCmdList = dev.cmd.Get();
+                    rin.expectedQueue = dev.queue.Get();
+                    rin.rawProxy = mfRawTex.Get();
+                    rin.freshAnswer = mfAnsTex.Get();
+                    rin.modelRawProxy = down.modelProxy;
+                    rin.depth = mfDepthTex.Get();
+                    rin.motion = mfMvTex.Get();
+                    rin.workWidth = kReconW;
+                    rin.workHeight = kReconH;
+                    rin.modelWidth = kModelW;
+                    rin.modelHeight = kModelH;
+                    rin.modelJitterX = plan.jitter.x;
+                    rin.modelJitterY = plan.jitter.y;
+                    rin.depthWidth = kReconW;
+                    rin.depthHeight = kReconH;
+                    rin.motionWidth = kReconW;
+                    rin.motionHeight = kReconH;
+                    rin.mvToUvX = 1.0f / static_cast<float>(kReconW);
+                    rin.mvToUvY = 1.0f / static_cast<float>(kReconH);
+                    rin.depthInverted = true;
+                    rin.isFinishedPicture = true;
+                    rin.sourceSerial = 500 + f;
+                    rin.contractHash = 0x55AA1234ull;
+                    rin.timestampSeconds = 10.0 + f * (1.0 / 60.0);
+                    rin.strength = 1.0f;
+                    rin.historySeconds = 0.14f;
+                    rin.spatialStrength = 0.45f;
+                    rin.response = 0.65f;
+
+                    dev.Begin();
+                    lastOut = mfEngine.Execute(rin);
+                    dev.Flush();
+                    mfEngine.OnSubmitted(dev.queue.Get(), dev.cmd.Get());
+                }
+
+                Check(mvDeltaVerified, "CSDownsampleJittered outputs exact canonical jitter MV delta (+0.50, +0.50)");
+                Check(lastOut != nullptr && mfEngine.Status().subResActive &&
+                          mfEngine.Status().modelWidth == kModelW && mfEngine.Status().workWidth == kReconW,
+                      "ReconstructV2 publishes active subRes multi-frame status");
+
+                if (lastOut)
+                {
+                    auto out = dev.ReadbackHalf4(lastOut, kReconW, kReconH);
+                    // Check noise reduction in left interior (x in 16..48, y in 16..112):
+                    double sqErr = 0.0;
+                    int cnt = 0;
+                    for (uint32_t y = 16; y < 112; ++y)
+                        for (uint32_t x = 16; x < 48; ++x)
+                        {
+                            const float err = out[y * kReconW + x].r - 0.32f; // 0.20 raw + 0.12 edit
+                            sqErr += err * err;
+                            ++cnt;
+                        }
+                    const float reconRms = static_cast<float>(std::sqrt(sqErr / std::max(cnt, 1)));
+                    // Check sharp edge preservation right across x=63 (0.32) vs x=64 (0.70):
+                    const float leftEdge  = out[64 * kReconW + 63].r;
+                    const float rightEdge = out[64 * kReconW + 64].r;
+                    const float rightBleed = std::abs(rightEdge - 0.70f);
+                    std::printf("  Sub-res 50%% JBU: freshRMS=%.5f -> reconRMS=%.5f (%.1f%% reduction), edge L=%.4f R=%.4f (rightBleed=%.5f)\n",
+                                lastFreshRms, reconRms, (1.0f - reconRms / std::max(lastFreshRms, 1e-6f)) * 100.0f,
+                                leftEdge, rightEdge, rightBleed);
+                    Check(reconRms < lastFreshRms * 0.35f,
+                          "Sub-res multi-frame JBU reduces boiling noise by >65% over 4-phase accumulation");
+                    Check(rightBleed < 0.015f && (rightEdge - leftEdge) > 0.34f,
+                          "Sub-res JBU preserves razor-sharp full-res edge with near-zero cross-edge bleed");
+                }
+            }
         }
     }
 }
@@ -1688,21 +1899,24 @@ void RunHardwareBenchmark(TestDevice& dev)
     dev.device->CreateQueryHeap(&qhd, IID_PPV_ARGS(&queryHeap));
     auto tsBuf = dev.CreateBuffer(16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
 
-    struct BenchCase { uint32_t w, h; float spatial; const char* label; };
+    struct BenchCase { uint32_t w, h, mw, mh; float spatial; const char* label; };
     const BenchCase cases[] = {
-        { 1280,  800, 0.30f, "1280x800  (50% of 1600p) 1-pass spatial" },
-        { 1280,  800, 0.65f, "1280x800  (50% of 1600p) 2-pass spatial" },
-        { 1920, 1200, 0.30f, "1920x1200 (75% of 1600p) 1-pass spatial" },
-        { 1920, 1200, 0.65f, "1920x1200 (75% of 1600p) 2-pass spatial" },
-        { 2560, 1600, 0.30f, "2560x1600 (100% 1600p)   1-pass spatial" },
-        { 2560, 1600, 0.65f, "2560x1600 (100% 1600p)   2-pass spatial" },
+        { 1280,  800, 1280,  800, 0.30f, "1280x800  (1:1) 1-pass spatial" },
+        { 1280,  800, 1280,  800, 0.65f, "1280x800  (1:1) 2-pass spatial" },
+        { 1920, 1200, 1920, 1200, 0.30f, "1920x1200 (1:1) 1-pass spatial" },
+        { 1920, 1200, 1920, 1200, 0.65f, "1920x1200 (1:1) 2-pass spatial" },
+        { 1920, 1200, 1360,  848, 0.65f, "1920x1200 <- 1360x848 (2x MF JBU) 2-pass" },
+        { 2560, 1600, 2560, 1600, 0.30f, "2560x1600 (1:1) 1-pass spatial" },
+        { 2560, 1600, 2560, 1600, 0.65f, "2560x1600 (1:1) 2-pass spatial" },
+        { 2560, 1600, 1808, 1136, 0.65f, "2560x1600 <- 1808x1136 (2x MF JBU) 2-pass" },
     };
 
     for (const auto& c : cases)
     {
         DlssNr::ReconstructV2::Engine engine;
+        const bool subRes = c.mw != c.w || c.mh != c.h;
         auto rawTex   = dev.CreateTex2D(c.w, c.h, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        auto freshTex = dev.CreateTex2D(c.w, c.h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        auto freshTex = dev.CreateTex2D(c.mw, c.mh, DXGI_FORMAT_R16G16B16A16_FLOAT);
         auto depthTex = dev.CreateTex2D(c.w, c.h, DXGI_FORMAT_R32_FLOAT);
         auto mvTex    = dev.CreateTex2D(c.w, c.h, DXGI_FORMAT_R16G16_FLOAT);
 
@@ -1710,6 +1924,28 @@ void RunHardwareBenchmark(TestDevice& dev)
         constexpr int kWarmup = 10, kMeasure = 40;
         for (int i = 0; i < kWarmup + kMeasure; ++i)
         {
+            const auto j = DlssNr::MultiFrame::JitterForPhase(static_cast<uint32_t>(i), subRes);
+            dev.Begin();
+            dev.cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+
+            DlssNr::ReconstructV2::DownsampleOutputs down {};
+            if (subRes)
+            {
+                DlssNr::ReconstructV2::DownsampleInputs din {};
+                din.device = dev.device.Get();
+                din.cmdList = dev.cmd.Get();
+                din.reconRawProxy = rawTex.Get();
+                din.motion = mvTex.Get();
+                din.modelProxyFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                din.workWidth = c.w; din.workHeight = c.h;
+                din.modelWidth = c.mw; din.modelHeight = c.mh;
+                din.motionWidth = c.w; din.motionHeight = c.h;
+                din.mvToUvX = 1.0f / c.w; din.mvToUvY = 1.0f / c.h;
+                din.modelJitterX = j.x; din.modelJitterY = j.y;
+                din.passthroughColor = true;
+                down = engine.PrepareJitteredModelInput(din);
+            }
+
             DlssNr::ReconstructV2::Inputs in {};
             in.device = dev.device.Get();
             in.cmdList = dev.cmd.Get();
@@ -1717,9 +1953,12 @@ void RunHardwareBenchmark(TestDevice& dev)
             in.expectedQueue = dev.queue.Get();
             in.rawProxy = rawTex.Get();
             in.freshAnswer = freshTex.Get();
+            in.modelRawProxy = down.modelProxy;
             in.depth = depthTex.Get();
             in.motion = mvTex.Get();
             in.workWidth = c.w; in.workHeight = c.h;
+            in.modelWidth = c.mw; in.modelHeight = c.mh;
+            in.modelJitterX = j.x; in.modelJitterY = j.y;
             in.depthWidth = c.w; in.depthHeight = c.h;
             in.motionWidth = c.w; in.motionHeight = c.h;
             in.mvToUvX = 1.0f / c.w; in.mvToUvY = 1.0f / c.h;
@@ -1732,8 +1971,6 @@ void RunHardwareBenchmark(TestDevice& dev)
             in.spatialStrength = c.spatial;
             in.response = 0.65f;
 
-            dev.Begin();
-            dev.cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
             ID3D12Resource* out = engine.Execute(in);
             dev.cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
             dev.cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, tsBuf.Get(), 0);

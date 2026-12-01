@@ -23,11 +23,14 @@
 namespace DlssNr::ReconstructV2
 {
 
-inline constexpr uint32_t kFlagHistoryValid    = 1u << 0;
-inline constexpr uint32_t kFlagHasDepth        = 1u << 1;
-inline constexpr uint32_t kFlagDepthInverted   = 1u << 2;
-inline constexpr uint32_t kFlagFinishedPicture = 1u << 3;
-inline constexpr uint32_t kFlagFinalPass       = 1u << 4;
+inline constexpr uint32_t kFlagHistoryValid     = 1u << 0;
+inline constexpr uint32_t kFlagHasDepth         = 1u << 1;
+inline constexpr uint32_t kFlagDepthInverted    = 1u << 2;
+inline constexpr uint32_t kFlagFinishedPicture  = 1u << 3;
+inline constexpr uint32_t kFlagFinalPass        = 1u << 4;
+inline constexpr uint32_t kFlagSubResModel      = 1u << 5;
+inline constexpr uint32_t kFlagPassthroughColor = 1u << 6;
+inline constexpr uint32_t kFlagFirstSpatialPass = 1u << 7;
 
 struct alignas(16) ShaderParams
 {
@@ -80,8 +83,18 @@ struct alignas(16) ShaderParams
     float antiLagGain = 1.00f;
     float depthEdgeFloor = 0.015f;
     float fireflyClamp = 3.50f;
+
+    uint32_t modelWidth = 0;
+    uint32_t modelHeight = 0;
+    float modelJitterX = 0.0f;
+    float modelJitterY = 0.0f;
+
+    float modelMvDeltaX = 0.0f;
+    float modelMvDeltaY = 0.0f;
+    float subpixelWeightBoost = 0.35f;
+    uint32_t reserved0 = 0;
 };
-static_assert(sizeof(ShaderParams) == 160, "ShaderParams must match HLSL cbuffer layout");
+static_assert(sizeof(ShaderParams) == 192, "ShaderParams must match HLSL cbuffer layout");
 
 struct Inputs
 {
@@ -142,6 +155,50 @@ struct Inputs
     uint32_t reasonMode = 0;
     uint32_t reasonFocus = 0;
     float reasonOpacity = 0.5f;
+
+    // Optional jittered sub-resolution multi-frame NR inputs.
+    // When modelRawProxy != nullptr and (modelWidth != workWidth || modelHeight != workHeight),
+    // freshAnswer and modelRawProxy have extent modelWidth x modelHeight, jittered by
+    // (modelJitterX, modelJitterY) model texels, and are fused into the full workWidth x workHeight
+    // reconstruction grid via Joint-Bilateral Upsampling + sub-pixel alignment weighting.
+    ID3D12Resource* modelRawProxy = nullptr;
+    uint32_t modelWidth = 0;
+    uint32_t modelHeight = 0;
+    float modelJitterX = 0.0f;
+    float modelJitterY = 0.0f;
+    float subpixelWeightBoost = 0.35f;
+};
+
+struct DownsampleInputs
+{
+    ID3D12Device* device = nullptr;
+    ID3D12GraphicsCommandList* cmdList = nullptr;
+    ID3D12Resource* reconRawProxy = nullptr; // NPSR, workWidth x workHeight
+    ID3D12Resource* motion = nullptr;        // NPSR
+    DXGI_FORMAT modelProxyFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    uint32_t workWidth = 0;
+    uint32_t workHeight = 0;
+    uint32_t modelWidth = 0;
+    uint32_t modelHeight = 0;
+    uint32_t motionBaseX = 0;
+    uint32_t motionBaseY = 0;
+    uint32_t motionWidth = 0;
+    uint32_t motionHeight = 0;
+    float mvToUvX = 0.0f;
+    float mvToUvY = 0.0f;
+    float motionPhaseUvX = 0.0f;
+    float motionPhaseUvY = 0.0f;
+    float modelJitterX = 0.0f;
+    float modelJitterY = 0.0f;
+    float modelMvDeltaX = 0.0f;
+    float modelMvDeltaY = 0.0f;
+    bool passthroughColor = false;
+};
+
+struct DownsampleOutputs
+{
+    ID3D12Resource* modelProxy = nullptr;  // NPSR, modelWidth x modelHeight
+    ID3D12Resource* modelMotion = nullptr; // NPSR, modelWidth x modelHeight, RG16F canonical model px
 };
 
 struct StatusSnapshot
@@ -149,8 +206,11 @@ struct StatusSnapshot
     bool active = false;
     bool historyValid = false;
     bool hasDepth = false;
+    bool subResActive = false;
     uint32_t workWidth = 0;
     uint32_t workHeight = 0;
+    uint32_t modelWidth = 0;
+    uint32_t modelHeight = 0;
     uint32_t spatialPasses = 0;
     const char* reason = "inactive";
 };
@@ -197,7 +257,7 @@ class Engine
     struct Pipelines
     {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> temporal, spatial;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> downsample, temporal, spatial;
     };
     enum class Phase { Queued, Building, Ready, Failed, Closed };
     struct Ticket
@@ -209,7 +269,7 @@ class Engine
     std::shared_ptr<Ticket> warmup_;
 
   public:
-    static constexpr uint32_t kSrvCount = 9;
+    static constexpr uint32_t kSrvCount = 10;
     static constexpr uint32_t kUavCount = 6;
     static constexpr uint32_t kDescriptorsPerSlot = kSrvCount + kUavCount;
     static constexpr uint32_t kRingSlots = 32;
@@ -311,11 +371,28 @@ class Engine
     {
         return slowHist_[0] || slowHist_[1] || fastHist_[0] || fastHist_[1] ||
                rawHist_[0] || rawHist_[1] || depthHist_[0] || depthHist_[1] ||
-               tempA_ || tempB_ || output_ || reasonMap_;
+               varTex_ || tempB_ || output_ || reasonMap_ ||
+               mfModelProxy_ || mfModelMotion_;
     }
 
-    // Frees all working textures via real GPU fence retirement while keeping PSOs/rootSig warm.
-    void ReleaseTextures(const ParkFn& park)
+    // Releases only the optional jittered sub-resolution working pair (e.g. when switching back to 1:1).
+    void ReleaseSubResTextures(const ParkFn& park)
+    {
+        auto releaseRes = [&](ID3D12Resource*& res)
+        {
+            if (!res) return;
+            if (park) park(res);
+            else { res->Release(); res = nullptr; }
+        };
+        releaseRes(mfModelProxy_);
+        releaseRes(mfModelMotion_);
+        mfModelWidth_ = 0;
+        mfModelHeight_ = 0;
+        mfModelFormat_ = DXGI_FORMAT_UNKNOWN;
+    }
+
+    // Frees only the reconstruction history and spatial buffers (leaves sub-res downsample buffers intact).
+    void ReleaseHistoryTextures(const ParkFn& park)
     {
         auto releaseRes = [&](ID3D12Resource*& res)
         {
@@ -330,7 +407,7 @@ class Engine
             releaseRes(rawHist_[i]);
             releaseRes(depthHist_[i]);
         }
-        releaseRes(tempA_);
+        releaseRes(varTex_);
         releaseRes(tempB_);
         releaseRes(output_);
         releaseRes(reasonMap_);
@@ -340,6 +417,13 @@ class Engine
         ResetHistory();
         pending_ = {};
         status_ = {};
+    }
+
+    // Frees all working textures via real GPU fence retirement while keeping PSOs/rootSig warm.
+    void ReleaseTextures(const ParkFn& park)
+    {
+        ReleaseHistoryTextures(park);
+        ReleaseSubResTextures(park);
     }
 
     void Release(const ParkFn& park)
@@ -354,6 +438,7 @@ class Engine
         }
         cbUpload_.Reset();
         descriptorHeap_.Reset();
+        downsamplePso_.Reset();
         temporalPso_.Reset();
         spatialPso_.Reset();
         rootSig_.Reset();
@@ -362,6 +447,91 @@ class Engine
     }
 
     StatusSnapshot Status() const noexcept { return status_; }
+
+    // Pass 0 (optional): produces jittered sub-resolution model input proxy and canonical
+    // jitter-aligned model motion vectors in a single compute dispatch.
+    // Returns both outputs in NON_PIXEL_SHADER_RESOURCE state, or nulls on failure.
+    DownsampleOutputs PrepareJitteredModelInput(const DownsampleInputs& in,
+                                                const RetainFn& retain = nullptr,
+                                                const ParkFn& park = nullptr,
+                                                const AcquireSlotFn& acquireSlot = nullptr)
+    {
+        if (!in.device || !in.cmdList || !in.reconRawProxy || !in.motion ||
+            in.workWidth == 0 || in.workHeight == 0 || in.modelWidth == 0 || in.modelHeight == 0 ||
+            in.workWidth > 16384 || in.workHeight > 16384 ||
+            in.modelWidth > 16384 || in.modelHeight > 16384 ||
+            in.motionWidth == 0 || in.motionHeight == 0)
+            return {};
+
+        if (!EnsurePipelines(in.device, park))
+            return {};
+
+        if (!EnsureSubResTextures(in.device, in.modelWidth, in.modelHeight, in.modelProxyFormat, park))
+            return {};
+
+        if (retain)
+        {
+            IUnknown* pinned[8] {};
+            size_t n = 0;
+            auto add = [&](IUnknown* r) { if (r && n < std::size(pinned)) pinned[n++] = r; };
+            add(in.reconRawProxy);
+            add(in.motion);
+            add(mfModelProxy_);
+            add(mfModelMotion_);
+            add(cbUpload_.Get());
+            add(descriptorHeap_.Get());
+            add(rootSig_.Get());
+            add(downsamplePso_.Get());
+            if (!retain(pinned, n))
+                return {};
+        }
+
+        const int slot = NextSlot(acquireSlot);
+        if (slot < 0)
+            return {};
+
+        ShaderParams params {};
+        params.workWidth = in.workWidth;
+        params.workHeight = in.workHeight;
+        params.motionBaseX = in.motionBaseX;
+        params.motionBaseY = in.motionBaseY;
+        params.motionWidth = in.motionWidth;
+        params.motionHeight = in.motionHeight;
+        params.flags = in.passthroughColor ? kFlagPassthroughColor : 0u;
+        params.mvToUvX = std::isfinite(in.mvToUvX) ? in.mvToUvX : 0.0f;
+        params.mvToUvY = std::isfinite(in.mvToUvY) ? in.mvToUvY : 0.0f;
+        params.motionPhaseUvX = std::isfinite(in.motionPhaseUvX) ? in.motionPhaseUvX : 0.0f;
+        params.motionPhaseUvY = std::isfinite(in.motionPhaseUvY) ? in.motionPhaseUvY : 0.0f;
+        params.modelWidth = in.modelWidth;
+        params.modelHeight = in.modelHeight;
+        params.modelJitterX = std::isfinite(in.modelJitterX) ? in.modelJitterX : 0.0f;
+        params.modelJitterY = std::isfinite(in.modelJitterY) ? in.modelJitterY : 0.0f;
+        params.modelMvDeltaX = std::isfinite(in.modelMvDeltaX) ? in.modelMvDeltaX : 0.0f;
+        params.modelMvDeltaY = std::isfinite(in.modelMvDeltaY) ? in.modelMvDeltaY : 0.0f;
+
+        const uint32_t groupsX = (in.modelWidth + kThreadSize - 1u) / kThreadSize;
+        const uint32_t groupsY = (in.modelHeight + kThreadSize - 1u) / kThreadSize;
+
+        ID3D12DescriptorHeap* heaps[] = { descriptorHeap_.Get() };
+        in.cmdList->SetDescriptorHeaps(1, heaps);
+        in.cmdList->SetComputeRootSignature(rootSig_.Get());
+
+        TransitionBatch(in.cmdList, { mfModelProxy_, mfModelMotion_ },
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        BindAndDispatch(in.cmdList, downsamplePso_.Get(), static_cast<uint32_t>(slot), params,
+                        { in.reconRawProxy, nullptr, nullptr, in.motion,
+                          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr },
+                        { mfModelProxy_, mfModelMotion_, nullptr, nullptr, nullptr, nullptr },
+                        groupsX, groupsY);
+
+        TransitionBatch(in.cmdList, { mfModelProxy_, mfModelMotion_ },
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        return { mfModelProxy_, mfModelMotion_ };
+    }
 
     // Runs temporal + 1 or 2 A-Trous spatial passes at workWidth x workHeight.
     // On success returns output texture (in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).
@@ -393,6 +563,10 @@ class Engine
             return nullptr;
         }
 
+        const bool subRes = in.modelRawProxy != nullptr &&
+                            in.modelWidth > 0 && in.modelHeight > 0 &&
+                            in.modelWidth <= 16384 && in.modelHeight <= 16384 &&
+                            (in.modelWidth != in.workWidth || in.modelHeight != in.workHeight);
         const bool wantTwoSpatial = std::clamp(in.spatialStrength, 0.0f, 1.0f) > 0.35f;
         const bool wantReasonMap  = in.reasonMode != 0u;
 
@@ -413,18 +587,19 @@ class Engine
         // Retain all internal and external D3D12 objects on the active command recording.
         if (retain)
         {
-            IUnknown* pinned[22] {};
+            IUnknown* pinned[24] {};
             size_t n = 0;
             auto add = [&](IUnknown* r) { if (r && n < std::size(pinned)) pinned[n++] = r; };
             add(in.rawProxy);
             add(in.freshAnswer);
+            add(in.modelRawProxy);
             add(in.depth);
             add(in.motion);
             add(slowHist_[0]); add(slowHist_[1]);
             add(fastHist_[0]); add(fastHist_[1]);
             add(rawHist_[0]);  add(rawHist_[1]);
             add(depthHist_[0]); add(depthHist_[1]);
-            add(tempA_);
+            add(varTex_);
             add(tempB_);
             add(output_);
             add(reasonMap_);
@@ -466,6 +641,7 @@ class Engine
         if (hasDepth) baseFlags |= kFlagHasDepth;
         if (in.depthInverted) baseFlags |= kFlagDepthInverted;
         if (in.isFinishedPicture) baseFlags |= kFlagFinishedPicture;
+        if (subRes) baseFlags |= kFlagSubResModel;
 
         ShaderParams params {};
         params.workWidth = in.workWidth;
@@ -511,6 +687,11 @@ class Engine
         params.antiLagGain = std::clamp(in.antiLagGain, 0.25f, 3.0f);
         params.depthEdgeFloor = std::clamp(in.depthEdgeFloor, 0.002f, 0.10f);
         params.fireflyClamp = std::clamp(in.fireflyClamp, 1.0f, 8.0f);
+        params.modelWidth = subRes ? in.modelWidth : in.workWidth;
+        params.modelHeight = subRes ? in.modelHeight : in.workHeight;
+        params.modelJitterX = (subRes && std::isfinite(in.modelJitterX)) ? in.modelJitterX : 0.0f;
+        params.modelJitterY = (subRes && std::isfinite(in.modelJitterY)) ? in.modelJitterY : 0.0f;
+        params.subpixelWeightBoost = std::clamp(in.subpixelWeightBoost, 0.0f, 0.65f);
 
         const uint32_t groupsX = (in.workWidth + kThreadSize - 1u) / kThreadSize;
         const uint32_t groupsY = (in.workHeight + kThreadSize - 1u) / kThreadSize;
@@ -534,29 +715,30 @@ class Engine
 
         // Transition current-frame write targets from resting NPSR -> UAV.
         TransitionBatch(in.cmdList, { slowHist_[currIdx], fastHist_[currIdx], rawHist_[currIdx],
-                                      depthHist_[currIdx], tempA_, useReason ? reasonMap_ : nullptr },
+                                      depthHist_[currIdx], varTex_, useReason ? reasonMap_ : nullptr },
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
         BindAndDispatch(in.cmdList, temporalPso_.Get(), static_cast<uint32_t>(slotTemporal), params,
                         { in.rawProxy, in.freshAnswer, hasDepth ? in.depth : in.rawProxy, in.motion,
-                          slowHist_[prevIdx], fastHist_[prevIdx], rawHist_[prevIdx], depthHist_[prevIdx], nullptr },
+                          slowHist_[prevIdx], fastHist_[prevIdx], rawHist_[prevIdx], depthHist_[prevIdx],
+                          nullptr, subRes ? in.modelRawProxy : nullptr },
                         { slowHist_[currIdx], fastHist_[currIdx], rawHist_[currIdx],
-                          depthHist_[currIdx], tempA_, useReason ? reasonMap_ : nullptr },
+                          depthHist_[currIdx], varTex_, useReason ? reasonMap_ : nullptr },
                         groupsX, groupsY);
 
         // Transition Pass 1 outputs back to resting NPSR so Pass 2 and next frame can read them.
         TransitionBatch(in.cmdList, { slowHist_[currIdx], fastHist_[currIdx], rawHist_[currIdx],
-                                      depthHist_[currIdx], tempA_, useReason ? reasonMap_ : nullptr },
+                                      depthHist_[currIdx], varTex_, useReason ? reasonMap_ : nullptr },
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-        // --- Pass 2 (and optional Pass 3): Variance-Guided A-Trous Spatial + Final Compose ---
-        ID3D12Resource* spatialInput = tempA_;
+        // --- Pass 2 (and optional Pass 3): LDS-Tiled Variance-Guided A-Trous Spatial + Final Compose ---
+        ID3D12Resource* spatialInput = slowHist_[currIdx];
         if (twoSpatial)
         {
             ShaderParams sp1 = params;
-            sp1.flags = baseFlags; // NOT final pass
+            sp1.flags = baseFlags | kFlagFirstSpatialPass; // reads slowHist_.rgb + varTex_.r
             sp1.stepSize = 1;
             sp1.reasonMode = 0;
 
@@ -564,7 +746,8 @@ class Engine
                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             BindAndDispatch(in.cmdList, spatialPso_.Get(), static_cast<uint32_t>(slotSp1), sp1,
                             { in.rawProxy, in.freshAnswer, slowHist_[currIdx], rawHist_[currIdx],
-                              tempA_, in.rawProxy, in.rawProxy, depthHist_[currIdx], nullptr },
+                              slowHist_[currIdx], varTex_, nullptr, depthHist_[currIdx],
+                              nullptr, subRes ? in.modelRawProxy : nullptr },
                             { tempB_, nullptr, nullptr, nullptr, nullptr, nullptr },
                             groupsX, groupsY);
             TransitionOne(in.cmdList, tempB_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -573,15 +756,15 @@ class Engine
         }
 
         ShaderParams spFinal = params;
-        spFinal.flags = baseFlags | kFlagFinalPass;
+        spFinal.flags = baseFlags | kFlagFinalPass | (twoSpatial ? 0u : kFlagFirstSpatialPass);
         spFinal.stepSize = twoSpatial ? 2u : 1u;
 
         TransitionOne(in.cmdList, output_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         BindAndDispatch(in.cmdList, spatialPso_.Get(), static_cast<uint32_t>(slotFinal), spFinal,
                         { in.rawProxy, in.freshAnswer, slowHist_[currIdx], rawHist_[currIdx],
-                          spatialInput, in.rawProxy, in.rawProxy, depthHist_[currIdx],
-                          useReason ? reasonMap_ : nullptr },
+                          spatialInput, twoSpatial ? nullptr : varTex_, nullptr, depthHist_[currIdx],
+                          useReason ? reasonMap_ : nullptr, subRes ? in.modelRawProxy : nullptr },
                         { output_, nullptr, nullptr, nullptr, nullptr, nullptr },
                         groupsX, groupsY);
         TransitionOne(in.cmdList, output_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -602,10 +785,14 @@ class Engine
         status_.active = true;
         status_.historyValid = historyUsable;
         status_.hasDepth = hasDepth;
+        status_.subResActive = subRes;
         status_.workWidth = in.workWidth;
         status_.workHeight = in.workHeight;
+        status_.modelWidth = subRes ? in.modelWidth : in.workWidth;
+        status_.modelHeight = subRes ? in.modelHeight : in.workHeight;
         status_.spatialPasses = twoSpatial ? 2u : 1u;
-        status_.reason = historyUsable ? "active-temporal-spatial" : "seeded-awaiting-submit";
+        status_.reason = historyUsable ? (subRes ? "active-multiframe-jbu" : "active-temporal-spatial")
+                                       : "seeded-awaiting-submit";
         return output_;
     }
 
@@ -663,6 +850,10 @@ class Engine
 
         D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc {};
         psoDesc.pRootSignature = objects.root.Get();
+        psoDesc.CS = { dlssnr_reconstruct_v2_downsample_cso, sizeof(dlssnr_reconstruct_v2_downsample_cso) };
+        if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&objects.downsample))))
+            return false;
+
         psoDesc.CS = { dlssnr_reconstruct_v2_temporal_cso, sizeof(dlssnr_reconstruct_v2_temporal_cso) };
         if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&objects.temporal))))
             return false;
@@ -673,7 +864,7 @@ class Engine
 
     bool EnsurePipelines(ID3D12Device* device, const ParkFn& park)
     {
-        if (device_ == device && rootSig_ && temporalPso_ && spatialPso_ && descriptorHeap_ && cbUpload_)
+        if (device_ == device && rootSig_ && downsamplePso_ && temporalPso_ && spatialPso_ && descriptorHeap_ && cbUpload_)
             return true;
         auto ticket = std::move(warmup_);
         const auto phase = ticket ? ticket->phase.exchange(Phase::Closed) : Phase::Closed;
@@ -691,6 +882,7 @@ class Engine
         if (!ready)
             return false;
         rootSig_ = std::move(objects.root);
+        downsamplePso_ = std::move(objects.downsample);
         temporalPso_ = std::move(objects.temporal);
         spatialPso_ = std::move(objects.spatial);
 
@@ -750,6 +942,27 @@ class Engine
         return res;
     }
 
+    bool EnsureSubResTextures(ID3D12Device* device, uint32_t modelW, uint32_t modelH,
+                              DXGI_FORMAT proxyFormat, const ParkFn& park)
+    {
+        if (mfModelWidth_ == modelW && mfModelHeight_ == modelH && mfModelFormat_ == proxyFormat &&
+            mfModelProxy_ != nullptr && mfModelMotion_ != nullptr)
+            return true;
+
+        ReleaseSubResTextures(park);
+        mfModelProxy_ = CreateTexture(device, proxyFormat, modelW, modelH);
+        mfModelMotion_ = CreateTexture(device, DXGI_FORMAT_R16G16_FLOAT, modelW, modelH);
+        if (!mfModelProxy_ || !mfModelMotion_)
+        {
+            ReleaseSubResTextures(park);
+            return false;
+        }
+        mfModelWidth_ = modelW;
+        mfModelHeight_ = modelH;
+        mfModelFormat_ = proxyFormat;
+        return true;
+    }
+
     bool EnsureTextures(ID3D12Device* device, uint32_t w, uint32_t h, bool needTempB,
                         bool needReasonMap, const ParkFn& park)
     {
@@ -765,12 +978,12 @@ class Engine
 
         if (workWidth_ == w && workHeight_ == h && slowHist_[0] && slowHist_[1] &&
             fastHist_[0] && fastHist_[1] && rawHist_[0] && rawHist_[1] &&
-            depthHist_[0] && depthHist_[1] && tempA_ && output_ &&
+            depthHist_[0] && depthHist_[1] && varTex_ && output_ &&
             (!needTempB || tempB_ != nullptr) &&
             (!needReasonMap || reasonMap_ != nullptr))
             return true;
 
-        if (workWidth_ == w && workHeight_ == h && slowHist_[0] && output_)
+        if (workWidth_ == w && workHeight_ == h && slowHist_[0] && varTex_ && output_)
         {
             if (needTempB && !tempB_)
             {
@@ -782,9 +995,10 @@ class Engine
             return true; // Even if optional tempB/reasonMap fails, primary reconstruction keeps working.
         }
 
-        ReleaseTextures(park);
+        ReleaseHistoryTextures(park);
 
-        constexpr DXGI_FORMAT kHalf4 = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        constexpr DXGI_FORMAT kHalf4  = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        constexpr DXGI_FORMAT kHalf1  = DXGI_FORMAT_R16_FLOAT;
         constexpr DXGI_FORMAT kFloat1 = DXGI_FORMAT_R32_FLOAT;
 
         for (int i = 0; i < 2; ++i)
@@ -794,7 +1008,7 @@ class Engine
             rawHist_[i]   = CreateTexture(device, kHalf4, w, h);
             depthHist_[i] = CreateTexture(device, kFloat1, w, h);
         }
-        tempA_  = CreateTexture(device, kHalf4, w, h);
+        varTex_ = CreateTexture(device, kHalf1, w, h);
         output_ = CreateTexture(device, kHalf4, w, h);
         if (needTempB)
             tempB_ = CreateTexture(device, kHalf4, w, h);
@@ -803,9 +1017,9 @@ class Engine
 
         if (!slowHist_[0] || !slowHist_[1] || !fastHist_[0] || !fastHist_[1] ||
             !rawHist_[0] || !rawHist_[1] || !depthHist_[0] || !depthHist_[1] ||
-            !tempA_ || !output_)
+            !varTex_ || !output_)
         {
-            ReleaseTextures(park);
+            ReleaseHistoryTextures(park);
             return false;
         }
 
@@ -849,7 +1063,8 @@ class Engine
             D3D12_UNORDERED_ACCESS_VIEW_DESC desc {};
             desc.Format = res ? res->GetDesc().Format
                               : (i == 3 ? DXGI_FORMAT_R32_FLOAT
-                                        : (i == 5 ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R16G16B16A16_FLOAT));
+                                        : (i == 4 ? DXGI_FORMAT_R16_FLOAT
+                                                  : (i == 5 ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R16G16B16A16_FLOAT)));
             desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             device_->CreateUnorderedAccessView(res, nullptr, &desc, cpu);
             cpu.ptr += descriptorStride_;
@@ -891,6 +1106,7 @@ class Engine
     StartupSample startup_ {};
     ID3D12Device* device_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> downsamplePso_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> temporalPso_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> spatialPso_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descriptorHeap_;
@@ -903,10 +1119,16 @@ class Engine
     ID3D12Resource* fastHist_[2] {};
     ID3D12Resource* rawHist_[2] {};
     ID3D12Resource* depthHist_[2] {};
-    ID3D12Resource* tempA_ = nullptr;
+    ID3D12Resource* varTex_ = nullptr;
     ID3D12Resource* tempB_ = nullptr;
     ID3D12Resource* output_ = nullptr;
     ID3D12Resource* reasonMap_ = nullptr;
+
+    ID3D12Resource* mfModelProxy_ = nullptr;
+    ID3D12Resource* mfModelMotion_ = nullptr;
+    uint32_t mfModelWidth_ = 0;
+    uint32_t mfModelHeight_ = 0;
+    DXGI_FORMAT mfModelFormat_ = DXGI_FORMAT_UNKNOWN;
 
     uint32_t workWidth_ = 0;
     uint32_t workHeight_ = 0;

@@ -462,6 +462,9 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrReconstructionHistoryMs.set_from_config(readUInt("DlssNr", "ReconstructionHistoryMs"));
             if (DlssNrReconstructionHistoryMs.has_value())
                 DlssNrReconstructionHistoryMs = std::clamp(DlssNrReconstructionHistoryMs.value(), 16u, 250u);
+            DlssNrReconstructionMultiFrame.set_from_config(readUInt("DlssNr", "ReconstructionMultiFrame"));
+            if (DlssNrReconstructionMultiFrame.has_value())
+                DlssNrReconstructionMultiFrame = std::clamp(DlssNrReconstructionMultiFrame.value(), 0u, 3u);
             DlssNrReconstructionStrength.set_from_config(readFloat("DlssNr", "ReconstructionStrength"));
             const auto rejectionGame = GameRouting::IdentifyExecutable(Util::ExePath().native());
             if (const auto section = NrRejection::Section(rejectionGame))
@@ -1829,6 +1832,7 @@ void Config::WriteSettings(Sink& target)
     target.SetValue("DlssNr", "ReconstructionMotionTolerance", GetFloatValue(this->DlssNrReconstructionMotionTolerance.value_for_config()).c_str());
     target.SetValue("DlssNr", "ReconstructionColourTolerance", GetFloatValue(this->DlssNrReconstructionColourTolerance.value_for_config()).c_str());
     target.SetValue("DlssNr", "ReconstructionHistoryMs", GetIntValue(this->DlssNrReconstructionHistoryMs.value_for_config()).c_str());
+    target.SetValue("DlssNr", "ReconstructionMultiFrame", GetIntValue(this->DlssNrReconstructionMultiFrame.value_for_config()).c_str());
     target.SetValue("DlssNr", "PresentedTemporalDetail", GetBoolValue(this->DlssNrPresentedTemporalDetail.value_for_config()).c_str());
     target.SetValue("DlssNr", "PresentedTemporalDurationMs", GetIntValue(this->DlssNrPresentedTemporalDurationMs.value_for_config()).c_str());
     target.SetValue("DlssNr", "PresentedTemporalMaxAgeMs", GetIntValue(this->DlssNrPresentedTemporalMaxAgeMs.value_for_config()).c_str());

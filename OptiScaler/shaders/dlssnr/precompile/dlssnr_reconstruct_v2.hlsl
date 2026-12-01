@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Unified Spatiotemporal NR Residual Reconstructor (v2)
-// Runs at NR model working resolution using NR's own depth and motion vectors.
-// Combines NRD RELAX/REBLUR dual-history antilag, SVGF variance-guided A-Trous
-// spatial residual filtering, closest-depth velocity dilation, slope-aware
-// depth-plane validation, 5-tap Catmull-Rom sharp reprojection, and raw-color
-// consistency (disocclusion + FinishedPicture HUD protection).
+// Unified Spatiotemporal NR Residual Reconstructor (v2.5 / Multi-Frame JBU)
+// Runs at NR reconstruction resolution using NR's own depth and motion vectors.
+// Combines:
+//   - Jittered sub-resolution model input + canonical jitter-compensated MV generation (CSDownsampleJittered)
+//   - Joint-Bilateral Upsampling (Kopf et al. 2007) + sub-pixel alignment accumulation (Yang et al. 2009 / TSR)
+//   - NRD RELAX/REBLUR dual-history antilag + SVGF variance tracking
+//   - Closest-depth velocity dilation, slope-aware depth-plane validation, 5-tap Catmull-Rom reprojection
+//   - Raw-color consistency (disocclusion + FinishedPicture HUD protection)
+//   - LDS-tiled, variance/history-gated edge-aware A-Trous spatial residual filter (CSReconstructSpatial)
 
 cbuffer ReconstructParams : register(b0)
 {
@@ -20,7 +23,8 @@ cbuffer ReconstructParams : register(b0)
 
     uint  motionWidth;
     uint  motionHeight;
-    uint  flags;           // bit0: historyValid, bit1: hasDepth, bit2: depthInverted, bit3: isFinishedPicture, bit4: isFinalPass
+    uint  flags;           // bit0: historyValid, bit1: hasDepth, bit2: depthInverted, bit3: isFinishedPicture,
+                           // bit4: isFinalPass, bit5: subResModel, bit6: passthroughColor, bit7: firstSpatialPass
     uint  stepSize;        // 1 or 2 for spatial A-Trous
 
     float mvToUvX;
@@ -57,16 +61,39 @@ cbuffer ReconstructParams : register(b0)
     float antiLagGain;
     float depthEdgeFloor;
     float fireflyClamp;
+
+    uint  modelWidth;      // NR model grid extent (== workWidth when 1:1, smaller when sub-res multi-frame)
+    uint  modelHeight;
+    float modelJitterX;    // sub-pixel jitter in model texels [-0.5, 0.5)
+    float modelJitterY;
+
+    float modelMvDeltaX;   // (j_curr - j_prev) in canonical model pixels for model MV alignment
+    float modelMvDeltaY;
+    float subpixelWeightBoost; // history preservation factor for interstitial pixels between jitter centers
+    uint  reserved0;
 };
 
 // Shared root signature layout (9 SRVs, 6 UAVs, 1 CBV, 1 static linear clamp sampler):
-// Pass 1 (Temporal):
-//   t0: rawProxy, t1: freshAnswer, t2: depthTex, t3: motionTex,
-//   t4: prevSlowHist, t5: prevFastHist, t6: prevRawHist, t7: prevDepthHist
-//   u0: currSlowHist, u1: currFastHist, u2: currRawHist, u3: currDepthHist, u4: tempResidual, u5: reasonMap
-// Pass 2/3 (Spatial A-Trous + Final Compose):
-//   t0: rawProxy, t1: freshAnswer, t2: currSlowHist, t3: currRawHist,
-//   t4: inResidual, t5..t6: unused, t7: currDepthHist, t8: reasonMap
+// Pass 0 (CSDownsampleJittered, only when subResModel):
+//   t0: reconRawProxy (workW x workH), t3: motionTex
+//   u0: modelRawProxy (modelW x modelH), u1: modelMotion (modelW x modelH, RG16F canonical model px)
+// Pass 1 (CSReconstructTemporal):
+//   t0: rawProxy (workW x workH), t1: freshAnswer (modelW x modelH or workW x workH),
+//   t2: depthTex, t3: motionTex,
+//   t4: prevSlowHist, t5: prevFastHist, t6: prevRawHist, t7: prevDepthHist,
+//   t8: modelRawProxy (modelW x modelH when subResModel, else unused)
+//   u0: currSlowHist (RGBA16F: slowRes.rgb, histLen),
+//   u1: currFastHist (RGBA16F: fastRes.rgb, tempVar),
+//   u2: currRawHist  (RGBA16F: rawYcc.rgb, mvPixels),
+//   u3: currDepthHist (R32F),
+//   u4: varTex       (R16F: combinedVar — eliminates redundant RGBA16F tempA write!),
+//   u5: reasonMap    (R8_UINT, optional)
+// Pass 2/3 (CSReconstructSpatial):
+//   t0: rawProxy (workW x workH), t1: freshAnswer, t2: currSlowHist, t3: currRawHist,
+//   t4: inResidual (currSlowHist on first spatial pass, tempB on second),
+//   t5: inVarTex (varTex R16F on first spatial pass, unused on second where inResidual.a carries var),
+//   t6: modelRawProxy (when subResModel),
+//   t7: currDepthHist, t8: reasonMap
 //   u0: outTex (tempB or final reconstructed proxy answer)
 Texture2D<float4> gTex0 : register(t0);
 Texture2D<float4> gTex1 : register(t1);
@@ -78,11 +105,24 @@ Texture2D<float4> gTex6 : register(t6);
 Texture2D<float>  gDepthHistIn : register(t7);
 Texture2D<uint>   gReasonIn : register(t8);
 
+// Aliased SRV views for Pass 1 (t8 = modelRawProxy) and Pass 2 (t5 = R16F varTex) are read through
+// gTex6/gTex5/gTex8? Note: HLSL SM6.0 does not allow two declarations on the same register without
+// space; therefore we keep t8 typed as uint for reasonMap in Spatial, and put modelRawProxy on t6
+// in Spatial and pass modelRawProxy on t8? No: in Temporal, t8 is NEVER reasonMap, only Spatial reads
+// reasonMap! To keep one clean declaration per register across all entry points, use:
+//   t0..t6: Texture2D<float4>
+//   t7:     Texture2D<float> (depthHistIn in Temporal/Spatial)
+//   t8:     Texture2D<uint>  (reasonIn in Spatial)
+// Wait: where does modelRawProxy bind in Temporal?
+// In Temporal: t0=rawProxy, t1=freshAnswer, t2=depth, t3=motion, t4=prevSlow, t5=prevFast, t6=prevRaw, t7=prevDepth.
+// That uses t0..t7! So we add t9 (Texture2D<float4> gModelRaw) — 10 SRVs total, cleanly typed!
+Texture2D<float4> gModelRaw : register(t9);
+
 RWTexture2D<float4> gOut0 : register(u0);
 RWTexture2D<float4> gOut1 : register(u1);
 RWTexture2D<float4> gOut2 : register(u2);
 RWTexture2D<float>  gOutDepth : register(u3);
-RWTexture2D<float4> gOut4 : register(u4);
+RWTexture2D<float>  gOutVar : register(u4);
 RWTexture2D<uint>   gOutReason : register(u5);
 
 SamplerState gLinearClamp : register(s0);
@@ -102,18 +142,22 @@ float3 V2ReasonColour(uint reason)
     }
 }
 
-static const uint kFlagHistoryValid    = 1u << 0;
-static const uint kFlagHasDepth        = 1u << 1;
-static const uint kFlagDepthInverted   = 1u << 2;
-static const uint kFlagFinishedPicture = 1u << 3;
-static const uint kFlagFinalPass       = 1u << 4;
+static const uint kFlagHistoryValid     = 1u << 0;
+static const uint kFlagHasDepth         = 1u << 1;
+static const uint kFlagDepthInverted    = 1u << 2;
+static const uint kFlagFinishedPicture  = 1u << 3;
+static const uint kFlagFinalPass        = 1u << 4;
+static const uint kFlagSubResModel      = 1u << 5;
+static const uint kFlagPassthroughColor = 1u << 6;
+static const uint kFlagFirstSpatialPass = 1u << 7;
 
-static const uint kTileSize   = 16u;
-static const uint kSharedSize = kTileSize + 2u;
+static const uint kTileSize          = 16u;
+static const uint kSharedSize        = kTileSize + 2u;  // 18x18 for Temporal 3x3
+static const uint kSpatialSharedSize = kTileSize + 4u;  // 20x20 covers both step=1 (18x18) and step=2 (20x20)
 
-groupshared float3 gsRawYcc[kSharedSize * kSharedSize];
-groupshared float3 gsResYcc[kSharedSize * kSharedSize];
-groupshared float  gsDepth[kSharedSize * kSharedSize];
+groupshared float3 gsRawYcc[kSpatialSharedSize * kSpatialSharedSize];
+groupshared float4 gsResVar[kSpatialSharedSize * kSpatialSharedSize];
+groupshared float  gsDepth[kSpatialSharedSize * kSpatialSharedSize];
 
 // Exponent-bit finiteness checks survive aggressive -O3 compiler folding.
 bool IsFinite1(float v)  { return (asuint(v) & 0x7f800000u) != 0x7f800000u; }
@@ -135,9 +179,26 @@ float3 YCoCgToRgb(float3 ycc)
     return float3(tmp + ycc.y, ycc.x + ycc.z, tmp - ycc.y);
 }
 
+float3 SrgbToLinearApprox(float3 s)
+{
+    const float3 c = max(s, 0.0);
+    return select(c <= 0.04045, c / 12.92, pow((c + 0.055) / 1.055, 2.4));
+}
+
+float3 LinearToSrgbApprox(float3 l)
+{
+    const float3 c = max(l, 0.0);
+    return select(c <= 0.0031308, c * 12.92, 1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
 uint SharedIdx(uint2 localPlusOne)
 {
     return localPlusOne.y * kSharedSize + localPlusOne.x;
+}
+
+uint SpatialSharedIdx(uint2 localPos, uint stride)
+{
+    return localPos.y * stride + localPos.x;
 }
 
 float LoadCanonicalDepth(float2 uv)
@@ -175,6 +236,78 @@ float RelDepthDiff(float a, float b)
     return abs(a - b) / max(max(a, b), 1e-5);
 }
 
+// -----------------------------------------------------------------------------
+// Pass 0: Jittered Sub-Resolution Downsample + Jitter-Aligned Model Motion
+// Produces an exact area-averaged low-res proxy shifted by (modelJitterX, modelJitterY)
+// and canonical model-pixel motion vectors aligned with nvngx_dlssnr's internal history.
+// -----------------------------------------------------------------------------
+[numthreads(16, 16, 1)]
+void CSDownsampleJittered(uint3 id : SV_DispatchThreadID)
+{
+    const uint2 p = id.xy;
+    if (p.x >= modelWidth || p.y >= modelHeight || workWidth == 0u || workHeight == 0u)
+        return;
+
+    const float2 workSize  = float2(workWidth, workHeight);
+    const float2 modelSize = float2(modelWidth, modelHeight);
+    const float2 scale     = workSize / modelSize;
+    const bool linearAvg   = (flags & kFlagPassthroughColor) == 0u;
+
+    const float x0 = clamp((float(p.x)      + modelJitterX) * scale.x, 0.0, workSize.x);
+    const float x1 = clamp((float(p.x + 1u) + modelJitterX) * scale.x, 0.0, workSize.x);
+    const float y0 = clamp((float(p.y)      + modelJitterY) * scale.y, 0.0, workSize.y);
+    const float y1 = clamp((float(p.y + 1u) + modelJitterY) * scale.y, 0.0, workSize.y);
+
+    const int i0 = clamp(int(floor(x0)), 0, int(workWidth) - 1);
+    const int i1 = clamp(int(ceil(x1)) - 1, i0, int(workWidth) - 1);
+    const int j0 = clamp(int(floor(y0)), 0, int(workHeight) - 1);
+    const int j1 = clamp(int(ceil(y1)) - 1, j0, int(workHeight) - 1);
+
+    float3 acc = 0.0;
+    float  wSum = 0.0;
+
+    for (int j = j0; j <= j1; ++j)
+    {
+        const float wy = max(min(y1, float(j) + 1.0) - max(y0, float(j)), 0.0);
+        if (wy <= 0.0) continue;
+        for (int i = i0; i <= i1; ++i)
+        {
+            const float wx = max(min(x1, float(i) + 1.0) - max(x0, float(i)), 0.0);
+            const float w = wx * wy;
+            if (w <= 0.0) continue;
+            const float3 rgb = gTex0.Load(int3(i, j, 0)).rgb;
+            const float3 safe = IsFinite3(rgb) ? rgb : 0.0;
+            acc += (linearAvg ? SrgbToLinearApprox(safe) : safe) * w;
+            wSum += w;
+        }
+    }
+
+    const int cx = clamp(int(floor((float(p.x) + 0.5 + modelJitterX) * scale.x)), 0, int(workWidth) - 1);
+    const int cy = clamp(int(floor((float(p.y) + 0.5 + modelJitterY) * scale.y)), 0, int(workHeight) - 1);
+    const float4 centerSrc = gTex0.Load(int3(cx, cy, 0));
+
+    float3 outRgb;
+    if (wSum > 1e-6)
+    {
+        const float3 avg = acc / wSum;
+        outRgb = linearAvg ? LinearToSrgbApprox(avg) : avg;
+    }
+    else
+    {
+        outRgb = IsFinite3(centerSrc.rgb) ? centerSrc.rgb : 0.0;
+    }
+    gOut0[p] = float4(outRgb, IsFinite1(centerSrc.a) ? centerSrc.a : 1.0);
+
+    // Canonical model-pixel motion vector aligned to jittered grid:
+    //   q_prev - q_curr = mv_scene_uv * modelSize + (j_curr - j_prev).
+    const float2 jitteredUv = clamp((float2(p) + 0.5 + float2(modelJitterX, modelJitterY)) / modelSize,
+                                    float2(0.0, 0.0), float2(0.999999, 0.999999));
+    float2 mvUv = 0.0;
+    const bool mvOk = LoadMotionUv(jitteredUv, mvUv);
+    const float2 mvModelPx = mvOk ? (mvUv * modelSize + float2(modelMvDeltaX, modelMvDeltaY)) : float2(0.0, 0.0);
+    gOut1[p] = float4(IsFinite2(mvModelPx) ? mvModelPx : float2(0.0, 0.0), 0.0, 0.0);
+}
+
 // 5-tap Filmic/FSR2 cross Catmull-Rom using hardware bilinear filtering.
 // Eliminates bilinear generational blur on moving surfaces at minimal tap cost.
 float3 SampleSlowCatmullRom5(float2 uv, float2 workSize, float2 invWorkSize)
@@ -207,16 +340,82 @@ float3 SampleSlowCatmullRom5(float2 uv, float2 workSize, float2 invWorkSize)
     return sum / max(wSum, 1e-6);
 }
 
+// Joint-Bilateral Upsampling (Kopf et al. 2007) of jittered sub-resolution NR residual onto full
+// reconstruction grid using full-res noise-free rawProxy as edge-stopping guide.
+float3 SampleSubResResidualJbu(int2 fullCoord, float3 fullRawYcc, out float subAlign)
+{
+    const float2 mSize = float2(max(modelWidth, 1u), max(modelHeight, 1u));
+    const float2 wSize = float2(max(workWidth, 1u), max(workHeight, 1u));
+    const int2   mMax  = int2(max(modelWidth, 1u) - 1u, max(modelHeight, 1u) - 1u);
+
+    const float2 mPos  = (float2(fullCoord) + 0.5) * (mSize / wSize) - 0.5 - float2(modelJitterX, modelJitterY);
+    const int2   mBase = int2(floor(mPos));
+    const float2 mFrac = mPos - floor(mPos);
+
+    // Sub-pixel alignment: 1.0 when fullCoord sits directly on a current-frame model sample center.
+    const float2 dCenter = min(mFrac, 1.0 - mFrac);
+    subAlign = saturate(1.0 - length(dCenter) * 1.41421356);
+
+    const float rawLuma = max(abs(fullRawYcc.x), 0.10);
+    const float guideSigma = max(0.032, 0.13 * rawLuma);
+
+    float3 resSum = 0.0;
+    float  wSum = 0.0;
+    float3 fallbackRes = 0.0;
+    float  bestWb = -1.0;
+
+    [unroll] for (uint i = 0u; i < 4u; ++i)
+    {
+        const int2 off = int2(i & 1u, (i >> 1u) & 1u);
+        const float wb = (off.x != 0 ? mFrac.x : 1.0 - mFrac.x) *
+                         (off.y != 0 ? mFrac.y : 1.0 - mFrac.y);
+        const int2 q = clamp(mBase + off, int2(0, 0), mMax);
+        const float3 mRawRgb = gModelRaw.Load(int3(q, 0)).rgb;
+        const float3 mAnsRgb = gTex1.Load(int3(q, 0)).rgb;
+        if (!IsFinite3(mRawRgb) || !IsFinite3(mAnsRgb))
+            continue;
+
+        const float3 mResYcc = RgbToYCoCg(mAnsRgb - mRawRgb);
+        if (wb > bestWb)
+        {
+            bestWb = wb;
+            fallbackRes = mResYcc;
+        }
+        if (wb <= 1e-5) continue;
+
+        const float3 mRawYcc = RgbToYCoCg(mRawRgb);
+        const float rawDist = dot(abs(fullRawYcc - mRawYcc), float3(1.0, 1.25, 1.25));
+        const float wRange = exp(-rawDist / guideSigma);
+        const float w = wb * max(wRange, 1e-4);
+        resSum += w * mResYcc;
+        wSum += w;
+    }
+
+    return (wSum > 1e-5) ? (resSum / wSum) : fallbackRes;
+}
+
 void LoadTileTexel(int2 coord, int2 extent, float2 invWorkSize, uint sharedSlot)
 {
     const int2 clamped = clamp(coord, int2(0, 0), extent - 1);
-    const float3 rawRgb   = gTex0.Load(int3(clamped, 0)).rgb;
-    const float3 freshRgb = gTex1.Load(int3(clamped, 0)).rgb;
-    const float3 safeRaw  = IsFinite3(rawRgb) ? rawRgb : 0.0;
-    const float3 safeRes  = (IsFinite3(rawRgb) && IsFinite3(freshRgb)) ? (freshRgb - rawRgb) : 0.0;
+    const float3 rawRgb = gTex0.Load(int3(clamped, 0)).rgb;
+    const float3 safeRaw = IsFinite3(rawRgb) ? rawRgb : 0.0;
+    const float3 rawYcc = RgbToYCoCg(safeRaw);
 
-    gsRawYcc[sharedSlot] = RgbToYCoCg(safeRaw);
-    gsResYcc[sharedSlot] = RgbToYCoCg(safeRes);
+    float3 resYcc;
+    float subAlign = 1.0;
+    if ((flags & kFlagSubResModel) != 0u)
+    {
+        resYcc = SampleSubResResidualJbu(clamped, rawYcc, subAlign);
+    }
+    else
+    {
+        const float3 freshRgb = gTex1.Load(int3(clamped, 0)).rgb;
+        const float3 safeRes = (IsFinite3(rawRgb) && IsFinite3(freshRgb)) ? (freshRgb - rawRgb) : 0.0;
+        resYcc = RgbToYCoCg(safeRes);
+    }
+
+    gsRawYcc[sharedSlot] = rawYcc;
+    gsResVar[sharedSlot] = float4(resYcc, subAlign);
     gsDepth[sharedSlot]  = LoadCanonicalDepth((float2(clamped) + 0.5) * invWorkSize);
 }
 
@@ -244,9 +443,12 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
     const uint2 centerLoc = localId.xy + 1u;
     const uint centerIdx  = SharedIdx(centerLoc);
     const float3 rawYcc   = gsRawYcc[centerIdx];
-    const float3 resYcc   = gsResYcc[centerIdx];
+    const float4 resPack  = gsResVar[centerIdx];
+    const float3 resYcc   = resPack.rgb;
+    const float  subAlign = resPack.a;
     const float  centerZ  = gsDepth[centerIdx];
     const bool   hasDepth = (flags & kFlagHasDepth) != 0u && centerZ >= 0.0;
+    const bool   subRes   = (flags & kFlagSubResModel) != 0u;
 
     const float rawLuma = max(abs(rawYcc.x), 0.05);
     const float depthTol = clamp(depthTolerance, 0.005, 0.25);
@@ -267,11 +469,8 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
         const float dxR = zRight >= 0.0 ? RelDepthDiff(centerZ, zRight) : 0.0;
         const float dyU = zUp    >= 0.0 ? RelDepthDiff(centerZ, zUp)    : 0.0;
         const float dyD = zDown  >= 0.0 ? RelDepthDiff(centerZ, zDown)  : 0.0;
-        // Take min of opposite-side slopes so true silhouette edges don't inflate zGrad,
-        // while smooth sloped planes (ground, tilted walls) get exact slope compensation!
         zGrad = max(min(dxL, dxR), min(dyU, dyD));
 
-        // Closest-depth velocity dilation (canonical depth: larger Z = nearer foreground).
         const float zDilateThresh = clamp(depthEdgeFloor, 0.002, 0.10);
         float bestZ = centerZ;
         if (zLeft  > bestZ && RelDepthDiff(centerZ, zLeft)  > zDilateThresh) { bestZ = zLeft;  bestMvOffset = int2(-1,  0); }
@@ -294,7 +493,7 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
             if (dx == 0 && dy == 0) continue;
             const uint nIdx = SharedIdx(uint2(int2(centerLoc) + int2(dx, dy)));
             const float3 nRaw = gsRawYcc[nIdx];
-            const float3 nRes = gsResYcc[nIdx];
+            const float3 nRes = gsResVar[nIdx].rgb;
             const float  nZ   = gsDepth[nIdx];
 
             const float rawDist = dot(abs(nRaw - rawYcc), float3(1.0, 1.5, 1.5));
@@ -324,7 +523,7 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
         cleanRes = lerp(resYcc, ffClamped, 0.70 * spStrength);
     }
 
-    // 2. Motion vector fetch (from NR's own motion texture).
+    // 2. Motion vector fetch (from NR's own unjittered full-res motion texture).
     const float2 uv = (float2(p) + 0.5) * invWorkSize;
     const int2 mvPixel = clamp(int2(p) + bestMvOffset, int2(0, 0), extent - 1);
     float2 mvUv = 0.0;
@@ -340,7 +539,6 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
     float  prevHistLen = 0.0;
     float  prevTempVar = 0.0;
     float  reprojTrust = 0.0;
-    bool   usedCatmullRom = false;
     uint   reason = WhyReset;
 
     if ((flags & kFlagHistoryValid) == 0u)
@@ -361,7 +559,6 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
         const int2   base    = int2(floor(prevPos));
         const float2 fracPos = prevPos - floor(prevPos);
 
-        // Slope-aware depth tolerance + contrast-aware raw-color tolerance.
         const float slopeScale  = clamp(depthSlopeScale, 0.0, 6.0);
         const float cScale      = clamp(contrastScale, 0.0, 4.0);
         const float hudThresh   = clamp(hudThreshold, 0.0, 0.15);
@@ -447,7 +644,6 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
             prevTempVar = varSum  * invW;
             reprojTrust = saturate(weightSum);
 
-            // Soft motion discontinuity check (catches severe MV errors without hurting acceleration).
             const float prevMvPx = mvSum * invW;
             const float mvLimit = max(motionTolerance, 2.0) + clamp(motionJumpScale, 0.0, 2.0) * max(mvPixels, prevMvPx);
             const float mvJump = abs(mvPixels - prevMvPx);
@@ -459,7 +655,6 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
             else
                 reason = WhyAccepted;
 
-            // Upgrade interior moving surfaces to 5-tap Catmull-Rom to prevent bilinear detail blur!
             const float crTrust = clamp(catmullTrust, 0.10, 1.00);
             if (validTaps == 4u && minTapTrust > crTrust && mvPixels > 0.05 &&
                 all(prevUv > 2.0 * invWorkSize) && all(prevUv < 1.0 - 2.0 * invWorkSize))
@@ -468,7 +663,6 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
                 if (IsFinite3(cr))
                 {
                     prevSlow = clamp(cr, minSlow, maxSlow);
-                    usedCatmullRom = true;
                     if (reason == WhyAccepted)
                         reason = WhyCatmullRom;
                 }
@@ -479,9 +673,6 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
             reason = (hasDepth && depthWeightSum <= 0.05) ? WhyDepth : WhyRawColor;
         }
 
-        // FinishedPicture static 2D HUD protection:
-        // If 3D motion moved significantly, 3D reprojection failed raw match, AND the unwarped
-        // pixel at (p) is identical to last frame's raw color, it's a static HUD overlay -> no warp!
         if ((flags & kFlagFinishedPicture) != 0u && hudThresh > 0.0 && mvPixels > 0.75 && reprojTrust < 0.25)
         {
             const float3 stillRaw = gTex6.Load(int3(p, 0)).rgb;
@@ -507,15 +698,10 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
 
     if (reprojTrust > 0.05)
     {
-        // Fast history tracks genuine changes rapidly (~2-4 frames).
         const float fastDecay = exp(-dt / max(tauFast, 1e-4));
         const float fastAlpha = max(1.0 - fastDecay * reprojTrust, 1.0 / (prevHistLen + 1.0));
         newFast = lerp(prevFast, cleanRes, fastAlpha);
 
-        // Post-update residual vs fast history cleanly separates random noise / 1-frame jumps
-        // from genuine sustained shifts:
-        // - 1-frame jump or boiling noise: |cleanRes - newFast| >= |newFast - prevSlow| -> antilag ~ 1.0
-        // - Genuine sustained shift (2+ frames): |newFast - prevSlow| >> |cleanRes - newFast| -> antilag drops!
         const float3 postInnov = abs(cleanRes - newFast);
         const float postInnovSq = postInnov.x * postInnov.x + 0.5 * (postInnov.y * postInnov.y + postInnov.z * postInnov.z);
         newTempVar = lerp(prevTempVar, postInnovSq, max(fastAlpha, 0.25));
@@ -528,8 +714,6 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
         const float  antilagThresh = (lerp(2.4, 0.65, resp) * noiseSigma + 0.008) * clamp(antiLagGain, 0.25, 3.0);
         const float  antilag = 1.0 - saturate(resp * 1.15) * smoothstep(antilagThresh, antilagThresh * 1.6, diffMag);
 
-        // Broad-illumination stability boost on flat, settled, near-still surfaces (crushes static breathing).
-        // Under active motion, stop boosting tauSlow and shrink the minimum clamp floor so thin NR halos shed quickly.
         const float stillness    = 1.0 - smoothstep(0.25, 1.50, mvPixels);
         const float motionFactor = smoothstep(0.35, 2.00, mvPixels);
         const float settled      = smoothstep(6.0, 14.0, prevHistLen);
@@ -538,9 +722,18 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
 
         newHistLen = min(prevHistLen * reprojTrust * lerp(0.10, 1.0, antilag) + 1.0, 64.0);
         const float maxBlend = exp(-dt / effTauSlow) * reprojTrust * lerp(0.05, 1.0, antilag);
-        const float slowBlend = min(maxBlend, (newHistLen - 1.0) / max(newHistLen, 1.0));
+        float slowBlend = min(maxBlend, (newHistLen - 1.0) / max(newHistLen, 1.0));
 
-        // Soft variance-guided history rectification around fast history (NRD RELAX style).
+        // Sub-pixel alignment weighting (TSR/FSR2 principle):
+        // Pixels hit directly by this frame's jitter phase receive full sample update;
+        // interstitial pixels preserve slightly more sharp full-res history unless anti-lag triggers.
+        if (subRes && antilag > 0.75 && prevHistLen >= 2.0)
+        {
+            const float boost = clamp(subpixelWeightBoost, 0.0, 0.65);
+            const float sampleScale = lerp(1.0 - boost, 1.0, subAlign);
+            slowBlend = 1.0 - (1.0 - slowBlend) * sampleScale;
+        }
+
         const float3 minClampFloor = lerp(float3(0.025, 0.018, 0.018), float3(0.008, 0.006, 0.006), motionFactor);
         const float3 clampRad = max(lerp(3.5, 1.6, resp) * (sigmaLocal + sqrt(max(newTempVar, 0.0))), minClampFloor);
         const float3 rectifiedSlow = lerp(newFast, clamp(prevSlow, newFast - clampRad, newFast + clampRad),
@@ -550,7 +743,6 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
             reason = WhyAntiLag;
     }
 
-    // Combined variance for spatial A-Trous pass (boosts newly disoccluded pixels for History Fix!).
     const float spatialVar = dot(varRes, float3(1.0, 0.5, 0.5));
     const float historyFactor = saturate((newHistLen - 1.0) / 4.0);
     const float combinedVar = lerp(max(spatialVar, 0.0025), newTempVar, historyFactor);
@@ -559,43 +751,76 @@ void CSReconstructTemporal(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_Gr
     gOut1[p]     = float4(newFast, newTempVar);
     gOut2[p]     = float4(rawYcc,  mvPixels);
     gOutDepth[p] = hasDepth ? centerZ : -1.0;
-    gOut4[p]     = float4(newSlow, combinedVar);
+    gOutVar[p]   = combinedVar;
     if (reasonMode != 0u)
         gOutReason[p] = reason;
 }
 
-// Pass 2 / Pass 3: Variance-Guided Joint-Bilateral A-Trous Spatial Residual Filter + Compose.
-// Filters ONLY the NR residual using noise-free game raw color + depth + variance as guides.
-// Never blurs the underlying game image or clean settled NR micro-details.
+// -----------------------------------------------------------------------------
+// Pass 2 / Pass 3: LDS-Tiled Variance-Guided Joint-Bilateral A-Trous + Compose
+// Collaboratively loads (16 + 2*step)^2 tile into groupshared memory, cutting
+// L1/L2 global texture fetches by ~5x compared to uncached per-thread loads.
+// -----------------------------------------------------------------------------
 [numthreads(16, 16, 1)]
-void CSReconstructSpatial(uint3 id : SV_DispatchThreadID)
+void CSReconstructSpatial(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID,
+                          uint3 localId : SV_GroupThreadID, uint flatIdx : SV_GroupIndex)
 {
+    const int2 extent = int2(workWidth, workHeight);
+    const uint stepU  = min(max(stepSize, 1u), 2u);
+    const int  step   = int(stepU);
+    const uint sharedW = kTileSize + 2u * stepU; // 18 for step=1, 20 for step=2
+    const uint sharedCount = sharedW * sharedW;
+    const int2 tileOrigin = int2(groupId.xy * kTileSize) - step;
+    const bool hasDepthFlag = (flags & kFlagHasDepth) != 0u;
+    const bool firstPass    = (flags & kFlagFirstSpatialPass) != 0u;
+
+    for (uint s = flatIdx; s < sharedCount; s += kTileSize * kTileSize)
+    {
+        const int2 localPos = int2(s % sharedW, s / sharedW);
+        const int2 coord = clamp(tileOrigin + localPos, int2(0, 0), extent - 1);
+        const float4 inRes = gTex4.Load(int3(coord, 0));
+        const float  inVar = firstPass ? gTex5.Load(int3(coord, 0)).r : inRes.a;
+        const float3 safeRes = IsFinite3(inRes.rgb) ? inRes.rgb : 0.0;
+        const float  safeVar = (IsFinite1(inVar) && inVar > 0.0) ? inVar : 0.0;
+
+        gsResVar[s] = float4(safeRes, safeVar);
+        gsRawYcc[s] = gTex3.Load(int3(coord, 0)).rgb;
+        gsDepth[s]  = hasDepthFlag ? gDepthHistIn.Load(int3(coord, 0)) : -1.0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     const uint2 p = id.xy;
     if (p.x >= workWidth || p.y >= workHeight)
         return;
 
-    const int2 extent = int2(workWidth, workHeight);
-    const float4 centerIn = gTex4.Load(int3(p, 0));
-    float3 filteredRes = IsFinite3(centerIn.rgb) ? centerIn.rgb : 0.0;
-    float  filteredVar = (IsFinite1(centerIn.a) && centerIn.a > 0.0) ? centerIn.a : 0.0;
+    const uint2 cLoc = localId.xy + stepU;
+    const uint  cIdx = SpatialSharedIdx(cLoc, sharedW);
+    const float4 centerIn = gsResVar[cIdx];
+    float3 filteredRes = centerIn.rgb;
+    float  filteredVar = centerIn.a;
 
-    const float  histLen   = gTex2.Load(int3(p, 0)).a;
-    const float3 cRawYcc   = gTex3.Load(int3(p, 0)).rgb;
-    const float  cDepth    = gDepthHistIn.Load(int3(p, 0));
-    const bool   hasDepth  = (flags & kFlagHasDepth) != 0u && cDepth >= 0.0;
+    const float  histLen  = gTex2.Load(int3(p, 0)).a;
+    const float3 cRawYcc  = gsRawYcc[cIdx];
+    const float  cDepth   = gsDepth[cIdx];
+    const bool   hasDepth = hasDepthFlag && cDepth >= 0.0;
 
     // Automatic NRD History-Fix boost on newly disoccluded pixels (histLen <= 3).
     const float disoccBoost = saturate(1.0 - (max(histLen, 1.0) - 1.0) / 3.0);
     const float effSpatial  = max(saturate(spatialStrength), 0.35 * disoccBoost);
-    const int   step        = int(max(stepSize, 1u));
+    const float nFloor      = clamp(noiseFloor, 0.002, 0.10);
+    const float varGate     = nFloor * nFloor * 0.0625; // skip only when completely converged & noiseless
 
-    if (effSpatial > 0.01 && IsFinite3(cRawYcc))
+    if (effSpatial > 0.01 && IsFinite3(cRawYcc) && (histLen < 6.0 || filteredVar > varGate))
     {
         const float rawLuma  = max(abs(cRawYcc.x), 0.10);
         const float sigmaZ   = max(clamp(depthTolerance, 0.005, 0.25) * 0.5, 0.008);
         const float sigmaRaw = lerp(0.030, 0.085, effSpatial) * (0.5 + rawLuma);
         const float sigmaRes = max(sqrt(max(filteredVar, 0.0)) * lerp(1.0, 3.0, effSpatial), 0.006);
         const float sigmaChr = max(sigmaRes, 0.015);
+        const float invSigmaZ   = 1.0 / sigmaZ;
+        const float invSigmaRaw = 1.0 / sigmaRaw;
+        const float invSigmaRes = 1.0 / sigmaRes;
+        const float invSigmaChr = 0.5 / sigmaChr;
 
         float3 resSum = filteredRes;
         float  varSum = filteredVar;
@@ -606,33 +831,34 @@ void CSReconstructSpatial(uint3 id : SV_DispatchThreadID)
             [unroll] for (int dx = -1; dx <= 1; ++dx)
             {
                 if (dx == 0 && dy == 0) continue;
-                const int2 q = int2(p) + int2(dx, dy) * step;
-                if (any(q < 0) || any(q >= extent)) continue;
+                const int2 qWorld = int2(p) + int2(dx, dy) * step;
+                if (any(qWorld < 0) || any(qWorld >= extent)) continue;
+
+                const uint nIdx = SpatialSharedIdx(uint2(int2(cLoc) + int2(dx, dy) * step), sharedW);
 
                 float wZ = 1.0;
                 if (hasDepth)
                 {
-                    const float qDepth = gDepthHistIn.Load(int3(q, 0));
+                    const float qDepth = gsDepth[nIdx];
                     if (qDepth < 0.0) continue;
-                    wZ = exp(-RelDepthDiff(cDepth, qDepth) / sigmaZ);
+                    wZ = exp(-RelDepthDiff(cDepth, qDepth) * invSigmaZ);
                     if (wZ < 0.01) continue;
                 }
 
-                const float3 qRaw = gTex3.Load(int3(q, 0)).rgb;
+                const float3 qRaw = gsRawYcc[nIdx];
                 if (!IsFinite3(qRaw)) continue;
                 const float rawDist = dot(abs(cRawYcc - qRaw), float3(1.0, 1.5, 1.5));
-                const float wRaw = exp(-rawDist / sigmaRaw);
+                const float wRaw = exp(-rawDist * invSigmaRaw);
                 if (wRaw < 0.01) continue;
 
-                const float4 qIn = gTex4.Load(int3(q, 0));
-                if (!IsFinite4(qIn)) continue;
+                const float4 qIn = gsResVar[nIdx];
                 const float3 dRes = abs(filteredRes - qIn.rgb);
-                const float wRes = exp(-dRes.x / sigmaRes - 0.5 * (dRes.y + dRes.z) / sigmaChr);
+                const float wRes = exp(-dRes.x * invSigmaRes - (dRes.y + dRes.z) * invSigmaChr);
 
                 const float kWeight = (dx == 0 || dy == 0) ? 0.5 : 0.25;
                 const float w = kWeight * wZ * wRaw * wRes;
                 resSum += w * qIn.rgb;
-                varSum += (w * w) * max(qIn.a, 0.0);
+                varSum += (w * w) * qIn.a;
                 wTotal += w;
             }
         }
@@ -649,15 +875,36 @@ void CSReconstructSpatial(uint3 id : SV_DispatchThreadID)
     }
 
     // Final composition onto raw proxy RGB (preserves 100% of game sharpness!).
-    const float4 rawSample   = gTex0.Load(int3(p, 0));
-    const float4 freshSample = gTex1.Load(int3(p, 0));
+    const float4 rawSample = gTex0.Load(int3(p, 0));
+    float3 freshResRgb = 0.0;
+    float  outAlpha    = IsFinite1(rawSample.a) ? rawSample.a : 1.0;
 
-    const float3 freshResRgb = (IsFinite3(freshSample.rgb) && IsFinite3(rawSample.rgb))
-                               ? (freshSample.rgb - rawSample.rgb) : 0.0;
+    if ((flags & kFlagSubResModel) != 0u)
+    {
+        if (strength < 0.999)
+        {
+            const float2 mSize = float2(max(modelWidth, 1u), max(modelHeight, 1u));
+            const float2 wSize = float2(max(workWidth, 1u), max(workHeight, 1u));
+            const float2 mUv = ((float2(p) + 0.5) * (mSize / wSize) - float2(modelJitterX, modelJitterY)) / mSize;
+            const float3 mAns = gTex1.SampleLevel(gLinearClamp, mUv, 0).rgb;
+            const float3 mRaw = gModelRaw.SampleLevel(gLinearClamp, mUv, 0).rgb;
+            if (IsFinite3(mAns) && IsFinite3(mRaw))
+                freshResRgb = mAns - mRaw;
+        }
+    }
+    else
+    {
+        const float4 freshSample = gTex1.Load(int3(p, 0));
+        if (IsFinite3(freshSample.rgb) && IsFinite3(rawSample.rgb))
+            freshResRgb = freshSample.rgb - rawSample.rgb;
+        if (IsFinite1(freshSample.a))
+            outAlpha = freshSample.a;
+    }
+
     const float3 reconResRgb = YCoCgToRgb(filteredRes);
     const float3 blendedRgb  = rawSample.rgb + lerp(freshResRgb, reconResRgb, saturate(strength));
     float3 finalRgb          = IsFinite3(blendedRgb) ? blendedRgb
-                               : (IsFinite3(freshSample.rgb) ? freshSample.rgb : rawSample.rgb);
+                               : (IsFinite3(rawSample.rgb) ? rawSample.rgb : 0.0);
 
     if (reasonMode != 0u)
     {
@@ -669,5 +916,5 @@ void CSReconstructSpatial(uint3 id : SV_DispatchThreadID)
             : lerp(finalRgb, rc, show ? saturate(reasonOpacity) : 0.0);
     }
 
-    gOut0[p] = float4(finalRgb, IsFinite1(freshSample.a) ? freshSample.a : 1.0);
+    gOut0[p] = float4(finalRgb, outAlpha);
 }
