@@ -34,10 +34,10 @@ constexpr GUID AllocatorId{0xf62c61e2,0xcbc1,0x4a4b,{0x86,0xd0,0x14,0x34,0x75,0x
 constexpr GUID QueuesId{0xb38f0013,0xffd8,0x4bbf,{0xbd,0x32,0x13,0x54,0x2d,0xd3,0x32,0xc4}};
 constexpr GUID LayoutId{0x9854f217,0x97ba,0x4598,{0x95,0x72,0xda,0x15,0xbe,0x55,0xed,0x11}};
 constexpr GUID SkinHeapId{0xef11c3d4,0x906a,0x4065,{0x88,0x88,0x07,0x25,0x75,0xa4,0xdc,0x4b}};
-using Record = PrivateValue<Recording>;
+using Record = PrivateValue<Recording, PrivateLookup::Record>;
 constexpr GUID DrawOnlySignatureId{0x2b09a886,0x0aa1,0x4235,{0xbc,0x17,0xb7,0xee,0x55,0x74,0xe0,0xc9}};
 using Seat = PrivateValue<AllocatorSeat>;
-using Source = PrivateValue<std::shared_ptr<BufferSource>>;
+using Source = PrivateValue<std::shared_ptr<BufferSource>, PrivateLookup::Source>;
 using DescriptorStorage = PrivateValue<std::shared_ptr<SkinDescriptorHeap>>;
 using VolatileLayoutStorage = PrivateValue<std::shared_ptr<const VolatileMaterialLayout>>;
 constexpr GUID PipelineMetadataId{0x14cce1f0,0x83e3,0x47da,{0x85,0x23,0x39,0x9f,0x49,0x4f,0x16,0xda}};
@@ -179,11 +179,19 @@ thread_local bool loading = false;
 std::atomic<bool> everRequested{false};
 bool Covered(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, bool, bool);
 
+bool ReadPrivate(ID3D12Object* object, REFGUID key, UINT& size, void* value) noexcept
+{
+    if (!object) return false;
+    const bool found = SUCCEEDED(object->GetPrivateData(key, &size, value));
+    CpuTiming::Scope::ObservePrivateLookup(PrivateLookup::Other, found);
+    return found;
+}
+
 bool Tagged(ID3D12Object* object, REFGUID key) noexcept
 {
     UINT size = sizeof(bool);
     bool value = false;
-    return object && SUCCEEDED(object->GetPrivateData(key, &size, &value)) && value;
+    return ReadPrivate(object, key, size, &value) && value;
 }
 
 bool BindPipeline(Recording& rec, ID3D12PipelineState* pso) noexcept
@@ -225,7 +233,18 @@ void StartRecording(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* all
     catch (...) {}
 }
 
-struct DrawDomain {};
+struct DrawDomain
+{
+    struct MethodReaderLockSample
+    {
+        CpuTiming& cpu = Data().cpu;
+        const CpuTiming::RouteLockSample sample = cpu.BeginRouteLockSample();
+        std::int64_t acquired = 0;
+
+        void Acquired() noexcept { if (sample.started > 0) acquired = HookCpuTiming::Tick(); }
+        ~MethodReaderLockSample() { cpu.CompleteRouteLockSample(sample, acquired); }
+    };
+};
 using List = ID3D12GraphicsCommandList;
 using Alloc = ID3D12CommandAllocator;
 HRESULT STDMETHODCALLTYPE Reset(List*, Alloc*, ID3D12PipelineState*);
@@ -500,7 +519,7 @@ template<bool Graphics> void STDMETHODCALLTYPE Root(List* list, ID3D12RootSignat
         {
             if (signature != mat.graphics) mat.graphicsSet = 0;
             mat.graphics = signature; UINT size = sizeof(mat.layout);
-            if (!signature || FAILED(signature->GetPrivateData(LayoutId, &size, &mat.layout)) || size != sizeof(mat.layout)) mat.layout = {};
+            if (!ReadPrivate(signature, LayoutId, size, &mat.layout) || size != sizeof(mat.layout)) mat.layout = {};
             const auto layout = VolatileLayoutStorage::Get(signature, VolatileLayoutId);
             mat.volatileLayout = layout ? layout->value : nullptr;
             mat.readOnlyGraphics = Tagged(signature, ReadOnlyGraphicsRootId);
@@ -528,7 +547,8 @@ template<bool Graphics> void STDMETHODCALLTYPE Table(List* list, UINT root, D3D1
 HRESULT STDMETHODCALLTYPE CreateHeap(ID3D12Device* device, const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID iid, void** out)
 {
     const auto result = createHeap(device, desc, iid, out);
-    if (SUCCEEDED(result) && !loading && desc && out && *out && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) try
+    if (SUCCEEDED(result) && !loading && !PrivateGraphics::DescriptorMirror::Active() && desc && out && *out &&
+        desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) try
     {
         CpuTiming::Scope timing(Data().cpu, CpuStage::Descriptors);
         ComPtr<ID3D12DescriptorHeap> heap;
@@ -555,12 +575,14 @@ template<class Create> void StoreView(ID3D12Device* device, D3D12_CPU_DESCRIPTOR
 void STDMETHODCALLTYPE CreateCbv(ID3D12Device* device, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE handle)
 {
     createCbv(device, desc, handle);
+    if (PrivateGraphics::DescriptorMirror::Active()) return;
     CpuTiming::Scope timing(Data().cpu, CpuStage::Descriptors);
     StoreView(device, handle, {}, [&](auto target) { createCbv(device, desc, target); }, timing);
 }
 void STDMETHODCALLTYPE CreateSrv(ID3D12Device* device, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE handle)
 {
     createSrv(device, resource, desc, handle);
+    if (PrivateGraphics::DescriptorMirror::Active()) return;
     CpuTiming::Scope timing(Data().cpu, CpuStage::Descriptors);
     SkinBufferView view;
     if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER && desc->Format == DXGI_FORMAT_UNKNOWN &&
@@ -576,6 +598,7 @@ void STDMETHODCALLTYPE CreateUav(ID3D12Device* device, ID3D12Resource* resource,
                                  const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE handle)
 {
     createUav(device, resource, counter, desc, handle);
+    if (PrivateGraphics::DescriptorMirror::Active()) return;
     CpuTiming::Scope timing(Data().cpu, CpuStage::Descriptors);
     SkinBufferView view;
     if (!counter && desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER && desc->Format == DXGI_FORMAT_UNKNOWN &&
@@ -590,7 +613,7 @@ void STDMETHODCALLTYPE CreateUav(ID3D12Device* device, ID3D12Resource* resource,
 void TrackCopies(ID3D12Device* device, UINT numDest, const D3D12_CPU_DESCRIPTOR_HANDLE* dest, const UINT* destSizes,
                  UINT numSrc, const D3D12_CPU_DESCRIPTOR_HANDLE* src, const UINT* srcSizes, D3D12_DESCRIPTOR_HEAP_TYPE type) noexcept
 {
-    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !dest || !src) return;
+    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !dest || !src || PrivateGraphics::DescriptorMirror::Active()) return;
     CpuTiming::Scope timing(Data().cpu, CpuStage::Descriptors);
     try { Data().descriptors.Copy(device, numDest, dest, destSizes, numSrc, src, srcSizes, timing.DescriptorStats()); }
     catch (...) {}
@@ -2013,6 +2036,7 @@ void Present(ID3D12Device* device, ID3D12CommandQueue* queue, HWND sourceWindow)
     struct SourceTiming
     {
         CpuTiming& cpu;
+        const SkinDescriptors& descriptors;
         ID3D12CommandQueue* queue;
         CpuTiming::Scope work{cpu, CpuStage::SourcePresent};
         ~SourceTiming()
@@ -2020,11 +2044,17 @@ void Present(ID3D12Device* device, ID3D12CommandQueue* queue, HWND sourceWindow)
             work.Finish();
             const auto report = cpu.Advance(queue, CpuTimingRequested());
             if (!report.frame) return;
-            PipelineTiming::PublishStage(PipelineTiming::Stage::ModCpu, report.ModMilliseconds());
+            if (report.scopes) PipelineTiming::PublishStage(PipelineTiming::Stage::ModCpu, report.ModMilliseconds());
+            const auto mirror = descriptors.MirrorHeapTotals();
+            const auto record = report.Lookups(PrivateLookup::Record), source = report.Lookups(PrivateLookup::Source),
+                       other = report.Lookups(PrivateLookup::Other);
             LOG_INFO("ZZMI CPU source frame: pid={} queue={} frame={} scopes={} mod_ms={:.3f} record_ms={:.3f} descriptors_ms={:.3f} prepare_ms={:.3f} lock_ms={:.3f} execute_api_ms={:.3f} retire_ms={:.3f} present_ms={:.3f} overlay_ms={:.3f} "
                      "bind_other_ms={:.3f} draw_ms={:.3f} dispatch_ms={:.3f} barrier_ms={:.3f} copy_record_ms={:.3f} "
                      "bind_other_entries={} bind_other_useful={} draw_entries={} draw_useful={} dispatch_entries={} dispatch_useful={} barrier_entries={} barrier_useful={} copy_record_entries={} copy_record_useful={} "
-                     "descriptor_create_sidecars={} descriptor_copy_sidecars={} descriptor_mirror_writes={} descriptor_mirror_slots={} descriptor_lock_wait_ms={:.3f}",
+                     "descriptor_create_sidecars={} descriptor_copy_sidecars={} descriptor_mirror_writes={} descriptor_mirror_slots={} descriptor_lock_wait_ms={:.3f} "
+                     "descriptor_lock_hold_ms={:.3f} descriptor_mirror_page_ms={:.3f} mirror_pages_attempted_total={} mirror_pages_created_total={} mirror_pages_restrack_bypassed_total={} "
+                     "record_get_private_calls={} record_get_private_hits={} source_get_private_calls={} source_get_private_hits={} other_get_private_calls={} other_get_private_hits={} "
+                     "route_lock_samples={} route_lock_sample_ms={:.4f} route_lock_max_ms={:.4f}",
                 GetCurrentProcessId(), static_cast<void*>(queue), report.frame, report.scopes, report.ModMilliseconds(),
                 report.RecordingMilliseconds(), report.At(CpuStage::Descriptors), report.At(CpuStage::PrepareSubmit),
                 report.At(CpuStage::PlaybackLock), report.At(CpuStage::Execute), report.At(CpuStage::Retirement),
@@ -2035,9 +2065,11 @@ void Present(ID3D12Device* device, ID3D12CommandQueue* queue, HWND sourceWindow)
                 report.Entries(CpuStage::Draw), report.Useful(CpuStage::Draw), report.Entries(CpuStage::Dispatch), report.Useful(CpuStage::Dispatch),
                 report.Entries(CpuStage::Barriers), report.Useful(CpuStage::Barriers), report.Entries(CpuStage::Copies), report.Useful(CpuStage::Copies),
                 report.descriptors.createCalls, report.descriptors.copyCalls, report.descriptors.mirrorWrites,
-                report.descriptors.mirrorDescriptors, report.descriptorLockWaitMs);
+                report.descriptors.mirrorDescriptors, report.descriptorLockWaitMs, report.descriptorLockHoldMs, report.mirrorPageMs,
+                mirror.attempts, mirror.created, mirror.bypassed, record.calls, record.hits, source.calls, source.hits, other.calls, other.hits,
+                report.routeLockSamples, report.routeLockSampleMs, report.routeLockMaxMs);
         }
-    } timing{data.cpu, queue};
+    } timing{data.cpu, data.descriptors, queue};
     data.playback.Present(queue);
     if (!data.skinActive.load(std::memory_order_relaxed))
     {

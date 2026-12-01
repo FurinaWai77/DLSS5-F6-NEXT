@@ -2,6 +2,7 @@
 
 #include "ZzmiMesh.h"
 #include "ZzmiBufferRanges.h"
+#include "ZzmiCpuTiming.h"
 #include "ZzmiSkinPlayback.h"
 #include <runtime/PipelineTiming.h>
 #include <algorithm>
@@ -12,7 +13,7 @@ namespace zzmi
 {
 using Microsoft::WRL::ComPtr;
 
-template<class Value> class PrivateValue final : public IUnknown
+template<class Value, PrivateLookup Kind = PrivateLookup::Other> class PrivateValue final : public IUnknown
 {
     std::atomic<ULONG> refs_{1};
 public:
@@ -30,9 +31,11 @@ public:
     static ComPtr<PrivateValue> Get(ID3D12Object* object, REFGUID key) noexcept
     {
         ComPtr<PrivateValue> result;
+        if (!object) return result;
         IUnknown* value = nullptr; UINT bytes = sizeof(value);
-        if (object && SUCCEEDED(object->GetPrivateData(key, &bytes, &value)) && value)
-            result.Attach(static_cast<PrivateValue*>(value));
+        const bool found = SUCCEEDED(object->GetPrivateData(key, &bytes, &value)) && value;
+        CpuTiming::Scope::ObservePrivateLookup(Kind, found);
+        if (found) result.Attach(static_cast<PrivateValue*>(value));
         return result;
     }
     template<class... Args> static ComPtr<PrivateValue> Put(ID3D12Object* object, REFGUID key, Args&&... args)

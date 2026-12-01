@@ -7,6 +7,7 @@
 #include <type_traits>
 
 bool PrivateGraphicsScopeActiveFromOtherTranslationUnit();
+void ObserveDescriptorMirrorBypassFromOtherTranslationUnit(const void* description);
 
 namespace
 {
@@ -50,5 +51,25 @@ int main()
     Check(!Active() && !PrivateGraphicsScopeActiveFromOtherTranslationUnit(), "scope exited");
     try { Scope outer; throw 1; } catch (int) {}
     Check(!Active(), "exception restores public context");
+    int description = 0, otherDescription = 0;
+    {
+        DescriptorMirror mirror;
+        Check(Active() && DescriptorMirror::Active(), "mirror writes are private");
+        mirror.BeginHeapCreation(&description);
+        ObserveDescriptorMirrorBypassFromOtherTranslationUnit(&otherDescription);
+        std::thread worker([&] { ObserveDescriptorMirrorBypassFromOtherTranslationUnit(&description); });
+        worker.join();
+        Check(!mirror.EndHeapCreation(), "a different request or thread must not acknowledge the mirror");
+        mirror.BeginHeapCreation(&description);
+        {
+            DescriptorMirror inner;
+            inner.BeginHeapCreation(&otherDescription);
+            ObserveDescriptorMirrorBypassFromOtherTranslationUnit(&otherDescription);
+            Check(inner.EndHeapCreation(), "inner mirror observed independently");
+        }
+        ObserveDescriptorMirrorBypassFromOtherTranslationUnit(&description);
+        Check(mirror.EndHeapCreation(), "outer mirror restored, cross-unit bypass observed");
+    }
+    Check(!Active() && !DescriptorMirror::Active(), "mirror scope left subsequent game work public");
     std::printf("PASS %u private graphics scope checks\n", checks);
 }

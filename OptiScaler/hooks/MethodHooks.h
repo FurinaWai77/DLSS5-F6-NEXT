@@ -10,20 +10,32 @@ template<class Function, size_t Capacity = 8> class MethodHooks final {
     std::array<Own::Slot, Capacity> slots;
 public:
     static constexpr size_t capacity = Capacity;
+    template<class Observer = void>
     class Call final {
         Own::Slot* slot = nullptr;
         Function original = nullptr;
+        template<class Work> static void WithReaderLock(Work work) noexcept {
+            if constexpr (requires { typename Observer::MethodReaderLockSample; }) {
+                typename Observer::MethodReaderLockSample sample;
+                std::lock_guard lock(Own::PublicationMutex);
+                sample.Acquired();
+                work();
+            }
+            else {
+                std::lock_guard lock(Own::PublicationMutex);
+                work();
+            }
+        }
     public:
         explicit Call(Own::Slot& value) noexcept : slot(&value) {
-            std::lock_guard lock(Own::PublicationMutex);
-            original = Own::Original<Function>(value); ++value.readers;
+            WithReaderLock([&] { original = Own::Original<Function>(value); ++value.readers; });
         }
-        ~Call() { std::lock_guard lock(Own::PublicationMutex); --slot->readers; }
+        ~Call() { WithReaderLock([&] { --slot->readers; }); }
         Call(const Call&) = delete;
         Call& operator=(const Call&) = delete;
         Function Get() const noexcept { return original; }
     };
-    Call Acquire(size_t index) noexcept { return Call(slots[index]); }
+    template<class Observer = void> Call<Observer> Acquire(size_t index) noexcept { return Call<Observer>(slots[index]); }
     Function Original(size_t index) noexcept {
         std::lock_guard lock(Own::PublicationMutex);
         return Own::Original<Function>(slots[index]);

@@ -575,6 +575,7 @@ void ResTrack_Dx12::hkCreateShaderResourceView(ID3D12Device* This, ID3D12Resourc
     }
 
     o_CreateShaderResourceView(This, pResource, pDesc, DestDescriptor);
+    if (PrivateGraphics::DescriptorMirror::Active()) return;
 
     ResourceInfo resInfo {};
     if (pResource == nullptr || !CheckResource(pResource, &resInfo))
@@ -627,9 +628,11 @@ void ResTrack_Dx12::hkCreateUnorderedAccessView(ID3D12Device* This, ID3D12Resour
     // Every unordered access view the game makes passes through here, which is the one place a
     // buffer shaped like an exposure can be spotted without knowing anything about the game. Silent
     // and cheap for everything that does not match, and inert unless the scan is switched on.
-    DlssNr::ExposureScan::NoteUav(pResource, pDesc);
+    const bool mirror = PrivateGraphics::DescriptorMirror::Active();
+    if (!mirror) DlssNr::ExposureScan::NoteUav(pResource, pDesc);
 
     o_CreateUnorderedAccessView(This, pResource, pCounterResource, pDesc, DestDescriptor);
+    if (mirror) return;
 
     ResourceInfo resInfo {};
     if (pResource == nullptr || !CheckResource(pResource, &resInfo))
@@ -740,7 +743,13 @@ HRESULT ResTrack_Dx12::hkCreateDescriptorHeap(ID3D12Device* This, D3D12_DESCRIPT
 {
     auto result = o_CreateDescriptorHeap(This, pDescriptorHeapDesc, riid, ppvHeap);
 
-    if (PrivateGraphics::Active() || State::Instance().skipHeapCapture)
+    if (PrivateGraphics::Active())
+    {
+        if (result == S_OK && ppvHeap && *ppvHeap)
+            PrivateGraphics::DescriptorMirror::ObserveHeapBypass(pDescriptorHeapDesc);
+        return result;
+    }
+    if (State::Instance().skipHeapCapture)
         return result;
 
     // try to calculate handle ranges for heap
@@ -835,6 +844,7 @@ void ResTrack_Dx12::hkCopyDescriptors(ID3D12Device* This, UINT NumDestDescriptor
 {
     o_CopyDescriptors(This, NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
                       NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes, DescriptorHeapsType);
+    if (PrivateGraphics::DescriptorMirror::Active()) return;
 
     // Early exit conditions - consistent validation
     if (DescriptorHeapsType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
@@ -961,6 +971,7 @@ void ResTrack_Dx12::hkCopyDescriptorsSimple(ID3D12Device* This, UINT NumDescript
 {
     o_CopyDescriptorsSimple(This, NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart,
                             DescriptorHeapsType);
+    if (PrivateGraphics::DescriptorMirror::Active()) return;
 
     if (DescriptorHeapsType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
         DescriptorHeapsType != D3D12_DESCRIPTOR_HEAP_TYPE_RTV)

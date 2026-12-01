@@ -453,6 +453,11 @@ void TestCpuTiming()
         zzmi::CpuTiming::Scope driver(timing, zzmi::CpuStage::Execute);
         Sleep(1);
     }
+    for (unsigned call = 0; call < 2 * zzmi::CpuTiming::RouteLockStride; ++call)
+    {
+        const auto lock = timing.BeginRouteLockSample();
+        timing.CompleteRouteLockSample(lock, lock.started + 6);
+    }
     const auto sample = timing.Advance(&source, true);
     Check(sample.frame == 2 && sample.scopes == 5 && sample.Entries(zzmi::CpuStage::Descriptors) == 1 &&
         sample.ModMilliseconds() >= 1 && sample.At(zzmi::CpuStage::Execute) >= 1,
@@ -462,6 +467,8 @@ void TestCpuTiming()
         sample.RecordingMilliseconds() > sample.At(zzmi::CpuStage::Recording), "Recording subtotals or useful entries are incorrect");
     Check(sample.descriptors.createCalls == 2 && sample.descriptors.copyCalls == 3 && sample.descriptors.mirrorWrites == 1 &&
         sample.descriptors.mirrorDescriptors == 64 && sample.descriptorLockWaitMs > 0, "Descriptor work not attributed to the source interval");
+    Check(sample.routeLockSamples == 2 && sample.routeLockMaxMs > 0 && sample.routeLockSampleMs == 2 * sample.routeLockMaxMs,
+        "Route lock samples must be sparse and separate from mod sidecar durations");
     {
         zzmi::CpuTiming::Scope disarmed(timing, zzmi::CpuStage::Descriptors);
         Check(!disarmed.DescriptorStats(), "An unsampled frame must not collect descriptor counters");

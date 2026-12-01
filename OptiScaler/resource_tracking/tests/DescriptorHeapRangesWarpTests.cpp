@@ -2,6 +2,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
+#include <runtime/PrivateGraphicsScope.h>
 
 #include <array>
 #include <atomic>
@@ -46,11 +47,6 @@ struct State
         return state;
     }
 };
-
-namespace PrivateGraphics
-{
-bool Active() { return false; }
-}
 
 struct ResTrack_Dx12
 {
@@ -150,5 +146,22 @@ int main()
         CheckHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_FLAG_NONE),
         CheckHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE),
     };
+    const auto generation = gHeapGeneration.load();
+    const auto registrySize = fgHeaps.size();
+    ComPtr<ID3D12DescriptorHeap> privateHeap;
+    D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1024, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+    {
+        PrivateGraphics::DescriptorMirror mirror;
+        mirror.BeginHeapCreation(&desc);
+        Check(ResTrack_Dx12::hkCreateDescriptorHeap(device.Get(), &desc, IID_PPV_ARGS(&privateHeap)) == S_OK && privateHeap,
+            "private mirror forwards the actual allocation");
+        Check(mirror.EndHeapCreation(), "the real registration path acknowledged the private mirror");
+    }
+    Check(gHeapGeneration.load() == generation && fgHeaps.size() == registrySize &&
+        !ResTrack_Dx12::GetHeapByCpuHandle(privateHeap->GetCPUDescriptorHandleForHeapStart().ptr),
+        "private mirror did not register or invalidate the handle cache");
+    const auto ordinary = CheckHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+    Check(gHeapGeneration.load() != generation && fgHeaps.size() == registrySize + 1,
+        "ordinary CPU-only heap still registers after the private scope");
     std::printf("DescriptorHeapRangesWarp: %u checks passed\n", checks);
 }

@@ -31,7 +31,12 @@ void TestDescriptorRanges(ID3D12Device* device)
     for (UINT slot = 0; slot < span; ++slot) write(handle(source, slot));
     const zzmi::SkinBufferView tracked{{}, 7, 9, 64, false};
     for (const UINT slot : {63u, 64u, span - 1}) registry.Store(device, handle(source, slot), tracked, write);
-    for (const UINT slot : {4u, split + 1}) registry.Store(device, handle(dest, slot), tracked, write, &work);
+    for (const UINT slot : {4u, split + 1})
+        registry.Store(device, handle(dest, slot), tracked, [&](D3D12_CPU_DESCRIPTOR_HANDLE target) {
+            Check(PrivateGraphics::Active() && PrivateGraphics::DescriptorMirror::Active(), "only synthetic descriptor write is private");
+            write(target);
+        }, &work);
+    Check(!PrivateGraphics::Active(), "descriptor store restored public graphics");
     const D3D12_CPU_DESCRIPTOR_HANDLE destinations[]{handle(dest, 0), handle(dest, split), handle(dest, 0)};
     const D3D12_CPU_DESCRIPTOR_HANDLE sources[]{handle(source, 0), handle(source, 0)};
     const UINT destinationSizes[]{0, span - 1, 1}, sourceSizes[]{0, span};
@@ -51,4 +56,21 @@ void TestDescriptorRanges(ID3D12Device* device)
         "Late one-slot copy did not repair exactly its mirror and metadata");
     Check(work.createCalls == 2 && work.copyCalls == 3 && work.mirrorWrites == 6 && work.mirrorDescriptors == span + 3,
         "Descriptor accounting did not distinguish native calls, descriptor count, and rejected mirror writes");
+    const auto pages = registry.MirrorHeapTotals();
+    Check(pages.attempts == 2 && pages.created == 2 && !pages.bypassed && work.mirrorPageTicks > 0 &&
+        work.lockHoldTicks >= work.mirrorPageTicks, "First-touch page cost and process counts must exclude reuse and unhooked WARP bypasses");
+
+    using Item = zzmi::PrivateValue<unsigned, zzmi::PrivateLookup::Source>;
+    constexpr GUID metadata{0x68354c1c,0x9c96,0x4ed5,{0x92,0xa2,0x38,0x50,0x2a,0x6f,0x0a,0x21}};
+    zzmi::CpuTiming timing;
+    timing.Advance(device, true);
+    {
+        zzmi::CpuTiming::Scope scope(timing, zzmi::CpuStage::Descriptors);
+        Check(!Item::Get(nullptr, metadata) && !Item::Get(gpuHeap.Get(), metadata), "absent lookup does not become a hit");
+        Check(bool(Item::Put(gpuHeap.Get(), metadata, 37u)), "store test metadata");
+        const auto item = Item::Get(gpuHeap.Get(), metadata);
+        Check(item && item->value == 37, "tracked lookup still returns its real metadata");
+    }
+    const auto lookups = timing.Advance(device, true).Lookups(zzmi::PrivateLookup::Source);
+    Check(lookups.calls == 2 && lookups.hits == 1, "only actual private-data API calls enter the counters");
 }

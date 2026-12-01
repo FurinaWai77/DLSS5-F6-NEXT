@@ -56,7 +56,7 @@ class RoutedHook<Callback, MethodIndex, Domain, Result(*)(Args...)> final {
     }
     template<size_t Index> static Result Thunk(Args... args) {
         if (!ValidArguments(args...)) return static_cast<Result>(E_INVALIDARG);
-        auto call = hooks.Acquire(Index);
+        auto call = hooks.template Acquire<Domain>(Index);
         const auto original = call.Get();
         if (!original) return static_cast<Result>(E_UNEXPECTED);
         void* callerAddress = nullptr;

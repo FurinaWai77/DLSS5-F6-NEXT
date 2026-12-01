@@ -2,6 +2,7 @@
 
 #include "ZzmiBufferRanges.h"
 #include "ZzmiCpuTiming.h"
+#include <runtime/PrivateGraphicsScope.h>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -105,15 +106,26 @@ class SkinDescriptors
     using Key = std::pair<ID3D12Device*, SIZE_T>;
     std::mutex mutex_;
     std::map<Key, std::weak_ptr<SkinDescriptorHeap>> heaps_;
-    std::unique_lock<std::mutex> Lock(DescriptorWork* work)
+    std::atomic<std::uint64_t> mirrorAttempts_{0}, mirrorCreated_{0}, mirrorBypassed_{0};
+    class MutationLock
     {
-        if (!work) return std::unique_lock(mutex_);
-        const auto start = HookCpuTiming::Tick();
-        std::unique_lock lock(mutex_);
-        const auto end = HookCpuTiming::Tick();
-        if (start > 0 && end >= start) work->lockWaitTicks += static_cast<UINT64>(end - start);
-        return lock;
-    }
+        std::unique_lock<std::mutex> lock_;
+        DescriptorWork* work_;
+        std::int64_t acquired_ = 0;
+
+    public:
+        MutationLock(std::mutex& mutex, DescriptorWork* work) : lock_(mutex, std::defer_lock), work_(work)
+        {
+            const auto start = work_ ? HookCpuTiming::Tick() : 0;
+            lock_.lock();
+            if (work_)
+            {
+                acquired_ = HookCpuTiming::Tick();
+                work_->lockWaitTicks += HookCpuTiming::Span(start, acquired_);
+            }
+        }
+        ~MutationLock() { if (work_) work_->lockHoldTicks += HookCpuTiming::Span(acquired_, HookCpuTiming::Tick()); }
+    };
     struct Location { std::shared_ptr<SkinDescriptorHeap> heap; UINT slot = 0; };
     Location Find(ID3D12Device* device, SIZE_T handle) const
     {
@@ -133,10 +145,11 @@ class SkinDescriptors
     // D3D12 only allows descriptor copies from CPU-only heaps. Keep a CPU
     // copy for the lifetime of the shader-visible heap. A package can start
     // using descriptors the game populated before activation or reloading.
-    template<class Copy> static void WriteMirror(ID3D12Device* device, SkinDescriptorHeap& heap, UINT slot, UINT count,
-                                                 DescriptorWork* work, Copy copy)
+    template<class Copy> void WriteMirror(ID3D12Device* device, SkinDescriptorHeap& heap, UINT slot, UINT count,
+                                        DescriptorWork* work, Copy copy)
     {
         if (!heap.gpu) return;
+        PrivateGraphics::DescriptorMirror mirror;
         for (UINT done = 0; done < count;)
         {
             constexpr auto pageSize = SkinDescriptorHeap::PageSize;
@@ -147,8 +160,18 @@ class SkinDescriptors
             {
                 const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, pageSize,
                     D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
-                if (SUCCEEDED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&page.heap))) && page.heap)
+                const auto start = work ? HookCpuTiming::Tick() : 0;
+                mirror.BeginHeapCreation(&desc);
+                const auto result = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&page.heap));
+                const bool bypassed = mirror.EndHeapCreation();
+                mirrorAttempts_.fetch_add(1, std::memory_order_relaxed);
+                if (SUCCEEDED(result) && page.heap)
+                {
                     page.cpu = page.heap->GetCPUDescriptorHandleForHeapStart().ptr;
+                    mirrorCreated_.fetch_add(1, std::memory_order_release);
+                    if (bypassed) mirrorBypassed_.fetch_add(1, std::memory_order_release);
+                }
+                if (work) work->mirrorPageTicks += HookCpuTiming::Span(start, HookCpuTiming::Tick());
             }
             const bool copied = page.cpu && copy({page.cpu + SIZE_T(withinPage) * heap.increment}, done, length);
             page.Mark(withinPage, length, copied);
@@ -157,6 +180,14 @@ class SkinDescriptors
         }
     }
 public:
+    struct MirrorTotals { std::uint64_t attempts, created, bypassed; };
+    MirrorTotals MirrorHeapTotals() const noexcept
+    {
+        const auto bypassed = mirrorBypassed_.load(std::memory_order_acquire);
+        const auto created = mirrorCreated_.load(std::memory_order_acquire);
+        return {mirrorAttempts_.load(std::memory_order_relaxed), created, bypassed};
+    }
+
     void Add(ID3D12Device* device, const std::shared_ptr<SkinDescriptorHeap>& heap)
     {
         std::lock_guard lock(mutex_);
@@ -167,7 +198,7 @@ public:
                                       Create create, DescriptorWork* work = nullptr)
     {
         if (work) ++work->createCalls;
-        const auto lock = Lock(work);
+        const MutationLock lock(mutex_, work);
         const auto to = Find(device, cpu.ptr);
         if (!to.heap) return;
         WriteMirror(device, *to.heap, to.slot, 1, work, [&](D3D12_CPU_DESCRIPTOR_HANDLE target, UINT, UINT) {
@@ -180,7 +211,7 @@ public:
               UINT numSrc, const D3D12_CPU_DESCRIPTOR_HANDLE* src, const UINT* srcSizes, DescriptorWork* work = nullptr)
     {
         if (work) ++work->copyCalls;
-        const auto lock = Lock(work);
+        const MutationLock lock(mutex_, work);
         UINT sourceRange = 0, sourceIndex = 0;
         UINT locatedRange = UINT_MAX;
         Location from;
