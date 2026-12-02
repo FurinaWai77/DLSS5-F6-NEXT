@@ -1,14 +1,14 @@
 #requires -Version 7.4
 <#
 .SYNOPSIS
-Deploys one reviewed OptiScaler.dll/F6Mod.asi pair to the existing local/F6-ASI runtime.
+Deploys one reviewed OptiScaler.dll/F6Mod.asi pair to an existing F6 runtime slot.
 .DESCRIPTION
 Supply both candidate SHA256 hashes, the exact old DLL SHA256, the common exact old SHA256
 of all four ASIs, and the ASI entry point required by the candidate host. The candidates
 must already exist inside the f6-rewrite project lib. The caller must establish that they are from the
 same build; an export check cannot verify the host/ASI build fingerprint or runtime load.
 Run with games/launcher closed and no concurrent installer. This script does not inspect
-processes, create pending binaries, change configuration, or operate on other build IDs.
+processes, create pending binaries, change configuration, or create runtime slots.
 If busy, keep the candidates in Lib and retry the same command after releasing the files.
 In-place updates cannot be atomic across power loss or a killed deployer. A transaction.json
 without a final receipt requires checking every listed hash before restarting the launcher.
@@ -21,7 +21,9 @@ param(
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$AsiSha256,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedOldDllSha256,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedOldAsiSha256,
-    [Parameter(Mandatory)][ValidatePattern('\AF6ModGetApiV[1-9][0-9]*\z')][string]$ExpectedAsiExport
+    [Parameter(Mandatory)][ValidatePattern('\AF6ModGetApiV[1-9][0-9]*\z')][string]$ExpectedAsiExport,
+    [string]$InstallationRoot = 'D:\APPS\test\TEST\HoYoShadeHub_Portable_1.4.5.0_x64_Full',
+    [ValidateSet('local/F6-ASI','F6/v5.3')][string]$BuildId = 'local/F6-ASI'
 )
 
 Set-StrictMode -Version Latest
@@ -61,14 +63,14 @@ function New-PairEntry([string]$Role, [string[]]$Paths, [System.Collections.IDic
 }
 
 function Get-PairDllPaths([string]$Installation, [string]$Dll, [string[]]$Links) {
-    if ($links.Count -notin 4,5 -or $dll -notin $links) { throw 'Expected the F6-ASI DLL and its three or four sanctioned cache links.' }
+    if ($links.Count -notin 4,5 -or $dll -notin $links) { throw 'Expected the F6 DLL and its three or four sanctioned cache links.' }
     $cachePaths = @{}
     $runtimeIds = @()
     $prefix = [regex]::Escape((Join-Path $Installation 'cache\games'))
     foreach ($link in $links) {
         if ($link -eq $dll) { continue }
         if ($link -notmatch "\A$prefix\\(nap_cn|hk4e_cn|hkrpg_bilibili|custom_6bb2fb6c098e)\\OptiRuntime\\([0-9a-fA-F]{16})\\OptiScaler\.dll\z") {
-            throw "DLL hard link is outside the sanctioned F6-ASI cache paths: $link"
+            throw "DLL hard link is outside the sanctioned F6 cache paths: $link"
         }
         $game = $Matches[1]
         $runtimeIds += $Matches[2]
@@ -97,8 +99,8 @@ function Get-PairAsiEntries([string[]]$Paths, [System.Collections.IDictionary]$C
     }
 }
 
-function Get-PairPlan([string]$Installation, [hashtable]$Candidates, [string]$OldDll, [string]$OldAsi) {
-    $dll = Join-Path $Installation 'OptiScaler\local\F6-ASI\OptiScaler.dll'
+function Get-PairPlan([string]$Installation, [string]$Slot, [hashtable]$Candidates, [string]$OldDll, [string]$OldAsi) {
+    $dll = [IO.Path]::GetFullPath("OptiScaler/$Slot/OptiScaler.dll", $Installation)
     Assert-PairPath $dll
     $dllPaths = @(Get-PairDllPaths $Installation $dll @(Get-PairLinks $dll))
     New-PairEntry 'OptiScaler' $dllPaths $Candidates.Dll $OldDll
@@ -287,7 +289,12 @@ function Invoke-PairTransaction([System.Collections.IDictionary]$Receipt, [hasht
 }
 
 if (!$IsWindows) { throw 'The F6-ASI pair deployment requires Windows.' }
-$installation = 'D:\APPS\test\TEST\HoYoShadeHub_Portable_1.4.5.0_x64_Full'
+if (![IO.Path]::IsPathFullyQualified($InstallationRoot)) { throw 'InstallationRoot must be absolute.' }
+if ($BuildId -ne 'local/F6-ASI' -and !$PSBoundParameters.ContainsKey('InstallationRoot')) {
+    throw 'Specify InstallationRoot for a non-default build slot.'
+}
+$installation = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($InstallationRoot))
+Assert-PairPath $installation $true
 $lib = 'D:\CODE\DLSS5_NEXT-workers\f6-rewrite\lib'
 Assert-PairPath $lib $true
 $candidates = @{
@@ -315,7 +322,7 @@ Assert-PairPath $build $true
 $run = Join-Path $build ('f6-lib-pair-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + '-' + [guid]::NewGuid().ToString('N'))
 $null = [IO.Directory]::CreateDirectory($run)
 $receipt = [ordered]@{
-    SchemaVersion = 1; BuildId = 'local/F6-ASI'; InstallationRoot = $installation
+    SchemaVersion = 1; BuildId = $BuildId; InstallationRoot = $installation
     StartedUtc = [DateTime]::UtcNow.ToString('O'); FinishedUtc = $null; Status = $null
     ExpectedAsiExport = $ExpectedAsiExport; Error = $null; BlockedPath = $null; NativeError = $null
     InstalledChanged = $false; ProfilesChanged = $false; GameLoadedVerified = $false; Files = @()
@@ -326,7 +333,7 @@ $receipt = [ordered]@{
     ReceiptPath = Join-Path $run 'deployment-receipt.json'; TransactionPath = Join-Path $run 'transaction.json'
     Recovery = 'On DEFERRED_PAIR_IN_USE, leave both candidates in Lib and rerun unchanged when all targets are idle. Never apply one file alone. On missing final receipt or incomplete rollback, keep the launcher closed and reconcile all listed hashes as one pair.'
 }
-Invoke-PairTransaction $receipt $candidates { Get-PairPlan $installation $candidates $ExpectedOldDllSha256 $ExpectedOldAsiSha256 }
+Invoke-PairTransaction $receipt $candidates { Get-PairPlan $installation $BuildId $candidates $ExpectedOldDllSha256 $ExpectedOldAsiSha256 }
 $receipt | ConvertTo-Json -Depth 8
 if ($receipt.Status -notin 'DEPLOYED_PAIR_IN_PLACE','PAIR_ALREADY_MATCHES') {
     throw "$($receipt.Status): $($receipt.Error) Receipt: $($receipt.ReceiptPath)"
