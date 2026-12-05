@@ -109,6 +109,7 @@ inline constexpr Page NavigationPage(Page page)
     case Page::Misc:
     case Page::Diagnostics:
     case Page::Developer: return Page::Debug;
+    case Page::ProUidAuthorization: return Page::ProGimi;
     default: return page;
     }
 }
@@ -157,7 +158,7 @@ inline constexpr Page DefaultPage(Group group)
 {
     switch (group)
     {
-    case Group::Mod: return Page::ProUidAuthorization;
+    case Group::Mod: return Page::ProGimi;
     case Group::Filter: return Page::ProFilters;
     case Group::Nr: return Page::NrStatus;
     case Group::Fg: return Page::FrameGeneration;
@@ -174,14 +175,14 @@ struct ModAccess
     constexpr bool Shows(Group group) const { return group != Group::Mod || available; }
     constexpr bool Enables(Page page) const
     {
-        return GroupOf(page) != Group::Mod || (available && (page == Page::ProUidAuthorization || authorized));
+        return GroupOf(page) != Group::Mod || (available && authorized);
     }
 
     constexpr Page Resolve(Page page) const
     {
         page = NavigationPage(page);
         if (Enables(page)) return page;
-        return available ? Page::ProUidAuthorization : Page::Upscaler;
+        return Page::Upscaler;
     }
 };
 

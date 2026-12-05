@@ -24,6 +24,36 @@ static_assert(!Build({}).sequence);
 static_assert(!Fresh(900, 0) && !Fresh(100, 101) && Fresh(1600, 100) && !Fresh(1601, 100));
 static_assert(Due(100, 0) && !Due(349, 100) && Due(350, 100));
 
+constexpr bool RenderJoin()
+{
+    int source = 0, other = 0;
+    RenderTracker tracker;
+    tracker.Reset(&source, 10);
+    tracker.AddEvaluate({20, 40}, {25, 30}, true);
+    const auto frame = tracker.Complete(&source, {50, 60}, 100, 42);
+    const auto otherSource = tracker.Complete(&other, {50, 60}, 100, 42);
+    tracker.AddEvaluate({41, 45}, {}, true);
+    const auto ambiguous = tracker.Complete(&source, {50, 60}, 100, 42);
+    tracker.Reset(&source, 60);
+    tracker.AddEvaluate({65, 70}, {}, true);
+    const auto unfiltered = tracker.Complete(&source, {75, 80}, 101, 42);
+    tracker.Reset(&source, 80);
+    tracker.AddEvaluate({85, 90}, {}, false);
+    const auto failed = tracker.Complete(&source, {95, 100}, 102, 42);
+    return frame.At(RenderStage::ReturnToEvaluate).interval.begin == 10 &&
+        frame.At(RenderStage::EvaluateToBeforeSr).interval.end == 25 &&
+        frame.At(RenderStage::BeforeSr).interval.end == 30 &&
+        frame.At(RenderStage::EvaluateTail).interval.end == 40 &&
+        frame.At(RenderStage::EvaluateToPresent).interval.end == 50 &&
+        frame.At(RenderStage::ReturnToReturn).interval.end == 60 &&
+        otherSource.At(RenderStage::ReturnToReturn).observation == Observation::Unknown &&
+        ambiguous.At(RenderStage::BeforeSr).observation == Observation::Unknown &&
+        unfiltered.At(RenderStage::BeforeSr).observation == Observation::NotCalled &&
+        unfiltered.At(RenderStage::EvaluateTail).interval.begin == 65 &&
+        failed.At(RenderStage::ReturnToEvaluate).observation == Observation::Unknown;
+}
+static_assert(RenderJoin());
+
 int main()
 {
     auto present = Source;

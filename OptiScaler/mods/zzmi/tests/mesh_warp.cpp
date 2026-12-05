@@ -455,9 +455,13 @@ void TestCpuTiming()
     }
     for (unsigned call = 0; call < 2 * zzmi::CpuTiming::RouteLockStride; ++call)
     {
-        const auto lock = timing.BeginRouteLockSample();
+        const auto lock = timing.BeginRouteLockSample(call % 2 == 0);
         timing.CompleteRouteLockSample(lock, lock.started + 6);
     }
+    std::jthread routeWorker([&] {
+        for (unsigned call = 0; call < 7; ++call) timing.BeginRouteLockSample(true);
+    });
+    routeWorker.join();
     const auto sample = timing.Advance(&source, true);
     Check(sample.frame == 2 && sample.scopes == 5 && sample.Entries(zzmi::CpuStage::Descriptors) == 1 &&
         sample.ModMilliseconds() >= 1 && sample.At(zzmi::CpuStage::Execute) >= 1,
@@ -469,12 +473,22 @@ void TestCpuTiming()
         sample.descriptors.mirrorDescriptors == 64 && sample.descriptorLockWaitMs > 0, "Descriptor work not attributed to the source interval");
     Check(sample.routeLockSamples == 2 && sample.routeLockMaxMs > 0 && sample.routeLockSampleMs == 2 * sample.routeLockMaxMs,
         "Route lock samples must be sparse and separate from mod sidecar durations");
+    Check(sample.routeEntries == zzmi::CpuTiming::RouteLockStride + 7 && sample.routeThreads == 2 &&
+        sample.routePeakThread == GetCurrentThreadId() &&
+        sample.routePeakThreadEntries == zzmi::CpuTiming::RouteLockStride && sample.routeDroppedThreads == 0,
+        "Route entry counts must include each worker without counting exits");
     {
         zzmi::CpuTiming::Scope disarmed(timing, zzmi::CpuStage::Descriptors);
         Check(!disarmed.DescriptorStats(), "An unsampled frame must not collect descriptor counters");
     }
     Check(timing.Latest().frame == 2 && !timing.Advance(&source, false).frame && !timing.Latest().frame,
         "Disabling timing did not clear its visible sample");
+    timing.BeginRouteLockSample(true);
+    timing.Advance(&source, true);
+    timing.BeginRouteLockSample(true);
+    const auto resumed = timing.Advance(&source, true);
+    Check(resumed.routeEntries == 1 && resumed.routeThreads == 1 && resumed.scopes == 0,
+        "Route-only samples must publish without counting a stale generation or a disabled call");
     std::puts("PASS source CPU sample combined workers, excluded nested scopes and isolated native Execute");
 }
 #endif

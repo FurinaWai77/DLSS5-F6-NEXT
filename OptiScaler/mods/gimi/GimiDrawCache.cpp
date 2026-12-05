@@ -175,15 +175,15 @@ struct LayoutCompiler
                 return bad("Unsupported layout semantic/slot/APPEND offset");
             element.semantic = LowerAscii(element.semantic);
             const auto bytes = FormatElementBytes(element.format);
-            const auto unbound = (request.unboundSlots & (1u << element.slot)) != 0;
+            const auto replacementOnly = (request.replacementOnlySlots & (1u << element.slot)) != 0;
             const auto stride = request.strides[element.slot];
             const auto end = std::uint64_t(element.offset) + bytes;
-            if (!bytes || (unbound ? stride || end > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES : end > stride))
+            if (!bytes || (replacementOnly ? stride || end > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES : end > stride))
                 return bad("Unsupported layout format or element exceeds exact vertex stride");
             contract->ends_[element.slot] = (std::max)(contract->ends_[element.slot], element.offset + bytes);
             contract->slots_ |= 1u << element.slot;
         }
-        if (request.unboundSlots & ~contract->slots_) return bad("Unbound slot is not declared by the layout");
+        if (request.replacementOnlySlots & ~contract->slots_) return bad("Replacement-only slot is not declared by the layout");
         contract->request_ = std::move(request);
         return {std::move(contract), {}};
     }
@@ -341,7 +341,7 @@ struct DrawCache::Storage
             {
                 const auto& b = d.vertices[slot];
                 if (!KnownBuffer(d.vertexIdentities[slot], b, d.epochs.device)) return MatchStatus::Unknown;
-                if (b.stride != layout->Strides()[slot] || std::uint64_t(b.offset) + std::uint64_t(last) * b.stride + layout->Ends()[slot] > b.byteSize)
+                if (!b.stride || b.stride != layout->Strides()[slot] || std::uint64_t(b.offset) + std::uint64_t(last) * b.stride + layout->Ends()[slot] > b.byteSize)
                     return MatchStatus::Unsupported;
             }
         return MatchStatus::Matched;
@@ -404,8 +404,13 @@ struct DrawCache::Storage
             // The package host keeps an initialized object's creation hash with
             // track_texture_updates=0. This authorizes lookup only.
             const bool creationMatch = query == Query::PackageCheck && sampledTexture && r.stableTextureCreationHash;
-            queryHash = r.hashKnown && (r.contentKnown || r.gpuOrdered ||
-                (textureFilter && r.creationHashKnown) || creationMatch);
+            const bool vertexFilter = query == Query::ApmiVertexFilter;
+            if (vertexFilter && (r.kind != IdentityKind::Buffer || !r.creationHashKnown || subject.binding.view ||
+                subject.binding.format || !(r.buffer.BindFlags & D3D11_BIND_VERTEX_BUFFER) ||
+                subject.binding.byteSize != r.buffer.ByteWidth || subject.binding.offset > r.buffer.ByteWidth))
+            { result.status = MatchStatus::Unknown; return result; }
+            queryHash = vertexFilter || (r.hashKnown && (r.contentKnown || r.gpuOrdered ||
+                (textureFilter && r.creationHashKnown) || creationMatch));
             if (!queryHash && (!metadataQuery || textureFilter)) { result.status = MatchStatus::Unknown; return result; }
             if (apmiIndexCheck && (!queryHash || r.contentGeneration != draw.indexIdentity.contentGeneration))
             { result.status = MatchStatus::Unknown; return result; }
@@ -437,8 +442,8 @@ struct DrawCache::Storage
             const auto misc = r.kind == IdentityKind::Buffer ? r.buffer.MiscFlags : r.texture.MiscFlags;
             const bool indexRead = subject.target.kind == TargetKind::IndexBuffer && !subject.binding.view &&
                 !subject.binding.stride && HasObservedIndexContent(r, subject.binding.format);
-            if (queryHash && !indexRead &&
-                ((binds & (r.gpuOrdered ? (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL) : writes)) || (misc & shared)))
+            const auto refusedWrites = vertexFilter || r.gpuOrdered ? (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL) : writes;
+            if (queryHash && !indexRead && ((binds & refusedWrites) || (misc & shared)))
             { result.status = MatchStatus::Unsupported; return result; }
             if (subject.target.kind == TargetKind::VertexBuffer || subject.target.kind == TargetKind::IndexBuffer)
             {
@@ -458,7 +463,7 @@ struct DrawCache::Storage
                 (subject.target.kind != TargetKind::PixelTexture && subject.target.kind != TargetKind::VertexTexture &&
                  subject.target.kind != TargetKind::Resource))
             { result.status = MatchStatus::Unsupported; return result; }
-            hash = r.upstreamHash;
+            hash = vertexFilter ? r.creationHash : r.upstreamHash;
         }
         if (queryHash && textureCheck)
         {
@@ -524,7 +529,7 @@ const DrawMatches& DrawCache::LookupQuery(bool enabled, const IndexedDrawSnapsho
     if (!enabled) return Disabled;
     auto& s = *state_;
     KeyOf(s.scratch, draw, subject, s.layout->Slots());
-    s.scratch.Add(static_cast<std::uint64_t>(query));
+    s.scratch.Add(Pair(static_cast<std::uint32_t>(query), query == Query::ApmiVertexFilter ? subject.resource.creationHash : 0u));
     const auto& key = s.scratch;
     // Numeric bucket selection only. Collision always compares the entire key.
     const auto first = draw.drawIndexed ? draw.draw.firstIndex : draw.draw.firstVertex;
@@ -555,9 +560,10 @@ bool DrawCache::CopyTextureMatches(bool enabled, const IndexedDrawSnapshot& draw
     if (result.count) std::copy_n(result.programs.data(), result.count, output);
     count = result.count; return true;
 }
-bool DrawCache::Filter(bool enabled, const IndexedDrawSnapshot& draw, const MatchSubject& subject, float& out) noexcept
+bool DrawCache::Filter(bool enabled, const IndexedDrawSnapshot& draw, const MatchSubject& subject, float& out, bool apmiRaster) noexcept
 {
-    const auto& result = LookupQuery(enabled, draw, subject, Query::Filter);
+    const bool vertex = apmiRaster && subject.target.kind == TargetKind::VertexBuffer && ApmiSkinIndexed(draw.draw);
+    const auto& result = LookupQuery(enabled, draw, subject, vertex ? Query::ApmiVertexFilter : Query::Filter);
     if (!result.filterKnown) return false;
     out = result.filterIndex; return true;
 }
@@ -606,7 +612,7 @@ bool DrawQueryAdapter::FilterQuery(void* context, const Plan& plan, const MatchQ
     if ((query.target.kind == TargetKind::VertexShader || query.target.kind == TargetKind::PixelShader) &&
         self.queries_.shaderFilter)
         return self.queries_.shaderFilter(self.queries_.owner, query.target, query.binding, value);
-    return self.cache_->Filter(self.enabled_, *self.draw_, subject, value);
+    return self.cache_->Filter(self.enabled_, *self.draw_, subject, value, self.package_.apmiRaster);
 }
 bool DrawQueryAdapter::TextureQuery(void* context, const Plan& plan, const MatchQuery& query, Id* output,
     std::uint32_t capacity, std::uint32_t& count) noexcept
@@ -615,7 +621,7 @@ bool DrawQueryAdapter::TextureQuery(void* context, const Plan& plan, const Match
     count = 0;
     MatchSubject subject;
     const auto& package = self.package_;
-    const auto mode = package.apmiOriginalIndex ? DrawCache::CheckMode::ApmiOriginalIndex :
+    const auto mode = package.apmiRaster ? DrawCache::CheckMode::ApmiOriginalIndex :
         package.programFlags ? DrawCache::CheckMode::Package : DrawCache::CheckMode::Standard;
     if (!self.Subject(plan, query, subject) ||
         !self.cache_->CopyTextureMatches(self.enabled_, *self.draw_, subject, output, capacity, count, mode)) return false;

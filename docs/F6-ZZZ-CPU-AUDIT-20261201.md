@@ -41,3 +41,15 @@
 2. 按锁争用、实际查询及分段墙钟选 #2/#3 或 #5 的最大项，独立改、独立对照；#4 位集单独测，若没有可区分收益不将其列为帧率修复。通用 Execute 的 FG/provider 门控归另一线，避免两边改同一个入口。
 3. 先做 ZZMI WARP（跨页、跨堆、多线程、启用前写和晚写）、ExternalState 快照/恢复、BeforeSR 三 lane／代理／重复提交／退休定向回归。遵循既有配对部署流程，不动预设。
 4. 固定 1 层、3-pass-in-one、69%、6× FG，同场景预热后双关、仅 MOD、仅滤镜、双开、重复双开各 ≥60 s；确认真实替换提交和 `applied=true`、画面不变。报告平均源 FPS、源间隔 P50/P95/P99、>50 ms 帧数、实测输出 FPS 和 NR GPU。双开目标约 200 输出 FPS、源 P50 ≤30 ms、P95 ≤同轮双关 +2 ms。不以 FG 倍率推算显示帧率或用旧 PID 验收新代码。
+
+## 第二阶段：补齐源帧归因
+
+- Gemini 的通用 CPU 漏采由通用线修复，投递范围和 DX11 静态计数误报单独记录在 `F6-COMMON-CPU-AUDIT-HANDOFF-20261201.md`。原生 Vulkan 的渲染、FG/Reflex 和 GPU 退休不在本阶段改动范围。
+- `route_entry_calls` 是已采样源区间内各线程记录的 ZZMI `MethodHooks::Call` 入场次数，包含代理转发中实际新取得的 `Call`，不重复算退出，也不从其它侧车次数估算。`route_entry_peak_tid`/`route_entry_peak_calls` 是**入口次数**最多的线程，不是等待最长线程。`route_entry_dropped_threads_total` 非零时读数是下界；跨边界时以采样收集时已发布的计数为准。关闭诊断时不登记或更新线程槽。取锁墙钟仍按旧步长采样，不等于阻断，不乘取样步长推算总等待。
+- CPU 延迟表新增原生 DX12 ZZZ 源调用链：上次主源 Present 返回 → SR 路由 → 实际 BeforeSR 调用 → Evaluate 返回 → 本次源 Present 入口和返回。仅在同主链、同线程、区间内恰有一次成功的 SR 求值且边界有序时关联；跨线程、失败及不明确的记录显示 `N/A`。Present 行包括其自身执行和节流，亚区间不另加；ZZMI 跨线程总和、独立的 fence 等待与 Reflex/GPU 仍分别展示。
+- `#3b/#2/#3/#4/#5/#6a` 没有用旧对局推断收益，也没有改锁、描述符所有权、BeforeSR 同步或提交方式。以新版本同机位试验选择第一个性能补丁；比较重复双开中的源帧长尾与对应单开的成本，不能从 2.5–3 万个侧车 scope 得出实际 Thunk 次数或每帧阻断。
+
+### 第二阶段验证
+
+- 在发布基线 `98f51e50` 上隔离集成诊断改动和通用线修复，候选源码为 `6ed9fb8e`；未带入主工作树的 GIMI 改动或 DX11 输出拷贝实验。八套定向验证通过：`FgSourceCpuLatency`、`SourcePresent`、`HookTimingPublication`、`HookCpuTiming`、`PipelineTiming`、`HookOwnership`、`ZzmiDx12MeshWarp`、`InputHealthLog`。
+- 标准 Release 预检被 D 盘至少 12 GiB 可用空间的门槛拦住（首次检查约 11.59 GiB），未产出新 DLL/ASI、未部署。复核既有安装及缓存十个路径仍符合 `98f51e50` 指纹。空间恢复后在隔离候选工作树重跑同一预检，成功后再构建并按配对流程部署；200 FPS 仍待新 PID 实机验收。

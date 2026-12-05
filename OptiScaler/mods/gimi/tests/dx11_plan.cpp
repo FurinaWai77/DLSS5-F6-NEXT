@@ -167,6 +167,7 @@ match_usage = default
 match_format = r8_typeless
 [TextureOverrideHash]
 hash = 12345678
+filter_index = 17
 match_first_index = 0
 match_index_count = 3
 )ini";
@@ -251,7 +252,7 @@ match_index_count = 3
     auto historyLayout = layout;
     historyLayout.elements.push_back({"TEXCOORD", 3, 3, 24, DXGI_FORMAT_R32G32_FLOAT});
     Check(!gimi::CompileLayout(historyLayout), "Ordinary layout still requires a stride for each declared slot");
-    historyLayout.unboundSlots = 1u << 3;
+    historyLayout.replacementOnlySlots = 1u << 3;
     const auto unboundHistory = gimi::CompileLayout(historyLayout);
     Check(unboundHistory && unboundHistory.layout->Slots() == 9 && unboundHistory.layout->Strides()[3] == 0 &&
           unboundHistory.layout->Ends()[3] == 32, "Unbound history preserves the actual slot and minimum replacement stride");
@@ -290,6 +291,15 @@ match_index_count = 3
     vertex.hashKnown = vertex.contentKnown = false;
     vertex.buffer = {36, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
     gimi::MatchSubject subject{{gimi::TargetKind::IndexBuffer, 0}, draw.indexBinding, index};
+    auto nativeHistory = draw;
+    auto& position = nativeHistory.vertexIdentities[0];
+    position.hashKnown = position.contentKnown = true;
+    position.buffer.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    nativeHistory.vertexIdentities[3] = position;
+    nativeHistory.vertices[3] = {position.object, 0, 7, 0, 4, 0, 36};
+    gimi::DrawCache historyCache(compiled.plan, unboundHistory.layout, buffers, draw.topology, generation);
+    Check(historyCache.Lookup(true, nativeHistory, subject).status == gimi::MatchStatus::Unsupported,
+        "Replacement-only history is not a readable native stream even with a known buffer");
     const auto check = [&](gimi::DrawCache::CheckMode mode) {
         std::array<gimi::Id, 4> matches{};
         std::uint32_t count = 0;
@@ -304,6 +314,43 @@ match_index_count = 3
     Check(check(Mode::ApmiOriginalIndex), "APMI checks the exact original index rule with a GPU-only native vertex buffer");
     Check(cache.Lookup(true, draw, subject).status == gimi::MatchStatus::Unknown,
           "APMI Check does not publish ordinary raster eligibility");
+    gimi::CachedIdentityQueries identities;
+    identities.owner = &vertex;
+    identities.resource = +[](void* owner, gimi::Binding, gimi::ResourceIdentity& identity) noexcept {
+        identity = *static_cast<const gimi::ResourceIdentity*>(owner); return true;
+    };
+    const auto filterVertex = [&](bool apmi, float& value) {
+        gimi::DrawQueryAdapter adapter(cache, plan, draw, identities, true, {nullptr, nullptr, nullptr, apmi});
+        const auto queries = adapter.Commands();
+        return queries.filterIndex(queries.context, plan, {{gimi::TargetKind::VertexBuffer, 0}, draw.vertices[0], &draw.draw}, value);
+    };
+    vertex.hashKnown = vertex.creationHashKnown = true;
+    vertex.upstreamHash = 0xdeadbeef;
+    vertex.creationHash = 0x12345678;
+    float value = -1;
+    Check(filterVertex(true, value) && value == 17, "APMI VB filter matches the recorded creation hash after UAV writes");
+    vertex.creationHash = 0;
+    Check(filterVertex(true, value) && value == 0, "Different creation identity cannot reuse the previous filter cache hit");
+    vertex.creationHash = 0x12345678;
+    vertex.creationHashKnown = false;
+    Check(!filterVertex(true, value), "Unknown GPU vertex creation identity is not a proven no-match");
+    vertex.creationHashKnown = true;
+    ++vertex.deviceGeneration;
+    Check(!filterVertex(true, value), "A creation hash from another device epoch is not eligible");
+    --vertex.deviceGeneration;
+    ++vertex.descriptorGeneration;
+    vertex.buffer.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+    Check(!filterVertex(true, value), "Creation metadata cannot authenticate a shared game vertex buffer");
+    ++vertex.descriptorGeneration;
+    vertex.buffer.MiscFlags = 0;
+    ++draw.draw.firstIndex;
+    Check(filterVertex(true, value) && value == 0, "APMI filter still requires the override's exact draw arguments");
+    --draw.draw.firstIndex;
+    Check(!filterVertex(false, value) || value != 17, "Ordinary raster filters do not inherit the APMI GPU creation lookup");
+    gimi::MatchSubject vertexSubject{{gimi::TargetKind::VertexBuffer, 0}, draw.vertices[0], vertex};
+    gimi::Id match{}; std::uint32_t matchCount = 0;
+    Check(!cache.CopyTextureMatches(true, draw, vertexSubject, &match, 1, matchCount, Mode::Package) || !matchCount,
+        "Creation-only VB filtering cannot trigger a TextureOverride callback");
     ++draw.indices.contentGeneration;
     Check(!check(Mode::ApmiOriginalIndex), "APMI cannot inherit a stale index window");
     --draw.indices.contentGeneration;

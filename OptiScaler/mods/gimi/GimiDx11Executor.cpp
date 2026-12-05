@@ -1464,9 +1464,11 @@ struct Dx11ExecutionLease::Storage
             const auto& buffer = q.work.saved.vertices[target.index];
             if (!OnDevice(buffer.Get(), r.device)) return false;
             D3D11_BUFFER_DESC desc{}; buffer->GetDesc(&desc);
+            const bool historyPlaceholder = target.index == DispatchHistoryVertexSlot && !q.work.saved.strides[target.index] &&
+                desc.BindFlags == D3D11_BIND_VERTEX_BUFFER;
             if (desc.Usage != D3D11_USAGE_DEFAULT || desc.CPUAccessFlags || (desc.MiscFlags & SharedResources) ||
-                (desc.BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS)) !=
-                    (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS) || q.work.saved.offsets[target.index] >= desc.ByteWidth)
+                (!historyPlaceholder && (desc.BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS)) !=
+                    (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS)) || q.work.saved.offsets[target.index] >= desc.ByteWidth)
                 return false;
             binding = {UINT64_MAX, target.index + 1ull, q.work.stamp, 0, 0, 1};
             q.readFailure = nullptr;

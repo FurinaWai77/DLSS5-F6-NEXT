@@ -15,6 +15,8 @@ parser.add_argument("--legacy-worker", action="store_true")
 args = parser.parse_args()
 wrapper = (ROOT / "OptiScaler/wrapped/wrapped_swapchain.cpp").read_text(encoding="utf-8-sig")
 source = (ROOT / "OptiScaler/hooks/FG_Hooks.cpp").read_text(encoding="utf-8-sig")
+bridge = (ROOT / "OptiScaler/with_dx12/dx11_with_dx12_sc.cpp").read_text(encoding="utf-8-sig")
+vulkan = (ROOT / "OptiScaler/hooks/Vulkan_Hooks.cpp").read_text(encoding="utf-8-sig")
 
 
 def block(text, start, end):
@@ -34,6 +36,18 @@ assert "const bool deferNativeEpoch = providerOutput;" in wrapper
 assert "if (!providerOutput && State::Instance().currentCommandQueue == nullptr" in wrapper
 assert "if (!providerOutput && State::Instance().swapchainInteropApi != SwapchainInteropApi::VkwDx12)" in wrapper
 assert "SourcePresent::Scope sourceOwner(sourcePresent);" in wrapper
+audit = block(wrapper, "const bool sourcePresent = willPresent && !providerOutput;", "// Diagnostic-only cadence")
+assert "sourceOwner.Owns()" in audit and "sourceState.currentSwapchain, sourceSwapchain, pSwapChain" in audit
+assert "externalFrameGeneration" not in audit and "currentFGSwapchain" not in audit
+assert "if (hookTimingOwner.Owns()) SourcePresent::PublishHookTiming();" in audit
+proxy_audit = block(source, "SourcePresent::HookTimingScope hookTimingOwner(", "// Native DX12 can enter")
+assert "willPresent && !SourcePresent::Scope::Active()" in proxy_audit
+assert "This == state.currentFGSwapchain" in proxy_audit and "state.currentSwapchain, This" in proxy_audit
+assert "externalFrameGeneration" not in proxy_audit
+bridge_audit = block(bridge, "if ((Flags & DXGI_PRESENT_TEST) != 0)\n    {", "// A failed provider resize")
+assert bridge_audit.index("return _real->Present(SyncInterval, Flags);") < bridge_audit.index("HookTimingScope")
+assert "sourceState.currentWrappedSwapchain, this" in bridge_audit and "if (hookTimingOwner.Owns())" in bridge_audit
+assert "HookTimingScope hookTimingOwner(bridged && !State::Instance().isShuttingDown);" in vulkan
 assert "SourcePresent::TickFeature();" in wrapper
 assert "if (sourcePresent && (fg == nullptr || !fg->IsActive() || fg->IsPaused()))" in wrapper
 assert "if (sourcePresent)\n        SourcePresent::ObserveState(" in wrapper

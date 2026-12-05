@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <runtime/SourcePresent.h>
 
 #include "Vulkan_Hooks.h"
 
@@ -1028,6 +1029,8 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
 
     // The game's swapchain is on the bridge's hidden window: the menu and the frame limiter are the D3D12 swapchain's
     const bool bridged = pPresentInfo->swapchainCount == 1 && VkPresentBridge::Active(pPresentInfo->pSwapchains[0]);
+    SourcePresent::HookTimingScope hookTimingOwner(bridged && !State::Instance().isShuttingDown);
+    if (hookTimingOwner.Owns()) SourcePresent::PublishHookTiming();
 
     // render menu if needed
     std::unique_lock<std::mutex> menuLease;

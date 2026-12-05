@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../HookCpuTiming.h"
+#include "../SourcePresent.h"
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -13,7 +15,17 @@ int main() {
     using namespace HookCpuTiming;
     SetEnvironmentVariableW(L"OPTISCALER_HOOK_CPU_TIMING",nullptr);
     unsigned reports=0,workerReports=0;uint64_t lastCalls=0,consumedDrain=0;bool lastEnabled=false;
-    auto emit=[&](DWORD tid,const char*,const char*,const Values& v,int64_t,unsigned,uint64_t,bool on){
+    unsigned commonReports=0, commonTailReports=0;
+    auto emit=[&](DWORD tid,const char* item,const char* path,const Values& v,int64_t,unsigned,uint64_t,bool on){
+        const std::string_view stage(item);
+        if (stage=="ExecuteCommandLists" || stage=="Dx11ContextFlush" || stage=="InputHealthDebugLog") {
+            Check(v[Calls]==1 && v[Samples]==1,"common audit lost a sampled call");
+            if(stage=="ExecuteCommandLists")
+                Check(std::string_view(path)=="tracking_off" && v[OriginalCalls]==1,"lost untracked native submit path");
+            if(on) ++commonReports;
+            else ++commonTailReports;
+            return;
+        }
         if(tid!=GetCurrentThreadId())++workerReports;
         ++reports;lastCalls=v[Calls];lastEnabled=on;};
     auto drain=[&](bool on){OnPresent<Clock>(on,emit);};
@@ -51,5 +63,30 @@ int main() {
     Check(workerReports==0,"monitor consumption prematurely emitted worker row");
     Clock::now=13001;drain(true);
     Check(workerReports==1,"finished worker tail lost after earlier monitor-only drain");
+
+    drain(false);
+    const int mainSwapchain=0, nonMainSwapchain=0;
+    const auto source=[&](bool realPresent, const void* chain, bool on) {
+        SourcePresent::HookTimingScope timingOwner(realPresent && SourcePresent::IsMainDxgiChain(&mainSwapchain,chain));
+        if (timingOwner.Owns()) drain(on);
+    };
+    Clock::now=14001;
+    source(false,&mainSwapchain,true);
+    source(true,&nonMainSwapchain,true);
+    Check(!Enabled(),"TEST and non-main Present must not enable common timing");
+    source(true,&mainSwapchain,true);
+    Check(Enabled(),"main Present can enable common timing without a registered FG chain");
+    {
+        HookScope execute(Hook::ExecuteCommandLists);
+        execute.ExecuteTracked(false);
+        execute.Original([] {});
+    }
+    { Scope flush(Stage::Dx11ContextFlush); }
+    { Scope input(Stage::InputHealthDebugLog); }
+    Clock::now=19001;
+    source(true,&mainSwapchain,true);
+    Check(commonReports==3,"main Present did not drain all three common audit groups");
+    source(true,&mainSwapchain,false);
+    Check(!Enabled() && commonTailReports==3,"main Present propagates the disabled control and drains the tail");
     std::printf("Hook timing publication: %u checks; real production publisher with deterministic clock; no GPU\n",checks);
 }

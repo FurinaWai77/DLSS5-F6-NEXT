@@ -1459,8 +1459,8 @@ ResourcePosition=copy ResourceOutput
         "APMI Attach reports the missing filter operand without inventing a no-match");
     const auto restoreVertex = [&](unsigned restoreSlot) {
         const auto plan = skinPlan(shaderRoot + filtered, checkEntry +
-            "[TextureOverrideSkin]\nhash=e045fca1\nhandling=skip\nResourceSaved=ref vb0\nvb" + std::to_string(restoreSlot) +
-            "=ref ResourceSaved\n[ResourceSaved]\n");
+            "[TextureOverrideSkin]\nhash=e045fca1\nhandling=skip\nif vb0 == 7\nResourceSaved=ref vb0\nvb" + std::to_string(restoreSlot) +
+            "=ref ResourceSaved\n$restored=vb0 == 7\nendif\n[Constants]\nglobal $restored=0\n[ResourceSaved]\n");
         const auto rootEntry = plan->Candidates(0x1122334455667788ull, true).first->program;
         const auto callback = plan->Candidates(0xe045fca1, false).first->program;
         std::vector<std::uint8_t> selection(plan->Programs().size(), SelectDependency);
@@ -1477,6 +1477,14 @@ ResourcePosition=copy ResourceOutput
         queries.readOriginalVertex = +[](void*, Target target, Binding& binding) noexcept {
             if (target != Target{TargetKind::VertexBuffer, 0}) return false;
             binding = {UINT64_MAX, 1, 1, 0, 0, 1}; return true;
+        };
+        queries.readMetadataBinding = +[](void*, Target target, Binding& binding) noexcept {
+            if (target != Target{TargetKind::VertexBuffer, 0}) return false;
+            binding = {17, 0, 1, 40, 8, 0, 128}; return true;
+        };
+        queries.filterIndex = +[](void*, const Plan&, const MatchQuery& query, float& value) noexcept {
+            if (query.target != Target{TargetKind::VertexBuffer, 0} || query.binding != Binding{17, 0, 1, 40, 8, 0, 128}) return false;
+            value = 7; return true;
         };
         queries.textureMatches = +[](void* opaque, const Plan&, const MatchQuery&, Id* ids, std::uint32_t capacity,
                                      std::uint32_t& count) noexcept {
@@ -1498,6 +1506,7 @@ ResourcePosition=copy ResourceOutput
             result.batch.actions[1].binding.IsOriginalVertex(), "Restore only the exact native vertex without publishing a persistent lease");
         const auto alias = result.batch.actions[0].destination.index;
         state.Accept();
+        Check(Value(state, "$restored") == 1, "Filtering a restored VB uses its original metadata, never its restore token");
         Binding committed;
         Check(state.ReadResource(alias, committed) && !committed.object, "Native vertex restore token expires with the draw");
     };

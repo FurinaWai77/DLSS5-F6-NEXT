@@ -10,6 +10,7 @@
 #include <runtime/GameIdentity.h>
 #include <runtime/PipelineTiming.h>
 #include <runtime/DeferredDestroy.h>
+#include <runtime/SourcePresent.h>
 #include <wrapped/wrapped_swapchain.h>
 #include <framegen/FinalOutputEndpoint.h>
 #include <framegen/StarRailMenuEvidence.h>
@@ -600,6 +601,12 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
         CallerCpuTrace::Scope testPresentCpu(CallerCpuTrace::Op::TestPresent, this, reinterpret_cast<uint64_t>(_handle), State::Instance().frameCount, Flags);
         return _real->Present(SyncInterval, Flags);
     }
+
+    const auto& sourceState = State::Instance();
+    SourcePresent::HookTimingScope hookTimingOwner(!sourceState.isShuttingDown &&
+        SourcePresent::IsMainDxgiChain(sourceState.currentWrappedSwapchain, this));
+    if (hookTimingOwner.Owns())
+        SourcePresent::PublishHookTiming(FGHooks::IsDx12InteropPresentSC(_fgSwapChain) ? nullptr : _fgSwapChain);
 
     // A failed provider resize may have destroyed its fake backbuffers even
     // when a later GetBuffer returns S_OK/a raw buffer. Do not copy, run NR/FG

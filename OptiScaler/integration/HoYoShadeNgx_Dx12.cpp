@@ -2,6 +2,7 @@
 #include <inputs/NVNGX_DLSS.h>
 #include <integration/HoYoShade.h>
 #include <runtime/GameIdentity.h>
+#include <runtime/ZzzSourceCpuTimeline.h>
 #include <Util.h>
 
 namespace NgxInput
@@ -45,6 +46,9 @@ void FilterExternalSrInput(ID3D12GraphicsCommandList *list, const NVSDK_NGX_Para
     f.depthDirectionKnown = flags.has_value();
     f.reversed = (flags.value_or(0) & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
     if (f.width && f.height)
+    {
+        ZzzSourceCpuTimeline::BeforeSr sourceCpu;
         HoYoShade::RecordExternalBeforeSr(list, f);
+    }
 }
 } // namespace NgxInput

@@ -58,6 +58,33 @@ int main()
     catch (const std::runtime_error&) {}
     assert(std::string_view(StageName(static_cast<unsigned>(Stage::StateLock))) == "StateLock");
     assert(std::string_view(StageName(static_cast<unsigned>(Stage::ProviderEvaluate))) == "ProviderEvaluate");
+    const auto executeId = static_cast<unsigned>(Hook::ExecuteCommandLists) * PathCount;
+    unsigned forwarded = 0;
+    for (const bool tracked : { false, true })
+    {
+        HookScope execute(Hook::ExecuteCommandLists);
+        execute.ExecuteTracked(tracked);
+        execute.Original([&] { ++forwarded; });
+    }
+    assert(forwarded == 2);
+    for (const unsigned path : { 0u, 1u })
+    {
+        const auto& row = local.values[executeId + path];
+        assert(row[Calls] == 1 && row[OriginalCalls] == 1 && row[Refused] == 0);
+        assert(std::string_view(HookPathName(Hook::ExecuteCommandLists, path)) ==
+               (path ? "tracking_on" : "tracking_off"));
+    }
+    {
+        Scope excluded(Stage::ExecuteGuideBefore, false);
+        assert(!excluded.Sampled());
+    }
+    {
+        Scope receipt(Stage::ExecutePreviewBefore);
+        assert(receipt.Sampled());
+        receipt.Returned(true, ResultKind::Boolean);
+    }
+    const auto& preview = local.values[HookCount * PathCount + static_cast<unsigned>(Stage::ExecutePreviewBefore)];
+    assert(preview[Calls] == 1 && preview[Samples] == 1 && preview[ResultOk] == 1);
     control.store(0);
     std::puts("PASS shared hook timing forwarding, identity, exception unwind, counters and stride sampling");
 }

@@ -287,8 +287,9 @@ struct CommandState::Storage
     std::vector<ProgramInvocation> invocation;
     std::vector<Id> backupAliases;
     std::vector<std::uint64_t> backupEpoch;
-    struct OriginalPixelMetadata { Binding value; std::uint64_t epoch = 0; bool noCandidates = false; };
-    std::array<OriginalPixelMetadata, 128> originalPixelMetadata{};
+    struct OriginalMetadata { Binding value; std::uint64_t epoch = 0; bool noCandidates = false; };
+    std::array<OriginalMetadata, 128> originalPixelMetadata{};
+    std::array<OriginalMetadata, 32> originalVertexMetadata{};
     std::uint32_t journalCount = 0, actionCount = 0, instructions = 0, invocationCount = 0;
     std::uint64_t epoch = 0;
     bool pending = false, skip = false, open = false, postAccepted = false, combined = false;
@@ -537,7 +538,7 @@ struct CommandState::Storage
             { committedParameters[actions[i].parameter] = actions[i].value; written = true; }
         if (written) ++parameterRevision; // SetParameter refuses exhausted revisions
     }
-    bool MetadataBinding(Target target, Binding& binding, bool* noCandidates = nullptr) noexcept
+    bool MetadataBinding(Target target, Binding& binding, bool* noCandidates = nullptr, bool vertexFilter = false) noexcept
     {
         target=ResolveThis(target);
         if (target.kind==TargetKind::Resource) return BindingOf(target,binding);
@@ -546,11 +547,12 @@ struct CommandState::Storage
         if (pipeline[slot].epoch==epoch)
         {
             binding=pipeline[slot].value;
-            if (binding.IsOriginalVertex()) return UnknownBinding(target);
-            if (!binding.IsOriginalPixel()) return true;
-            if (target.kind != TargetKind::PixelTexture || target.index >= originalPixelMetadata.size())
+            if (!binding.IsOriginalBinding()) return true;
+            const bool vertex = binding.IsOriginalVertex();
+            if (vertex ? (!vertexFilter || target.kind != TargetKind::VertexBuffer || target.index >= originalVertexMetadata.size()) :
+                (!binding.IsOriginalPixel() || target.kind != TargetKind::PixelTexture || target.index >= originalPixelMetadata.size()))
                 return UnknownBinding(target);
-            const auto& original = originalPixelMetadata[target.index];
+            const auto& original = vertex ? originalVertexMetadata[target.index] : originalPixelMetadata[target.index];
             if (original.epoch != epoch) return UnknownBinding(target);
             if (original.noCandidates)
             {
@@ -600,11 +602,13 @@ struct CommandState::Storage
                     // lease is unavailable after a write. Use the metadata-only
                     // getter for that query; executable operations keep the
                     // stricter BindingOf ownership contract.
+                    const bool vertexFilter = requirePackageCheck && ApmiSkinDraw() && target.kind == TargetKind::VertexBuffer;
                     const bool metadata = queries->readMetadataBinding &&
-                        (target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture ||
+                        (vertexFilter || target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture ||
                          (plan->Touches().apmiAttach && IsComputeBinding(target)));
                     bool noCandidates = false;
-                    if (!(metadata ? MetadataBinding(target, binding, &noCandidates) : BindingOf(target, binding))) return false;
+                    if (!(metadata ? MetadataBinding(target, binding, vertexFilter ? nullptr : &noCandidates, vertexFilter) :
+                        BindingOf(target, binding))) return false;
                     if (noCandidates) v = 0.0f;
                     else if (!binding.object) v = -0.0f; // upstream's known-null marker
                     else
@@ -1146,22 +1150,23 @@ struct CommandState::Storage
                         return false;
                     if (source.kind == TargetKind::VertexBuffer)
                     {
-                        if (!ApmiSkinDraw() || !requirePackageCheck || !queries->readOriginalVertex ||
+                        if (source.index >= originalVertexMetadata.size() || !ApmiSkinDraw() || !requirePackageCheck || !queries->readOriginalVertex ||
                             !queries->readOriginalVertex(queries->context, source, binding) || !binding.IsOriginalVertex()) return false;
                     }
                     else
                     {
-                        if (source.kind != TargetKind::PixelTexture || !queries->readOriginalPixel ||
+                        if (source.kind != TargetKind::PixelTexture || source.index >= originalPixelMetadata.size() || !queries->readOriginalPixel ||
                             !queries->readOriginalPixel(queries->context, source, binding)) return false;
-                        auto& original = originalPixelMetadata[source.index];
-                        if (original.epoch != epoch)
-                        {
-                            original.noCandidates = false;
-                            const bool described = queries->readCheckBinding ?
-                                queries->readCheckBinding(queries->context, source, original.value, original.noCandidates) :
-                                queries->readMetadataBinding && queries->readMetadataBinding(queries->context, source, original.value);
-                            if (described) original.epoch = epoch;
-                        }
+                    }
+                    auto& original = source.kind == TargetKind::VertexBuffer ? originalVertexMetadata[source.index] : originalPixelMetadata[source.index];
+                    if (original.epoch != epoch)
+                    {
+                        original.noCandidates = false;
+                        const bool described = source.kind == TargetKind::PixelTexture && queries->readCheckBinding ?
+                            queries->readCheckBinding(queries->context, source, original.value, original.noCandidates) :
+                            queries->readMetadataBinding && queries->readMetadataBinding(queries->context, source, original.value);
+                        if (described && (source.kind != TargetKind::VertexBuffer ||
+                            (original.value.object && !original.value.IsOriginalBinding() && !original.value.view))) original.epoch = epoch;
                     }
                     result.error = ExecutionError::None; result.failedBinding = {};
                 }

@@ -62,7 +62,7 @@ struct LayoutRequest
     std::uint64_t vertexShaderHash = 0;
     std::vector<LayoutElement> elements; // explicit byte offsets, no APPEND here
     std::array<std::uint32_t, GimiVertexSlots> strides{};
-    std::uint32_t unboundSlots = 0;
+    std::uint32_t replacementOnlySlots = 0;
 };
 class LayoutContract final
 {
@@ -202,11 +202,11 @@ public:
     bool CopyTextureMatches(bool enabled, const IndexedDrawSnapshot&, const MatchSubject&,
                             Id* output, std::uint32_t capacity, std::uint32_t& count,
                             CheckMode mode = CheckMode::Standard) noexcept;
-    bool Filter(bool enabled, const IndexedDrawSnapshot&, const MatchSubject&, float&) noexcept;
+    bool Filter(bool enabled, const IndexedDrawSnapshot&, const MatchSubject&, float&, bool apmiRaster = false) noexcept;
 private:
     struct Storage;
     std::unique_ptr<Storage> state_;
-    enum class Query : std::uint8_t { Raster, Check, PackageCheck, ApmiIndexCheck, Filter };
+    enum class Query : std::uint8_t { Raster, Check, PackageCheck, ApmiIndexCheck, Filter, ApmiVertexFilter };
     const DrawMatches& LookupQuery(bool enabled, const IndexedDrawSnapshot&, const MatchSubject&, Query) noexcept;
 };
 struct DrawCacheResult
@@ -240,7 +240,7 @@ struct PackageTextureCheckScope
     const void* drawInputs = nullptr;
     bool (*usesInput)(const void*, Target) noexcept = nullptr;
     const std::uint8_t* programFlags = nullptr;
-    bool apmiOriginalIndex = false;
+    bool apmiRaster = false;
 };
 class DrawQueryAdapter final
 {

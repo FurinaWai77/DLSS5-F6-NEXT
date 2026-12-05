@@ -89,9 +89,10 @@ foreach($driver in @('warp','hardware')){
     }
     if ($sceneSkinPath) {
         $passed = $passed -and $stdout.Contains('PASS APMI installed Scene2 Skin kernel blocks=1 vertices=65') -and
-            $stdout.Contains('PASS APMI installed Scene2 Skin kernel blocks=3 vertices=113511')
+            $stdout.Contains('PASS APMI installed Scene2 Skin kernel blocks=3 vertices=113511') -and
+            $stdout.Contains('restored bound zero-stride vb3 and offset')
     }
-    if ($bodyMeshPath) { $passed = $passed -and $stdout.Contains('PASS original body morph tables: 113511 vertices, 28 high IDs, short and long live windows, indexed high-ID vertex') }
+    if ($bodyMeshPath) { $passed = $passed -and $stdout.Contains('PASS original body morph tables: 113511 vertices, 28 high IDs, short and long live windows, indexed high-ID vertex; GPU-only vb0 filter 12927375 consumed') }
     $results+=[pscustomobject]@{Driver=$driver;Passed=$passed;Pid=$process.Id;ExitCode=$process.ExitCode;TimedOut=!$finished;Output=$stdout.Trim();Directory=$case}
     Write-Output "$driver passed=$passed $($stdout.Trim())"
 }

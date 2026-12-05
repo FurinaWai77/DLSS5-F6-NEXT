@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 #include <runtime/D3D12DeviceIdentity.h>
 #include <runtime/FenceCompletion.h>
+#include <runtime/HookCpuTiming.h>
 #include <with_dx12/SharedInputRead.h>
 #include <algorithm>
 #include <array>
@@ -19,6 +20,9 @@
 using Microsoft::WRL::ComPtr;
 constexpr size_t DX11WDX12_COMMAND_BUFFER_COUNT = 3;
 unsigned checks = 0, waitCalls = 0;
+unsigned handoffLogs = 0;
+uint64_t observedGeneration = 0;
+uintptr_t observedOldContext = 0, observedNewContext = 0;
 unsigned transferQueries = 0, sameFrameQueries = 0, depthDispatches = 0;
 bool failTransferHandle = false;
 ID3D11Texture2D* lastDepthSource = nullptr;
@@ -42,6 +46,14 @@ HRESULT TestContextWait(ID3D11DeviceContext4* context, ID3D11Fence* fence, UINT6
 }
 #define LOG_ERROR(...) ((void)0)
 #define LOG_TRACE(...) ((void)0)
+#define LOG_INFO(...) TestContextHandoff(__VA_ARGS__)
+void TestContextHandoff(const char*, DWORD, DWORD, uint64_t generation, uintptr_t oldContext, uintptr_t newContext)
+{
+    ++handoffLogs;
+    observedGeneration = generation;
+    observedOldContext = oldContext;
+    observedNewContext = newContext;
+}
 HRESULT TestTransferHandle(IDXGIResource1* resource, HANDLE* handle)
 {
     ++transferQueries;
@@ -74,12 +86,6 @@ namespace CallerCpuTrace
 {
 enum class Op { CreateObjects };
 struct Scope { template<class... Args> Scope(Args&&...) {} };
-}
-namespace HookCpuTiming
-{
-enum class Stage { FenceQueryApi };
-enum class ResultKind { Fence };
-template<class Fn> auto Call(Stage, Fn&& fn, ResultKind) { return fn(); }
 }
 enum class FGExecutionScope { Lifecycle };
 struct FGExecutionGuard {};
@@ -297,6 +303,11 @@ void Run()
     feature.DeviceContext = immediate.Get();
     DLSSG_Dx12 fg;
     State::Instance().currentFG = &fg;
+    using namespace HookCpuTiming;
+    control.store(1);
+    const auto stage = [](Stage operation) -> const Values& {
+        return local.values[HookCount * PathCount + static_cast<unsigned>(operation)];
+    };
     {
         Cache::UpscalerContextUse use, secondUse;
         Check(!feature.BindImmediateContext(foreign.Get(), use), "foreign immediate context rejected on same adapter");
@@ -307,6 +318,8 @@ void Run()
         Check(feature.BindImmediateContext(immediate.Get(), use), "unchanged immediate context takes the fast path");
         Check(!feature.BindImmediateContext(immediate.Get(), secondUse), "second reservation refused");
         Check(Cache::preparedFrame == 49 && fg.seals == 0, "unchanged binding preserves FG preparation");
+        Check(stage(Stage::Dx11ContextChange)[Calls] == 0 && stage(Stage::Dx11ContextFlush)[Calls] == 0,
+              "same context performs no rebind attempt or Flush");
     }
 
     feature.Dx12CommandAllocatorFenceValue[0] = 2;
@@ -340,7 +353,15 @@ void Run()
         Check(feature.Dx12Fence == originalFence && feature.Dx12CommandList[0] == originalList &&
                   Cache::Dx12FenceTextureCopy == shared12.Get() && Cache::TextureCopyFenceValue == 3,
               "retain the original queue, command objects, and monotonic shared-fence timeline");
+        Check(stage(Stage::Dx11ContextSignal)[Calls] == 2 && stage(Stage::Dx11ContextFlush)[Calls] == 2 &&
+              stage(Stage::Dx11ContextEnqueueWait)[Calls] == 2, "count only real Signal, Flush and GPU enqueue Wait");
+        Check(stage(Stage::Dx11ContextChange)[ResultOk] == 1 && stage(Stage::Dx11ContextEnqueueWait)[ResultFail] == 1,
+              "GPU Wait failure is distinct from a published context change");
+        Check(handoffLogs == 1 && observedGeneration == 1 && observedOldContext == reinterpret_cast<uintptr_t>(context4.Get()) &&
+              observedNewContext == reinterpret_cast<uintptr_t>(context4.Get()),
+              "first committed bind emits its observed identities despite a prior rejected attempt");
     }
+    control.store(0);
     immediate->Flush();
     Hr(shared12->SetEventOnCompletion(2, feature.Dx12FenceEvent));
     Check(WaitForSingleObject(feature.Dx12FenceEvent, 5000) == WAIT_OBJECT_0, "shared handoff fence completes on WARP");

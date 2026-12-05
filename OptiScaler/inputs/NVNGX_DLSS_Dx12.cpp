@@ -10,6 +10,7 @@
 #include "dlssnr/DlssNr.h"
 #include "dlssnr/DlssNr_ExposureScan.h"
 #include <runtime/GuideDiagnostics.h>
+#include <runtime/ZzzSourceCpuTimeline.h>
 #include <upscalers/dlss/DLSSFeature_Dx12.h>
 #include <shaders/output_scaling/OS_Dx12.h>
 
@@ -1285,6 +1286,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
         nrSource.effectiveColorCreateFlags=it->second.feature->GetNativeDlssCreateFlags();
         rayReconstruction |= it->second.feature->GetUpscalerType() == Upscaler::DLSSD;
     }
+    ZzzSourceCpuTimeline::Evaluate sourceCpu(nrUpscale);
     GuideDiagnostics::EvaluationScope evaluateObservation(FrameTrace::Api::D3D12, handleId,
         reinterpret_cast<uint64_t>(InCmdList), nrUpscale);
     if (!tracked.feature && !nrUpscale)
@@ -1364,6 +1366,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
                 DlssNr::EvaluateAfterUpscale(InCmdList, InParameters, nullptr, rayReconstruction, 0, nrSource);
 
             evaluateObservation.Result(result);
+            sourceCpu.Result(result == NVSDK_NGX_Result_Success);
             return result;
         }
 
@@ -1399,6 +1402,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
         DlssNr::EvaluateAfterUpscale(InCmdList, InParameters, nullptr, rayReconstruction, 0, nrSource);
 
     evaluateObservation.Result(optiResult);
+    sourceCpu.Result(currentOutput);
     return optiResult;
 }
 

@@ -1,4 +1,5 @@
 #include <mods/gimi/GimiCaptureRouting.h>
+#include <mods/gimi/GimiResourceCoverageGap.h>
 #include <mods/gimi/GimiPresentSource.h>
 #include <mods/gimi/GimiCaptureDiagnostics.h>
 #include <mods/gimi/GimiDrawCache.h>
@@ -10,6 +11,7 @@
 #include <mods/gimi/MiGame.h>
 #include <mods/MiWorkLane.h>
 #include <runtime/ModuleLifetime.h>
+#include <runtime/HookCpuTiming.h>
 #include <menu/input/input_system.h>
 #include <d3d11_4.h>
 #include <d3d11shader.h>
@@ -18,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -131,8 +134,10 @@ template<class T> struct TestAddress
     explicit operator bool() const noexcept { return pointer != nullptr; }
 };
 // PRODUCTION: struct DynamicBufferMap
+// PRODUCTION: struct ApmiSourceWrites
 struct GameResource
 {
+    ApmiSourceWrites apmiSource;
     GameCaptureCharge charge;
     TestAddress<ID3D11Resource> resource;
     TestAddress<ID3D11Buffer> nativeBuffer;
@@ -158,7 +163,11 @@ struct GameResource
     // PRODUCTION: void PublishStreamWrite(
     // PRODUCTION: struct DispatchWrite
     DispatchWrite dispatchWrite;
-    std::atomic_bool unavailable{false}, dispatchGapReported{false}, dispatchWriteMissed{false};
+    FirstResourceCoverageGap firstCoverageGap;
+#ifdef HISTORICAL_TEXTURE_BODIES
+    std::atomic_bool unavailable{false};
+#endif
+    std::atomic_bool dispatchGapReported{false}, dispatchWriteMissed{false};
     // PRODUCTION: bool DispatchVertexBuffer()
     bool dynamicConstant = false, boundConstant = false;
     std::uint64_t readObject = 0;
@@ -182,7 +191,7 @@ struct GameResource
 // PRODUCTION: bool PureConstantBuffer(
 // PRODUCTION: void MissedResourceEvent(
 // PRODUCTION: ResourceIdentity GameIdentity(
-struct Shader { gimi::ShaderIdentity identity; gimi::Dx11StreamOutputContract stream; };
+struct Shader { gimi::ShaderIdentity identity; gimi::Dx11StreamOutputContract stream; std::uint64_t computeOutputs = 0; };
 // PRODUCTION: std::shared_ptr<const Shader> FindGameShader(
 struct HookServices { bool (*internal)(ID3D11DeviceContext*) noexcept = nullptr; };
 namespace gimi::runtime { struct Selection { bool enabled = true; unsigned model = 1; }; }
@@ -260,6 +269,7 @@ struct Session
     UserState userState;
     std::uint64_t generation = Ids();
     std::uint64_t invocation = 0, observedContract = 0, drawResourceGap = 0, drawStreamGap = 0, drawTextureEpoch = 0;
+    std::uint64_t drawApmiSourceEpoch = 0;
     struct { int epochs = 0; } snapshot;
     DWORD thread = GetCurrentThreadId();
     bool accepting = true, captureLossReported = false, quarantined = false;
@@ -371,6 +381,14 @@ NativePresentSourcePtr OwnerToken(ID3D11Device* device,ID3D11DeviceContext* cont
 // PRODUCTION: void StreamOutputUnknownDraw(
 // PRODUCTION: void StreamOutputCleared(
 // PRODUCTION: static void InvalidateReadWrite(
+// PRODUCTION: struct DispatchWriteSet
+struct DispatchPacket
+{
+    UINT outputCount = D3D11_1_UAV_SLOT_COUNT;
+    std::uint64_t originalWrites = 0;
+    std::array<std::shared_ptr<GameResource>, D3D11_1_UAV_SLOT_COUNT> targets{};
+};
+// PRODUCTION: bool RevokeDispatchTargets(
 // PRODUCTION: static void ReportTextureGap(
 // PRODUCTION: static bool TextureEventOwner(
 // PRODUCTION: static bool OwnsDynamicMap(
@@ -380,6 +398,10 @@ NativePresentSourcePtr OwnerToken(ID3D11Device* device,ID3D11DeviceContext* cont
 // PRODUCTION: void VertexUnmapped(
 // PRODUCTION: static void ObserveWrite(
 // PRODUCTION: void Written(
+#ifndef HISTORICAL_TEXTURE_BODIES
+// PRODUCTION: static void ObserveViewWrite(
+// PRODUCTION: void DispatchWrites(
+#endif
 // PRODUCTION: static bool ConstantUnconditional(
 // PRODUCTION: CpuContentSubmission CpuContentSubmission::Update(
 // PRODUCTION: CpuContentSubmission CpuContentSubmission::Copy(
@@ -446,6 +468,7 @@ std::shared_ptr<GameResource> TestBuffer(Device& device, const D3D11_BUFFER_DESC
     };
     auto fixture = std::make_shared<FixtureLease>();
     auto game = fixture->metadata;
+    game->charge.budget = Store().capture->gameBudget;
     game->bufferDesc = desc;
     Check(SUCCEEDED(device.device->CreateBuffer(&desc, nullptr, &fixture->buffer)), "create real test buffer");
     game->resource.pointer = game->nativeBuffer.pointer = fixture->buffer.Get();
@@ -547,6 +570,7 @@ void ArmRaster(Device& owner, RasterReturnScope& receipt)
     active.drawResourceGap = captureRouting.ResourceGapEpoch(active.capture->routeSlot);
     active.drawStreamGap = captureRouting.StreamGapEpoch(active.capture->routeSlot);
     active.drawTextureEpoch = active.capture->gameBudget->textureEpoch.Read();
+    active.drawApmiSourceEpoch = active.capture->gameBudget->apmiSourceEpoch.Read();
     active.commands->pending = true;
     Check(receipt.Arm(owner.context.Get(), active.invocation), "arm the original raster receipt");
 }
@@ -1469,6 +1493,9 @@ void ResourceTrackingContention(Device& main)
         const auto epoch = captureRouting.ResourceGapEpoch(route.slot);
         Check(target->Unavailable() && target->CoverageUnknown() && !unrelated->Unavailable() && epoch > lastEpoch,
               "exact Map gap invalidates a prepared epoch and only the affected resource");
+        constexpr std::array mapEvents{ResourceEventOp::MapStart, ResourceEventOp::MapFailed, ResourceEventOp::Unmap};
+        Check(target->firstCoverageGap.Read().reason == CaptureLoss::MapContention &&
+              target->firstCoverageGap.Read().operation == mapEvents[stage], "first failure identifies the exact missing map stage");
         lastEpoch = epoch;
         Present(main.device.Get(), context, 16, 16, OwnerToken(main.device.Get(), context));
         Check(!captureRouting.Lost(route) && s.active && s.active->accepting, "exact Map gap does not quarantine the active capture");
@@ -1481,6 +1508,120 @@ void ResourceTrackingContention(Device& main)
     Busy([&] { Written(main.deferred.Get(), foreign->resource.Get()); });
     Check(captureRouting.FirstLoss(captureRouting.Read()) == CaptureLoss::WriteOwnership,
           "another context cannot claim a local immediate-resource gap");
+}
+void ApmiGapDiagnostics(Device& owner)
+{
+#ifndef HISTORICAL_TEXTURE_BODIES
+    Fresh(owner); ApplyInitial(owner);
+    auto* context = owner.context.Get();
+    const auto route = RouteOf(*Store().capture);
+    constexpr UINT bind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    const auto pose = TestBuffer(owner, {10496, D3D11_USAGE_DEFAULT, bind, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 64}, route.generation);
+    const auto raw = TestBuffer(owner, {43440, D3D11_USAGE_DEFAULT, bind, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0}, route.generation);
+    for (const auto& input : {pose, raw})
+    {
+        input->gpuBuffer = true; input->capturedInput = input->vertexReadOnly = false;
+        Check(!input->Unavailable() && input->firstCoverageGap.Read().reason == CaptureLoss::None,
+              "UAV-capable creation is not a coverage loss");
+    }
+    constexpr char source[] = "RWStructuredBuffer<float4x4> pose : register(u5); [numthreads(1,1,1)] void main() { pose[0] = (float4x4)1; }";
+    ComPtr<ID3DBlob> code;
+    ComPtr<ID3D11ComputeShader> shader;
+    ComPtr<ID3D11UnorderedAccessView> output;
+    Check(SUCCEEDED(D3DCompile(source, sizeof(source), nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, nullptr)) &&
+          SUCCEEDED(owner.device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader)) &&
+          SUCCEEDED(owner.device->CreateUnorderedAccessView(pose->resource.Get(), nullptr, &output)), "create a real WARP pose writer");
+    auto tracked = std::make_shared<Shader>(); tracked->identity.generation = route.generation; tracked->computeOutputs = 1ull << 5;
+    Check(AttachGameTag<const Shader>(shader.Get(), ShaderTag, tracked), "track the producer's sparse UAV register");
+    context->CSSetShader(shader.Get(), nullptr, 0);
+    context->CSSetUnorderedAccessViews(5, 1, output.GetAddressOf(), nullptr);
+    dispatchCaptureLive.store(true);
+    BusyOnOwner([&] { DispatchWrites(context); context->Dispatch(1, 1, 1); });
+    context->ClearState();
+    Check(pose->CoverageUnknown() && !pose->Mapped() && !raw->CoverageUnknown() && !captureRouting.Lost(route),
+          "a missed dispatch invalidates only its bound destination");
+    BusyOnOwner([&] { Written(context, pose->resource.Get()); Written(context, raw->resource.Get()); });
+    const auto poseGap = pose->firstCoverageGap.Read(), rawGap = raw->firstCoverageGap.Read();
+    Check(poseGap.reason == CaptureLoss::WriteContention && poseGap.operation == ResourceEventOp::DispatchUav && poseGap.uavSlot == 5 &&
+          rawGap.reason == CaptureLoss::WriteContention && rawGap.operation == ResourceEventOp::ResourceWrite && rawGap.uavSlot == -1 &&
+          pose->readObject != raw->readObject, "independent resources retain their own first event without relabeling repeated gaps");
+    auto& budget = *Store().capture->gameBudget;
+    for (unsigned index = 2; index < 16; ++index) Check(budget.TraceShaderGap(), "bounded diagnostics admit remaining samples");
+    Check(!budget.TraceShaderGap() && pose->firstCoverageGap.Read().uavSlot == 5, "sample exhaustion cannot erase per-resource evidence");
+#endif
+}
+void ApmiKnownOwnerWrites(Device& main)
+{
+    Fresh(main); ApplyInitial(main);
+    const auto& capture = Store().capture;
+    const auto route = RouteOf(*capture);
+    const D3D11_BUFFER_DESC desc{43440, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+        0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+    const D3D11_BUFFER_DESC structured{10496, D3D11_USAGE_DEFAULT, desc.BindFlags, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 64};
+    Check(ApmiSourceWrites::Eligible(Game::AzurPromilia, desc) && ApmiSourceWrites::Eligible(Game::AzurPromilia, structured) &&
+        !ApmiSourceWrites::Eligible(Game::Genshin, desc), "Only opted-in APMI raw and structured copy sources qualify");
+    auto other = desc;
+    for (const auto flag : {D3D11_BIND_VERTEX_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_STREAM_OUTPUT, D3D11_BIND_CONSTANT_BUFFER})
+    { other.BindFlags = desc.BindFlags | flag; Check(!ApmiSourceWrites::Eligible(Game::AzurPromilia, other), "Additional binding authority stays out"); }
+    other = desc; other.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+    Check(!ApmiSourceWrites::Eligible(Game::AzurPromilia, other), "Shared copy sources stay out");
+    other = desc; other.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Check(!ApmiSourceWrites::Eligible(Game::AzurPromilia, other), "CPU-readable sources stay out");
+    other = desc; other.ByteWidth = gimi::ApmiCopyByteLimit + 4;
+    Check(!ApmiSourceWrites::Eligible(Game::AzurPromilia, other), "The copy budget still bounds source classification");
+    const auto raw = TestBuffer(main, desc, route.generation);
+    raw->gpuBuffer = true; raw->capturedInput = raw->vertexReadOnly = false;
+    raw->apmiSource.revision.Advance();
+    Check(raw->record.CreateBuffer(raw->readObject, route.generation, desc, {}), "Record the original copy-source creation identity");
+    const auto before = GameIdentity(*raw);
+    auto* context = main.context.Get();
+    const auto gap = captureRouting.ResourceGapEpoch(route.slot);
+    RasterReturnScope receipt(context); ArmRaster(main, receipt);
+    const UINT untouched = 0x76543210;
+    const D3D11_BOX partial{4, 0, 0, 8, 1, 1};
+    BusyOnOwner([&] { Written(context, raw->resource.Get()); context->UpdateSubresource(raw->resource.Get(), 0, &partial, &untouched, 0, 0); });
+    const auto after = GameIdentity(*raw);
+    Check(!raw->Unavailable() && !captureRouting.Lost(route) && after.contentGeneration == before.contentGeneration + 1 &&
+        after.creationHashKnown && after.creationHash == before.creationHash && captureRouting.ResourceGapEpoch(route.slot) == gap &&
+        !after.gpuOrdered && !after.contentKnown && !after.hashKnown,
+        "An observed owner write to an APMI GPU copy source advances its revision without a coverage gap");
+    receipt.Returned(); ConsumeRasterReturn(Store());
+    Check(Store().active->commands->discarded && !Store().active->commands->accepted, "A prepared draw cannot survive the source write");
+    DispatchPacket packet; packet.originalWrites = (1ull << 2) | (1ull << 5);
+    packet.targets[2] = packet.targets[5] = raw;
+    auto expected = capture->gameBudget->apmiSourceEpoch.Read();
+    Check(RevokeDispatchTargets(*capture, packet, &expected) && expected == capture->gameBudget->apmiSourceEpoch.Read() &&
+        GameIdentity(*raw).contentGeneration == after.contentGeneration + 1, "An intercepted dispatch revokes aliased output slots exactly once");
+#ifndef HISTORICAL_TEXTURE_BODIES
+    constexpr char code[] = "RWByteAddressBuffer output : register(u3); [numthreads(1,1,1)] void main() { output.Store(0, 99); }";
+    ComPtr<ID3DBlob> blob; ComPtr<ID3D11ComputeShader> shader; ComPtr<ID3D11UnorderedAccessView> output;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC view{}; view.Format = DXGI_FORMAT_R32_TYPELESS; view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    view.Buffer.NumElements = desc.ByteWidth / 4; view.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    Check(SUCCEEDED(D3DCompile(code, sizeof(code), nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &blob, nullptr)) &&
+        SUCCEEDED(main.device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader)) &&
+        SUCCEEDED(main.device->CreateUnorderedAccessView(raw->resource.Get(), &view, &output)), "Create sparse WARP writer");
+    auto owner = std::make_shared<Shader>(); owner->identity.generation = route.generation; owner->computeOutputs = 1ull << 3;
+    Check(AttachGameTag<const Shader>(shader.Get(), ShaderTag, owner), "Track the native WARP writer's declared UAV");
+    context->CSSetShader(shader.Get(), nullptr, 0); context->CSSetUnorderedAccessViews(3, 1, output.GetAddressOf(), nullptr);
+    dispatchCaptureLive.store(true);
+    BusyOnOwner([&] { DispatchWrites(context); context->Dispatch(1, 1, 1); });
+    context->ClearState();
+    const auto updated = GameIdentity(*raw);
+    Check(!raw->Unavailable() && updated.contentGeneration == after.contentGeneration + 2 && !updated.contentKnown && !updated.gpuOrdered,
+        "Fallback dispatch under contention advances the same revision without proving a full write");
+    ComPtr<ID3D11Buffer> staging;
+    const D3D11_BUFFER_DESC readDesc{desc.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    Check(SUCCEEDED(main.device->CreateBuffer(&readDesc, nullptr, &staging)), "Allocate a WARP readback witness");
+    context->CopyResource(staging.Get(), raw->resource.Get()); D3D11_MAPPED_SUBRESOURCE read{};
+    Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &read)), "Map the actual WARP result");
+    const auto* words = static_cast<const UINT*>(read.pData); const bool preserved = words[0] == 99 && words[1] == untouched;
+    context->Unmap(staging.Get(), 0); Check(preserved, "The real dispatch changed only its first word");
+#endif
+    BusyOnOwner([&] { VertexMapStarting(context, raw->resource.Get(), 0, D3D11_MAP_WRITE_DISCARD); });
+    Written(context, raw->resource.Get());
+    Check(raw->CoverageUnknown() && GameIdentity(*raw).knowledge == Knowledge::Unknown, "An observed later write cannot repair lost Map coverage");
+    Busy([&] { Written(context, raw->resource.Get()); });
+    Check(captureRouting.FirstLoss(route) == CaptureLoss::WriteOwnership, "Foreign writes still lose the owner contract");
 }
 void DynamicSkinningInputContention(Device& main)
 {
@@ -1738,8 +1879,8 @@ int main(int argc, char** argv)
         RasterReturnContention(main); StreamBindingContention(main);
         DeviceAndPresent(main, auxiliary); LiveSelection(main); Events(main, auxiliary); ProvisionalOrder(main, auxiliary);
         StaleMapsAndReturns(main); ConstantWitnessContention(main); DefaultConstantBindingContention(main);
-        ResourceTrackingContention(main);
-        DynamicConstantContention(main); DynamicSkinningInputContention(main);
+        ResourceTrackingContention(main); ApmiGapDiagnostics(main);
+        ApmiKnownOwnerWrites(main); DynamicConstantContention(main); DynamicSkinningInputContention(main);
         InputAuthority(main); PublicationRace();
         if (!TextureEventTracking(main)) return 1;
         std::printf("PASS: %u production routing/content checks; 100000 concurrent publications\n", checks);

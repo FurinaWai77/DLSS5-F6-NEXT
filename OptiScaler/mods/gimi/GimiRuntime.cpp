@@ -6,6 +6,7 @@
 #include "GimiDxbcLinkage.h"
 #include "MiGame.h"
 #include "GimiCaptureRouting.h"
+#include "GimiResourceCoverageGap.h"
 #include "GimiTextureEvents.h"
 #include "GimiIndexContent.h"
 #include "GimiPhysicalTail.h"
@@ -310,7 +311,15 @@ bool CopyConstantCpu(void* destination, const void* source, std::size_t bytes) n
 struct GameCaptureBudget
 {
     std::atomic_size_t indexBytes{0}, constantBytes{0}, packageStreamBytes{0};
-    TextureEventEpoch textureEpoch;
+    std::atomic_uint shaderGapTraces{0};
+    bool TraceShaderGap() noexcept
+    {
+        auto used = shaderGapTraces.load(std::memory_order_relaxed);
+        while (used < 16)
+            if (shaderGapTraces.compare_exchange_weak(used, used + 1, std::memory_order_relaxed)) return true;
+        return false;
+    }
+    TextureEventEpoch textureEpoch, apmiSourceEpoch;
 };
 struct GameCaptureCharge
 {
@@ -377,18 +386,34 @@ bool PureConstantBuffer(const D3D11_BUFFER_DESC& desc) noexcept
     if (desc.Usage == D3D11_USAGE_DYNAMIC) return desc.CPUAccessFlags == D3D11_CPU_ACCESS_WRITE;
     return (desc.Usage == D3D11_USAGE_IMMUTABLE || desc.Usage == D3D11_USAGE_DEFAULT) && !desc.CPUAccessFlags;
 }
+struct ApmiSourceWrites
+{
+    TextureEventEpoch revision;
+    static bool Eligible(Game game, const D3D11_BUFFER_DESC& desc) noexcept
+    {
+        if (game != Game::AzurPromilia || desc.Usage != D3D11_USAGE_DEFAULT || desc.CPUAccessFlags ||
+            desc.BindFlags != (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS) ||
+            !desc.ByteWidth || desc.ByteWidth % 4 || desc.ByteWidth > gimi::ApmiCopyByteLimit) return false;
+        return (desc.MiscFlags == D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS && !desc.StructureByteStride) ||
+            (desc.MiscFlags == D3D11_RESOURCE_MISC_BUFFER_STRUCTURED && desc.StructureByteStride &&
+             !(desc.ByteWidth % desc.StructureByteStride));
+    }
+    bool Record(TextureEventEpoch& drawEpoch) noexcept { return revision.Advance() && drawEpoch.Advance(); }
+};
 struct GameResource final : Dx11GameLease
 {
     GameCaptureCharge charge; // destroyed after its CPU payload
     bool buffer = false;
     IdentityRecord record;
+    ApmiSourceWrites apmiSource;
     std::vector<std::uint8_t> indexBytes; // only index window preparation needs the creation payload
     std::unique_ptr<ConstantContent> constant;
-    std::atomic_bool unavailable{false}, dispatchGapReported{false}, dispatchWriteMissed{false};
+    FirstResourceCoverageGap firstCoverageGap;
+    std::atomic_bool dispatchGapReported{false}, dispatchWriteMissed{false};
     std::atomic_bool streamTextureValid{false};
     std::uint32_t streamTextureDataHash = 0;
     TextureEvents textureEvents;
-    bool CoverageUnknown() const noexcept { return unavailable.load(std::memory_order_acquire); }
+    bool CoverageUnknown() const noexcept { return firstCoverageGap.Read().reason != CaptureLoss::None; }
     bool UsesDynamicMap() const noexcept
     {
         return dynamicConstant || (buffer && vertexReadOnly && !capturedInput && !gpuBuffer &&
@@ -551,7 +576,8 @@ CaptureRoute ResourceEvent(ID3D11DeviceContext* context, ID3D11Resource* resourc
     return route;
 }
 void MissedResourceEvent(CaptureRoute route, GameResource& resource, ID3D11DeviceContext* context,
-                         CaptureLoss contention, CaptureLoss ownership) noexcept
+                          CaptureLoss contention, CaptureLoss ownership, ResourceEventOp operation = ResourceEventOp::None,
+                          std::int16_t uavSlot = -1, std::uint64_t shaderHash = 0) noexcept
 {
     if (!captureRouting.Current(route)) return;
     if (!resource.buffer) resource.streamTextureValid.store(false, std::memory_order_release);
@@ -566,13 +592,15 @@ void MissedResourceEvent(CaptureRoute route, GameResource& resource, ID3D11Devic
     }
     const bool refreshable = contention == CaptureLoss::WriteContention && resource.DispatchVertexBuffer();
     if (refreshable) resource.dispatchWriteMissed.store(true, std::memory_order_release);
-    auto& flag = refreshable ? resource.dispatchGapReported : resource.unavailable;
-    const bool firstGap = !flag.exchange(true, std::memory_order_acq_rel);
+    const bool firstGap = refreshable ? !resource.dispatchGapReported.exchange(true, std::memory_order_acq_rel) :
+        resource.firstCoverageGap.Record({contention, operation, uavSlot});
     captureRouting.NoteResourceGap(route, contention);
-    if (firstGap && resource.buffer && (resource.bufferDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE))
-        LOG_INFO("MI shader buffer write gap: pid={} capture={} object={} usage={} bind={:X} bytes={} reason={} refreshable={}",
+    if (firstGap && resource.buffer && (resource.bufferDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
+        resource.charge.budget && resource.charge.budget->TraceShaderGap())
+        LOG_INFO("MI shader buffer write gap: pid={} capture={} object={} usage={} bind={:X} bytes={} reason={} refreshable={} operation={} uavSlot={} cs={:016X}",
             GetCurrentProcessId(), route.generation, resource.readObject, unsigned(resource.bufferDesc.Usage),
-            resource.bufferDesc.BindFlags, resource.bufferDesc.ByteWidth, unsigned(contention), refreshable);
+            resource.bufferDesc.BindFlags, resource.bufferDesc.ByteWidth, CaptureLossName(contention), refreshable,
+            ResourceEventName(operation), uavSlot, shaderHash);
     else if (firstGap && !resource.buffer && CurrentGame() == Game::StarRail)
         LOG_WARN("MI sampled texture coverage lost: pid={} capture={} object={} context={:X} thread={} usage={} bind={:X} format={} mips={} reason={} detail=legacy-lane",
             GetCurrentProcessId(), route.generation, resource.readObject, Pointer(context), GetCurrentThreadId(),
@@ -699,6 +727,14 @@ ResourceIdentity GameIdentity(const GameResource& game) noexcept
         }
     }
     auto out = game.record.Snapshot();
+    if (const auto revision = game.apmiSource.revision.Read())
+    {
+        if (game.Mapped()) return {};
+        out.contentGeneration = revision;
+        out.hashKnown = out.contentKnown = out.gpuOrdered = false;
+        out.upstreamHash = out.dataHash = 0;
+        return out;
+    }
     if (game.gpuBuffer)
     {
         out.buffer = game.bufferDesc;
@@ -915,7 +951,7 @@ struct PipelineKey
     std::array<std::uint32_t, GimiVertexSlots> strides{};
     D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     std::uint64_t gs = 0;
-    std::uint32_t unboundSlots = 0;
+    std::uint32_t replacementOnlySlots = 0;
     bool operator==(const PipelineKey&) const noexcept = default;
 };
 struct PipelineKeyHash
@@ -931,7 +967,7 @@ struct PipelineKeyHash
         mix(key.ps);
         mix(key.gs);
         mix(key.topology);
-        mix(key.unboundSlots);
+        mix(key.replacementOnlySlots);
         for (const auto stride : key.strides) mix(stride);
         return hash;
     }
@@ -1718,6 +1754,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
         return {};
     }
     std::uint64_t drawInvalidation = 0, drawVertexReadRevision = 0, drawResourceGap = 0, drawStreamGap = 0, drawTextureEpoch = 0;
+    std::uint64_t drawApmiSourceEpoch = 0;
 
     Session(State& state, std::shared_ptr<Capture> store, std::shared_ptr<const Plan> compiled)
         : root(state), capture(std::move(store)), plan(std::move(compiled)), bufferDescriptors(*plan)
@@ -2077,6 +2114,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
             drawResourceGap == captureRouting.ResourceGapEpoch(capture->routeSlot) &&
             drawStreamGap == captureRouting.StreamGapEpoch(capture->routeSlot) &&
             drawTextureEpoch == capture->gameBudget->textureEpoch.Read() &&
+            drawApmiSourceEpoch == capture->gameBudget->apmiSourceEpoch.Read() &&
             drawInvalidation == capture->invalidation && drawVertexReadRevision == capture->vertexReadRevision &&
             (!apmiShaders || (root.active.get() == this && root.loaded == contractRevision.load(std::memory_order_acquire)));
     }
@@ -4012,7 +4050,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
             actual.push_back({element.semantic.c_str(), element.semanticIndex, element.format, element.slot, element.offset,
                 D3D11_INPUT_PER_VERTEX_DATA, 0});
         layout.strides = request.key.strides;
-        layout.unboundSlots = request.key.unboundSlots;
+        layout.replacementOnlySlots = request.key.replacementOnlySlots;
         auto compiled = CompileLayout(std::move(layout));
         if (!compiled) { report.DiagnosticMessage(compiled.diagnostics); return {}; }
         auto qualified = compiled.layout->Qualify(request.layout->id, captureGeneration, actual.data(),
@@ -4592,6 +4630,7 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
         drawResourceGap = captureRouting.ResourceGapEpoch(capture->routeSlot);
         drawStreamGap = captureRouting.StreamGapEpoch(capture->routeSlot);
         drawTextureEpoch = capture->gameBudget->textureEpoch.Read();
+        drawApmiSourceEpoch = capture->gameBudget->apmiSourceEpoch.Read();
         drawInvalidation = capture->invalidation;
         drawVertexReadRevision = capture->vertexReadRevision;
         // Cache keys include the actual complete qualified IA/shader/resource
@@ -4847,15 +4886,30 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
             return SrmiFallback("input-contract", rejected);
         }
         std::array<UINT, GimiVertexSlots> strides{};
-        std::uint32_t unboundSlots = 0;
+        std::uint32_t replacementOnlySlots = 0;
         const auto vertexSlots = ReadVertexSlots(*gameLayout, vertex.get());
         const bool apmiLayout = packageSelection && !observing && mesh && apmiShaders &&
             plan->Touches().apmiSkin && ApmiSkinIndexed(snapshot.draw) && ApmiFrame();
-        for (UINT slot = 0; slot < GimiVertexSlots; ++slot) if (vertexSlots & (1u << slot))
+        if (apmiLayout && !gs)
+        {
+            if (!Current(capture->device.Get(), c, snapshot.epochs))
+            {
+                ++mesh->vertexBindingMiss;
+                ++root.observation.unknown;
+                if (FirstMeshSample(meshRule, static_cast<unsigned>(StreamAdmission::Count) + 1))
+                    LOG_INFO("APMI layout snapshot expired: pid={} capture={} session={} frame={} draw={} rule={}",
+                        GetCurrentProcessId(), capture->generation, generation, meshFrame, invocation, plan->Programs()[meshRule].name);
+                return SrmiFallback("apmi-layout-epoch");
+            }
+            const auto slots = ReadDx11ApmiLayout(*c, vertexSlots);
+            strides = slots.strides;
+            replacementOnlySlots = vertexSlots & slots.ReplacementOnlyHistory();
+        }
+        else for (UINT slot = 0; slot < GimiVertexSlots; ++slot) if (vertexSlots & (1u << slot))
         {
             Binding binding;
             const Target target{TargetKind::VertexBuffer, slot};
-            const char* vertexFailure = "compute-metadata";
+            const char* vertexFailure = privateCompute || apmiLayout ? "compute-metadata" : "read-binding";
             if (!((privateCompute || apmiLayout) ? CurrentMetadataBinding(target, binding) :
                 ReadBinding(target, binding, false, &vertexFailure)))
             {
@@ -4866,8 +4920,8 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
                     ComPtr<ID3D11Buffer> buffer; UINT stride = 0, offset = 0;
                     c->IAGetVertexBuffers(slot, 1, &buffer, &stride, &offset);
                     const auto owner = FindGameResource(buffer.Get(), capture->generation);
-                    LOG_INFO("MI indexed vertex read refused: session={} frame={} draw={} rule={} first={} count={} slot={} stride={} offset={} tracked={} object={} revision={} writerFrame={} writerRevision={} currentWrite={} unavailable={} missedWrite={} bindingStage={} streamCoverage={} gpuOrdered={} soBytes={}:{} packageWriterFrame={} packageWriterDraw={} packageWriterRev={} packageBytes={}:{}",
-                        generation, meshFrame, invocation, plan->Programs()[meshRule].name, first, count, slot, stride, offset,
+                    LOG_INFO("MI indexed vertex read refused: session={} frame={} draw={} rule={} first={} count={} slot={} stride={} offset={} bound={} tracked={} object={} revision={} writerFrame={} writerRevision={} currentWrite={} unavailable={} missedWrite={} bindingStage={} streamCoverage={} gpuOrdered={} soBytes={}:{} packageWriterFrame={} packageWriterDraw={} packageWriterRev={} packageBytes={}:{}",
+                        generation, meshFrame, invocation, plan->Programs()[meshRule].name, first, count, slot, stride, offset, bool(buffer),
                         bool(owner), owner ? owner->readObject : 0, owner ? owner->gpuRevision : 0,
                         owner ? owner->dispatchWrite.frame : 0, owner ? owner->dispatchWrite.revision : 0,
                         owner && owner->HasDispatchWrite(generation, meshFrame), owner && owner->Unavailable(),
@@ -4883,11 +4937,9 @@ struct Session final : Dx11ResourceProvider, Dx11DrawOwner, Dx11ApmiDrawSource
                 ++root.observation.unknown; return SrmiFallback("vertex-binding", 0, slot);
             }
             strides[slot] = binding.stride;
-            if (apmiLayout && !gs && slot == DispatchHistoryVertexSlot && binding == Binding{})
-                unboundSlots |= 1u << slot;
         }
         const PipelineKey key{gameLayout->id, vertex->identity.object, pixel ? pixel->identity.object : 0,
-            strides, snapshot.topology, geometry ? geometry->identity.object : 0, unboundSlots};
+            strides, snapshot.topology, geometry ? geometry->identity.object : 0, replacementOnlySlots};
         const auto use = observing ? PipelineUse::Observer :
             streamProbe ? PipelineUse::StreamProducer : PipelineUse::Replacement;
         const auto* entry = pipelines.Find(key, use, invocation);
@@ -5753,6 +5805,7 @@ void ConsumeRasterReturn(State& state) noexcept
         session->drawResourceGap == captureRouting.ResourceGapEpoch(capture->routeSlot) &&
         session->drawStreamGap == captureRouting.StreamGapEpoch(capture->routeSlot) &&
         session->drawTextureEpoch == capture->gameBudget->textureEpoch.Read() &&
+        session->drawApmiSourceEpoch == capture->gameBudget->apmiSourceEpoch.Read() &&
         SUCCEEDED(capture->device->GetDeviceRemovedReason());
     if (paired) { session->commands->Accept(); ++state.observation.executed; }
     else { session->commands->Discard(); ++state.observation.unknown; }
@@ -6439,6 +6492,8 @@ void BufferCreated(ID3D11Device* device, ID3D11Buffer* buffer, const D3D11_BUFFE
         auto* const captureContext = c.context.Get();
         const bool coverage = c.coverage;
         const bool creations = c.creations;
+        const bool apmiCopySource = coverage && creations && (!edit || !edit->qualified) &&
+            ApmiSourceWrites::Eligible(CurrentGame(), *desc);
         const bool apmiInput = CurrentGame() == Game::AzurPromilia && coverage && creations &&
             desc->Usage == D3D11_USAGE_DEFAULT && !desc->CPUAccessFlags && desc->ByteWidth && desc->ByteWidth <= ApmiCopyByteLimit &&
             desc->BindFlags == D3D11_BIND_SHADER_RESOURCE &&
@@ -6533,6 +6588,11 @@ void BufferCreated(ID3D11Device* device, ID3D11Buffer* buffer, const D3D11_BUFFE
             const auto& original = lease->originalBufferDesc;
             CpuImage bytes{data ? data->pSysMem : nullptr, data && data->pSysMem ? original.ByteWidth : 0, 0};
             lease->record.CreateBuffer(id, generation, original, bytes);
+            if (apmiCopySource)
+            {
+                lease->record.OpaqueWrite();
+                lease->apmiSource.revision.Advance();
+            }
             if (lease->DispatchVertexBuffer()) buffer->GetDesc(&lease->bufferDesc);
         }
         else if (descriptorIndex) lease->record.CreateBufferDescriptor(id, generation, *desc);
@@ -7067,6 +7127,11 @@ void LayoutCreated(ID3D11Device* device, ID3D11InputLayout* layout, const D3D11_
 }
 static void InvalidateReadWrite(Capture& capture, GameResource& resource, bool constantWrite = true) noexcept
 {
+    if (resource.apmiSource.revision.Read())
+    {
+        if (!resource.apmiSource.Record(capture.gameBudget->apmiSourceEpoch)) captureRouting.Lose(RouteOf(capture), CaptureLoss::WriteOwnership);
+        return;
+    }
     if (!resource.buffer) resource.streamTextureValid.store(false, std::memory_order_release);
     if (constantWrite && resource.constant) resource.constant->Revoke();
     // Mutable pass-through values are not content-match/cache identities.
@@ -7251,9 +7316,14 @@ struct DispatchQueries
         const auto* reason = copyFailure ? copyFailure : !actual ? "no bound SRV" : !viewOwner ? "view not tracked" :
             viewOwner->resource->readGeneration != capture.generation ? "view generation mismatch" :
             viewOwner->resource->Mapped() ? "source is mapped" : "copy source binding rejected";
+        const auto* checked = viewOwner && viewOwner->resource->readGeneration == capture.generation ? viewOwner->resource.get() : nullptr;
+        const auto gap = checked ? checked->firstCoverageGap.Read() : ResourceCoverageGap{};
         LOG_INFO("APMI copy source refused: pid={} capture={} slot={} reason={} viewTracked={} resourceTracked={} viewGeneration={} "
+            "object={} view={} resourceTagMatches={} mapped={} coverageUnknown={} firstGap={} firstOperation={} firstUavSlot={} "
             "dimension={} format={} first={} count={} viewFlags=0x{:X} byteWidth={} stride={} usage={} bind=0x{:X} misc=0x{:X} cpu=0x{:X} validWindowBytes={}",
             GetCurrentProcessId(), capture.generation, slot.index, reason, bool(viewOwner), bool(owner), viewOwner ? viewOwner->resource->readGeneration : 0,
+            checked ? checked->readObject : 0, viewOwner ? viewOwner->id : 0, checked && checked == owner.get(), checked && checked->Mapped(),
+            gap.reason != CaptureLoss::None, CaptureLossName(gap.reason), ResourceEventName(gap.operation), gap.uavSlot,
             unsigned(view.ViewDimension), unsigned(view.Format), first, count, flags, buffer.ByteWidth, buffer.StructureByteStride,
             unsigned(buffer.Usage), buffer.BindFlags, buffer.MiscFlags, buffer.CPUAccessFlags, compatible.Bytes());
     }
@@ -7330,10 +7400,33 @@ bool PrepareDispatchOutput(Capture& capture, DispatchPacket::Call& call, UINT st
     return true;
 }
 
-void RevokeDispatchTargets(Capture& capture, const DispatchPacket& packet) noexcept
+struct DispatchWriteSet
 {
+    std::array<const void*, D3D11_1_UAV_SLOT_COUNT> values;
+    UINT count = 0;
+    bool First(const void* resource) noexcept
+    {
+        const auto end = values.begin() + count;
+        if (!resource || std::find(values.begin(), end, resource) != end) return false;
+        values[count++] = resource;
+        return true;
+    }
+};
+bool RevokeDispatchTargets(Capture& capture, const DispatchPacket& packet, std::uint64_t* expectedApmiEpoch = nullptr) noexcept
+{
+    DispatchWriteSet writes;
     for (UINT slot = 0; slot < packet.outputCount; ++slot)
-        if ((packet.originalWrites & (1ull << slot)) && packet.targets[slot]) InvalidateReadWrite(capture, *packet.targets[slot]);
+        if ((packet.originalWrites & (1ull << slot)) && writes.First(packet.targets[slot].get()))
+        {
+            auto& target = *packet.targets[slot];
+            InvalidateReadWrite(capture, target);
+            if (expectedApmiEpoch && target.apmiSource.revision.Read())
+            {
+                if (*expectedApmiEpoch == UINT64_MAX) return false;
+                ++*expectedApmiEpoch;
+            }
+        }
+    return !capture.exhausted && !captureRouting.Lost(RouteOf(capture));
 }
 
 bool Session::DispatchApmi(ID3D11DeviceContext* context, std::array<UINT, 3> groups, Dx11OriginalDispatch original,
@@ -7367,8 +7460,10 @@ bool Session::DispatchApmi(ID3D11DeviceContext* context, std::array<UINT, 3> gro
     queries.readCheckBinding = &DispatchQueries::ReadCheck; queries.filterIndex = &DispatchQueries::Filter;
     queries.prepareBufferCopy = &DispatchQueries::PrepareCopy;
     const auto producer = CurrentApmiProducer();
+    auto sourceEpoch = capture->gameBudget->apmiSourceEpoch.Read();
     const auto current = [&]() noexcept {
         return producer.frame && CurrentApmiProducer() == producer && root.active.get() == this &&
+            capture->gameBudget->apmiSourceEpoch.Read() == sourceEpoch &&
             accepting && !quarantined && !capture->opaque && !capture->exhausted && captureRouting.Current(RouteOf(*capture)) &&
             !captureRouting.Lost(capture->generation, capture->routeSlot) &&
             root.loaded == contractRevision.load(std::memory_order_acquire) && SUCCEEDED(capture->device->GetDeviceRemovedReason());
@@ -7439,7 +7534,8 @@ bool Session::DispatchApmi(ID3D11DeviceContext* context, std::array<UINT, 3> gro
     if (flight == packets.end() || !current()) return refuse("capture or owner changed before APMI dispatch");
     flight->dispatch = std::move(packet); flight->state = PacketState::Reserved;
     presentNeeded.store(true, std::memory_order_release);
-    RevokeDispatchTargets(*capture, *flight->dispatch);
+    if (!RevokeDispatchTargets(*capture, *flight->dispatch, &sourceEpoch) || !current())
+    { *flight = {}; return refuse("capture changed before APMI writes"); }
     apmi.Submit(original);
     flight->state = PacketState::Unsealed;
     if (!current())
@@ -7732,7 +7828,7 @@ bool Session::Dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z, Dx1
         root.loaded != contractRevision.load(std::memory_order_acquire)) return refuse("capture changed before dispatch");
     flight->dispatch = std::move(packet); flight->state = PacketState::Reserved;
     const auto& work = *flight->dispatch;
-    RevokeDispatchTargets(*capture, work);
+    if (!RevokeDispatchTargets(*capture, work)) { *flight = {}; return refuse("capture changed before dispatch writes"); }
     work.pages->Upload(context);
     for (const auto& call : work.calls)
     {
@@ -7802,7 +7898,7 @@ static void ReportTextureGap(CaptureRoute event, GameResource& game, ID3D11Devic
                              const char* detail) noexcept
 {
     if (!captureRouting.Current(event)) return;
-    const bool first = !game.unavailable.exchange(true, std::memory_order_acq_rel);
+    const bool first = game.firstCoverageGap.Record({reason, ResourceEventOp::TextureEvent});
     game.streamTextureValid.store(false, std::memory_order_release);
     captureRouting.Lose(event, reason);
     if (first)
@@ -7906,7 +8002,7 @@ std::uint64_t VertexMapStarting(ID3D11DeviceContext* context, ID3D11Resource* re
         return event.generation;
     }
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { MissedResourceEvent(event, *game, context, CaptureLoss::MapContention, CaptureLoss::MapOwnership); return 0; }
+    if (!lock.owns_lock()) { MissedResourceEvent(event, *game, context, CaptureLoss::MapContention, CaptureLoss::MapOwnership, ResourceEventOp::MapStart); return 0; }
     const auto captured = Captured(s, event); if (!captured) return 0;
     if (!game || game->CoverageUnknown()) return 0;
     if (type != D3D11_MAP_READ) InvalidateReadWrite(*captured, *game);
@@ -7944,7 +8040,7 @@ void VertexMapFailed(ID3D11DeviceContext* context, ID3D11Resource* resource,
         return;
     }
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { MissedResourceEvent(event, *game, context, CaptureLoss::MapContention, CaptureLoss::MapOwnership); return; }
+    if (!lock.owns_lock()) { MissedResourceEvent(event, *game, context, CaptureLoss::MapContention, CaptureLoss::MapOwnership, ResourceEventOp::MapFailed); return; }
     const auto captured = Captured(s, event); if (!captured) return;
     if (captured->generation != generation) return;
     if (!game || game->CoverageUnknown() || (!game->vertexReadOnly && !game->gpuBuffer && !game->capturedInput)) return;
@@ -7973,7 +8069,7 @@ void VertexUnmapped(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT
         return;
     }
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { MissedResourceEvent(event, *game, context, CaptureLoss::MapContention, CaptureLoss::MapOwnership); return; }
+    if (!lock.owns_lock()) { MissedResourceEvent(event, *game, context, CaptureLoss::MapContention, CaptureLoss::MapOwnership, ResourceEventOp::Unmap); return; }
     const auto captured = Captured(s, event); if (!captured) return;
     if (!game || game->CoverageUnknown()) return;
     // CpuContentSubmission::Unmap has independently revoked/frozen this CB;
@@ -7986,13 +8082,24 @@ void VertexUnmapped(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT
     if (game->constant)
     { auto& cb = *game->constant; cb.mapRevision = cb.mapContract = 0; cb.mapThread = 0; }
 }
-static void ObserveWrite(ID3D11DeviceContext* context, ID3D11Resource* resource, bool indexUavOnly) noexcept
+static void ObserveWrite(ID3D11DeviceContext* context, ID3D11Resource* resource, bool indexUavOnly,
+                         ResourceEventOp operation = ResourceEventOp::ResourceWrite,
+                         std::int16_t uavSlot = -1, std::uint64_t shaderHash = 0) noexcept
 {
     std::shared_ptr<GameResource> owner;
     const auto event = ResourceEvent(context, resource, &owner);
     if (!event) return;
     if (indexUavOnly && (!owner->capturedInput || !owner->buffer ||
         !IsObservedIndexUav(owner->bufferDesc))) return;
+    if (owner->apmiSource.revision.Read())
+    {
+        if (!captureRouting.Current(event) || captureRouting.Lost(event)) return;
+        if (!captureRouting.ImmediateOwner(event, Pointer(context), GetCurrentThreadId()))
+            captureRouting.Lose(event, CaptureLoss::WriteOwnership);
+        else if (!owner->CoverageUnknown() && !owner->apmiSource.Record(owner->charge.budget->apmiSourceEpoch))
+            captureRouting.Lose(event, CaptureLoss::WriteOwnership);
+        return;
+    }
     if (owner->textureEvents.Enabled())
     {
         if (!TextureEventOwner(event, *owner, context, "write", UINT(-1), 0, CaptureLoss::WriteOwnership)) return;
@@ -8002,7 +8109,11 @@ static void ObserveWrite(ID3D11DeviceContext* context, ID3D11Resource* resource,
         return;
     }
     auto& s = Store(); std::unique_lock lock(s.ownerMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { MissedResourceEvent(event, *owner, context, CaptureLoss::WriteContention, CaptureLoss::WriteOwnership); return; }
+    if (!lock.owns_lock())
+    {
+        MissedResourceEvent(event, *owner, context, CaptureLoss::WriteContention, CaptureLoss::WriteOwnership, operation, uavSlot, shaderHash);
+        return;
+    }
     const auto captured = Captured(s, event); if (!captured) return;
     if (!owner->CoverageUnknown())
     {
@@ -8016,6 +8127,13 @@ static void ObserveWrite(ID3D11DeviceContext* context, ID3D11Resource* resource,
 void Written(ID3D11DeviceContext* context, ID3D11Resource* resource) noexcept
 {
     ObserveWrite(context, resource, false);
+}
+static void ObserveViewWrite(ID3D11DeviceContext* context, ID3D11View* view, ResourceEventOp operation,
+                             std::int16_t uavSlot = -1, std::uint64_t shaderHash = 0) noexcept
+{
+    if (!CaptureEnabled() || !view) return;
+    ComPtr<ID3D11Resource> resource; view->GetResource(&resource);
+    ObserveWrite(context, resource.Get(), false, operation, uavSlot, shaderHash);
 }
 void DispatchWrites(ID3D11DeviceContext* context) noexcept
 {
@@ -8036,6 +8154,7 @@ void DispatchWrites(ID3D11DeviceContext* context) noexcept
         context->GetDevice(&device);
         if (!device || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_1) slots &= standardSlots;
     }
+    DispatchWriteSet writes;
     while (slots)
     {
         const auto first = static_cast<UINT>(std::countr_zero(slots));
@@ -8049,7 +8168,11 @@ void DispatchWrites(ID3D11DeviceContext* context) noexcept
         {
             ComPtr<ID3D11UnorderedAccessView> output;
             output.Attach(outputs[slot]);
-            if (output) ViewWritten(context, output.Get());
+            if (!output) continue;
+            ComPtr<ID3D11Resource> resource;
+            output->GetResource(&resource);
+            if (writes.First(resource.Get())) ObserveWrite(context, resource.Get(), false, ResourceEventOp::DispatchUav,
+                static_cast<std::int16_t>(first + slot), owner ? owner->identity.hash : 0);
         }
     }
 }
@@ -8353,15 +8476,14 @@ void RasterReturnScope::Complete(bool actual) noexcept
 }
 void ViewWritten(ID3D11DeviceContext* context, ID3D11View* view) noexcept
 {
-    if (!CaptureEnabled() || !view) return;
-    ComPtr<ID3D11Resource> resource; view->GetResource(&resource); Written(context, resource.Get());
+    ObserveViewWrite(context, view, ResourceEventOp::ViewWrite);
 }
 void IndexUavBound(ID3D11DeviceContext* context, ID3D11UnorderedAccessView* view) noexcept
 {
     if (!view) return;
     ComPtr<ID3D11Resource> resource;
     view->GetResource(&resource);
-    ObserveWrite(context, resource.Get(), true);
+    ObserveWrite(context, resource.Get(), true, ResourceEventOp::IndexUavBind);
 }
 void OpaqueBoundary(ID3D11DeviceContext* context, CaptureLoss boundary) noexcept
 {

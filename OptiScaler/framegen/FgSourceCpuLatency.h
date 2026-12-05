@@ -97,4 +97,73 @@ constexpr Sample Build(const Present& present) noexcept
         measure(Stage::FrameLimiter, present.limiter);
     return sample;
 }
+
+enum class RenderStage : unsigned
+{
+    ReturnToEvaluate, EvaluateToBeforeSr, BeforeSr, EvaluateTail,
+    EvaluateToPresent, SourcePresent, ReturnToReturn, Count
+};
+
+struct RenderSample
+{
+    uint64_t capturedMs = 0;
+    uint32_t thread = 0;
+    std::array<Row, static_cast<unsigned>(RenderStage::Count)> rows{};
+
+    constexpr Row At(RenderStage stage) const noexcept { return rows[static_cast<unsigned>(stage)]; }
+};
+
+struct RenderTracker
+{
+    const void* chain = nullptr;
+    uint64_t previousReturn = 0;
+    Interval evaluate{}, beforeSr{};
+    bool ambiguous = false;
+
+    constexpr void Reset(const void* source = nullptr, uint64_t returned = 0) noexcept
+    {
+        *this = {};
+        chain = source;
+        previousReturn = returned;
+    }
+
+    constexpr void AddEvaluate(Interval call, Interval filter, bool success) noexcept
+    {
+        if (ambiguous || !success || evaluate.begin || !call.Valid() || call.begin < previousReturn ||
+            (filter.begin && !call.Contains(filter)))
+        {
+            ambiguous = true;
+            return;
+        }
+        evaluate = call;
+        beforeSr = filter;
+    }
+
+    constexpr RenderSample Complete(const void* source, Interval present, uint64_t captured, uint32_t thread) const noexcept
+    {
+        if (!source || !present.Valid() || !captured || !thread) return {};
+        RenderSample sample{captured, thread};
+        const auto add = [&](RenderStage stage, Interval interval) {
+            if (interval.Valid()) sample.rows[static_cast<unsigned>(stage)] = { Observation::Measured, interval };
+        };
+        add(RenderStage::SourcePresent, present);
+        if (source != chain || !previousReturn || previousReturn > present.begin) return sample;
+        add(RenderStage::ReturnToReturn, { previousReturn, present.end });
+        if (ambiguous || !evaluate.Valid() || evaluate.end > present.begin) return sample;
+        add(RenderStage::ReturnToEvaluate, { previousReturn, evaluate.begin });
+        add(RenderStage::EvaluateToPresent, { evaluate.end, present.begin });
+        if (beforeSr.Valid())
+        {
+            add(RenderStage::EvaluateToBeforeSr, { evaluate.begin, beforeSr.begin });
+            add(RenderStage::BeforeSr, beforeSr);
+            add(RenderStage::EvaluateTail, { beforeSr.end, evaluate.end });
+        }
+        else
+        {
+            sample.rows[static_cast<unsigned>(RenderStage::BeforeSr)].observation = Observation::NotCalled;
+            add(RenderStage::EvaluateTail, evaluate);
+        }
+        return sample;
+    }
+};
 }

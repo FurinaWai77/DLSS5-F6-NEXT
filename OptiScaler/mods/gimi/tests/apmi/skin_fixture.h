@@ -8,6 +8,7 @@ struct ApmiSkinFixture final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceProvi
     ID3D11DeviceContext* context = nullptr;
     std::shared_ptr<const gimi::Dx11StaticResources> statics;
     gimi::Dx11LeaseView nativeIndex, replacementIndex, nativeVertex;
+    gimi::DrawCache* vertexFilters = nullptr;
     std::array<gimi::Dx11RetainedBinding, 4> pool;
     std::vector<gimi::Dx11RetainedBinding> aliases;
     std::shared_ptr<const gimi::Dx11ApmiCopyTarget> morph;
@@ -20,7 +21,7 @@ struct ApmiSkinFixture final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceProvi
     std::array<ComPtr<ID3D11Buffer>, 2> drawn;
     unsigned flight = 0, calls = 0, reservations = 0;
     bool internal = false, restoredCompute = false, usedReplacementIndex = false;
-    bool historyUnbound = false;
+    bool historyUnbound = false, historyPlaceholder = false;
     ID3D11ComputeShader* originalCs = nullptr;
     ID3D11ShaderResourceView* originalSrv = nullptr;
     ID3D11UnorderedAccessView* originalUav = nullptr;
@@ -56,10 +57,29 @@ struct ApmiSkinFixture final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceProvi
     bool CurrentBinding(gimi::Target target, gimi::Binding& out) const noexcept override
     {
         if (target == gimi::Target{gimi::TargetKind::IndexBuffer, 0}) { out = nativeIndex.binding; return true; }
-        if (target == gimi::Target{gimi::TargetKind::VertexBuffer, 0}) { out = nativeVertex.binding; return true; }
+        if (target == gimi::Target{gimi::TargetKind::VertexBuffer, 0}) { out = nativeVertex.binding; return !vertexFilters; }
         if (target == gimi::Target{gimi::TargetKind::VertexBuffer, gimi::DispatchHistoryVertexSlot})
-        { out = historyUnbound ? gimi::Binding{} : nativeVertex.binding; return true; }
+        { out = historyUnbound ? gimi::Binding{} : nativeVertex.binding; return !historyPlaceholder; }
         return false;
+    }
+    bool CurrentMetadataBinding(gimi::Target target, gimi::Binding& out) const noexcept override
+    {
+        if (!vertexFilters || target != gimi::Target{gimi::TargetKind::VertexBuffer, 0}) return CurrentBinding(target, out);
+        ComPtr<ID3D11Buffer> buffer;
+        UINT stride = 0, offset = 0;
+        context->IAGetVertexBuffers(0, 1, &buffer, &stride, &offset);
+        out = nativeVertex.binding;
+        return buffer.Get() == nativeVertex.buffer && out.stride == stride && out.offset == offset;
+    }
+    static bool VertexFilter(void* raw, const gimi::Plan&, const gimi::MatchQuery& query, float& value) noexcept
+    {
+        auto& fixture = *static_cast<ApmiSkinFixture*>(raw);
+        if (!fixture.vertexFilters || !query.draw || query.target != gimi::Target{gimi::TargetKind::VertexBuffer, 0} ||
+            query.binding != fixture.nativeVertex.binding) return false;
+        gimi::IndexedDrawSnapshot snapshot;
+        snapshot.immediate = true; snapshot.draw = *query.draw; snapshot.drawIndexed = query.draw->drawIndexed;
+        snapshot.epochs = {1,1,1,1,1};
+        return fixture.vertexFilters->Filter(true, snapshot, {query.target, query.binding, fixture.nativeVertex.identity}, value, true);
     }
     bool CurrentConstantIdentity(gimi::Target target, std::uint64_t& object) const noexcept override
     {
@@ -145,7 +165,7 @@ struct ApmiSkinFixture final : gimi::Dx11ApmiDrawSource, gimi::Dx11ResourceProvi
 
 void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, const std::filesystem::path& shaders,
                            const std::filesystem::path& sceneShaders, unsigned blocks, bool morph, bool historyUnbound = false,
-                           const std::filesystem::path& bodyMeshes = {})
+                           const std::filesystem::path& bodyMeshes = {}, bool historyPlaceholder = false)
 {
     using namespace gimi;
     const UINT vertices = blocks == 1 ? 65u : 113511u;
@@ -207,6 +227,23 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     else write("map.buf", std::array<UINT, 4>{0, 1, 2, 3});
     write("index.buf", std::array<std::uint16_t, 3>{0, 1, 2});
     write("native.buf", std::array{restVertex, restVertex, restVertex});
+    ComPtr<ID3D11Buffer> gpuPosition;
+    IdentityRecord positionRecord;
+    if (!bodyMeshes.empty())
+    {
+        const D3D11_BUFFER_DESC desc{120, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
+        Hr(device->CreateBuffer(&desc, nullptr, &gpuPosition));
+        Check(positionRecord.CreateBuffer(1ull << 50, 1, desc, {}), "Authenticate the native VB creation identity");
+        D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+        view.Format = DXGI_FORMAT_R32_UINT; view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; view.Buffer.NumElements = desc.ByteWidth / 4;
+        ComPtr<ID3D11UnorderedAccessView> outputView;
+        Hr(device->CreateUnorderedAccessView(gpuPosition.Get(), &view, &outputView));
+        constexpr UINT words[]{11, 22, 33, 44};
+        context->ClearUnorderedAccessViewUint(outputView.Get(), words);
+        positionRecord.OpaqueWrite();
+        Check(positionRecord.Snapshot().creationHashKnown && !positionRecord.Snapshot().contentKnown,
+            "GPU-written native position has a creation identity, not a content lease");
+    }
     {
         std::ofstream ini(directory / "main.ini");
         ini << "[Constants]\nglobal $ready=0\nglobal $skinned=0\nglobal $pass=0\nglobal persist $count=5\nglobal persist $live=0\nglobal persist $reuse=0\n"
@@ -238,12 +275,16 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
         ini << "if $ready\nResourcePrevious=copy ResourcePosition\nendif\nResourcePosition=copy ResourceOutput\n"
                "if !$ready\nResourcePrevious=copy ResourcePosition\nendif\n$ready=1\n$skinned=1\n"
                "[ShaderOverrideRaster]\nhash=1234567890abcdef\npre $pass=1\nchecktextureoverride=ib\npre $pass=0\n"
-               "[TextureOverridePart]\nhash=01020304\nif $pass == 1\n"
-               "ResourceCurrentCB=ref vs-cb0\n$same=@vs-cb0!=0 && @vs-cb0==@ps-cb2\n"
+               "[TextureOverridePart]\nhash=01020304\nif $pass == 1";
+        if (gpuPosition) ini << " && INSTANCE_COUNT <= 1 && (vb0 == 12927375)";
+        ini << "\nResourceCurrentCB=ref vs-cb0\n$same=@vs-cb0!=0 && @vs-cb0==@ps-cb2\n"
                "$sameAsPresent=@ResourceCurrentCB!=0 && @ResourceCurrentCB==@ResourcePreviousCB\n"
                "if !$reuse\nrun=CustomShaderSkin\nendif\nhandling=skip\n"
                "if $count < 0\nvb0=ResourceNative\nib=ResourceIndex\nendif\n"
-               "vb0=ResourcePosition\nvb3=ResourcePrevious\nib=ResourceDrawIndex\ndrawindexed=$count,0,0\nendif\n";
+               "ResourceSavedHistory=ref vb3\nvb0=ResourcePosition\nvb3=ResourcePrevious\nib=ResourceDrawIndex\n"
+               "drawindexed=$count,0,0\nvb3=ref ResourceSavedHistory\nendif\n[ResourceSavedHistory]\n";
+        if (gpuPosition) ini << "[TextureOverridePosition]\nhash=" << std::hex << std::setw(8) << std::setfill('0')
+            << positionRecord.Snapshot().creationHash << "\nfilter_index=12927375\n";
         Check(bool(ini), "Write production skin tape");
     }
     LoadRequest input;
@@ -281,6 +322,7 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     ApmiSkinFixture fixture;
     fixture.device = device; fixture.context = context; fixture.statics = resources.resources; fixture.rule = rule;
     fixture.historyUnbound = historyUnbound;
+    fixture.historyPlaceholder = historyPlaceholder;
     fixture.aliases.resize(plan.plan->Resources().size());
     for (Id id = 0; id < fixture.aliases.size(); ++id)
     {
@@ -291,6 +333,12 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
         if (name == "resourcenative") Check(fixture.statics->Get(id, fixture.nativeVertex), "Locate native vertices");
     }
     Check(fixture.nativeIndex.buffer && fixture.nativeVertex.buffer && fixture.replacementIndex.buffer, "Own fixture IA state");
+    if (gpuPosition)
+    {
+        auto& native = fixture.nativeVertex;
+        native = {}; native.buffer = gpuPosition.Get(); native.resource = gpuPosition.Get(); native.identity = positionRecord.Snapshot();
+        native.binding = {native.identity.object, 0, 1, ApmiVertexStride, 0, 0, native.identity.buffer.ByteWidth};
+    }
     const auto source = Dx11ApmiCopySource::Vertex(device, output.buffer, output.uav, output.binding.byteSize);
     for (unsigned index = 0; index < fixture.pool.size(); ++index)
     {
@@ -341,12 +389,6 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     LayoutRequest layoutRequest;
     layoutRequest.contract = 2; layoutRequest.vertexShaderHash = vertexHash;
     layoutRequest.elements = {{"POSITION", 0, 0, 0, DXGI_FORMAT_R32_FLOAT}, {"TEXCOORD", 0, 3, 0, DXGI_FORMAT_R32_FLOAT}};
-    layoutRequest.strides[0] = ApmiVertexStride;
-    if (historyUnbound) layoutRequest.unboundSlots = 1u << DispatchHistoryVertexSlot;
-    else layoutRequest.strides[DispatchHistoryVertexSlot] = ApmiVertexStride;
-    const auto contract = CompileLayout(std::move(layoutRequest));
-    Check(bool(contract), "Qualify exact native IA layout and selected shader");
-
     context->ClearState();
     context->VSSetShader(vs.Get(), nullptr, 0); context->CSSetShader(cs.Get(), nullptr, 0);
     const D3D11_BUFFER_DESC constantDesc{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
@@ -357,12 +399,32 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     context->IASetInputLayout(layout.Get()); context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->IASetIndexBuffer(fixture.nativeIndex.buffer, DXGI_FORMAT_R16_UINT, 0);
     context->IASetVertexBuffers(0, 1, &fixture.nativeVertex.buffer, &fixture.nativeVertex.binding.stride, &fixture.nativeVertex.binding.offset);
-    if (!historyUnbound) context->IASetVertexBuffers(DispatchHistoryVertexSlot, 1, &fixture.nativeVertex.buffer,
+    ComPtr<ID3D11Buffer> placeholder;
+    if (historyPlaceholder)
+    {
+        const D3D11_BUFFER_DESC desc{64, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+        Hr(device->CreateBuffer(&desc, nullptr, &placeholder));
+        constexpr UINT stride = 0, offset = 16;
+        context->IASetVertexBuffers(DispatchHistoryVertexSlot, 1, placeholder.GetAddressOf(), &stride, &offset);
+    }
+    else if (!historyUnbound) context->IASetVertexBuffers(DispatchHistoryVertexSlot, 1, &fixture.nativeVertex.buffer,
         &fixture.nativeVertex.binding.stride, &fixture.nativeVertex.binding.offset);
     UINT originalHistoryStride = UINT_MAX, originalHistoryOffset = UINT_MAX;
     ComPtr<ID3D11Buffer> originalHistory;
     context->IAGetVertexBuffers(DispatchHistoryVertexSlot, 1, &originalHistory, &originalHistoryStride, &originalHistoryOffset);
     Check(bool(originalHistory) != historyUnbound, "Initialize requested native history binding");
+    constexpr unsigned usedSlots = 1u | (1u << DispatchHistoryVertexSlot);
+    const auto layoutSlots = ReadDx11ApmiLayout(*context, usedSlots);
+    Check(layoutSlots.bound == (historyUnbound ? 1u : usedSlots), "Use real IA bindings even without a content lease");
+    Check(layoutSlots.strides[0] == ApmiVertexStride && layoutSlots.strides[DispatchHistoryVertexSlot] == originalHistoryStride,
+        "Qualify actual IA strides without treating a bound zero-stride buffer as null");
+    layoutRequest.strides = layoutSlots.strides;
+    layoutRequest.replacementOnlySlots = usedSlots & layoutSlots.ReplacementOnlyHistory();
+    const auto contract = CompileLayout(std::move(layoutRequest));
+    Check(bool(contract), "Qualify exact native IA layout and selected shader");
+    const BufferDescriptorTable descriptors(*plan.plan);
+    DrawCache filters(plan.plan, contract.layout, descriptors, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, 1);
+    if (gpuPosition) fixture.vertexFilters = &filters;
     fixture.originalCs = cs.Get();
     Dx11LeaseView restView;
     for (Id id = 0; id < plan.plan->Resources().size(); ++id) if (LowerAscii(plan.plan->Resources()[id].name) == "resourcerest")
@@ -471,6 +533,7 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     request.selectionPrograms = admissions.data(); request.requirePackageCheck = true; request.useRasterBatch = true;
     request.apmi = &fixture; request.apmiShaders = library;
     request.queries.context = &fixture; request.queries.textureMatches = ApmiSkinFixture::Match;
+    if (gpuPosition) request.queries.filterIndex = ApmiSkinFixture::VertexFilter;
     request.queries.readBinding = +[](void* raw, Target target, Binding& out) noexcept {
         return static_cast<const ApmiSkinFixture*>(raw)->CurrentBinding(target, out);
     };
@@ -527,9 +590,9 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
             ComPtr<ID3D11Buffer> buffer;
             UINT stride = UINT_MAX, offset = UINT_MAX;
             context->IAGetVertexBuffers(slot, 1, &buffer, &stride, &offset);
-            if (historyUnbound && slot == DispatchHistoryVertexSlot)
+            if (slot == DispatchHistoryVertexSlot)
             {
-                if (buffer || stride != originalHistoryStride || offset != originalHistoryOffset)
+                if (buffer != originalHistory || stride != originalHistoryStride || offset != originalHistoryOffset)
                     throw std::runtime_error("Native history restore: bound=" + std::to_string(bool(buffer)) +
                         ", stride=" + std::to_string(stride) + ", offset=" + std::to_string(offset) +
                         ", original=" + std::to_string(originalHistoryStride) + "/" + std::to_string(originalHistoryOffset));
@@ -638,9 +701,9 @@ void CheckInstalledApmiSkin(ID3D11Device* device, ID3D11DeviceContext* context, 
     readback(fixture.drawn[0].Get(), 14.0f, morph, false, morph); readback(fixture.drawn[1].Get(), 14.0f, morph, false, morph);
     seal(0, 4);
     context->ClearState();
-    if (!bodyMeshes.empty()) std::cout << "PASS original body morph tables: 113511 vertices, 28 high IDs, short and long live windows, indexed high-ID vertex\n";
+    if (gpuPosition) std::cout << "PASS original body morph tables: 113511 vertices, 28 high IDs, short and long live windows, indexed high-ID vertex; GPU-only vb0 filter 12927375 consumed\n";
     std::cout << "PASS APMI installed " << (morph ? "Skin" : "Scene2 Skin") << " kernel blocks=" << blocks << " vertices=" << vertices
               << " production executor, CB identity, presented fallback, fresh history seed and GPU retirement"
               << (rawPoseWindow ? ", consumed the RAW pose tail bone" : "")
-              << (historyUnbound ? ", restored native null vb3\n" : "\n");
+              << (historyUnbound ? ", restored native null vb3\n" : historyPlaceholder ? ", restored bound zero-stride vb3 and offset\n" : "\n");
 }

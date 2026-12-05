@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <runtime/HookCpuTiming.h>
 #include <runtime/PrivateGraphicsScope.h>
 
 #include <dlssnr/DlssNr_ExposureScan.h>
@@ -669,17 +670,39 @@ void ResTrack_Dx12::hkExecuteCommandLists(ID3D12CommandQueue* This, UINT NumComm
 {
     // Before the submit: the frame's first one is where the game's simulation ends and its render submit starts
     auto* const caller = NumCommandLists && ppCommandLists && ppCommandLists[0] ? _ReturnAddress() : nullptr;
-    native::lowlatency::OnFirstSubmit(This, caller);
-    FGHooks::ObserveDlssgSourceSubmit(This, caller);
-    if (!executeTracking.load(std::memory_order_relaxed))
+    using namespace HookCpuTiming;
+    HookScope timing(Hook::ExecuteCommandLists);
+    const bool measure = timing.Active();
     {
-        o_ExecuteCommandLists(This, NumCommandLists, ppCommandLists);
+        Scope notices(Stage::ExecuteSourceNotices, measure);
+        native::lowlatency::OnFirstSubmit(This, caller);
+        FGHooks::ObserveDlssgSourceSubmit(This, caller);
+    }
+    const bool tracked = executeTracking.load(std::memory_order_relaxed);
+    timing.ExecuteTracked(tracked);
+    const auto execute = [&] { timing.Original([&] { o_ExecuteCommandLists(This, NumCommandLists, ppCommandLists); }); };
+    if (!tracked)
+    {
+        execute();
         return;
     }
-    auto* fg=dynamic_cast<DLSSG_Dx12*>(State::Instance().currentFG);
-    const auto fgExecution=fg && fg->TracksNativeGuides() ?
-        fg->NativeGuidesSubmitting(This, NumCommandLists, ppCommandLists) : 0;
-    const auto previewReceipt=DlssNr::FinishedPictureSubmitting(This,NumCommandLists,ppCommandLists);
+    DLSSG_Dx12* fg = nullptr;
+    const auto fgExecution = [&] {
+        Scope guides(Stage::ExecuteGuideBefore, measure);
+        fg = dynamic_cast<DLSSG_Dx12*>(State::Instance().currentFG);
+        const auto receipt = fg && fg->TracksNativeGuides() ?
+            fg->NativeGuidesSubmitting(This, NumCommandLists, ppCommandLists) : 0;
+        guides.Returned(receipt != 0, ResultKind::Boolean);
+        return receipt;
+    }();
+    const auto previewReceipt = [&] {
+        Scope preview(Stage::ExecutePreviewBefore, measure);
+        auto receipt = DlssNr::FinishedPictureSubmitting(This, NumCommandLists, ppCommandLists);
+        if (preview.Sampled())
+            preview.Returned(std::any_of(receipt.preview.begin(), receipt.preview.end(),
+                                        [](uint64_t token) { return token != 0; }), ResultKind::Boolean);
+        return receipt;
+    }();
     auto effects = HoYoShade::ExternalBatch::Submissions().Begin(This, NumCommandLists, ppCommandLists);
     {
         struct FinishSubmission {
@@ -687,12 +710,16 @@ void ResTrack_Dx12::hkExecuteCommandLists(ID3D12CommandQueue* This, UINT NumComm
             ID3D12CommandQueue* submittedQueue = nullptr;
             ~FinishSubmission() { if (submission) submission.Submitted(submittedQueue); }
         } finish{effects};
-        o_ExecuteCommandLists(This, NumCommandLists, ppCommandLists);
+        execute();
         finish.submittedQueue = This;
     }
     if (fgExecution && State::Instance().currentFG==fg)
+    {
+        Scope guides(Stage::ExecuteGuideAfter, measure);
         fg->NativeGuidesSubmitted(This, NumCommandLists, ppCommandLists, fgExecution);
+    }
     HoYoShade::NotifyNativeSubmit(This, NumCommandLists, ppCommandLists);
+    Scope preview(Stage::ExecutePreviewAfter, measure);
     DlssNr::FinishedPictureSubmitted(This, NumCommandLists, ppCommandLists,previewReceipt);
 }
 

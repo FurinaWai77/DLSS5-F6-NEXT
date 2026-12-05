@@ -183,7 +183,7 @@ V v; v.p=float4(2,2,2,1); v.a=v.b=v.c=v.d=v.e=v.f=v.g=v.h=v.i=value; return v; }
     layoutRequest.elements = {{"POSITION", 0, 0, 0, DXGI_FORMAT_R32_FLOAT}};
     if (historyUnbound)
     {
-        layoutRequest.unboundSlots = 1u << DispatchHistoryVertexSlot;
+        layoutRequest.replacementOnlySlots = 1u << DispatchHistoryVertexSlot;
         layoutRequest.elements.push_back({"PREVIOUS", 0, DispatchHistoryVertexSlot, 36, DXGI_FORMAT_R32_FLOAT});
     }
     const auto contract = CompileLayout(std::move(layoutRequest));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <runtime/HookCpuTiming.h>
+#include <cstddef>
 #include <mutex>
 #include <optional>
 
@@ -26,7 +27,8 @@ struct CpuTimingReport
     std::array<std::uint64_t, CpuStageCount> entries{}, useful{};
     DescriptorWork descriptors{};
     std::array<PrivateLookupWork, PrivateLookupCount> privateLookups{};
-    std::uint64_t routeLockSamples = 0;
+    std::uint64_t routeEntries = 0, routePeakThreadEntries = 0, routeDroppedThreads = 0, routeLockSamples = 0;
+    std::uint32_t routeThreads = 0, routePeakThread = 0;
     double descriptorLockWaitMs = 0, descriptorLockHoldMs = 0, mirrorPageMs = 0;
     double routeLockSampleMs = 0, routeLockMaxMs = 0;
 
@@ -63,12 +65,72 @@ class CpuTiming
     std::array<std::atomic<std::uint64_t>, DescriptorFields.size()> descriptorTotals_{};
     struct LookupTotals { std::atomic<std::uint64_t> calls{0}, hits{0}; };
     std::array<LookupTotals, PrivateLookupCount> lookupTotals_{};
+    struct alignas(64) RouteThread
+    {
+        std::atomic<std::uint64_t> entries{0};
+        std::uint32_t tid = 0;
+        std::byte padding[64 - sizeof(entries) - sizeof(tid)]{};
+    };
+    static_assert(sizeof(RouteThread) == 64);
+    static constexpr unsigned RouteThreadLimit = 128;
+    inline static std::atomic<std::uint64_t> nextOwner_{0};
+    const std::uint64_t routeOwner_ = nextOwner_.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::array<RouteThread, RouteThreadLimit> routeThreads_{};
+    std::atomic<unsigned> routeThreadCount_{0};
     std::atomic<std::uint64_t> routeLockSamples_{0}, routeLockTicks_{0}, routeLockMaxTicks_{0};
     std::mutex boundary_;
     const void* source_ = nullptr;
     std::uint32_t generation_ = 0;
     std::uint64_t frame_ = 0, sampling_ = 0;
     CpuTimingReport report_;
+
+    void CountRouteEntry(std::uint64_t generation) noexcept
+    {
+        struct Local
+        {
+            std::uint64_t owner = 0, generation = 0;
+            std::uint32_t entries = 0;
+            RouteThread* thread = nullptr;
+        };
+        static thread_local Local local;
+        if (local.owner != routeOwner_)
+        {
+            local = {};
+            local.owner = routeOwner_;
+            const auto index = routeThreadCount_.fetch_add(1, std::memory_order_relaxed);
+            if (index < routeThreads_.size())
+            {
+                local.thread = &routeThreads_[index];
+                local.thread->tid = GetCurrentThreadId();
+            }
+        }
+        if (!local.thread) return;
+        if (local.generation != generation)
+        {
+            local.generation = generation;
+            local.entries = 0;
+        }
+        local.thread->entries.store((generation << 32) | ++local.entries, std::memory_order_release);
+    }
+
+    void ReadRouteEntries(CpuTimingReport& sample, std::uint64_t generation) const noexcept
+    {
+        const auto claimed = routeThreadCount_.load(std::memory_order_relaxed);
+        if (claimed > RouteThreadLimit) sample.routeDroppedThreads = claimed - RouteThreadLimit;
+        for (const auto& thread : routeThreads_)
+        {
+            const auto packed = thread.entries.load(std::memory_order_acquire);
+            if ((packed >> 32) != generation) continue;
+            const auto entries = static_cast<std::uint32_t>(packed);
+            sample.routeEntries += entries;
+            ++sample.routeThreads;
+            if (entries > sample.routePeakThreadEntries)
+            {
+                sample.routePeakThreadEntries = entries;
+                sample.routePeakThread = thread.tid;
+            }
+        }
+    }
 
     template<class Work> void Publish(std::uint64_t generation, Work work) noexcept
     {
@@ -86,10 +148,11 @@ public:
     static constexpr unsigned RouteLockStride = 63;
     struct RouteLockSample { std::uint64_t generation = 0; std::int64_t started = 0; };
 
-    RouteLockSample BeginRouteLockSample() noexcept
+    RouteLockSample BeginRouteLockSample(bool entering) noexcept
     {
         const auto generation = gate_.load(std::memory_order_relaxed) >> 32;
         if (!generation) return {};
+        if (entering) CountRouteEntry(generation);
         static thread_local unsigned sequence = 0;
         if (++sequence < RouteLockStride) return {};
         sequence = 0;
@@ -206,8 +269,9 @@ public:
                 sample.useful[index] = stage.useful.load(std::memory_order_relaxed);
                 sample.milliseconds[index] = double(stage.ticks.load(std::memory_order_relaxed)) * millisecondsPerTick;
             }
+            ReadRouteEntries(sample, generation_);
             sample.routeLockSamples = routeLockSamples_.load(std::memory_order_relaxed);
-            if ((sample.scopes || sample.routeLockSamples) && millisecondsPerTick > 0.0)
+            if ((sample.scopes || sample.routeEntries || sample.routeLockSamples) && millisecondsPerTick > 0.0)
             {
                 sample.frame = sampling_;
                 sample.observedAt = GetTickCount64();

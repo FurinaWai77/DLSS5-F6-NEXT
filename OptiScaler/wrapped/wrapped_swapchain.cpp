@@ -12,6 +12,7 @@
 #include <hooks/Streamline_Hooks.h>
 #include <runtime/HookCpuTiming.h>
 #include <runtime/PipelineTiming.h>
+#include <runtime/ZzzSourceCpuTimeline.h>
 #include <runtime/DeferredDestroy.h>
 #include "wrapped_swapchain.h"
 #include "ProviderOutputQueue.h"
@@ -657,6 +658,12 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     // wrapper/FGPresent owns feature clocks, GPU timers and source consumers.
     const bool sourcePresent = willPresent && !providerOutput;
     SourcePresent::Scope sourceOwner(sourcePresent);
+    const auto& sourceState = State::Instance();
+    SourcePresent::HookTimingScope hookTimingOwner(sourceOwner.Owns() &&
+        sourceState.swapchainInteropApi == SwapchainInteropApi::None &&
+        SourcePresent::IsMainDxgiChain(sourceState.currentSwapchain, sourceSwapchain, pSwapChain) &&
+        !VkPresentBridge::OutputActive());
+    if (hookTimingOwner.Owns()) SourcePresent::PublishHookTiming();
     // Diagnostic-only cadence, independent of native frame ownership; exclude TEST calls.
     static std::atomic<std::uint64_t> routinePresentLogFrames { 0 };
     const bool logRoutinePresent = willPresent &&
@@ -1435,6 +1442,10 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UIN
 
     if ((Flags & DXGI_PRESENT_TEST) == 0)
     {
+        const auto& state = State::Instance();
+        ZzzSourceCpuTimeline::SourceReturn zzzSourceCpu(!_providerOutput && !state.isShuttingDown &&
+            state.swapchainApi == DX12 && !VkPresentBridge::OutputActive() &&
+            SourcePresent::IsMainDxgiChain(state.currentSwapchain, this, _real) ? state.currentSwapchain : nullptr);
         native::lowlatency::SourceReflexPresent sourceReflex;
         result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp, sourceReflex, this, _finalOutput.get(), _providerOutput, _starRailProviderOutput,
                               _starRailProviderOutput ? this : nullptr, _finalRawCreationQueueInput);
@@ -1445,6 +1456,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UIN
             !IdentifyGpu::getPrimaryGpu().usesDxvk && !XellHooks::canLimit())
             FrameLimit::sleep(false);
         sourceReflex.Pace();
+        zzzSourceCpu.Complete(result == S_OK);
     }
     else
     {
@@ -1882,6 +1894,10 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present1(UINT SyncInterval, UI
 
     if ((Flags & DXGI_PRESENT_TEST) == 0)
     {
+        const auto& state = State::Instance();
+        ZzzSourceCpuTimeline::SourceReturn zzzSourceCpu(!_providerOutput && !state.isShuttingDown &&
+            state.swapchainApi == DX12 && !VkPresentBridge::OutputActive() &&
+            SourcePresent::IsMainDxgiChain(state.currentSwapchain, this, _real1) ? state.currentSwapchain : nullptr);
         native::lowlatency::SourceReflexPresent sourceReflex;
         result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp, sourceReflex, this, _finalOutput.get(), _providerOutput, _starRailProviderOutput,
                               _starRailProviderOutput ? this : nullptr, _finalRawCreationQueueInput);
@@ -1892,6 +1908,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present1(UINT SyncInterval, UI
             !IdentifyGpu::getPrimaryGpu().usesDxvk && !XellHooks::canLimit())
             FrameLimit::sleep(false);
         sourceReflex.Pace();
+        zzzSourceCpu.Complete(result == S_OK);
     }
     else
     {

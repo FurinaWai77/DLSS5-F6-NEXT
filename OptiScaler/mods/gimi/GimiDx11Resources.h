@@ -4,6 +4,7 @@
 #include "GimiResources.h"
 #include "GimiDrawCache.h"
 #include "GimiSkinningContract.h"
+#include <bit>
 #include <d3d11_1.h>
 #include <d3d11shader.h>
 #include <wrl/client.h>
@@ -41,6 +42,29 @@ struct Dx11PackageStream
     UINT byteWidth = 0;
 };
 inline constexpr unsigned DispatchHistoryVertexSlot = 3;
+struct Dx11ApmiLayoutSlots
+{
+    std::array<UINT, GimiVertexSlots> strides{};
+    unsigned bound = 0;
+    unsigned ReplacementOnlyHistory() const noexcept
+    { return strides[DispatchHistoryVertexSlot] ? 0u : 1u << DispatchHistoryVertexSlot; }
+};
+inline Dx11ApmiLayoutSlots ReadDx11ApmiLayout(ID3D11DeviceContext& context, unsigned used) noexcept
+{
+    Dx11ApmiLayoutSlots slots;
+    used &= (1u << GimiVertexSlots) - 1;
+    if (!used) return slots;
+    std::array<ID3D11Buffer*, GimiVertexSlots> buffers{};
+    const UINT count = std::bit_width(used);
+    context.IAGetVertexBuffers(0, count, buffers.data(), slots.strides.data(), nullptr);
+    for (UINT slot = 0; slot < count; ++slot)
+    {
+        if (buffers[slot] && (used & (1u << slot))) slots.bound |= 1u << slot;
+        else slots.strides[slot] = 0;
+        if (buffers[slot]) buffers[slot]->Release();
+    }
+    return slots;
+}
 struct Dx11ApmiVertexLease
 {
     std::shared_ptr<const Dx11ApmiCopyTarget> owner;

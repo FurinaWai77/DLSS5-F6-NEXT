@@ -26,6 +26,7 @@
 #include <Config.h>
 #include <runtime/HookCpuTiming.h>
 #include <runtime/PipelineTiming.h>
+#include <runtime/ZzzSourceCpuTimeline.h>
 #include <runtime/DeferredDestroy.h>
 #include <runtime/GameIdentity.h>
 
@@ -240,14 +241,40 @@ thread_local FgPacingWindow fgPacingWindow;
 thread_local FgPacingWindow starRailFgPacingWindow;
 thread_local uint64_t starRailSourceSequence=0;
 
-void PublishStarRailFgTiming(bool on) noexcept
+bool IsStarRailFgTimingRoute(const State& state, IDXGISwapChain* chain)
 {
+    if (!chain || chain != state.currentFGSwapchain || state.externalFrameGeneration ||
+        state.swapchainInteropApi != SwapchainInteropApi::Dx11wDx12 ||
+        state.activeFgInput != FGInput::Upscaler || state.activeFgOutput != FGOutput::DLSSG)
+        return false;
+
+    static const bool starRailExecutable = _wcsicmp(Util::ExePath().filename().c_str(), L"StarRail.exe") == 0;
+    return starRailExecutable;
+}
+
+void PublishSourceHookTiming(bool on, IDXGISwapChain* interopFgChain) noexcept
+{
+    const auto error = GetLastError();
     try {
+        const bool starRailRoute = IsStarRailFgTimingRoute(State::Instance(), interopFgChain);
         HookCpuTiming::OnPresent(on,
-            [](DWORD tid,const char* name,const char* path,const HookCpuTiming::Values& v,
-               int64_t hz,unsigned deferred,uint64_t refused,bool enabled) {
+            [starRailRoute](DWORD tid,const char* name,const char* path,const HookCpuTiming::Values& v,
+                            int64_t hz,unsigned deferred,uint64_t refused,bool enabled) {
                 using namespace HookCpuTiming;
                 const std::string_view stage(name);
+                if (stage.starts_with("Execute") || stage.starts_with("Dx11Context") || stage == "InputHealthDebugLog")
+                {
+                    LOG_INFO("F6 common CPU audit: pid={} tid={} item={} path={} enabled={} calls={} samples={} stride={} "
+                             "qpc_hz={} wall_ticks={} max_ticks={} original_calls={} original_samples={} original_ticks={} "
+                             "before_ticks={} after_ticks={} wrapper_ticks={} positive={} negative={} pending={} "
+                             "clock_failed={} deferred_rows={} refused_threads={} cumulative=true wall_not_cpu_busy=true not_gpu_time=true",
+                             GetCurrentProcessId(), tid, name, path, enabled, v[Calls], v[Samples], Stride,
+                             hz, v[Total], v[TotalMax], v[OriginalCalls], v[OriginalSamples], v[Original],
+                             v[Before], v[After], v[Wrapper], v[ResultOk], v[ResultFail], v[ResultPending],
+                             v[ClockFailed], deferred, refused);
+                    return;
+                }
+                if (!starRailRoute) return;
                 const auto us=[&](uint64_t ticks){return hz>0?double(ticks)*1000000.0/double(hz):-1.0;};
                 if (stage == "MiRaster" || stage == "MiDispatch" || stage == "MiDispatchWrites")
                 {
@@ -262,7 +289,7 @@ void PublishStarRailFgTiming(bool on) noexcept
                     v[Samples]?us(v[Total])/double(v[Samples]):-1.0,v[Samples]?us(v[TotalMax]):-1.0,
                     v[ClockFailed],deferred,refused);
             });
-        HookCpuTiming::DrainFinalRawPresent([](unsigned slot,DWORD tid,const HookCpuTiming::Values& v){
+        if (starRailRoute) HookCpuTiming::DrainFinalRawPresent([](unsigned slot,DWORD tid,const HookCpuTiming::Values& v){
             using namespace HookCpuTiming;
             LOG_INFO("R830 final raw Present: pid={} thread={} thread_slot={} timing_epoch={} completed={} samples={} ticks_total={} ticks_max={} completed_ge50ms={} clock_failed={} nested_skipped={} max_call_sequence={} max_chain={:X} max_creation_queue_input={:X} max_endpoint_observed={:X} max_sync={} max_flags={:X} max_present1={} max_test={} max_begin_qpc={} max_end_qpc={} max_hr={:08X} max_clock_valid={} qpc_hz={} stride=1 completed_only=true in_flight=UNKNOWN source_frame=UNKNOWN identities_observed_not_lifetime_proof=true counters=thread_timing_epoch_cumulative inclusive_not_additive=true wall_not_cpu_busy=true not_gpu_time=true",
                 GetCurrentProcessId(),tid,slot,v[RawEpoch],v[RawCompleted],v[RawSamples],v[RawTicks],v[RawMax],
@@ -270,7 +297,8 @@ void PublishStarRailFgTiming(bool on) noexcept
                 v[RawSync],v[RawFlags],v[RawPresent1],(v[RawFlags]&DXGI_PRESENT_TEST)!=0,
                 v[RawBegin],v[RawEnd],v[RawHr],v[RawClockValid],frequency.load(std::memory_order_relaxed));
         });
-    }catch(...){} // Timing publication cannot authorize work or change Present.
+    } catch (...) {}
+    SetLastError(error);
 }
 
 std::recursive_mutex fgLifetimeMutex;
@@ -1735,6 +1763,13 @@ HRESULT FGHooks::hkResizeBuffers1(IDXGISwapChain3* This, UINT BufferCount, UINT 
     return result;
 }
 
+void SourcePresent::PublishHookTiming(IDXGISwapChain* interopFgChain) noexcept
+{
+    const bool timing = Config::Instance()->HookCpuTimingEnabled();
+    if (timing || HookCpuTiming::Enabled() || HookCpuTiming::ProcessTimingRequested())
+        PublishSourceHookTiming(timing, interopFgChain);
+}
+
 void FGHooks::DrainStarRailAttribution() noexcept
 {
     // R897: called only by the factory-admitted outer StarRail source wrapper,
@@ -1900,12 +1935,18 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     }
 
     auto willPresent = (Flags & DXGI_PRESENT_TEST) == 0;
+    SourcePresent::HookTimingScope hookTimingOwner(willPresent && !SourcePresent::Scope::Active() &&
+        state.swapchainInteropApi == SwapchainInteropApi::None && This == state.currentFGSwapchain &&
+        SourcePresent::IsMainDxgiChain(state.currentSwapchain, This) && !VkPresentBridge::OutputActive());
     // Native DX12 can enter through the FG proxy without an outer source
     // wrapper. Claim source bookkeeping there, but never repeat an outer
     // LocalPresent's clocks/tick/epoch or admit a physical output callback.
     SourcePresent::Scope proxySourceOwner(willPresent && !state.externalFrameGeneration &&
         state.swapchainInteropApi == SwapchainInteropApi::None &&
         state.activeFgOutput == FGOutput::DLSSG && This == state.currentFGSwapchain && state.currentFG != nullptr);
+    if (hookTimingOwner.Owns()) SourcePresent::PublishHookTiming();
+    ZzzSourceCpuTimeline::SourceReturn zzzSourceCpu(proxySourceOwner.Owns() && state.swapchainApi == DX12 &&
+        SourcePresent::IsMainDxgiChain(state.currentSwapchain, This) ? This : nullptr);
     if (proxySourceOwner.Owns()) SourcePresent::ObserveProxySource(This, SyncInterval, Flags);
     const auto pacingPresentFrame = state.frameCount; // Actual FGPresent entry, not a displayed-child ID.
 
@@ -1976,18 +2017,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
 
     IFGFeature* fg = state.currentFG;
 
-    static const bool starRailExecutableForTiming =
-        _wcsicmp(Util::ExePath().filename().c_str(), L"StarRail.exe") == 0;
-    const bool starRailTimingRoute = willPresent && starRailExecutableForTiming &&
-        !state.externalFrameGeneration && state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 &&
-        state.activeFgInput == FGInput::Upscaler && state.activeFgOutput == FGOutput::DLSSG &&
-        This == state.currentFGSwapchain;
-    if (starRailTimingRoute)
-    {
-        // The existing Genshin publisher rejects other executables. Publish the
-        // same explicit default-off control once at this source-Present boundary.
-        PublishStarRailFgTiming(config->HookCpuTimingEnabled());
-    }
+    const bool starRailTimingRoute = willPresent && IsStarRailFgTimingRoute(state, This);
     const bool starRailTimingRequested=starRailTimingRoute && HookCpuTiming::Enabled();
     uint64_t starRailPresentSequence=0;
     if(starRailTimingRequested)
@@ -3063,6 +3093,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
         sourceCpuSampleBusy.clear(std::memory_order_release);
         SetLastError(savedError);
     }
+    zzzSourceCpu.Complete(result == S_OK);
     return result;
 }
 

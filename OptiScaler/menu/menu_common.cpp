@@ -81,6 +81,7 @@
 
 #include <upscaler_time/UpscalerTime_Vk.h>
 #include <runtime/PipelineTiming.h>
+#include <runtime/ZzzSourceCpuTimeline.h>
 #include "OverlayStageHistory.h"
 #include "OverlayTimingLayout.h"
 #include <runtime/GameIdentity.h>
@@ -2646,8 +2647,39 @@ static void RenderOverlaySourceCpuLatency()
         else
             MenuText::TextDisabled("%s", tr("暂无可用的同次源 Present CPU 样本", "No fresh source Present CPU sample"));
     }
-    MenuText::TextDisabled("%s", tr("MI / BeforeSR / SR / NR：未与此源帧对齐（未知）",
-                                    "MI / BeforeSR / SR / NR: not joined to this source frame (unknown)"));
+    const auto render = ZzzSourceCpuTimeline::Read(State::Instance().currentSwapchain, now);
+    if (render.capturedMs)
+    {
+        MenuText::TextDisabled(tr("ZZZ 源帧调用链 · 线程 %u · %llu ms 前", "ZZZ source-call timeline · thread %u · %llu ms ago"),
+                               render.thread, now - render.capturedMs);
+        if (ImGui::BeginTable("##ZzzRenderCpu", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg))
+        {
+            ImGui::TableSetupColumn(tr("边界", "Boundary"));
+            ImGui::TableSetupColumn(tr("经过时间", "Wall time"));
+            ImGui::TableHeadersRow();
+            const auto draw = [&](RenderStage stage, const char* label) {
+                const auto row = render.At(stage);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                MenuText::TextUnformatted(label);
+                ImGui::TableSetColumnIndex(1);
+                if (row.observation == Observation::Measured)
+                    MenuText::Text("%.2f ms", PipelineTiming::QpcDeltaMs(row.interval.begin, row.interval.end));
+                else
+                    MenuText::TextDisabled("%s", row.observation == Observation::NotCalled ? tr("未调用", "Not called") : "N/A");
+            };
+            draw(RenderStage::ReturnToEvaluate, tr("上次源 Present 返回 → SR 路由", "Previous source Present return → SR route"));
+            draw(RenderStage::EvaluateToBeforeSr, tr("SR 路由 → BeforeSR", "SR route → BeforeSR"));
+            draw(RenderStage::BeforeSr, tr("BeforeSR 调用", "BeforeSR call"));
+            draw(RenderStage::EvaluateTail, tr("BeforeSR 后续或未过滤的 Evaluate", "Evaluate after BeforeSR, or unfiltered Evaluate"));
+            draw(RenderStage::EvaluateToPresent, tr("Evaluate 返回 → 源 Present 入口", "Evaluate return → source Present entry"));
+            draw(RenderStage::SourcePresent, tr("源 Present 入口 → 返回（含录制、提交与节流）", "Source Present entry → return (incl. recording, submit and pacing)"));
+            draw(RenderStage::ReturnToReturn, tr("源帧总间隔（不另加）", "Source-frame interval (total, not additive)"));
+            ImGui::EndTable();
+        }
+        MenuText::TextDisabled("%s", tr("只关联同一线程、两次源 Present 之间唯一一次成功的 SR 求值；不等同于 Reflex。",
+                                        "Joins one successful SR evaluation on the same thread between source Presents; not Reflex."));
+    }
     MenuText::TextDisabled("%s", tr("CPU 端经过时间；不含独立 GPU 计时。“其中”行不相加。",
                                     "CPU wall time; no GPU timings. Do not add included rows."));
     const auto mod = State::Instance().swapchainApi == DX12 && zzmi::requested.load(std::memory_order_relaxed)
@@ -8268,84 +8300,6 @@ void MenuCommon::RenderKeybindSettings(RenderMenuContext& ctx)
 // Height of the graphs and bottom bar, measured last frame so the page view can leave room for them.
 static float mainMenuFooterHeight = 0.0f;
 
-namespace {
-struct GrantInput
-{
-    std::array<char, 48> token{};
-    ImGuiID id = 0;
-    bool presented = false;
-    void Clear()
-    {
-        if (!id) return;
-        SecureZeroMemory(token.data(), token.size());
-        if (auto* context = ImGui::GetCurrentContext())
-        {
-            if (context->ActiveId == id) ImGui::ClearActiveID();
-            if (auto* edit = ImGui::GetInputTextState(id))
-            {
-                if (edit->TextA.Size) SecureZeroMemory(edit->TextA.Data, edit->TextA.Size);
-                if (edit->TextToRevertTo.Size) SecureZeroMemory(edit->TextToRevertTo.Data, edit->TextToRevertTo.Size);
-                edit->ID = 0;
-            }
-            auto& deactivated = context->InputTextDeactivatedState;
-            if (deactivated.ID == id && deactivated.TextA.Size)
-                SecureZeroMemory(deactivated.TextA.Data, deactivated.TextA.Size);
-        }
-        id = 0;
-    }
-} grantInput;
-}
-
-static void RenderMiAuthorization()
-{
-    using mi::auth::Status;
-    static const auto game = gimi::runtime::GameFromExecutable(Util::ExePath().filename().wstring());
-    const auto status = gimi::MiAuthorizationStatus();
-    if (game == gimi::runtime::Game::Unknown || status == Status::Unavailable)
-    {
-        ImGui::TextWrapped("%s", game == gimi::runtime::Game::Unknown
-            ? MiText("当前游戏不支持 MOD 授权。", "MOD authorization is unavailable for this game.")
-            : MiText("MOD 授权模块不可用。", "The MOD authorization module is unavailable."));
-        return;
-    }
-
-    const char* message = nullptr;
-    switch (status)
-    {
-    case Status::Pending: message = MiText("正在联网授权…", "Authorizing…"); break;
-    case Status::Active: message = MiText("已授权", "Authorized"); break;
-    case Status::Expired: message = MiText("授权已过期", "Authorization expired"); break;
-    case Status::InvalidInput: message = MiText("请检查 F6 Key 格式。", "Check the F6 Key format."); break;
-    case Status::Denied: message = MiText("F6 Key 无效或已撤销。", "The F6 Key is invalid or has been revoked."); break;
-    case Status::NetworkError: message = MiText("无法完成联网授权，请重试。", "Online authorization failed. Try again."); break;
-    case Status::InvalidResponse: message = MiText("无法验证服务器签发的授权。", "The server grant could not be verified."); break;
-    case Status::DeviceUnavailable: message = MiText("无法使用 Windows TPM 设备密钥。", "The Windows TPM device key is unavailable."); break;
-    case Status::DeviceMismatch: message = MiText("这把 F6 Key 已绑定其他设备，请联系管理员换绑。", "This F6 Key is bound to another device. Contact the administrator to transfer it."); break;
-    case Status::StorageError: message = MiText("无法访问 Windows 凭据管理器。", "Windows Credential Manager is unavailable."); break;
-    case Status::Retrying: message = MiText("暂时无法联网授权，正在后台重试…", "Authorization is temporarily unavailable. Retrying in the background…"); break;
-    default: break;
-    }
-    if (status == Status::Active || status == Status::Pending)
-    {
-        ImGui::TextWrapped("%s", message);
-        return;
-    }
-
-    auto& token = grantInput.token;
-    const char* tokenLabel = "F6 Key###f6.grant";
-    grantInput.presented = true;
-    grantInput.id = ImGui::GetID(tokenLabel);
-    ImGui::InputText(tokenLabel, token.data(), token.size(), ImGuiInputTextFlags_Password | ImGuiInputTextFlags_NoUndoRedo);
-    ImGui::BeginDisabled(token[0] == '\0');
-    if (ImGui::Button(MiText("联网授权", "Authorize online")))
-    {
-        gimi::RequestMiAuthorization(token.data());
-        grantInput.Clear();
-    }
-    ImGui::EndDisabled();
-    if (message) ImGui::TextWrapped("%s", message);
-}
-
 void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
 {
     using MenuPages::Page;
@@ -8481,11 +8435,9 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
             section(RenderThemeSettings, false);
             section(RenderApiAndTextureSettings, false);
             break;
+        case Page::ProUidAuthorization:
         case Page::ProGimi:
             section(RenderGimiSettings, true);
-            break;
-        case Page::ProUidAuthorization:
-            RenderMiAuthorization();
             break;
         case Page::NrStatus:
         case Page::NrLook:
@@ -9182,9 +9134,7 @@ bool MenuCommon::RenderMenu(bool inputSampled)
     RenderExposureScanIndicator(ctx.config->FpsOverlayAlpha.value_or_default());
 
     // 4) Draw the full settings menu last so popups and child windows keep their existing behavior.
-    grantInput.presented = false;
     RenderMainMenuWindow(ctx);
-    if (!grantInput.presented) grantInput.Clear();
     if (_isVisible)
     {
         struct NextgenStyleActivity
@@ -9476,7 +9426,6 @@ void MenuCommon::Init(HWND InHwnd, bool isUWP)
 void MenuCommon::Shutdown()
 {
     nrCaptureCountdown.Cancel();
-    grantInput.Clear();
     ResetFgShortcut();
     if (!MenuCommon::_isInited)
     {

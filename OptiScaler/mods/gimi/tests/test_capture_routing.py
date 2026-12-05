@@ -19,8 +19,8 @@ parser.add_argument("--runtime-source", type=Path,
 parser.add_argument("--negative", choices=("opaque", "present", "device", "provisional",
                                          "provisional-return", "provisional-unmap", "stale-map", "stale-return",
                                          "constant-contention", "skinning-map-contention", "stream-contention", "stream-stale-proof", "raster-return-contention",
-                                         "gpu-write-contention", "gpu-write-target", "texture-write-contention", "texture-raster-epoch",
-                                         "input-thread", "input-replay"))
+                                         "gpu-write-contention", "gpu-write-target", "dispatch-uav-gap-slot", "texture-write-contention", "texture-raster-epoch",
+                                         "apmi-source-contention", "apmi-source-revision", "input-thread", "input-replay"))
 args = parser.parse_args()
 if args.runtime_source and (not args.texture_only or args.negative):
     parser.error("--runtime-source requires --texture-only without --negative")
@@ -51,7 +51,8 @@ signatures = (
     "template<class T> class GameTag", "template<class T> std::shared_ptr<T> FindGameTag(",
     "template<class T> bool AttachGameTag(", "std::shared_ptr<GameResource> FindGameResource(",
     "CaptureRoute ResourceEvent(", "void MissedResourceEvent(", "bool CoverageUnknown()", "bool Unavailable()", "bool DispatchVertexBuffer()",
-    "struct DynamicBufferMap", "struct DispatchWrite", "bool UsesDynamicMap()", "bool Mapped() const noexcept\n", "bool CpuWitnessCurrent()",
+    "struct ApmiSourceWrites", "struct DispatchWriteSet", "bool RevokeDispatchTargets(",
+    "struct DynamicBufferMap", "struct DispatchWrite\n", "bool UsesDynamicMap()", "bool Mapped() const noexcept\n", "bool CpuWitnessCurrent()",
     "bool HasDispatchWrite(", "void PublishDispatchWrite(",
     "bool StreamProofCurrent()", "void PublishStreamWrite(", "struct NativeStreamWrite", "ResourceIdentity GameIdentity(", "struct Layout\n",
     "std::shared_ptr<const Layout> FindGameLayout(", "void CaptureLayoutRegisters(", "std::shared_ptr<const Shader> FindGameShader(",
@@ -66,7 +67,7 @@ signatures = (
     "bool PureConstantBuffer(", "static CaptureRoute AdoptDynamicConstantMap(",
     "std::uint64_t VertexMapStarting(", "void VertexMapFailed(", "void VertexUnmapped(",
     "static bool OwnsDynamicMap(", "static void UnmapWithoutCpuWitness(",
-    "static void ObserveWrite(", "void Written(",
+    "static void ObserveWrite(", "void Written(", "static void ObserveViewWrite(", "void DispatchWrites(",
     "static bool ConstantUnconditional(", "CpuContentSubmission CpuContentSubmission::Update(",
     "CpuContentSubmission CpuContentSubmission::Copy(", "void ConstantMapped(",
     "CpuContentSubmission CpuContentSubmission::Unmap(", "void CpuContentSubmission::Returned(",
@@ -98,6 +99,8 @@ for key in ("CpuContentSubmission CpuContentSubmission::Update(", "void CpuConte
                                           (" out;" if "::Update(" in key else ";"))
 if args.negative:
     key, old, new = {
+        "apmi-source-contention": ("static void ObserveWrite(", "if (owner->apmiSource.revision.Read())", "if (false)"),
+        "apmi-source-revision": ("bool RevokeDispatchTargets(", "writes.First(packet.targets[slot].get())", "packet.targets[slot]"),
         "raster-return-contention": ("void RasterReturnScope::Complete(", "s.observedRaster.Publish(ticket, actual);", ""),
         "opaque": ("void OpaqueBoundary(", "if (event) captureRouting.Lose(event, boundary);",
                    "captureRouting.Lose(captureRouting.Read(), boundary);"),
@@ -127,6 +130,7 @@ if args.negative:
                                  "{ captureRouting.Lose(route, contention); return; }\n"
                                  "    const bool firstGap ="),
         "gpu-write-target": ("static void AdvanceStreamOutputs(", "!game || game->Unavailable()", "!game"),
+        "dispatch-uav-gap-slot": ("void DispatchWrites(", "static_cast<std::int16_t>(first + slot)", "static_cast<std::int16_t>(slot)"),
         "texture-write-contention": ("static void ObserveWrite(", "if (owner->textureEvents.Enabled())",
                                      "if (owner->buffer && owner->textureEvents.Enabled())"),
         "texture-raster-epoch": ("void ConsumeRasterReturn(",
@@ -140,6 +144,8 @@ if args.negative:
 
 # Definitions with actual dependencies are placed between small fixture types.
 fixture = (HERE / "capture_routing.cpp").read_text(encoding="utf-8")
+if args.runtime_source:
+    fixture = "#define HISTORICAL_TEXTURE_BODIES\n" + fixture
 formats = (HERE.parent / "GimiFormats.cpp").read_text(encoding="utf-8-sig")
 for signature in ("std::uint32_t FormatElementBytes(", "static unsigned BlockBytes(", "bool FormatSurface("):
     fixture = fixture.replace("// FORMAT: " + signature, extract(formats, signature))
@@ -254,7 +260,7 @@ exe = output / f"capture-routing-{label}.exe"
 cpp.write_text(fixture, encoding="utf-8")
 devcmd = Path("D:/VS2022BuildTools/Common7/Tools/VsDevCmd.bat")
 command = (f'cl /nologo /std:c++20 /EHsc /W4 /O2 /I"{ROOT / "OptiScaler"}" '
-           f'"{cpp}" "{HERE.parent / "GimiIdentity.cpp"}" /Fe"{exe}" '
+           f'"{cpp}" "{HERE.parent / "GimiIdentity.cpp"}" "{ROOT / "OptiScaler/runtime/HookCpuTiming.cpp"}" /Fe"{exe}" '
            '/link d3d11.lib dxgi.lib d3dcompiler.lib user32.lib')
 batch = output / f"capture-routing-{label}.cmd"
 batch.write_text(f'@echo off\ncall "{devcmd}" -arch=x64 -host_arch=x64 >nul\n'

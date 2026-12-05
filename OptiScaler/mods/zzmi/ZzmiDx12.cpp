@@ -238,9 +238,10 @@ struct DrawDomain
     struct MethodReaderLockSample
     {
         CpuTiming& cpu = Data().cpu;
-        const CpuTiming::RouteLockSample sample = cpu.BeginRouteLockSample();
+        const CpuTiming::RouteLockSample sample;
         std::int64_t acquired = 0;
 
+        explicit MethodReaderLockSample(bool entering) noexcept : sample(cpu.BeginRouteLockSample(entering)) {}
         void Acquired() noexcept { if (sample.started > 0) acquired = HookCpuTiming::Tick(); }
         ~MethodReaderLockSample() { cpu.CompleteRouteLockSample(sample, acquired); }
     };
@@ -2054,6 +2055,7 @@ void Present(ID3D12Device* device, ID3D12CommandQueue* queue, HWND sourceWindow)
                      "descriptor_create_sidecars={} descriptor_copy_sidecars={} descriptor_mirror_writes={} descriptor_mirror_slots={} descriptor_lock_wait_ms={:.3f} "
                      "descriptor_lock_hold_ms={:.3f} descriptor_mirror_page_ms={:.3f} mirror_pages_attempted_total={} mirror_pages_created_total={} mirror_pages_restrack_bypassed_total={} "
                      "record_get_private_calls={} record_get_private_hits={} source_get_private_calls={} source_get_private_hits={} other_get_private_calls={} other_get_private_hits={} "
+                     "route_entry_calls={} route_entry_threads={} route_entry_peak_tid={} route_entry_peak_calls={} route_entry_dropped_threads_total={} "
                      "route_lock_samples={} route_lock_sample_ms={:.4f} route_lock_max_ms={:.4f}",
                 GetCurrentProcessId(), static_cast<void*>(queue), report.frame, report.scopes, report.ModMilliseconds(),
                 report.RecordingMilliseconds(), report.At(CpuStage::Descriptors), report.At(CpuStage::PrepareSubmit),
@@ -2067,6 +2069,7 @@ void Present(ID3D12Device* device, ID3D12CommandQueue* queue, HWND sourceWindow)
                 report.descriptors.createCalls, report.descriptors.copyCalls, report.descriptors.mirrorWrites,
                 report.descriptors.mirrorDescriptors, report.descriptorLockWaitMs, report.descriptorLockHoldMs, report.mirrorPageMs,
                 mirror.attempts, mirror.created, mirror.bypassed, record.calls, record.hits, source.calls, source.hits, other.calls, other.hits,
+                report.routeEntries, report.routeThreads, report.routePeakThread, report.routePeakThreadEntries, report.routeDroppedThreads,
                 report.routeLockSamples, report.routeLockSampleMs, report.routeLockMaxMs);
         }
     } timing{data.cpu, data.descriptors, queue};

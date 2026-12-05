@@ -5,6 +5,7 @@
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #ifdef F6_APMI_SKIN_FIXTURE
 #include <mods/gimi/GimiDx11Executor.h>
@@ -180,7 +181,7 @@ int main(int argc, char** argv)
         Check(sceneLength < std::size(sceneShaders), "Valid APMI Scene2 shader directory path");
         if (sceneLength)
         {
-            CheckInstalledApmiSkin(device.Get(), context.Get(), shaders, sceneShaders, 1, false);
+            CheckInstalledApmiSkin(device.Get(), context.Get(), shaders, sceneShaders, 1, false, false, {}, true);
             CheckInstalledApmiSkin(device.Get(), context.Get(), shaders, sceneShaders, 3, false);
         }
 #endif

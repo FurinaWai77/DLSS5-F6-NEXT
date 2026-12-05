@@ -14,9 +14,9 @@ public:
     class Call final {
         Own::Slot* slot = nullptr;
         Function original = nullptr;
-        template<class Work> static void WithReaderLock(Work work) noexcept {
+        template<bool Entering, class Work> static void WithReaderLock(Work work) noexcept {
             if constexpr (requires { typename Observer::MethodReaderLockSample; }) {
-                typename Observer::MethodReaderLockSample sample;
+                typename Observer::MethodReaderLockSample sample(Entering);
                 std::lock_guard lock(Own::PublicationMutex);
                 sample.Acquired();
                 work();
@@ -28,9 +28,9 @@ public:
         }
     public:
         explicit Call(Own::Slot& value) noexcept : slot(&value) {
-            WithReaderLock([&] { original = Own::Original<Function>(value); ++value.readers; });
+            WithReaderLock<true>([&] { original = Own::Original<Function>(value); ++value.readers; });
         }
-        ~Call() { WithReaderLock([&] { --slot->readers; }); }
+        ~Call() { WithReaderLock<false>([&] { --slot->readers; }); }
         Call(const Call&) = delete;
         Call& operator=(const Call&) = delete;
         Function Get() const noexcept { return original; }

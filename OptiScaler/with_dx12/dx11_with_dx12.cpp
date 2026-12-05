@@ -8,6 +8,7 @@
 #include <inputs/taa/TaaSharedInputsDx11.h>
 #include <runtime/GuideCapture.h>
 #include <runtime/FenceCompletion.h>
+#include <runtime/HookCpuTiming.h>
 
 #define ASSIGN_DESC(dest, src)                                                                                         \
     dest.Width = src.Width;                                                                                            \
@@ -527,10 +528,13 @@ bool Dx11WithDx12::OrderContextChangeLocked(ID3D11DeviceContext4* nextContext)
         Dx12FenceTextureCopy->GetCompletedValue() == UINT64_MAX) return false;
 
     const auto value = TextureCopyFenceValue;
-    if (Dx11DeviceContext->Signal(Dx11FenceTextureCopy, value) != S_OK) return false;
+    using namespace HookCpuTiming;
+    if (Call(Stage::Dx11ContextSignal, [&] { return Dx11DeviceContext->Signal(Dx11FenceTextureCopy, value); },
+             ResultKind::Hresult) != S_OK) return false;
     ++TextureCopyFenceValue;
-    Dx11DeviceContext->Flush();
-    return nextContext->Wait(Dx11FenceTextureCopy, value) == S_OK;
+    Call(Stage::Dx11ContextFlush, [&] { Dx11DeviceContext->Flush(); });
+    return Call(Stage::Dx11ContextEnqueueWait, [&] { return nextContext->Wait(Dx11FenceTextureCopy, value); },
+                ResultKind::Hresult) == S_OK;
 }
 
 bool Dx11WithDx12::BindUpscalerContext(ID3D11Device5* device, ID3D11DeviceContext4* context,
@@ -561,14 +565,30 @@ bool Dx11WithDx12::BindUpscalerContext(ID3D11Device5* device, ID3D11DeviceContex
     if (!canBind()) return false;
     if (Dx11DeviceContext != context)
     {
+        using namespace HookCpuTiming;
+        Scope timing(Stage::Dx11ContextChange);
         if (featureFence && FramePipeline::ObserveFence(featureFence->GetCompletedValue(), featureTarget) !=
-            FramePipeline::FenceCompletion::Complete) return false;
-        if (guideOwner && !guideOwner->SealDx11GuideInputs(true, queue)) return false;
-        if (FgGuideWritesBlocked.load(std::memory_order_acquire)) return false;
-        if (!OrderContextChangeLocked(context)) return false;
+            FramePipeline::FenceCompletion::Complete) return timing.Return(false, ResultKind::Boolean);
+        if (guideOwner && !guideOwner->SealDx11GuideInputs(true, queue)) return timing.Return(false, ResultKind::Boolean);
+        if (FgGuideWritesBlocked.load(std::memory_order_acquire) || !OrderContextChangeLocked(context))
+            return timing.Return(false, ResultKind::Boolean);
+        const auto previousContext = reinterpret_cast<uintptr_t>(Dx11DeviceContext);
         ContextOwner = context;
         Dx11DeviceContext = context;
         ClearLastPreparedUpscalerFrameState();
+        static uint64_t bindingGeneration = 0;
+        static uint64_t observedChanges = 0;
+        ++bindingGeneration;
+        timing.Returned(true, ResultKind::Boolean);
+        timing.Finish();
+        if (Enabled() && (++observedChanges & (Stride - 1)) == 1)
+        {
+            try {
+                LOG_INFO("F6 DX11 context handoff: pid={} tid={} binding_generation={} old_context=0x{:x} new_context=0x{:x}",
+                         GetCurrentProcessId(), GetCurrentThreadId(), bindingGeneration, previousContext,
+                         reinterpret_cast<uintptr_t>(context));
+            } catch (...) {}
+        }
     }
     return acquire();
 }
