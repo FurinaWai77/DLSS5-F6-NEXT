@@ -1,7 +1,8 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include <runtime/ModuleLifetime.h>
 #include <runtime/D3D12DeviceIdentity.h>
 #include <with_dx12/dx11_with_dx12.h>
+#include <with_dx12/F6HdrOutput.h>
 #include <runtime/GuideCapture.h>
 #include <runtime/GuideSourceMetadata.h>
 #include <dlssnr/DlssNrFeature_Dx12.h>
@@ -2742,6 +2743,14 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
     if (fIndex < 0 || fIndex >= BUFFER_COUNT) return false;
 
     auto& type = inputResource->type;
+    // F6 HDR writes a composited PQ/BT.2020 image into the backbuffer. The
+    // game's HUD-less and UI resources are still SDR/8-bit; mixing them would
+    // make generated frames disagree with the HDR presenter. Interpolate the
+    // full composite, matching the XeFG F6 HDR path.
+    if ((type == FG_ResourceType::HudlessColor || type == FG_ResourceType::UIColor) &&
+        State::Instance().swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 &&
+        f6hdr::BridgeTransfer(_swapChain).has_value())
+        return false;
     if (type == FG_ResourceType::HudlessColor && !AllowsHudless()) return false;
     if (OwnsUpscalerDepthContract() && type==FG_ResourceType::HudlessColor &&
         inputResource!=_upscalerColourPublication)
