@@ -1013,6 +1013,7 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::GetDesc(DXGI_SWAP_CHAIN_DESC* pDesc)
 void Dx11wDx12SC::_RefreshHdrAfterResize(DXGI_FORMAT format)
 {
     if (!_hdr) return;
+    _hdr->pass.InvalidateViews();
     if (format != DXGI_FORMAT_UNKNOWN && !f6hdr::SdrInput(format)) {
         // The game now owns its own encoding and may declare it normally.
         f6hdr::SelectOutput(_fgSwapChain, false, _hdr->pq);
@@ -2219,8 +2220,9 @@ bool Dx11wDx12SC::_CopyDx11SharedToDx12FGBackBuffer(UINT dx11Index, CopySlotAdmi
 
     if (_hdr)
     {
-        if (!_hdr->pass.Draw(_copyCommandLists[copySlot], copySlot, _openedDx11BackBuffers[textureSlot],
-                             fgBackBuffer.Get(), _hdr->settings, _hdr->pq, DrawUiMask::HdrMask(_hdr->masks[copySlot])))
+        if (!_hdr->pass.Draw(_copyCommandLists[copySlot], copySlot, textureSlot, fgIndex,
+                             _openedDx11BackBuffers[textureSlot], fgBackBuffer.Get(), _hdr->settings,
+                             _hdr->pq, DrawUiMask::HdrMask(_hdr->masks[copySlot])))
         {
             _copyCommandLists[copySlot]->Close();
             return ReportInteropCopyFailure("HdrResourceMismatch");
@@ -2513,6 +2515,7 @@ void Dx11wDx12SC::_ReleaseInteropBackBuffers()
 {
     if ((_sourceCopyUncertain.load(std::memory_order_acquire) || native::nrfilter::HasUncertainCopy(_nrCopyAllocatorFenceValues))) return;
     _interopInitialized = false;
+    if (_hdr) _hdr->pass.InvalidateViews();
 
     for (auto& resource : _openedDx11BackBuffers)
         SafeRelease(resource);
