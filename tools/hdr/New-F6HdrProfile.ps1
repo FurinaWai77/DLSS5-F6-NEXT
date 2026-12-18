@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Produce a separate OptiScaler.ini. Never edit the source or a launcher profile.
+# Produce a separate OptiScaler.ini for the F6 internal HDR10 trial.
+# Never edit the source or a launcher profile.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$InputIni,
-    [ValidateSet('2','4')][string]$Multiplier = '2',
+    # preserve = keep the existing [DLSSG] request; 2/4 = set 1/3 generated frames.
+    [ValidateSet('preserve','2','4')][string]$Multiplier = 'preserve',
     [string]$OutputDir = (Join-Path $PSScriptRoot 'profile')
 )
 $ErrorActionPreference = 'Stop'
@@ -14,15 +16,18 @@ $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPat
 if (Test-Path -LiteralPath $target) { throw "Output already exists. Choose another -OutputDir. $target" }
 $settings = [ordered]@{
     Upscalers = [ordered]@{ Dx11Upscaler='dlss_12' }
-    FrameGen = [ordered]@{ Enabled='true'; External='false'; FGInput='Upscaler'; FGOutput='XeFG' }
-    XeFG = [ordered]@{ InterpolationCount=([int]$Multiplier - 1).ToString(); UIComposition='false' }
-    DlssNr = [ordered]@{
-        GenshinPresentPipeline='true'; FinishedPicture='false'; RunBeforeSR='false'; DeferredDLSS='false'
-        LegacyGenshinScene='false'; NativeMotion='false'; ColourEncoding='auto'
-    }
+    # Keep the original F6 frame-generation chain. dlssg_for_sm86 keeps
+    # DLSSG as the host output and runs its own XeSS-FG model; do not force
+    # OptiScaler's XeFG route (it is slower and SDK-limited to 2x here).
+    FrameGen = [ordered]@{ Enabled='true'; External='false'; FGInput='Upscaler'; FGOutput='DLSSG' }
+    # F6 HDR requires NR off. NR HDR remains available from the NR page and
+    # automatically disables this HDR path.
+    DlssNr = [ordered]@{ Enabled='false'; ColourEncoding='auto' }
     InitFlags = [ordered]@{ HDR='auto' }
     HDR = [ordered]@{ ForceHDR='false'; SkipColorSpace='false' }
-    fakenvapi = [ordered]@{ ForceXeLL='false' }
+}
+if ($Multiplier -ne 'preserve') {
+    $settings['DLSSG'] = [ordered]@{ InterpolationCount=([int]$Multiplier - 1).ToString() }
 }
 $lines = [Collections.Generic.List[string]]::new()
 $section = ''
@@ -69,4 +74,4 @@ try {
 } finally {
     $stream.Dispose()
 }
-Write-Output "XeFG $($Multiplier)x requested. The SDK enforces the hardware limit. Generated $target"
+Write-Output "F6 HDR DLSSG profile generated (NR off, original frame-generation chain kept). Enable NR in game to switch to NR HDR. Generated $target"

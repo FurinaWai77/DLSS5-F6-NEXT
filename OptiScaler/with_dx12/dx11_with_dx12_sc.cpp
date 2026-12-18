@@ -1019,7 +1019,7 @@ void Dx11wDx12SC::_RefreshHdrAfterResize(DXGI_FORMAT format)
         _fgSwapChain->SetPrivateData(f6hdr::BridgeKey, 0, nullptr);
         State::Instance().outputColorSpace = {};
         _hdr.reset();
-        Runtime().MarkBridgeReady(false);
+        f6hdr::Runtime().MarkBridgeReady(false);
         return;
     }
     _hdr->Refresh(_fgSwapChain, true);
