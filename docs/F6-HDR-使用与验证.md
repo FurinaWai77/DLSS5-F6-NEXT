@@ -103,8 +103,6 @@ pwsh -NoProfile -File .\New-F6HdrProfile.ps1 -InputIni "D:\F6\OptiScaler.ini" -O
 
 UI 白点需已有可用的 `[DrawUiMask]`，包括 Enabled、NR 或 Filters 订阅、与游戏版本匹配的 Rules。上游原神示例没有提供规则。当前上游只对匹配的 RGBA8 末尾绘制生成差分遮罩。缺失或不匹配时整幅画面采用场景曲线，纯白菜单可能过亮，可先降低 NativeFilmicStrength。F6 自身叠加层沿用上游的 PQ 样式处理。视频随合成画面处理。
 
-F6 HDR 生效时，DLSSG 与 XeFG 的独立 HUDless / UI 输入会被拒绝，插帧改为对包含 UI 的完整 HDR 合成画面做插值。这些独立输入仍是游戏原始的 8 位 SDR 资源，不能与 R10 PQ 主画面直接混用。这样可避免生成帧与真实帧的亮度/色彩不一致，但插帧中的 UI 不是独立合成，快速移动的 HUD 可能与传统 UI 合成路径略有差别。
-
 ## 排查与回退
 
 - 没有 `F6 HDR prepared` 时，核对实际加载模块、同目录配置、游戏名称、FG 输出（`DLSSG` 或 `XeFG`）、FG 输入和 NR 是否关闭。出现 `F6 HDR bypass` 时按日志的 `valid`、`fg`、`input`、`nr`、`NRencoding`、`addon` 和 `source` 核对原因。
