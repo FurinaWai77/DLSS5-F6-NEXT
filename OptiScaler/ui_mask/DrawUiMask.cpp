@@ -359,6 +359,16 @@ FramePtr Acquire(ID3D11DeviceContext* context,ID3D11Texture2D* target,ID3D12Devi
        f->target!=target || f->configEpoch!=nextConfiguration.load(std::memory_order_acquire) || !f->Open(device))return {};
     return f;
 }
+FramePtr SealForHdr(ID3D11DeviceContext* context,ID3D11Texture2D* target,ID3D12Device* device) noexcept {
+    if (!Enabled()) return {};
+    // Seal resets the previously published frame even on rejection. Present
+    // still rotates the pool once at the normal observation boundary.
+    Seal(context,target);
+    return Acquire(context,target,device);
+}
+ID3D12Resource* HdrMask(const FramePtr& frame) noexcept {
+    return frame ? frame->mask.Res12() : nullptr;
+}
 bool Selected(const FramePtr& f,Consumer c) noexcept {
     return f && f->sealed && !f->revoked &&
         ((c==Consumer::Nr && f->settings.nr) || (c==Consumer::Filter && f->settings.filters));

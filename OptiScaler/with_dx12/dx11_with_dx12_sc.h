@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include <wrapped/SwapchainHookBoundary.h>
+#include "F6HdrBridge.h"
 
 #include "SysUtils.h"
 #include <Config.h>
@@ -25,7 +26,8 @@ class DECLSPEC_UUID("23b064bb-482d-416c-93b1-829acedfb3d0") Dx11wDx12SC final : 
 {
   public:
     Dx11wDx12SC(IDXGISwapChain* real, IDXGISwapChain4* fgSC, ID3D11Device* pDevice, HWND hWnd, UINT flags,
-                  bool sourceFrameLatencyOwner = false, std::optional<UINT> applicationFlags = std::nullopt);
+                  bool sourceFrameLatencyOwner = false, std::optional<UINT> applicationFlags = std::nullopt,
+                  std::unique_ptr<f6hdr::Bridge> hdr = {});
     virtual ~Dx11wDx12SC();
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -185,6 +187,8 @@ class DECLSPEC_UUID("23b064bb-482d-416c-93b1-829acedfb3d0") Dx11wDx12SC final : 
 
     IDXGISwapChain4* _fgSwapChain = nullptr;
     Dx11InteropSwapchain::ResizeStatus _fgResizeStatus;
+    std::unique_ptr<f6hdr::Bridge> _hdr;
+    void _RefreshHdrAfterResize(DXGI_FORMAT format);
 
     int _id = 0;
     LONG _refcount = 1;

@@ -1,6 +1,7 @@
 #include "pch.h"
 #include <framegen/GuideOrientation.h>
 #include "XeFG_Dx12.h"
+#include <with_dx12/F6HdrOutput.h>
 #include <hudfix/Hudfix_Dx12.h>
 #include <menu/menu_overlay_dx.h>
 #include <misc/REFrameworkCompat.h>
@@ -49,6 +50,7 @@ void XeFG_Dx12::xefgLogCallback(const char* message, xefg_swapchain_logging_leve
 
 void XeFG_Dx12::ResetInterpolationState()
 {
+    _lastBridgePq.reset();
     std::lock_guard statusLock(_presentStatusMutex);
     _outputRate.Reset();
     _statusSequence = _statusEndNs = 0;
@@ -1065,6 +1067,13 @@ bool XeFG_Dx12::Dispatch()
     else
         constData.resetHistory = false;
 
+    // Never interpolate across different transfer functions. The previous
+    // mode is committed only after the SDK accepts the new Present ID.
+    const auto bridgePq = state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12
+                              ? f6hdr::BridgeTransfer(_swapChain) : std::nullopt;
+    if (bridgePq != _lastBridgePq)
+        constData.resetHistory = true;
+
     switch (Config::Instance()->FTInput.value_or_default())
     {
     case FrameTimeSource::Input:
@@ -1110,6 +1119,7 @@ bool XeFG_Dx12::Dispatch()
         return false;
     }
 
+    _lastBridgePq = bridgePq;
     // When using Hudfix, we always copy hudless as swapchain size
     if (state.activeFgInput != FGInput::Upscaler)
     {
@@ -1612,6 +1622,12 @@ bool XeFG_Dx12::SetResource(Dx12Resource* inputResource)
         fIndex = GetIndex();
 
     auto& type = inputResource->type;
+    // This bridge expands the composed image. Never pair an SDR UI or
+    // HUD-less auxiliary image with that PQ backbuffer in the FG SDK.
+    if ((type == FG_ResourceType::HudlessColor || type == FG_ResourceType::UIColor) &&
+        State::Instance().swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 &&
+        f6hdr::BridgeTransfer(_swapChain).has_value())
+        return false;
 
     std::unique_lock<std::shared_mutex> lock(_resourceMutex[fIndex]);
 

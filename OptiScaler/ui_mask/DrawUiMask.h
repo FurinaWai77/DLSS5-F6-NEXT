@@ -25,6 +25,10 @@ void Revoke() noexcept;
 // Import is ordered by the caller's EXISTING later DX11 upload Signal/Flush.
 // This API never claims readiness from a prior SR fence and submits no work.
 FramePtr Acquire(ID3D11DeviceContext*,ID3D11Texture2D*,ID3D12Device*) noexcept;
+// Source-output HDR consumes the current draw tail before DX11 signals the
+// interop upload. The returned frame owns the read-only mask until retirement.
+FramePtr SealForHdr(ID3D11DeviceContext*,ID3D11Texture2D*,ID3D12Device*) noexcept;
+ID3D12Resource* HdrMask(const FramePtr&) noexcept;
 bool Selected(const FramePtr&,Consumer) noexcept;
 // All preparation must succeed BEFORE recording Begin. No submit/wait/Flush.
 // The caller retains Frame on its actual command-list completion/quarantine.

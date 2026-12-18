@@ -28,6 +28,7 @@ class XeFG_Dx12 : public virtual IFGFeature_Dx12
     uint32_t _width = 0;
     uint32_t _height = 0;
     bool _infiniteDepth = false;
+    std::optional<bool> _lastBridgePq;
     std::optional<bool> _haveHudless = std::nullopt;
     // Unknown after a failed UI state call; the request remains in Config.
     std::optional<bool> _uiComposition;

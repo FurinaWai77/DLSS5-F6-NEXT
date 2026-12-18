@@ -1,0 +1,50 @@
+name: build-f6-hdr10
+
+on:
+  push:
+    branches: [ codex/f6-rewrite ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build F6 HDR10 modules (Release x64)
+        shell: pwsh
+        run: |
+          ./tools/hdr/Build-F6Hdr.ps1 -RecompileShaders -Jobs 4
+          if ($LASTEXITCODE -ne 0) { throw "Build-F6Hdr.ps1 failed: $LASTEXITCODE" }
+
+      - name: Run F6 HDR10 tests (config, LUT, WARP GPU, WARP interop)
+        shell: pwsh
+        continue-on-error: false
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'VS with C++ tools not found' }
+          $devCmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          if (!(Test-Path -LiteralPath $devCmd)) { throw "VsDevCmd.bat not found: $devCmd" }
+          cmd /c "`"$devCmd`" -arch=amd64 -host_arch=amd64 >nul && pwsh -NoProfile -File tools\hdr\Test-F6Hdr.ps1"
+
+      - name: Upload F6 HDR10 runtime artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: F6-HDR10-runtime
+          if-no-files-found: error
+          path: |
+            build/release/out/OptiScaler.dll
+            build/release/out/F6Mod.asi
+
+      - name: Upload build and test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: F6-HDR10-logs
+          if-no-files-found: warn
+          path: |
+            build/release/*.log
+            build/release/*.txt
+            build/hdr-tests/**
