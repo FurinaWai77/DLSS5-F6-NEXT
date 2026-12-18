@@ -15,16 +15,29 @@ struct Settings {
 };
 static_assert(sizeof(Settings) == sizeof(float) * 16);
 
+// Values shipped with the delivery profile. The menu resets items to these;
+// ParseSettings() still starts from the neutral Settings defaults so a file
+// missing a key keeps the old unit-test and bypass semantics.
+inline Settings ReleaseDefaults()
+{
+    Settings s {};
+    s.peakNits = 1000; s.gameNits = 500; s.uiNits = 300;
+    s.gamma = 2.2f; s.uiGamma = 2.2f;
+    s.filmic = 1; s.strength = 1; s.exposure = 1.10f;
+    s.highlights = 1.10f; s.shadows = 1; s.contrast = 1;
+    s.contrastHigh = .9f; s.contrastLow = .9f;
+    s.saturation = 1; s.blowout = 0; s.lutStrength = 1;
+    return s;
+}
+
 enum class Request { Disabled, Invalid, Enabled };
 
 // A private section avoids rewriting ReShade presets or NR's input LUT.
-// The getter returns nullptr for a missing key. Settings commit as a unit.
-template<class Getter> Request ParseSettings(Getter get, Settings& settings)
+// The getter returns nullptr for a missing key. ApplyFields keeps fields
+// absent from the file at their incoming values; ParseSettings() commits as
+// a unit and starts from neutral defaults.
+template<class Getter> bool ApplyFields(Getter get, Settings& s)
 {
-    const auto enabled = get("Enabled");
-    if (!enabled || std::string_view(enabled) == "0") return Request::Disabled;
-    if (std::string_view(enabled) != "1") return Request::Invalid;
-    Settings s {};
     auto field = [&](const char* name, float& out, float low, float high, float divisor = 1.f) {
         const auto value = get(name);
         if (!value) return true;
@@ -52,9 +65,19 @@ template<class Getter> Request ParseSettings(Getter get, Settings& settings)
         !field("NativeFilmicStrength", s.filmic, 0, 100, 100) ||
         !field("SceneGamma", s.gamma, 1.8f, 2.6f) ||
         !field("UIGamma", s.uiGamma, 1.8f, 2.6f) ||
-        !field("LUTStrength", s.lutStrength, 0, 100, 100)) return Request::Invalid;
+        !field("LUTStrength", s.lutStrength, 0, 100, 100)) return false;
     if (s.gameNits > s.peakNits) s.gameNits = s.peakNits;
     if (s.uiNits > s.peakNits) s.uiNits = s.peakNits;
+    return true;
+}
+
+template<class Getter> Request ParseSettings(Getter get, Settings& settings)
+{
+    const auto enabled = get("Enabled");
+    if (!enabled || std::string_view(enabled) == "0") return Request::Disabled;
+    if (std::string_view(enabled) != "1") return Request::Invalid;
+    Settings s {};
+    if (!ApplyFields(get, s)) return Request::Invalid;
     settings = s;
     return Request::Enabled;
 }

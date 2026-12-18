@@ -6,6 +6,7 @@
 #endif
 
 #include "menu_common.h"
+#include <with_dx12/F6HdrRuntime.h>
 #include "F6Motion.h"
 #include "MenuHotpathContext.h"
 #include "ReflexMonitorSample.h"
@@ -1985,14 +1986,25 @@ void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
         if (inputDlssNr)
         {
             inputDlssNr = false;
+            const auto f6HdrBefore = f6hdr::Runtime().Snapshot();
             config->DlssNrEnabled = !config->DlssNrEnabled.value_or_default();
             LOG_DEBUG("Neural Rendering toggle key pressed, setting DlssNrEnabled to {}",
                       config->DlssNrEnabled.value_or_default());
+            const bool f6HdrClosed = config->DlssNrEnabled.value_or_default() &&
+                                     f6hdr::Runtime().DisableForNr();
 
             ImGuiToast toast { ImGuiToastType::Info, 2000 };
             toast.setTitle(MenuText::Translate("DLSS 神经渲染").c_str());
             toast.setContent("%s", MenuText::Translate(config->DlssNrEnabled.value_or_default() ? "On" : "关闭").c_str());
             ImGui::InsertNotification(toast);
+            if (f6HdrClosed) {
+                ImGuiToast note { ImGuiToastType::Warning, 6000 };
+                note.setTitle(MenuText::Translate("F6 内置 HDR10").c_str());
+                note.setContent("%s", MenuText::Translate(f6HdrBefore.bridgeReady
+                    ? "NR 已开启，F6 内置 HDR 已关闭；保存并重启游戏后使用 NR HDR。"
+                    : "NR 已开启，F6 内置 HDR 已关闭。").c_str());
+                ImGui::InsertNotification(note);
+            }
         }
 
         if (inputFpsCycle && config->ShowFps.value_or_default())
@@ -8668,6 +8680,7 @@ void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
     {
         DlssNr::CommitPendingMenuEdits();
         config->SaveIni(); // Only Config's successful persistence advances the saved snapshot.
+        f6hdr::Runtime().Save();
         HoYoShade::Editor::SavePreset();
     }
     if (ImGui::IsItemHovered())

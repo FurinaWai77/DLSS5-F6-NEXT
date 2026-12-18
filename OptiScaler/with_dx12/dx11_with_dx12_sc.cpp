@@ -9,6 +9,7 @@
 #include "dx11_with_dx12_sc.h"
 #include <SimpleIni.h>
 #include <fstream>
+#include <with_dx12/F6HdrRuntime.h>
 #include <runtime/GameIdentity.h>
 #include <runtime/PipelineTiming.h>
 #include <runtime/DeferredDestroy.h>
@@ -80,6 +81,7 @@ static bool CompatibleRoute()
     // OptiScaler's XeFG (which is limited to the SDK's 2x interpolation).
     return (fgOutput == FGOutput::XeFG || fgOutput == FGOutput::DLSSG) &&
            State::Instance().activeFgInput == FGInput::Upscaler &&
+           Runtime().Enabled() &&
            !cfg.DlssNrEnabled.value_or_default() &&
            !cfg.DlssNrNativeMotion.value_or_default() &&
            !cfg.ForceHDR.value_or_default() && !cfg.SkipColorSpace.value_or_default() &&
@@ -91,17 +93,21 @@ std::unique_ptr<Bridge> Bridge::Prepare(ID3D12Device* device, DXGI_FORMAT& forma
 {
     if (!device || !GameRouting::IsGenshinExecutable(Util::ExePath().native())) return {};
     const auto dir = Util::DllPath().parent_path();
-    CSimpleIniA ini;
-    ini.SetUnicode();
-    if (ini.LoadFile((dir / L"F6-HDR.ini").c_str()) != SI_OK) return {};
-    Settings settings;
-    const auto request = ParseSettings([&](const char* key) {
-        return ini.GetValue("F6HDR", key, nullptr);
-    }, settings);
-    if (request == Request::Disabled) return {};
-    if (request != Request::Enabled || !SdrInput(format) || !CompatibleRoute()) {
-        LOG_WARN("F6 HDR bypass: settings={} source={} fg={} input={} sourceOutput={} nr={} NRencoding={} addon={}",
-                 request == Request::Enabled, UINT(format),
+    auto& runtime = Runtime();
+    runtime.Load(dir);
+    auto live = runtime.Snapshot();
+    // NR HDR is the primary pipeline: an enabled NR always closes the F6
+    // internal HDR and persists that choice for the next launch.
+    if (live.enabled && Config::Instance()->DlssNrEnabled.value_or_default()) {
+        runtime.DisableForNr();
+        runtime.Save();
+        LOG_INFO("F6 HDR disabled because NR is enabled; using NR HDR");
+        live = runtime.Snapshot();
+    }
+    if (!live.enabled) return {};
+    if (!live.valid || !SdrInput(format) || !CompatibleRoute()) {
+        LOG_WARN("F6 HDR bypass: valid={} source={} fg={} input={} sourceOutput={} nr={} NRencoding={} addon={}",
+                 live.valid, UINT(format),
                  State::Instance().activeFgOutput == FGOutput::DLSSG ? "DLSSG" :
                  State::Instance().activeFgOutput == FGOutput::XeFG ? "XeFG" : "other",
                  State::Instance().activeFgInput == FGInput::Upscaler ? "Upscaler" : "other",
@@ -110,6 +116,7 @@ std::unique_ptr<Bridge> Bridge::Prepare(ID3D12Device* device, DXGI_FORMAT& forma
                  GetModuleHandleW(L"renodx-genshin.addon64") != nullptr);
         return {};
     }
+    Settings settings = live.settings;
     Lut lut;
     if (settings.lutStrength > 0) {
         std::ifstream file(dir / L"F6-HDR.cube");
@@ -122,11 +129,15 @@ std::unique_ptr<Bridge> Bridge::Prepare(ID3D12Device* device, DXGI_FORMAT& forma
         LOG_WARN("F6 HDR bypass: D3D12 pipeline initialization failed, retaining source format");
         return {};
     }
-    LOG_INFO("F6 HDR prepared: input={} presenter=R10 peak={} game={} LUT={} maskRules={}",
-             UINT(format), settings.peakNits, settings.gameNits, lut.size, DrawUiMask::Enabled());
+    LOG_INFO("F6 HDR prepared: input={} presenter=R10 fg={} peak={} game={} LUT={} maskRules={}",
+             UINT(format),
+             State::Instance().activeFgOutput == FGOutput::DLSSG ? "DLSSG" :
+             State::Instance().activeFgOutput == FGOutput::XeFG ? "XeFG" : "other",
+             settings.peakNits, settings.gameNits, lut.size, DrawUiMask::Enabled());
     // Commit only after constructing the fallback and HDR draw paths.
     format = Output;
     usage |= DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    runtime.MarkBridgeReady(true);
     return bridge;
 }
 
@@ -137,12 +148,16 @@ void Bridge::Refresh(IDXGISwapChain3* chain, bool force)
     nextCheck = now + 2000;
     const bool desktop = HdrDesktop(chain);
     const bool wanted = desktop && CompatibleRoute();
-    if (!force && wanted == pq) return;
+    if (!force && wanted == pq) {
+        Runtime().SetOutputPq(pq);
+        return;
+    }
     const auto old = pq;
     pq = SelectOutput(chain, wanted, pq);
+    Runtime().SetOutputPq(pq);
     if (force || old != pq) {
         if (!PublishTransfer(chain, pq))
-            LOG_WARN("F6 HDR: presenter refused the XeFG composition marker");
+            LOG_WARN("F6 HDR: presenter refused the HDR composition marker");
         auto& output = State::Instance().outputColorSpace;
         output = {};
         output.dxgiColorSpace = pq ? Pq : Sdr;
@@ -753,7 +768,10 @@ HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool present1,
     if (!_InitInteropObjects())
         return DXGI_ERROR_DEVICE_REMOVED;
 
-    if (_hdr) _hdr->Refresh(_fgSwapChain, false);
+    if (_hdr) {
+        _hdr->settings = f6hdr::Runtime().SettingsCopy();
+        _hdr->Refresh(_fgSwapChain, false);
+    }
     auto dx11Index = _GetDx11BackBufferIndexForPresent();
 
     if (!_RequestSharedBackBuffer(dx11Index))
@@ -1001,6 +1019,7 @@ void Dx11wDx12SC::_RefreshHdrAfterResize(DXGI_FORMAT format)
         _fgSwapChain->SetPrivateData(f6hdr::BridgeKey, 0, nullptr);
         State::Instance().outputColorSpace = {};
         _hdr.reset();
+        Runtime().MarkBridgeReady(false);
         return;
     }
     _hdr->Refresh(_fgSwapChain, true);
