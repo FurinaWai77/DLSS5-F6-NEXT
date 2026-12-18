@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include <runtime/ComIdentity.h>
 #ifdef F6_HOSTED_NEO
 #include <integration/neo/HostedFrontend.h>
@@ -74,9 +74,14 @@ namespace f6hdr
 static bool CompatibleRoute()
 {
     const auto& cfg = *Config::Instance();
-    return State::Instance().activeFgOutput == FGOutput::XeFG &&
+    const auto fgOutput = State::Instance().activeFgOutput;
+    // The DLSSG path is the F6 chain with dlssg_for_sm86: the mod keeps
+    // DLSSG as the host output and runs its own XeSS-FG model. Do not force
+    // OptiScaler's XeFG (which is limited to the SDK's 2x interpolation).
+    return (fgOutput == FGOutput::XeFG || fgOutput == FGOutput::DLSSG) &&
            State::Instance().activeFgInput == FGInput::Upscaler &&
-           DlssNr::UsesSourceOutput() && !cfg.DlssNrNativeMotion.value_or_default() &&
+           !cfg.DlssNrEnabled.value_or_default() &&
+           !cfg.DlssNrNativeMotion.value_or_default() &&
            !cfg.ForceHDR.value_or_default() && !cfg.SkipColorSpace.value_or_default() &&
            cfg.DlssNrColourEncoding.value_or_default() == 0 &&
            !GetModuleHandleW(L"renodx-genshin.addon64");
@@ -95,9 +100,13 @@ std::unique_ptr<Bridge> Bridge::Prepare(ID3D12Device* device, DXGI_FORMAT& forma
     }, settings);
     if (request == Request::Disabled) return {};
     if (request != Request::Enabled || !SdrInput(format) || !CompatibleRoute()) {
-        LOG_WARN("F6 HDR bypass: settings={} source={} XeFG={} sourceOutput={} NRencoding={} addon={}",
-                 request == Request::Enabled, UINT(format), State::Instance().activeFgOutput == FGOutput::XeFG,
-                 DlssNr::UsesSourceOutput(), Config::Instance()->DlssNrColourEncoding.value_or_default(),
+        LOG_WARN("F6 HDR bypass: settings={} source={} fg={} input={} sourceOutput={} nr={} NRencoding={} addon={}",
+                 request == Request::Enabled, UINT(format),
+                 State::Instance().activeFgOutput == FGOutput::DLSSG ? "DLSSG" :
+                 State::Instance().activeFgOutput == FGOutput::XeFG ? "XeFG" : "other",
+                 State::Instance().activeFgInput == FGInput::Upscaler ? "Upscaler" : "other",
+                 DlssNr::UsesSourceOutput(), Config::Instance()->DlssNrEnabled.value_or_default(),
+                 Config::Instance()->DlssNrColourEncoding.value_or_default(),
                  GetModuleHandleW(L"renodx-genshin.addon64") != nullptr);
         return {};
     }
@@ -1935,8 +1944,10 @@ bool Dx11wDx12SC::_CopyDx11BackBufferToShared(UINT index, CopySlotAdmission& adm
     sourceTexture->GetDesc(&sourceDesc);
     if (_hdr) {
         auto& frame = _hdr->masks[admission.RecordingSlot()];
-        frame = _hdr->pq && DlssNr::UsesSourceOutput()
-            ? DrawUiMask::SealForHdr(_dx11Context, sourceTexture, _dx12Device) : nullptr;
+        // HDR paper white is independent of where NR runs. The mask is sealed
+        // whenever HDR is on and DrawUiMask is available, including the
+        // DLSSG/sm86 route where NR is intentionally disabled.
+        frame = _hdr->pq ? DrawUiMask::SealForHdr(_dx11Context, sourceTexture, _dx12Device) : nullptr;
     }
 
 
