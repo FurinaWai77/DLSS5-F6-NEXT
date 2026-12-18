@@ -40,7 +40,7 @@ class Pass final
     // address.
     struct ViewCache {
         ID3D12Resource* resource = nullptr;
-        UINT width = 0, height = 0;
+        UINT64 width = 0, height = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     };
     std::array<ViewCache, 16> sourceViews {};
