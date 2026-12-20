@@ -48,6 +48,16 @@ class Colour(InFolder):
         np.testing.assert_equal(pq.unpack(np.array([(3 << 30) + (8 << 20) + (2 << 10) + 9], '<u4')),
                                 [[9, 2, 8]])
 
+    def test_hud_surviving_black_world_fails(self):
+        frames = np.full((5, 16, 32), 0xC6519465, dtype='<u4')
+        frames[:, :2, :] = 0xE2188622
+        frames.tofile(self.ref)
+        frames[:, 2:, :] = 0xC0000000
+        frames.tofile(self.new)
+        result = pq.compare(self.ref, self.new, 32, 16, 203, self.image)
+        self.assertFalse(result['within_limits'])
+        self.assertTrue(all(frame['changed'] == 14 * 32 for frame in result['frames']))
+
     def test_one_bad_frame_cannot_be_averaged_away(self):
         original = np.full((5, 65537), 0xc0000000, dtype='<u4')
         trial = np.zeros_like(original)
@@ -208,6 +218,7 @@ class Coverage(InFolder):
         self.assertIn('reported_failure', '\n'.join(report['missing']))
         problems = '\n'.join(report['missing'])
         for key in ('launcher_import', 'launcher_restart', 'launcher_binding', 'launcher_rollback',
+                    'same_account', 'world', 'scene_switch', 'scene_path',
                     'native_pq', 'pr_commit', 'author', 'acceptance'):
             self.assertIn(key, problems)
         folder = self.root / 'data'

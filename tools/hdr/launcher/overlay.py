@@ -11,7 +11,8 @@ import re
 import struct
 import zipfile
 
-NAME = "F6-HDR-20261220"
+VERSION = "2026.12.20"
+NAME = "F6-HDR-" + VERSION.replace(".", "")
 BUILD = f"OptiScaler/F6/{NAME}"
 PRESET = f"OptiScaler/presets/{NAME}"
 PRIVATE = {
@@ -179,7 +180,7 @@ def manifest(files, internal, commit, pr):
     check(isinstance(commit, str) and re.fullmatch("[a-f0-9]{40}", commit), "Supply the full lowercase Git commit")
     check(pr is None or (commit and isinstance(pr, int) and pr > 0), "A PR requires a commit and a positive PR number")
     return {
-        "hysxOverlay": 1, "name": NAME, "version": "2026.12.19", "minLauncherVersion": "1.5.0",
+        "hysxOverlay": 1, "name": NAME, "version": VERSION, "minLauncherVersion": "1.5.0",
         "note": ("内部测试。含授权原件，请勿公开分发。" if internal else "公开构建。未附原件，HDR 增强不会启用。") +
                 f"请在原神 OptiScaler 页面选择 F6 的 {NAME} 版本和同名配置。",
         "targets": [{"from": "OptiScaler", "to": "optiscaler"}],

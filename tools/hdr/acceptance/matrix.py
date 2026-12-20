@@ -25,6 +25,10 @@ COMBOS = [
     ('ui', 'ToneMapType=2 SDRFilmicColorGradeExposure=0.95 ToneMapUINits=350 GammaCorrection=2'),
 ]
 CHECKS = {
+    'same_account': '内部核对双侧 UID、游戏 PID、机位、时段、显示设置及 UI 400，原版单独运行且五程序均命中',
+    'world': '核对标题背景和按钮、进入世界、天空、人物、环境与 HUD 同时可见，覆盖大世界和秘境',
+    'scene_switch': '检查菜单、NR 和增强切换、三预设、窗口切换、视频与重进游戏后场景无黑屏和持续闪烁',
+    'scene_path': '按 PID 核实实际加载路径和哈希，记录 SR 输入、锐化视图、原生 PQ 与 4X，附同局画面',
     'preset': '三套预设独立写入、切换、重新启动、逐项与全部重置，只影响目标段',
     'gamma': '两种伽马的关、2.2、2.4 分别落盘为 0、1、2，重启后回读',
     'linkage': '逐项检查灰显、语言、模式切换、SDR Filmic 17 项与普通项的独立性',

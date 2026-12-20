@@ -500,7 +500,7 @@ int wmain(int argc, wchar_t** argv)
     if (mode == L"before-sr-managed-missing" || mode == L"before-sr-managed-bad" || mode == L"before-sr-managed-off")
         Check(GetModuleHandleW(L"ReShade64.dll") == nullptr, "disabled, missing or rejected core never loads a module");
     std::printf("before_sr queries=%u mismatches=%u enabled=%u transfer=%s typeless=%u\n",
-        beforeSrQueries, beforeSrMismatches, beforeSr ? 1u : 0u, typeless ? "srgb" : "unknown", typeless ? 1u : 0u);
+        beforeSrQueries, beforeSrMismatches, beforeSr ? 1u : 0u, typeless ? "srgb" : "unknown", (r10 || typeless) ? 1u : 0u);
     if (includeShutdown) Ngx(shutdown(device.Get()), "shutdown after all handles and readbacks");
     else std::puts("LIMIT: vendor Shutdown1 not exercised; this suite proves Evaluate, pixels and per-handle Release only");
     std::printf("PASS actual F6 V1 ABI and %s provider pixels: %u checks\n", native ? "native" : "interop", checks);
