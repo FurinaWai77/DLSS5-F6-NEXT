@@ -30,7 +30,7 @@ Require ($cfg::IsPortable -and $cfg::IsPortableLocal -and $cfg::AppVersion -eq '
     $cfg::CacheFolder -eq "$root\.cache" -and $cfg::ConfigPath -eq "$root\config.ini" -and
     $cfg::OptiScalerRootPath -eq "$root\OptiScaler") 'Launcher has not entered portable-local mode'
 $report = [ordered]@{phase=$Phase; receiver=$ReceiverName; pid=$PID; ok=$true}
-$name = 'F6-HDR-20261219'
+$name = 'F6-HDR-20261220'
 $id = "F6/$name"
 $opti = $cfg::OptiScalerRootPath
 $slot = "$opti\F6\$name"

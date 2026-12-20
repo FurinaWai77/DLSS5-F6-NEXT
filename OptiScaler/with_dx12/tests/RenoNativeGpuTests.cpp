@@ -165,10 +165,10 @@ int main(int argc, char** argv) try
         HR(d->CreateShaderResourceView(tex.Get(),nullptr,&srv));
         return srv;
     };
-    auto sample=texture();
+    auto sample=texture(), background=texture();
     for(UINT i=0;i<pixels.size();++i) pixels[i].fill(float(i%td.Width)/255.f);
     auto curve=texture();
-    ID3D11ShaderResourceView* views[]={sample.Get(),sample.Get(),curve.Get()};
+    ID3D11ShaderResourceView* views[]={sample.Get(),background.Get(),curve.Get()};
     c->CSSetShaderResources(0,2,views);
     c->PSSetShaderResources(0,3,views);
 
@@ -254,7 +254,7 @@ int main(int argc, char** argv) try
         struct Out {float4 pos:SV_Position;float2 a:TEXCOORD0;float2 b:TEXCOORD1;float2 c:TEXCOORD2;float2 d:TEXCOORD3;};
         Out main(uint i:SV_VertexID) {
             Out o; o.pos=float4(i==1?3:-1,i==2?-3:1,0,1);
-            o.a=o.b=o.c=o.d=float2(.5,.5);return o;
+            o.a=o.b=o.c=o.d=o.pos.xy*float2(.5,-.5)+.5;return o;
         })","vs_5_0");
     const auto psCode=Compile("float4 main():SV_Target{return 0;}","ps_5_0");
     ComPtr<ID3D11VertexShader> vs;
@@ -280,7 +280,7 @@ int main(int argc, char** argv) try
         c->PSGetShader(&bound,nullptr,nullptr);
         return bound;
     };
-    const auto draw=[&](uint32_t crc) {
+    const auto submitDraw=[&](uint32_t crc) {
         Fixture(ps.Get(),crc,false);
         const auto slot=Identify(crc,false);
         { Scope scope(c,Stage::Raster,true);
@@ -288,6 +288,9 @@ int main(int argc, char** argv) try
           c->Draw(3,0); }
         CHECK(currentPS()==ps);
         restored(false);
+    };
+    const auto draw=[&](uint32_t crc) {
+        submitDraw(crc);
         c->CopyResource(readColor.Get(),color.Get());
         D3D11_MAPPED_SUBRESOURCE m {};
         HR(c->Map(readColor.Get(),0,D3D11_MAP_READ,0,&m));
@@ -413,6 +416,59 @@ int main(int argc, char** argv) try
     CHECK(Runtime().SetEnabled(false) && !Publish(d,true,false));
     { Scope off(c,Stage::Raster,true); CHECK(currentPS()==ps); }
     CHECK(Runtime().SetEnabled(true) && Publish(d,true,false));
+
+    // AE711F61 uses t0.a as scene transmittance. The left pixel passes t1
+    // through the display lookup, while the right shows only the HUD.
+    using Pair=std::array<uint32_t,2>;
+    D3D11_TEXTURE2D_DESC split {2,1,1,1,DXGI_FORMAT_R10G10B10A2_UNORM,{1,0},
+                                D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+    ComPtr<ID3D11Texture2D> foreground,sceneInput,target,readback;
+    ComPtr<ID3D11ShaderResourceView> uiView,sceneView;
+    HR(d->CreateTexture2D(&split,nullptr,&foreground));
+    HR(d->CreateTexture2D(&split,nullptr,&sceneInput));
+    HR(d->CreateShaderResourceView(foreground.Get(),nullptr,&uiView));
+    HR(d->CreateShaderResourceView(sceneInput.Get(),nullptr,&sceneView));
+    ID3D11ShaderResourceView* inputs[]={uiView.Get(),sceneView.Get(),curve.Get()};
+    c->PSSetShaderResources(0,3,inputs);
+    split.BindFlags=D3D11_BIND_RENDER_TARGET;
+    HR(d->CreateTexture2D(&split,nullptr,&target));
+    ComPtr<ID3D11RenderTargetView> r10;
+    HR(d->CreateRenderTargetView(target.Get(),nullptr,&r10));
+    c->OMSetRenderTargets(1,r10.GetAddressOf(),nullptr);
+    viewport.Width=2;
+    c->RSSetViewports(1,&viewport);
+    split.BindFlags=0; split.Usage=D3D11_USAGE_STAGING; split.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    HR(d->CreateTexture2D(&split,nullptr,&readback));
+    const auto gray=[](uint32_t code) { return code | (code<<10) | (code<<20); };
+    const auto compose=[&](uint32_t pq,uint32_t hud,bool transmit=true) {
+        const Pair overlay={transmit ? 0xc0000000u : 0u,gray(hud)};
+        const Pair world={gray(pq)|0xc0000000u,gray(pq)|0xc0000000u};
+        c->UpdateSubresource(foreground.Get(),0,nullptr,overlay.data(),sizeof(Pair),0);
+        c->UpdateSubresource(sceneInput.Get(),0,nullptr,world.data(),sizeof(Pair),0);
+        submitDraw(0xAE711F61);
+        c->CopyResource(readback.Get(),target.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped {};
+        HR(c->Map(readback.Get(),0,D3D11_MAP_READ,0,&mapped));
+        Pair result;
+        std::memcpy(result.data(),mapped.pData,sizeof(result));
+        c->Unmap(readback.Get(),0);
+        return result;
+    };
+    const auto normal=compose(320,800);
+    const auto brighter=compose(520,800);
+    const auto dimUi=compose(520,350);
+    const auto blocked=compose(520,800,false);
+    const auto missing=compose(0,800);
+    std::printf("R10 synthetic scene %08X -> %08X, HUD %08X -> %08X, zero t0.a %08X, black t1 %08X\n",
+                normal[0],brighter[0],brighter[1],dimUi[1],blocked[0],missing[0]);
+    CHECK(normal[1]==brighter[1] && brighter[0]==dimUi[0]);
+    CHECK(blocked[1]==brighter[1] && missing[1]==brighter[1]);
+    for(unsigned shift : {0u,10u,20u}) {
+        const auto channel=[shift](uint32_t pixel) { return (pixel>>shift)&1023u; };
+        CHECK(channel(normal[0])>1 && channel(brighter[0])>channel(normal[0]));
+        CHECK(channel(dimUi[1])>1 && channel(brighter[1])>channel(dimUi[1]));
+        CHECK(channel(blocked[0])<=1 && channel(missing[0])<=1);
+    }
     Detach(d);
     CHECK(!Scope::active.load() && !Runtime().Snapshot().nativeReady);
     HR(d->GetDeviceRemovedReason());

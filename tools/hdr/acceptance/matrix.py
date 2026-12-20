@@ -40,7 +40,7 @@ CHECKS = {
     'pr': '目标上游正式 PR 可审查且非草稿，提交与洁净构建日志、配置生成、测试及产物清单一致',
     'package': '核对 filelist.json、全部文件 SHA-256、配对 DLL/ASI，无旧文件、私有配置或外部 XeFG',
     'launcher_import': '空白或隔离 Launcher 实际导入，保留完整日志，检查无异常与 NullReferenceException',
-    'launcher_restart': '退出再启动 Launcher，选择 F6-HDR-20261219 槽和预设，退出重开后选择保留',
+    'launcher_restart': '退出再启动 Launcher，选择 F6-HDR-20261220 槽和预设，退出重开后选择保留',
     'launcher_binding': '启动前检查绑定，启动后按 PID 核实实际加载的模块路径、版本、哈希与预设',
     'launcher_rollback': '退出游戏并回滚，重启 Launcher 和游戏，核对原配置、组件清单及无残留',
     'zero_errors': '自测与独立复测无黑屏、闪烁、错误映射、崩溃、菜单异常及未闭环 P0/P1',

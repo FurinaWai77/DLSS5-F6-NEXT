@@ -3,7 +3,7 @@
 param(
     [string]$Artifact,
     [Parameter(Mandatory)][string]$DlssRuntime,
-    [ValidateSet('interop','release','skip','native','before-sr','before-sr-typeless','before-sr-auto','before-sr-default','before-sr-preloaded','before-sr-managed','before-sr-managed-default','before-sr-managed-cas','before-sr-managed-off','before-sr-managed-missing','before-sr-managed-bad','before-sr-off','before-sr-other','legacy-shutdown','before-sr-caller-srgb','before-sr-caller-unknown','before-sr-caller-linear','before-sr-caller-pq','before-sr-caller-wrong-view','before-sr-caller-wrong-color','before-sr-caller-wrong-extent','before-sr-caller-closed-scope','before-sr-neo-unknown','before-sr-neo-guide-reject','before-sr-neo-srgb','before-sr-neo-gamma-reject','before-sr-neo-mxao','before-sr-neo-mxao-signature','before-sr-neo-mxao-flip-y','before-sr-neo-mxao-flip-y-reverse-z','before-sr-neo-mxao-native-flip-y','before-sr-neo-mxao-off','before-sr-neo-mxao-gamma-reject','before-sr-neo-mxao-source-values','before-sr-neo-mxao-native-source-values','before-sr-neo-mxao-reload-source-values','before-sr-neo-mxao-transition-source-values')][string[]]$Cases = @('interop','skip','native','before-sr','before-sr-typeless','before-sr-auto','before-sr-default','before-sr-off','before-sr-other'),
+    [ValidateSet('interop','interop-r10','release','skip','native','before-sr','before-sr-typeless','before-sr-auto','before-sr-default','before-sr-preloaded','before-sr-managed','before-sr-managed-default','before-sr-managed-cas','before-sr-managed-off','before-sr-managed-missing','before-sr-managed-bad','before-sr-off','before-sr-other','legacy-shutdown','before-sr-caller-srgb','before-sr-caller-unknown','before-sr-caller-linear','before-sr-caller-pq','before-sr-caller-wrong-view','before-sr-caller-wrong-color','before-sr-caller-wrong-extent','before-sr-caller-closed-scope','before-sr-neo-unknown','before-sr-neo-guide-reject','before-sr-neo-srgb','before-sr-neo-gamma-reject','before-sr-neo-mxao','before-sr-neo-mxao-signature','before-sr-neo-mxao-flip-y','before-sr-neo-mxao-flip-y-reverse-z','before-sr-neo-mxao-native-flip-y','before-sr-neo-mxao-off','before-sr-neo-mxao-gamma-reject','before-sr-neo-mxao-source-values','before-sr-neo-mxao-native-source-values','before-sr-neo-mxao-reload-source-values','before-sr-neo-mxao-transition-source-values')][string[]]$Cases = @('interop','skip','native','before-sr','before-sr-typeless','before-sr-auto','before-sr-default','before-sr-off','before-sr-other'),
     [switch]$IncludeShutdown,
     [string]$OutputDirectory,
     [string]$CorePath = 'D:/APPS/test/TEST/HoYoShadeHub_Portable_1.4.5.0_x64_Full/HoYoShade/ReShade64.dll',
@@ -283,6 +283,21 @@ foreach ($case in $Cases)
     $benchObservation = if ($NeoCpuBench) { 'NativeDepthFinder=true' } else { '' }
     # Only this disposable host's settings. No installed profile is read or
     # changed; all feature DLL lookup paths remain within this fixture.
+    $sharpening = if ($case -eq 'interop-r10') {
+        @"
+[InitFlags]
+AutoExposure=true
+[Sharpness]
+Shader=da
+OverrideSharpness=true
+Sharpness=0.35
+[CAS]
+Enabled=true
+MotionSharpnessEnabled=true
+[Dx11withDx12]
+OutputCopyTrace=true
+"@
+    } else { "[CAS]`nEnabled=false" }
     $ini = @"
 [Upscalers]
 Dx11Upscaler=$backend
@@ -294,8 +309,7 @@ $benchObservation
 [HoYoShade]
 $enabledLine
 Stage=$stage
-[CAS]
-Enabled=false
+$sharpening
 [OutputScaling]
 Enabled=false
 [Plugins]
@@ -346,6 +360,12 @@ LogFileName=$path/OptiScaler.log
     if (!$complete) { $process.Kill(); $process.WaitForExit() }
     $stdout = [IO.File]::ReadAllText((Join-Path $path 'stdout.log'))
     $passed = $complete -and $process.ExitCode -eq 0 -and $stdout.Contains('PASS actual F6 V1 ABI')
+    if ($case -eq 'interop-r10') {
+        $log = Join-Path $path 'OptiScaler.log'
+        $passed = $passed -and (Select-String -LiteralPath $log -Pattern 'RCAS_Dx12::Dispatch .*Start!' -Quiet) -and
+            (Select-String -LiteralPath $log -SimpleMatch 'Sharpness.Shader: da' -Quiet) -and
+            (Select-String -LiteralPath $log -SimpleMatch 'input=23 srv=24 output=23 uav=24 extent=3840x2160' -Quiet)
+    }
     $admission = @()
     if ($expectsAdmission) {
         # SR pixels alone do not prove that BeforeSR admitted this input. The

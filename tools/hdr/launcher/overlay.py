@@ -11,7 +11,7 @@ import re
 import struct
 import zipfile
 
-NAME = "F6-HDR-20261219"
+NAME = "F6-HDR-20261220"
 BUILD = f"OptiScaler/F6/{NAME}"
 PRESET = f"OptiScaler/presets/{NAME}"
 PRIVATE = {
@@ -235,7 +235,7 @@ def build(args):
     check(not checksum.exists(), f"Already exists: {checksum}")
     with zipfile.ZipFile(args.out, "x") as archive:
         for name, data in sorted(files.items()):
-            info = zipfile.ZipInfo(name, (2026, 12, 19, 0, 0, 0))
+            info = zipfile.ZipInfo(name, (2026, 12, 20, 0, 0, 0))
             info.create_system = 0
             archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
     receipt = verify(args.out, internal)

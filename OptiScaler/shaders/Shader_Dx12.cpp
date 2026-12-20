@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "ColorViewFormat.h"
 #include "Shader_Dx12.h"
 #include <d3dx/d3dx12.h>
 
@@ -32,15 +33,6 @@ DXGI_FORMAT Shader_Dx12::TranslateTypelessFormats(DXGI_FORMAT format)
     case DXGI_FORMAT_R16G16B16A16_TYPELESS:
         return DXGI_FORMAT_R16G16B16A16_FLOAT;
 
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-        return DXGI_FORMAT_R10G10B10A2_UINT;
-
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-        return DXGI_FORMAT_R8G8B8A8_UNORM;
-
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-        return DXGI_FORMAT_B8G8R8A8_UNORM;
-
     case DXGI_FORMAT_R16G16_TYPELESS:
         return DXGI_FORMAT_R16G16_FLOAT;
 
@@ -64,7 +56,7 @@ DXGI_FORMAT Shader_Dx12::TranslateTypelessFormats(DXGI_FORMAT format)
         return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
 
     default:
-        return format;
+        return f6::ColorViewFormat(format);
     }
 }
 

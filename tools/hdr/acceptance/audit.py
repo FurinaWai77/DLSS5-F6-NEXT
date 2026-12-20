@@ -135,8 +135,8 @@ class Audit:
             self.missing.append('PR commit 无效')
         elif commit != env.get('build_commit'):
             self.failed.append('PR 与构建提交不一致')
-        if env.get('launcher_slot') != 'F6-HDR-20261219':
-            self.missing.append('未确认 F6-HDR-20261219 绑定')
+        if env.get('launcher_slot') != 'F6-HDR-20261220':
+            self.missing.append('未确认 F6-HDR-20261220 绑定')
         for key in ('package', 'launcher_log'):
             try:
                 path = self.file(env.get(key))

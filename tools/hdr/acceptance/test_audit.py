@@ -222,7 +222,7 @@ class Coverage(InFolder):
         env = dict(game_hdr='on', native_signal='R10G10B10A2/PQ/BT.2020',
                    pr_url='https://github.com/Hyposelenia-Moon/DLSS5-F6-NEXT/pull/1',
                    pr_commit='a' * 40, build_commit='a' * 40, package=package.name,
-                   package_sha256=audit.sha(package), launcher_log=log.name, launcher_slot='F6-HDR-20261219')
+                   package_sha256=audit.sha(package), launcher_log=log.name, launcher_slot='F6-HDR-20261220')
         job = audit.Audit(self.root, self.root)
         job.delivery(env)
         self.assertFalse(job.missing or job.failed)

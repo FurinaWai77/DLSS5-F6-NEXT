@@ -40,7 +40,7 @@ try {
     Copy-Item -LiteralPath "$repo/configs/genshin/F6-HDR.ini" -Destination "$out/F6-HDR.ini" -Force
     $common = @('/nologo','/std:c++20','/O2','/EHsc','/utf-8','/W4','/WX','/fp:fast',
                 "/I$repo/external/simpleini","/I$repo/OptiScaler")
-    foreach ($suite in 'RenoSettingsTests','F6HdrNativeBridgeTests','RenoNativeGpuTests') {
+    foreach ($suite in 'RenoSettingsTests','F6HdrNativeBridgeTests','HdrSharpenGpuTests','RenoNativeGpuTests') {
         Invoke-Checked 'cl.exe' ($common + @("$src/$suite.cpp"))
         $exe = "$out/$suite.exe"
         if ($suite -eq 'RenoSettingsTests') {

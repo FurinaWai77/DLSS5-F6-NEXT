@@ -64,6 +64,17 @@ bool RCAS_Dx12::DispatchDepthAdaptive(ID3D12PipelineState* pipelineState, ID3D12
     CreateShaderResourceView(_device, InDepth, currentHeap.GetSrvCPU(2));
     CreateUnorderedAccessView(_device, OutResource, currentHeap.GetUavCPU(0), 0);
 
+    // Capture the actual post-SR descriptors, even when HDR mapping or FG is off.
+    static std::atomic<unsigned> reports {0};
+    if (reports.load(std::memory_order_relaxed) < 4 && reports.fetch_add(1, std::memory_order_relaxed) < 4)
+    {
+        const auto src = InResource->GetDesc();
+        const auto dst = OutResource->GetDesc();
+        LOG_INFO("F6 DA sharpener pid={} input={} srv={} output={} uav={} extent={}x{}",
+                 GetCurrentProcessId(), unsigned(src.Format), unsigned(TranslateTypelessFormats(src.Format)),
+                 unsigned(dst.Format), unsigned(TranslateTypelessFormats(dst.Format)), dst.Width, dst.Height);
+    }
+
     InternalConstantsDA constants {};
 
     auto outDesc = OutResource->GetDesc();

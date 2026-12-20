@@ -27,7 +27,7 @@ python -X utf8 -B $tool init D:\F6-test\session01
 
 1. 两侧都启用游戏原生 HDR10 和 Windows HDR。在 `environment.json` 填写 `display_hdr` 与 `game_hdr` 为 `on`，`native_signal` 为 `R10G10B10A2/PQ/BT.2020`。手动关闭增强后，原生 PQ 画面应直通。重启后再开启，分别检查持久化。单独验证 SDR 输入时直通。记录 NR 实际写入、旧处理停止、冲突检测和单一所有者。
 2. `pr_url` 填目标仓库 Hyposelenia-Moon/DLSS5-F6-NEXT 的正式 GitHub PR 链接。`pr_commit` 与 `build_commit` 填同一个 40 位小写提交哈希。`build_environment` 记录干净源码基线、构建工具和版本。`package` 指向实际送验覆盖包，`package_sha256` 填小写 SHA-256。保留 PR 非草稿状态、洁净构建、文件清单和配对哈希的证据。不得将私有原件或现场原始记录提交到公开 PR。
-3. 在隔离 Launcher 实际导入，填 `launcher_slot` 为 `F6-HDR-20261219`，`launcher_log` 指向本次会话 UTF-8 日志。先退出重启，再选槽和预设。再次重启检查选择保留。记录启动前绑定、实际游戏 PID、模块版本和哈希。退出并回滚后重启核对原环境。发现 NullReferenceException 时工具判失败，其余异常和遗留文件仍须人工检查。
+3. 在隔离 Launcher 实际导入，填 `launcher_slot` 为 `F6-HDR-20261220`，`launcher_log` 指向本次会话 UTF-8 日志。先退出重启，再选槽和预设。再次重启检查选择保留。记录启动前绑定、实际游戏 PID、模块版本和哈希。退出并回滚后重启核对原环境。发现 NullReferenceException 时工具判失败，其余异常和遗留文件仍须人工检查。
 4. `frames.csv` 中的 `ref_pid`、`f6_pid` 和 `runs.csv` 中的 `pid` 均为对应游戏进程的十进制正整数。对照日志和采集时间，防止混用进程。保留 `review.csv` 的检查项目与方法，逐行填写 `evidence` 相对路径和 `review` 结果。
 5. `signoff.csv` 分为 `author`、`acceptance` 两行。填写不同的签署人标识、日期（YYYY-MM-DD）、对应游戏 PID、送验提交和包哈希，以及各自复测报告与签字记录的相对路径。两方签字记录分文件保存。人工结论均用 `ok` 或 `fail`，未完成留空。工具离线核对字段、文件和哈希，PR 真实性、现场实际加载、签字有效性及结论仍须独立复核。
 

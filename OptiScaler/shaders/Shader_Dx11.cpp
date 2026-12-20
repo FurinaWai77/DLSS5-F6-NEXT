@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include "ColorViewFormat.h"
 #include "Shader_Dx11.h"
 
 using Microsoft::WRL::ComPtr;
@@ -30,12 +31,6 @@ DXGI_FORMAT Shader_Dx11::TranslateTypelessFormats(DXGI_FORMAT format)
         return DXGI_FORMAT_R32G32B32_FLOAT;
     case DXGI_FORMAT_R16G16B16A16_TYPELESS:
         return DXGI_FORMAT_R16G16B16A16_FLOAT;
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-        return DXGI_FORMAT_R10G10B10A2_UINT;
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-        return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-        return DXGI_FORMAT_B8G8R8A8_UNORM;
     case DXGI_FORMAT_R16G16_TYPELESS:
         return DXGI_FORMAT_R16G16_FLOAT;
     case DXGI_FORMAT_R32G32_TYPELESS:
@@ -53,7 +48,7 @@ DXGI_FORMAT Shader_Dx11::TranslateTypelessFormats(DXGI_FORMAT format)
     case DXGI_FORMAT_D32_FLOAT:
         return DXGI_FORMAT_R32_FLOAT;
     default:
-        return format;
+        return f6::ColorViewFormat(format);
     }
 }
 

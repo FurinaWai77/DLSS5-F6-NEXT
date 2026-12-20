@@ -1,6 +1,8 @@
 // Runs only in an isolated fixture directory against the actual built DLL.
 #include <windows.h>
 #include <d3d11.h>
+#include <dxgi1_2.h>
+#pragma comment(lib, "dxgi.lib")
 #include <wrl/client.h>
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_params.h>
@@ -74,17 +76,19 @@ struct Frame
     ComPtr<ID3D11RenderTargetView> colorView, motionView, depthView, outputView;
     ComPtr<ID3D11ShaderResourceView> colorSrv;
     DXGI_FORMAT colorStorage, colorViewFormat;
-    UINT render, display;
-    Frame(ID3D11Device* device, UINT size, bool typeless = false) :
-        colorStorage(typeless ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R10G10B10A2_UNORM),
+    UINT render, display, renderHeight, displayHeight;
+    Frame(ID3D11Device* device, UINT size, bool typeless = false, bool r10 = false) :
+        colorStorage(r10 ? DXGI_FORMAT_R10G10B10A2_TYPELESS :
+                     typeless ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R10G10B10A2_UNORM),
         colorViewFormat(typeless ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R10G10B10A2_UNORM),
-        render(size), display(size * 2)
+        render(size), display(r10 ? size + 4 : size * 2),
+        renderHeight(r10 && size == 3836 ? 2156 : size), displayHeight(r10 ? renderHeight + 4 : display)
     {
         const auto texture = [&](UINT width, DXGI_FORMAT format, ComPtr<ID3D11Texture2D>& tex,
                                  ComPtr<ID3D11RenderTargetView>& view, UINT extra = 0,
                                  DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN) {
             D3D11_TEXTURE2D_DESC desc {};
-            desc.Width = desc.Height = width;
+            desc.Width = width; desc.Height = width == render ? renderHeight : displayHeight;
             desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
             desc.Format = format;
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | extra;
@@ -105,7 +109,8 @@ struct Frame
         }
         texture(render, DXGI_FORMAT_R16G16_FLOAT, motion, motionView);
         texture(render, DXGI_FORMAT_R32_FLOAT, depth, depthView);
-        texture(display, DXGI_FORMAT_R8G8B8A8_UNORM, output, outputView, D3D11_BIND_UNORDERED_ACCESS);
+        texture(display, r10 ? DXGI_FORMAT_R10G10B10A2_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM,
+                output, outputView, D3D11_BIND_UNORDERED_ACCESS, r10 ? colorViewFormat : DXGI_FORMAT_UNKNOWN);
         D3D11_TEXTURE2D_DESC desc {};
         output->GetDesc(&desc);
         desc.BindFlags = 0; desc.Usage = D3D11_USAGE_STAGING; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -125,13 +130,36 @@ struct Frame
         context->CopyResource(staging.Get(), output.Get());
         D3D11_MAPPED_SUBRESOURCE mapped {};
         Hr(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "map actual target");
-        const auto* center = static_cast<const unsigned char*>(mapped.pData) + (display/2)*mapped.RowPitch + (display/2)*4;
+        const auto* center = static_cast<const unsigned char*>(mapped.pData) + (displayHeight/2)*mapped.RowPitch + (display/2)*4;
+        if (colorStorage == DXGI_FORMAT_R10G10B10A2_TYPELESS)
+        {
+            const auto channel = [](UINT value, UINT c) { return (value >> (10 * c)) & 1023u; };
+            const auto sample = *reinterpret_cast<const UINT*>(center);
+            UINT worst = 0;
+            for (UINT y = 32; y < displayHeight - 32; ++y)
+            {
+                const auto* row = reinterpret_cast<const UINT*>(static_cast<const BYTE*>(mapped.pData) + y*mapped.RowPitch);
+                for (UINT x = 32; x < display - 32; ++x)
+                    for (UINT c = 0; c < 3; ++c)
+                    {
+                        const UINT actual = channel(row[x], c);
+                        const UINT diff = actual > rgb[c] ? actual - rgb[c] : rgb[c] - actual;
+                        if (diff > worst) worst = diff;
+                    }
+            }
+            context->Unmap(staging.Get(), 0);
+            std::printf("R10 center=%u,%u,%u expected=%u,%u,%u maxInteriorError=%u\n",
+                        channel(sample,0), channel(sample,1), channel(sample,2), rgb[0], rgb[1], rgb[2], worst);
+            // Same tolerance as the existing 8-bit DLSS check, in 10-bit codes.
+            Check(worst <= 20, "R10 SR and sharpening preserve the current frame");
+            return true;
+        }
         std::printf("target center=%u,%u,%u,%u expected=%s\n", center[0], center[1], center[2], center[3],
                     sentinel ? "untouched" : "current");
         bool good = true;
         // Read the interior, not only one center pixel. DLSS edge padding is
         // outside this uniform-color oracle; alpha is not an SR color proof.
-        for (UINT y = 32; y < display - 32; ++y)
+        for (UINT y = 32; y < displayHeight - 32; ++y)
             for (UINT x = 32; x < display - 32; ++x)
             {
                 const auto* p = static_cast<const unsigned char*>(mapped.pData) + y*mapped.RowPitch + x*4;
@@ -162,7 +190,7 @@ struct Frame
         p->Set(NVSDK_NGX_Parameter_Sharpness, 0.0f);
         p->Set(NVSDK_NGX_Parameter_Reset, 1);
         p->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, render);
-        p->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, render);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, renderHeight);
     }
     void VerifyBinding(NVSDK_NGX_Parameter* p) const
     {
@@ -184,10 +212,10 @@ struct Frame
             const auto& [key,expected]=floats[i];float actual=0;Ngx(p->Get(key,&actual),key);
             Check(actual==expected,"caller float parameters retain authored values after actual SR");
         }
-        for(const auto* key:{NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
-                            NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height}) {
-            unsigned actual=0;Ngx(p->Get(key,&actual),key);Check(actual==render,"caller render subrect is restored");
-        }
+        unsigned width = 0, height = 0;
+        Ngx(p->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &width), "render width");
+        Ngx(p->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &height), "render height");
+        Check(width == render && height == renderHeight, "caller render subrect is restored");
         int reset=0;Ngx(p->Get(NVSDK_NGX_Parameter_Reset,&reset),"caller reset");Check(reset==1,"caller reset is restored");
     }
 };
@@ -221,6 +249,7 @@ int wmain(int argc, wchar_t** argv)
     const bool skip = std::wstring_view(argv[2]) == L"skip";
     const bool native = std::wstring_view(argv[2]) == L"native";
     const std::wstring_view mode(argv[2]);
+    const bool r10 = mode == L"interop-r10";
     const bool neoCaller = mode.starts_with(L"before-sr-caller-");
     const bool filtered = !neoCaller || mode == L"before-sr-caller-srgb";
     const bool packagedCas = mode == L"before-sr-managed-cas";
@@ -327,7 +356,26 @@ int wmain(int argc, wchar_t** argv)
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    Hr(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+    ComPtr<IDXGIAdapter1> adapter;
+    if (r10)
+    {
+        // The default adapter on a hybrid laptop can be the integrated GPU.
+        ComPtr<IDXGIFactory1> factory;
+        Hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "DXGI factory");
+        for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i)
+        {
+            DXGI_ADAPTER_DESC1 desc {};
+            Hr(adapter->GetDesc1(&desc), "adapter description");
+            if (desc.VendorId == 0x10de && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+            {
+                std::printf("R10 NVIDIA adapter=%ls\n", desc.Description);
+                break;
+            }
+            adapter.Reset();
+        }
+        Check(adapter != nullptr, "R10 DLSS requires a hardware NVIDIA adapter");
+    }
+    Hr(D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
                          &device, nullptr, &context), "create real hardware device");
     NVSDK_NGX_FeatureCommonInfo commonInfo {};
     commonInfo.LoggingInfo.LoggingCallback = LogReceipt;
@@ -362,18 +410,20 @@ int wmain(int argc, wchar_t** argv)
         Check(coreManaged.load(), "first-load proof selected the managed single runtime");
     }
     unsigned expectedQueries = 0;
-    for (UINT size : {512u, 384u, 512u})
+    const std::array<UINT,3> sizes = r10 ? std::array{3836u, 1020u, 3836u} : std::array{512u, 384u, 512u};
+    for (UINT size : sizes)
     {
-        Frame frame(device.Get(), size, typeless);
+        Frame frame(device.Get(), size, typeless, r10);
+        if (r10) std::printf("R10 extent %ux%u -> %ux%u\n", frame.render, frame.renderHeight, frame.display, frame.displayHeight);
         NVSDK_NGX_Parameter* parameters = nullptr;
         Ngx(allocate(&parameters), "allocate actual NGX table");
         parameters->Set(NVSDK_NGX_Parameter_Width, size);
-        parameters->Set(NVSDK_NGX_Parameter_Height, size);
-        parameters->Set(NVSDK_NGX_Parameter_OutWidth, size*2);
-        parameters->Set(NVSDK_NGX_Parameter_OutHeight, size*2);
+        parameters->Set(NVSDK_NGX_Parameter_Height, frame.renderHeight);
+        parameters->Set(NVSDK_NGX_Parameter_OutWidth, frame.display);
+        parameters->Set(NVSDK_NGX_Parameter_OutHeight, frame.displayHeight);
         parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, NVSDK_NGX_PerfQuality_Value_MaxPerf);
         parameters->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, static_cast<int>(
-            NVSDK_NGX_DLSS_Feature_Flags_AutoExposure | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+            (r10 ? 0 : NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
             NVSDK_NGX_DLSS_Feature_Flags_DepthInverted));
         NVSDK_NGX_Handle* handle = nullptr;
         Ngx(create(context.Get(), NVSDK_NGX_Feature_SuperSampling, parameters, &handle), "create real SR feature");
@@ -388,8 +438,8 @@ int wmain(int argc, wchar_t** argv)
             ++request;
             neo::interop::BeforeSrFrameV1 input;
             input.context = context.Get(); input.color = frame.color.Get(); input.depth = frame.depth.Get();
-            input.motion = frame.motion.Get(); input.render_width = input.render_height = size;
-            input.display_width = input.display_height = size * 2;
+            input.motion = frame.motion.Get(); input.render_width = size; input.render_height = frame.renderHeight;
+            input.display_width = frame.display; input.display_height = frame.displayHeight;
             input.color_storage_format = frame.colorStorage;
             input.color_view_format = frame.colorViewFormat;
             if (typeless) input.color_transfer = neo::interop::ColorTransfer::srgb;
